@@ -30,8 +30,10 @@ from engine.cascade import (
     lin_to_db,
     w_to_dbm,
 )
+from engine.coherence import AOASNRSweepResult, CoherenceResult, PLLLoopBWSweepResult
 from engine.compare import ChainDiffResult, Sweep1DResult, Sweep2DResult
-from engine.models import ADC, K_BOLTZMANN, Chain, RequirementSpec
+from engine.cosite import CoSiteResult
+from engine.models import ADC, K_BOLTZMANN, LO, Chain, RequirementSpec
 from engine.spurs import SpurPlanResult
 from render.tables import StageTableData
 
@@ -927,4 +929,361 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
         x_title="Gain State & Internal Emitter",
         y_title="Antenna-Port Emission (dBm)",
         height=430,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 3 Plots: Co-Site Desense, PLL Phase Noise Mask, AOA/TDOA Breakdown
+# ---------------------------------------------------------------------------
+def plot_cosite_desense_breakdown(
+    cosite_res: CoSiteResult,
+    *,
+    freq_unit: str = "MHz",
+) -> go.Figure:
+    """Plot Co-Site Desense Breakdown cleanly separating TX Noise/Harmonics vs RX Mechanisms.
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    scale = 1e6 if freq_unit == "MHz" else 1e9
+    rm = cosite_res.reciprocal_mixing
+    fx = rm.freqs_rf_hz / scale
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.12,
+        subplot_titles=(
+            "Antenna-Referred RBW Noise & Desense Breakdown (dBm)",
+            "TX-Emitted Harmonics vs RX-Generated HD2/HD3 & OOB IMD (dBm)",
+        ),
+    )
+
+    def _clean_inf(arr: np.ndarray, floor: float = -180.0) -> np.ndarray:
+        return np.where(np.isfinite(arr), arr, floor)
+
+    fig.add_trace(
+        go.Scatter(x=fx, y=rm.thermal_noise_rbw_dbm, name="Thermal Floor (RBW)", line=dict(color="#16a34a", width=2.5)),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=_clean_inf(rm.p_recip_rbw_dbm),
+            name="Reciprocal Mixing (RBW)",
+            line=dict(color="#7e22ce", width=2.5),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=_clean_inf(rm.p_coch_rbw_dbm),
+            name="Co-Channel + Nyquist-Aliased",
+            line=dict(color="#ea580c", width=2.2, dash="dash"),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=_clean_inf(rm.p_tx_noise_rbw_dbm),
+            name="TX Broadband Noise N_TX",
+            line=dict(color="#dc2626", width=2.2, dash="dot"),
+        ),
+        row=1,
+        col=1,
+    )
+    if np.any(np.isfinite(rm.adc_intrinsic_jitter_rbw_dbm)):
+        fig.add_trace(
+            go.Scatter(
+                x=fx,
+                y=_clean_inf(rm.adc_intrinsic_jitter_rbw_dbm),
+                name="ADC Intrinsic Jitter Floor",
+                line=dict(color="#0284c7", width=1.8, dash="dashdot"),
+            ),
+            row=1,
+            col=1,
+        )
+
+    if cosite_res.tx_harmonic_spurs:
+        fig.add_trace(
+            go.Scatter(
+                x=[s.f_folded_hz / scale for s in cosite_res.tx_harmonic_spurs],
+                y=[s.level_at_ant_dbm for s in cosite_res.tx_harmonic_spurs],
+                mode="markers",
+                name="TX-Emitted PA Harmonics",
+                marker=dict(size=11, color="#dc2626", symbol="diamond"),
+                text=[f"TX {s.blocker_id} HD{s.harmonic_order}" for s in cosite_res.tx_harmonic_spurs],
+            ),
+            row=2,
+            col=1,
+        )
+    if cosite_res.rx_harmonic_spurs:
+        fig.add_trace(
+            go.Scatter(
+                x=[s.f_folded_hz / scale for s in cosite_res.rx_harmonic_spurs],
+                y=[s.level_at_ant_dbm for s in cosite_res.rx_harmonic_spurs],
+                mode="markers",
+                name="RX-Generated HD2/HD3",
+                marker=dict(size=9, color="#2563eb", symbol="circle"),
+                text=[f"RX {s.stage_id} HD{s.harmonic_order}" for s in cosite_res.rx_harmonic_spurs],
+            ),
+            row=2,
+            col=1,
+        )
+    if cosite_res.oob_imd_products:
+        fig.add_trace(
+            go.Scatter(
+                x=[p.f_folded_hz / scale for p in cosite_res.oob_imd_products],
+                y=[p.p_ant_equiv_coh_dbm for p in cosite_res.oob_imd_products],
+                mode="markers",
+                name="OOB 2-Tone IMD (Coh)",
+                marker=dict(size=10, color="#d97706", symbol="triangle-up"),
+                text=[f"IM{p.order} {p.pair_id}" for p in cosite_res.oob_imd_products],
+            ),
+            row=2,
+            col=1,
+        )
+
+    fig.update_yaxes(title_text="RBW Level (dBm)", row=1, col=1)
+    fig.update_yaxes(title_text="Ant-Equiv Spur (dBm)", row=2, col=1)
+    return _apply_standard_layout(
+        fig,
+        title=(
+            f"Co-Site Desense & Harmonic Breakdown — {cosite_res.profile_name} "
+            f"(POI Loss={cosite_res.poi_loss_frac * 100:.1f}%)"
+        ),
+        x_title=f"Frequency ({freq_unit})",
+        y_title="Level (dBm)",
+        height=560,
+    )
+
+
+def plot_pll_phase_noise_mask(
+    lo: LO,
+    *,
+    f_loop_sweep: Sequence[float] | None = None,
+    mask_offsets_hz: Sequence[float] | None = None,
+    mask_dbc_hz: Sequence[float] | None = None,
+    multiplier_n: int = 1,
+    scan_trade: PLLLoopBWSweepResult | None = None,
+) -> go.Figure:
+    """Plot LO/PLL SSB Phase-Noise Mask vs ParametricPLL f_loop (and optional Scan Trade).
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    offsets = np.logspace(2, 8, 91)
+    has_trade = scan_trade is not None
+    fig = make_subplots(
+        rows=2 if has_trade else 1,
+        cols=1,
+        vertical_spacing=0.14,
+        specs=[[{}], [{"secondary_y": True}]] if has_trade else [[{}]],
+        subplot_titles=(
+            "SSB Phase Noise L(df) vs. Co-Site Mask",
+            "ParametricPLL f_loop Trade: Scan Rate vs. Reciprocal Mixing",
+        )
+        if has_trade
+        else ("SSB Phase Noise L(df) vs. Co-Site Mask",),
+    )
+
+    if lo.parametric_pll is not None and f_loop_sweep:
+        palette = ["#2563eb", "#0f766e", "#d97706", "#7e22ce"]
+        for i, flp in enumerate(f_loop_sweep):
+            pll_i = lo.parametric_pll.model_copy(update={"f_loop_hz": float(flp)})
+            lo_i = lo.model_copy(update={"parametric_pll": pll_i})
+            pn_dbc = lo_i.eval_ssb_pn_dbc_hz(offsets, multiplier_n=multiplier_n)
+            fig.add_trace(
+                go.Scatter(
+                    x=offsets,
+                    y=pn_dbc,
+                    name=f"f_loop={flp / 1e3:.0f} kHz (t_lock={pll_i.lock_time_s() * 1e6:.0f} us)",
+                    line=dict(color=palette[i % len(palette)], width=2.2),
+                ),
+                row=1,
+                col=1,
+            )
+    else:
+        pn_dbc = lo.eval_ssb_pn_dbc_hz(offsets, multiplier_n=multiplier_n)
+        fig.add_trace(
+            go.Scatter(x=offsets, y=pn_dbc, name=f"{lo.id} SSB PN", line=dict(color="#2563eb", width=2.5)),
+            row=1,
+            col=1,
+        )
+
+    if mask_offsets_hz is not None and mask_dbc_hz is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=list(mask_offsets_hz),
+                y=list(mask_dbc_hz),
+                name="Co-Site PN Mask Limit",
+                line=dict(color="#dc2626", width=2.5, dash="dash"),
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig.update_xaxes(type="log", title_text="Offset Frequency df (Hz)", row=1, col=1)
+    fig.update_yaxes(title_text="SSB Phase Noise (dBc/Hz)", row=1, col=1)
+
+    if scan_trade is not None:
+        flx = scan_trade.f_loop_hz / 1e3
+        fig.add_trace(
+            go.Scatter(
+                x=flx,
+                y=scan_trade.scan_rate_thz_s,
+                name="Scan Rate (THz/s)",
+                line=dict(color="#0f766e", width=2.5),
+            ),
+            row=2,
+            col=1,
+            secondary_y=False,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=flx,
+                y=scan_trade.nf_deg_recip_db,
+                name="Recip Mix NF Deg (dB)",
+                line=dict(color="#dc2626", width=2.5, dash="dash"),
+            ),
+            row=2,
+            col=1,
+            secondary_y=True,
+        )
+        fig.update_xaxes(title_text="PLL Loop Bandwidth f_loop (kHz)", row=2, col=1)
+        fig.update_yaxes(title_text="Scan Rate (THz/s)", row=2, col=1, secondary_y=False)
+        fig.update_yaxes(title_text="NF Deg (dB)", row=2, col=1, secondary_y=True)
+
+    return _apply_standard_layout(
+        fig,
+        title=f"LO / ParametricPLL Phase-Noise Mask — {lo.id} (x{multiplier_n})",
+        x_title="Offset Frequency df (Hz)" if not has_trade else "Frequency / Loop BW",
+        y_title="SSB Phase Noise (dBc/Hz)",
+        height=560 if has_trade else 430,
+    )
+
+
+def plot_aoa_tdoa_breakdown(
+    coherence_res: CoherenceResult,
+    *,
+    snr_sweep: AOASNRSweepResult | None = None,
+    freq_unit: str = "MHz",
+) -> go.Figure:
+    """Plot 3-domain AOA bearing error + SNR CRLB (and optional AOA vs Signal Power curve).
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    scale = 1e6 if freq_unit == "MHz" else 1e9
+    fx = coherence_res.freqs_rf_hz / scale
+    has_snr = snr_sweep is not None
+
+    fig = make_subplots(
+        rows=2 if has_snr else 1,
+        cols=1,
+        vertical_spacing=0.14,
+        subplot_titles=(
+            "AOA Error Domain Separation (Calibrated RX vs Antenna Manifold vs Heading vs SNR CRLB)",
+            f"AOA Error vs. Terminal Signal Power @ {snr_sweep.freq_hz / 1e6:.1f} MHz",
+        )
+        if has_snr
+        else ("AOA Error Domain Separation",),
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=coherence_res.aoa_rx_calibrated_deg,
+            name="Calibrated RX Residual (deg)",
+            line=dict(color="#2563eb", width=2.2),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=coherence_res.aoa_antenna_manifold_deg,
+            name="Uncalibrated Ant Manifold (deg)",
+            line=dict(color="#d97706", width=2.2, dash="dash"),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=coherence_res.aoa_heading_alignment_deg,
+            name="Platform Heading Alignment (deg)",
+            line=dict(color="#7e22ce", width=2.0, dash="dot"),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=coherence_res.aoa_snr_crlb_deg,
+            name="Thermal SNR CRLB Floor (deg)",
+            line=dict(color="#0f766e", width=2.2, dash="dashdot"),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=coherence_res.aoa_total_rms_deg,
+            name="Total RMS AOA Error (deg)",
+            line=dict(color="#dc2626", width=3.0),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=1, col=1)
+    fig.update_yaxes(title_text="RMS AOA Error (deg)", row=1, col=1)
+
+    if snr_sweep is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=snr_sweep.signal_power_dbm,
+                y=snr_sweep.aoa_snr_crlb_deg,
+                name="SNR CRLB Floor",
+                line=dict(color="#0f766e", width=2.2, dash="dash"),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=snr_sweep.signal_power_dbm,
+                y=snr_sweep.aoa_hardware_floor_deg,
+                name="Hardware + Manifold Floor",
+                line=dict(color="#2563eb", width=2.0, dash="dot"),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=snr_sweep.signal_power_dbm,
+                y=snr_sweep.aoa_total_rms_deg,
+                name="Total AOA vs P_sig",
+                line=dict(color="#dc2626", width=2.6),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.update_xaxes(title_text="Terminal Signal Power (dBm)", row=2, col=1)
+        fig.update_yaxes(title_text="RMS AOA Error (deg)", row=2, col=1)
+
+    return _apply_standard_layout(
+        fig,
+        title=f"Multi-Channel DF Coherence & AOA Error Breakdown — {coherence_res.array_id}",
+        x_title=f"RF Frequency ({freq_unit})",
+        y_title="RMS AOA Error (deg)",
+        height=560 if has_snr else 430,
     )

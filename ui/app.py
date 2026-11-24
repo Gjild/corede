@@ -17,34 +17,55 @@ from typing import Any, Literal
 import numpy as np
 from nicegui import ui
 
+from designs.presets.cosite_coherence import (
+    elint_dual_superhet_array,
+    get_cosite_profiles,
+    sub6_df_channel_array,
+)
 from designs.presets.elint_dual_superhet import elint_default_bands, get_elint_presets
 from designs.presets.sub6_baseline import get_presets, sub6_default_bands
 from engine import (
     DSA,
     LNA,
+    LO,
     AGCState,
     AGCSweepResult,
+    AOASNRSweepResult,
     AuditWarning,
     BandSpec,
+    BlockerProfile,
+    CalTree,
     CascadeResult,
     Chain,
     ChainDiffResult,
+    ChannelArray,
+    CoherenceResult,
+    CoSiteResult,
+    GenericCoupler,
     GenericDSA,
+    GenericLO,
     LPIAuditResult,
     Mixer,
+    PLLLoopBWSweepResult,
     RequirementSpec,
     RFNode,
+    ScanBudgetResult,
     SpurPlanResult,
     Sweep1DResult,
     Sweep2DResult,
     SystemBudget,
+    TDOABudgetResult,
     analyze_spurs,
     bypass_stage,
     compute_budget,
     diff_chains,
     evaluate_agc_sweep,
     evaluate_cascade,
+    evaluate_coherence,
+    evaluate_cosite,
     evaluate_lpi_audit,
+    evaluate_scan_budget,
+    evaluate_tdoa_budget,
     export_chain_sidecar_json,
     generate_override_snippet,
     insert_stage,
@@ -53,21 +74,27 @@ from engine import (
     suggest_architectures,
     sweep,
     sweep_2d,
+    sweep_aoa_vs_snr,
+    sweep_pll_loop_bw,
     synthesize_gain_distribution,
 )
 from render import (
     StageTableData,
     build_stage_table,
     plot_agc_sweep,
+    plot_aoa_tdoa_breakdown,
     plot_bottleneck_breakdown,
+    plot_cosite_desense_breakdown,
     plot_frequency_response,
     plot_level_ladder,
     plot_lpi_spectrum,
+    plot_pll_phase_noise_mask,
     plot_sfdr_waterfall,
     plot_spur_map,
     plot_sweep_1d,
     plot_sweep_2d,
     render_chain_svg,
+    render_multichannel_system_svg,
     render_system_svg,
 )
 
@@ -131,6 +158,31 @@ class WorkbenchState:
     agc_tracking: AGCSweepResult | None = None
     agc_frozen: AGCSweepResult | None = None
     lpi_result: LPIAuditResult | None = None
+    # Phase 3 Co-Site EW & Coherence / DF & TDOA state & caches
+    cosite_profiles: dict[str, BlockerProfile] = field(default_factory=get_cosite_profiles)
+    cosite_profile_name: str = "Tactical Multi-Band Co-Site EW (Unmitigated)"
+    cosite_coupling_db: float = -38.0
+    cosite_notch_enabled: bool = False
+    cosite_blanking_enabled: bool = False
+    pll_f_loop_khz: float = 200.0
+    ping_pong_lo: bool = False
+    df_n_antennas: int = 5
+    df_n_channels: int = 5
+    df_baseline_m: float = 0.45
+    df_agc_mode: Literal["ganged", "independent"] = "ganged"
+    df_clock_skew_ps: float = 3.5
+    df_cal_directivity_db: float = 20.0
+    df_cal_ant_isolated: bool = True
+    df_tdoa_sync_ns: float = 60.0
+    df_signal_power_dbm: float = -100.0
+    active_lo: LO | None = None
+    cosite_result: CoSiteResult | None = None
+    pll_trade_result: PLLLoopBWSweepResult | None = None
+    channel_array: ChannelArray | None = None
+    coherence_result: CoherenceResult | None = None
+    aoa_snr_sweep: AOASNRSweepResult | None = None
+    scan_budget: ScanBudgetResult | None = None
+    tdoa_budget: TDOABudgetResult | None = None
     warnings: list[AuditWarning] = field(default_factory=list)
 
     def recompute(self) -> None:
@@ -195,7 +247,122 @@ class WorkbenchState:
             max_lpi_dbm=self.spec.max_lpi_dbm,
             temp_c=self.temp_c,
         )
+
+        # Phase 3 Co-Site EW & Coherence computations (delegated strictly to engine/)
+        lo_curr = self._build_active_lo()
+        self.active_lo = lo_curr
+        chain_with_lo = self._attach_lo_to_chain(self.chain, lo_curr)
+
+        base_prof = self.cosite_profiles[self.cosite_profile_name]
+        prof = base_prof.model_copy(
+            update={
+                "cosite_coupling_db": float(self.cosite_coupling_db),
+                "notch_state": base_prof.notch_state.model_copy(update={"enabled": bool(self.cosite_notch_enabled)}),
+                "blanking_state": base_prof.blanking_state.model_copy(
+                    update={"enabled": bool(self.cosite_blanking_enabled)}
+                ),
+            }
+        )
+        self.cosite_result = evaluate_cosite(
+            chain_with_lo,
+            prof,
+            self.freqs_hz,
+            temp_c=self.temp_c,
+        )
+        self.pll_trade_result = sweep_pll_loop_bw(
+            chain_with_lo,
+            prof,
+            self.freqs_hz,
+            np.geomspace(20e3, 1.5e6, 9),
+            lo_template=lo_curr,
+            target_scan_rate_thz_s=1.0,
+            ping_pong_lo=self.ping_pong_lo,
+        )
+
+        arr_tpl = elint_dual_superhet_array() if self.spec.is_pulsed_elint else sub6_df_channel_array()
+        cal_tpl = arr_tpl.cal_tree or CalTree(id="cal_ui", coupler=GenericCoupler("cal_cpl_ui"))
+        cal_upd = cal_tpl.model_copy(
+            update={
+                "coupler": cal_tpl.coupler.model_copy(update={"directivity_db": float(self.df_cal_directivity_db)}),
+                "antenna_isolated_during_cal": bool(self.df_cal_ant_isolated),
+            }
+        )
+        lo1_tree_upd = (
+            arr_tpl.lo1_tree.model_copy(update={"source": lo_curr}) if arr_tpl.lo1_tree is not None else None
+        )
+        n_ant = max(2, int(self.df_n_antennas))
+        n_ch = max(1, min(int(self.df_n_channels), n_ant))
+        self.channel_array = arr_tpl.model_copy(
+            update={
+                "base_chain": chain_with_lo,
+                "n_antennas": n_ant,
+                "n_channels": n_ch,
+                "baseline_m": float(self.df_baseline_m),
+                "agc_mode": self.df_agc_mode,
+                "per_channel_rf_delay_s": None,
+                "per_channel_if1_delay_s": None,
+                "per_channel_if2_delay_s": None,
+                "per_channel_clock_skew_ps": [0.0 if i == 0 else float(self.df_clock_skew_ps) for i in range(n_ch)],
+                "per_channel_dsa_step_delta_db": None,
+                "lo1_tree": lo1_tree_upd,
+                "lo2_tree": None if lo1_tree_upd is None else arr_tpl.lo2_tree,
+                "cal_tree": cal_upd,
+                "tdoa_clock_sync_ns": float(self.df_tdoa_sync_ns),
+            }
+        )
+        self.coherence_result = evaluate_coherence(
+            self.channel_array,
+            self.freqs_hz,
+            signal_power_dbm=float(self.df_signal_power_dbm),
+            blocker_power_dbm=float(self.max_blocker_dbm),
+            temp_c=float(self.temp_c),
+        )
+        self.aoa_snr_sweep = sweep_aoa_vs_snr(
+            self.channel_array,
+            float(self.freqs_hz[self.freq_idx]),
+            temp_c=float(self.temp_c),
+        )
+        self.scan_budget = evaluate_scan_budget(chain_with_lo, lo_source=lo_curr, target_scan_rate_thz_s=1.0)
+        self.tdoa_budget = evaluate_tdoa_budget(
+            self.channel_array,
+            self.freqs_hz,
+            signal_power_dbm=float(self.df_signal_power_dbm),
+        )
         self.warnings = list(self.result.warnings)
+
+    def _build_active_lo(self) -> LO:
+        f_lo = next(
+            (m.lo_freq_hz for m in self.chain.stages if isinstance(m, Mixer) and not m.bypassed),
+            float(self.chain.adc.fs_hz) if self.chain.adc is not None else 3.0e9,
+        )
+        return GenericLO(
+            "ui_lo_synth",
+            freq_hz=float(f_lo),
+            power_dbm=13.0,
+            f_loop_hz=float(self.pll_f_loop_khz) * 1e3,
+            ping_pong_lo=bool(self.ping_pong_lo),
+        )
+
+    def _attach_lo_to_chain(self, ch: Chain, lo: LO) -> Chain:
+        mix_done = False
+        new_stages = []
+        for st in ch.stages:
+            if isinstance(st, Mixer) and not st.bypassed and not mix_done:
+                new_stages.append(st.model_copy(update={"lo_source": lo}))
+                mix_done = True
+            else:
+                new_stages.append(st)
+        adc_upd = (
+            ch.adc.model_copy(
+                update={
+                    "clock_lo": lo,
+                    "clock_skew_ps": float(self.df_clock_skew_ps),
+                }
+            )
+            if ch.adc is not None
+            else None
+        )
+        return ch.model_copy(update={"stages": new_stages, "adc": adc_upd})
 
 
 def _stage_border_classes(stage: RFNode, table: StageTableData) -> str:
@@ -247,9 +414,14 @@ def index() -> None:
     agc_plot: ui.plotly | None = None
     spur_plot: ui.plotly | None = None
     lpi_plot: ui.plotly | None = None
+    cosite_plot: ui.plotly | None = None
+    pll_plot: ui.plotly | None = None
+    coherence_plot: ui.plotly | None = None
     stage_table_el: ui.table | None = None
     ab_table_el: ui.table | None = None
     spur_table_el: ui.table | None = None
+    cosite_stress_table_el: ui.table | None = None
+    cosite_harm_table_el: ui.table | None = None
 
     # -----------------------------------------------------------------------
     # Right Parameter Edit Drawer
@@ -497,6 +669,73 @@ def index() -> None:
         ui.label("Generated Python .model_copy Override:").classes("text-sm font-semibold mt-3")
         ui.code(snippet, language="python").classes("w-full")
 
+    @ui.refreshable
+    def cosite_kpi_panel() -> None:
+        if state.cosite_result is None:
+            return
+        cr = state.cosite_result
+        rm = cr.reciprocal_mixing
+        f = state.freq_idx
+        cards = [
+            ("Survivable", "PASS" if cr.survivable else "FAIL"),
+            ("Recip NF Deg", f"{float(rm.nf_deg_recip_db[f]):+.2f} dB"),
+            ("Total Desense", f"{float(rm.total_desense_db[f]):+.2f} dB"),
+            ("POI Loss", f"{cr.poi_loss_frac * 100:.1f} %"),
+            ("Compression", "YES" if cr.any_in_compression else "NO"),
+        ]
+        with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
+            for lbl, val in cards:
+                with ui.card().classes("px-3 py-2 border border-slate-200 min-w-[130px]"):
+                    ui.label(lbl).classes("text-xs text-slate-500")
+                    ui.label(val).classes("text-base font-bold text-slate-900")
+        for w in cr.warnings[:6]:
+            color = "red" if w.severity.value == "critical" else ("amber" if w.severity.value == "warning" else "blue")
+            with ui.row().classes("items-center gap-2 py-0.5"):
+                ui.badge(w.code, color=color).props("dense")
+                ui.label(w.message).classes("text-xs text-slate-700")
+
+    @ui.refreshable
+    def coherence_kpi_panel() -> None:
+        if state.coherence_result is None or state.scan_budget is None or state.tdoa_budget is None:
+            return
+        coh = state.coherence_result
+        sb = state.scan_budget
+        tb = state.tdoa_budget
+        f = state.freq_idx
+        cards = [
+            ("Total AOA RMS", f"{float(coh.aoa_total_rms_deg[f]):.2f} deg"),
+            ("Cal RX / Ant / Hdg", f"{float(coh.aoa_rx_calibrated_deg[f]):.2f} / {float(coh.aoa_antenna_manifold_deg[f]):.2f} / {float(coh.aoa_heading_alignment_deg[f]):.2f}°"),
+            ("SNR CRLB AOA", f"{float(coh.aoa_snr_crlb_deg[f]):.2f} deg"),
+            ("Cal Refl Bias", f"+/-{float(coh.cal_directivity_bias_deg[f]):.2f} deg"),
+            ("Scan Rate", f"{sb.scan_rate_thz_s:.2f} THz/s"),
+            ("TDOA Range Err", f"{float(tb.range_diff_error_m[f]):.1f} m"),
+        ]
+        with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
+            for lbl, val in cards:
+                with ui.card().classes("px-3 py-2 border border-slate-200 min-w-[140px]"):
+                    ui.label(lbl).classes("text-xs text-slate-500")
+                    ui.label(val).classes("text-base font-bold text-slate-900")
+        for w in coh.warnings[:6]:
+            color = "red" if w.severity.value == "critical" else ("amber" if w.severity.value == "warning" else "blue")
+            with ui.row().classes("items-center gap-2 py-0.5"):
+                ui.badge(w.code, color=color).props("dense")
+                ui.label(w.message).classes("text-xs text-slate-700")
+
+    @ui.refreshable
+    def multich_svg_panel() -> None:
+        if state.channel_array is None:
+            return
+        svg_mc = render_multichannel_system_svg(
+            state.channel_array,
+            result=state.result,
+            freq_idx=state.freq_idx,
+        )
+        ui.label("Multi-Channel Coherence, LOTree & CalTree Topology (Pure-Python SVG):").classes(
+            "text-sm font-semibold mt-2"
+        )
+        with ui.scroll_area().classes("w-full border border-slate-200 rounded bg-white p-2"):
+            ui.html(svg_mc, sanitize=False)
+
     # -----------------------------------------------------------------------
     # Action Callbacks
     # -----------------------------------------------------------------------
@@ -560,6 +799,63 @@ def index() -> None:
             spur_table_el.update()
         if lpi_plot is not None and state.lpi_result is not None:
             lpi_plot.update_figure(plot_lpi_spectrum(state.lpi_result))
+        if cosite_plot is not None and state.cosite_result is not None:
+            cosite_plot.update_figure(plot_cosite_desense_breakdown(state.cosite_result))
+        if pll_plot is not None and state.active_lo is not None:
+            pll_plot.update_figure(
+                plot_pll_phase_noise_mask(
+                    state.active_lo,
+                    f_loop_sweep=[50e3, state.pll_f_loop_khz * 1e3, 500e3],
+                    scan_trade=state.pll_trade_result,
+                )
+            )
+        if coherence_plot is not None and state.coherence_result is not None:
+            coherence_plot.update_figure(
+                plot_aoa_tdoa_breakdown(state.coherence_result, snr_sweep=state.aoa_snr_sweep)
+            )
+        if cosite_stress_table_el is not None and state.cosite_result is not None:
+            cosite_stress_table_el.rows = [
+                {
+                    "stage_id": sr.stage_id,
+                    "kind": sr.stage_kind,
+                    "p_cw": f"{sr.p_cw_total_dbm:+.1f}",
+                    "cw_mgn": f"{sr.cw_margin_db:+.1f}" if sr.cw_margin_db is not None else "-",
+                    "v_pk": f"{sr.v_peak_multi_v:.2f}",
+                    "i_rms": f"{sr.i_rms_multi_a:.3f}",
+                    "comp": f"{sr.compression_db:.2f}",
+                    "clamped": "YES" if sr.limiter_clamped else "NO",
+                }
+                for sr in state.cosite_result.stage_stress
+            ]
+            cosite_stress_table_el.update()
+        if cosite_harm_table_el is not None and state.cosite_result is not None:
+            h_rows = [
+                {
+                    "origin": s.source_origin.upper(),
+                    "source": s.stage_id or s.blocker_id,
+                    "order": f"HD{s.harmonic_order}",
+                    "freq_mhz": f"{s.f_folded_hz / 1e6:.2f}",
+                    "ant_dbm": f"{s.level_at_ant_dbm:+.1f}",
+                    "in_rtbw": "YES" if s.in_rtbw else "NO",
+                }
+                for s in (*state.cosite_result.tx_harmonic_spurs, *state.cosite_result.rx_harmonic_spurs)
+            ]
+            h_rows.extend(
+                {
+                    "origin": "RX_IMD",
+                    "source": p.pair_id,
+                    "order": f"IM{p.order}",
+                    "freq_mhz": f"{p.f_folded_hz / 1e6:.2f}",
+                    "ant_dbm": f"{p.p_ant_equiv_coh_dbm:+.1f}",
+                    "in_rtbw": "YES" if p.in_rtbw else "NO",
+                }
+                for p in state.cosite_result.oob_imd_products
+            )
+            cosite_harm_table_el.rows = h_rows[:30]
+            cosite_harm_table_el.update()
+        cosite_kpi_panel.refresh()
+        coherence_kpi_panel.refresh()
+        multich_svg_panel.refresh()
         if ab_ladder_plot is not None:
             ab_ladder_plot.update_figure(
                 plot_level_ladder(
@@ -836,6 +1132,8 @@ def index() -> None:
             tab_agc = ui.tab("AGC & Compression", icon="compress")
             tab_spurs = ui.tab("Spurs & Freq Plan", icon="blur_on")
             tab_lpi = ui.tab("LPI / EMSEC", icon="visibility_off")
+            tab_cosite = ui.tab("Co-Site EW", icon="shield")
+            tab_coherence = ui.tab("Coherence / DF & TDOA", icon="radar")
             tab_svg = ui.tab("SVG & Code Export", icon="schema")
 
         assert state.result is not None and state.table_data is not None and state.diff_result is not None
@@ -1060,6 +1358,196 @@ def index() -> None:
             with ui.tab_panel(tab_lpi):
                 assert state.lpi_result is not None
                 lpi_plot = ui.plotly(plot_lpi_spectrum(state.lpi_result)).classes("w-full")
+
+            with ui.tab_panel(tab_cosite):
+                with ui.row().classes("items-end gap-3 mb-3 flex-wrap"):
+                    ui.select(
+                        options=list(state.cosite_profiles.keys()),
+                        value=state.cosite_profile_name,
+                        label="Blocker Profile",
+                        on_change=lambda e: (setattr(state, "cosite_profile_name", e.value), refresh_all()),
+                    ).props("outlined dense").classes("w-80")
+                    ui.number(
+                        label="Co-Site Coupling (dB)",
+                        value=state.cosite_coupling_db,
+                        min=-80.0,
+                        max=0.0,
+                        step=2.0,
+                        on_change=lambda e: (
+                            setattr(state, "cosite_coupling_db", float(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-36")
+                    ui.number(
+                        label="PLL f_loop (kHz)",
+                        value=state.pll_f_loop_khz,
+                        min=10.0,
+                        max=2000.0,
+                        step=25.0,
+                        on_change=lambda e: (
+                            setattr(state, "pll_f_loop_khz", float(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-36")
+                    ui.switch(
+                        "Switched Notch",
+                        value=state.cosite_notch_enabled,
+                        on_change=lambda e: (setattr(state, "cosite_notch_enabled", bool(e.value)), refresh_all()),
+                    )
+                    ui.switch(
+                        "C2 Blanking",
+                        value=state.cosite_blanking_enabled,
+                        on_change=lambda e: (setattr(state, "cosite_blanking_enabled", bool(e.value)), refresh_all()),
+                    )
+                cosite_kpi_panel()
+                assert state.cosite_result is not None and state.active_lo is not None
+                cosite_plot = ui.plotly(plot_cosite_desense_breakdown(state.cosite_result)).classes("w-full mt-2")
+                pll_plot = ui.plotly(
+                    plot_pll_phase_noise_mask(
+                        state.active_lo,
+                        f_loop_sweep=[50e3, state.pll_f_loop_khz * 1e3, 500e3],
+                        scan_trade=state.pll_trade_result,
+                    )
+                ).classes("w-full mt-2")
+                ui.label("Stage Survivability & Multi-Tone Port V/I Stress").classes("text-sm font-bold mt-2")
+                cs_cols = [
+                    {"name": "stage_id", "label": "Stage", "field": "stage_id", "align": "left"},
+                    {"name": "kind", "label": "Kind", "field": "kind", "align": "left"},
+                    {"name": "p_cw", "label": "CW Total (dBm)", "field": "p_cw", "align": "right"},
+                    {"name": "cw_mgn", "label": "CW Margin (dB)", "field": "cw_mgn", "align": "right"},
+                    {"name": "v_pk", "label": "V_peak,multi (V)", "field": "v_pk", "align": "right"},
+                    {"name": "i_rms", "label": "I_RMS,multi (A)", "field": "i_rms", "align": "right"},
+                    {"name": "comp", "label": "Comp (dB)", "field": "comp", "align": "right"},
+                    {"name": "clamped", "label": "Clamped", "field": "clamped", "align": "center"},
+                ]
+                cs_rows = [
+                    {
+                        "stage_id": sr.stage_id,
+                        "kind": sr.stage_kind,
+                        "p_cw": f"{sr.p_cw_total_dbm:+.1f}",
+                        "cw_mgn": f"{sr.cw_margin_db:+.1f}" if sr.cw_margin_db is not None else "-",
+                        "v_pk": f"{sr.v_peak_multi_v:.2f}",
+                        "i_rms": f"{sr.i_rms_multi_a:.3f}",
+                        "comp": f"{sr.compression_db:.2f}",
+                        "clamped": "YES" if sr.limiter_clamped else "NO",
+                    }
+                    for sr in state.cosite_result.stage_stress
+                ]
+                cosite_stress_table_el = ui.table(columns=cs_cols, rows=cs_rows, row_key="stage_id").props(
+                    "flat bordered dense"
+                ).classes("w-full")
+
+                ui.label("TX-Emitted Harmonics vs RX-Generated HD2/HD3 & OOB IMD").classes("text-sm font-bold mt-2")
+                ch_cols = [
+                    {"name": "origin", "label": "Origin", "field": "origin", "align": "left"},
+                    {"name": "source", "label": "Source", "field": "source", "align": "left"},
+                    {"name": "order", "label": "Order", "field": "order", "align": "center"},
+                    {"name": "freq_mhz", "label": "Folded Freq (MHz)", "field": "freq_mhz", "align": "right"},
+                    {"name": "ant_dbm", "label": "Ant-Equiv (dBm)", "field": "ant_dbm", "align": "right"},
+                    {"name": "in_rtbw", "label": "In RTBW", "field": "in_rtbw", "align": "center"},
+                ]
+                ch_rows = [
+                    {
+                        "origin": s.source_origin.upper(),
+                        "source": s.stage_id or s.blocker_id,
+                        "order": f"HD{s.harmonic_order}",
+                        "freq_mhz": f"{s.f_folded_hz / 1e6:.2f}",
+                        "ant_dbm": f"{s.level_at_ant_dbm:+.1f}",
+                        "in_rtbw": "YES" if s.in_rtbw else "NO",
+                    }
+                    for s in (*state.cosite_result.tx_harmonic_spurs, *state.cosite_result.rx_harmonic_spurs)
+                ] + [
+                    {
+                        "origin": "RX_IMD",
+                        "source": p.pair_id,
+                        "order": f"IM{p.order}",
+                        "freq_mhz": f"{p.f_folded_hz / 1e6:.2f}",
+                        "ant_dbm": f"{p.p_ant_equiv_coh_dbm:+.1f}",
+                        "in_rtbw": "YES" if p.in_rtbw else "NO",
+                    }
+                    for p in state.cosite_result.oob_imd_products
+                ]
+                cosite_harm_table_el = ui.table(columns=ch_cols, rows=ch_rows[:30]).props("flat bordered dense").classes("w-full")
+
+            with ui.tab_panel(tab_coherence):
+                with ui.row().classes("items-end gap-3 mb-3 flex-wrap"):
+                    ui.number(
+                        label="M Antennas",
+                        value=state.df_n_antennas,
+                        min=2,
+                        max=16,
+                        step=1,
+                        on_change=lambda e: (
+                            setattr(state, "df_n_antennas", int(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-28")
+                    ui.number(
+                        label="N Channels",
+                        value=state.df_n_channels,
+                        min=1,
+                        max=16,
+                        step=1,
+                        on_change=lambda e: (
+                            setattr(state, "df_n_channels", int(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-28")
+                    ui.select(
+                        options={"ganged": "Ganged AGC", "independent": "Independent AGC"},
+                        value=state.df_agc_mode,
+                        label="AGC Mode",
+                        on_change=lambda e: (setattr(state, "df_agc_mode", e.value), refresh_all()),
+                    ).props("outlined dense").classes("w-40")
+                    ui.number(
+                        label="Clock Skew (ps)",
+                        value=state.df_clock_skew_ps,
+                        min=0.0,
+                        max=100.0,
+                        step=0.5,
+                        on_change=lambda e: (
+                            setattr(state, "df_clock_skew_ps", float(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-32")
+                    ui.number(
+                        label="Cal Directivity (dB)",
+                        value=state.df_cal_directivity_db,
+                        min=5.0,
+                        max=40.0,
+                        step=1.0,
+                        on_change=lambda e: (
+                            setattr(state, "df_cal_directivity_db", float(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-36")
+                    ui.switch(
+                        "Cal Ant Iso Switch",
+                        value=state.df_cal_ant_isolated,
+                        on_change=lambda e: (setattr(state, "df_cal_ant_isolated", bool(e.value)), refresh_all()),
+                    )
+                    ui.switch(
+                        "Ping-Pong LO",
+                        value=state.ping_pong_lo,
+                        on_change=lambda e: (setattr(state, "ping_pong_lo", bool(e.value)), refresh_all()),
+                    )
+                    ui.number(
+                        label="TDOA Sync (ns)",
+                        value=state.df_tdoa_sync_ns,
+                        min=1.0,
+                        max=500.0,
+                        step=5.0,
+                        on_change=lambda e: (
+                            setattr(state, "df_tdoa_sync_ns", float(e.value)) if e.value is not None else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-32")
+                coherence_kpi_panel()
+                assert state.coherence_result is not None
+                coherence_plot = ui.plotly(
+                    plot_aoa_tdoa_breakdown(state.coherence_result, snr_sweep=state.aoa_snr_sweep)
+                ).classes("w-full mt-2")
+                multich_svg_panel()
 
             with ui.tab_panel(tab_svg):
                 svg_export_panel()

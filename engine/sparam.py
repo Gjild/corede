@@ -28,12 +28,15 @@ from engine.models import (
     AuditWarning,
     Balun,
     BiasTee,
+    Coupler,
     Divider,
     Filter,
     Limiter,
+    LOBuffer,
     Mixer,
     Multiplier,
     RFNode,
+    Splitter,
     SurgeArrestor,
     Switch,
     SwitchedBank,
@@ -774,10 +777,16 @@ def stage_to_sparams(
             loss_db=stage.insertion_loss_db,
             vswr=stage.vswr,
         )
+    elif isinstance(stage, Coupler):
+        s = _scalar_passive_sparams(
+            n_freq,
+            loss_db=stage.thru_loss_db,
+            vswr=stage.vswr,
+        )
     elif isinstance(stage, SwitchedBank):
         s, bank_warns = switched_bank_sparams(stage, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c)
         warnings.extend(bank_warns)
-    elif isinstance(stage, (Multiplier, Divider)):
+    elif isinstance(stage, (Multiplier, Divider, Splitter, LOBuffer)):
         raise ValueError(
             f"{type(stage).__name__} '{stage.id}' belongs in an LO tree / mixer LO port, "
             "not inside a linear RF/IF signal segment."

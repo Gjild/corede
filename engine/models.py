@@ -344,6 +344,11 @@ class Limiter(RFNode):
     i_rms_max_a: float = Field(default=1.0, gt=0.0)
     v_peak_max_v: float = Field(default=50.0, gt=0.0)
     recovery_time_s: float = Field(default=100e-9, ge=0.0)
+    # Optional Phase 3 harmonic override & inert AM-to-PM plugin
+    am_pm_deg_at_p1db: float | None = None
+    hd2_dbc_ref: float | None = None
+    hd3_dbc_ref: float | None = None
+    hd_ref_pin_dbm: float | None = None
 
 
 class Switch(RFNode):
@@ -358,6 +363,10 @@ class Switch(RFNode):
     iip2_dbm: float | None = 90.0
     p1db_dbm: float | None = 30.0
     p_max_cw_dbm: float = 30.0
+    state_phase_tracking_deg: float = 0.0
+    hd2_dbc_ref: float | None = None
+    hd3_dbc_ref: float | None = None
+    hd_ref_pin_dbm: float | None = None
     # Strictly optional plugin fields (inert unless populated)
     p_max_hot_switch_dbm: float | None = None
     video_feedthrough_settling_s: float | None = None
@@ -417,6 +426,8 @@ class LNA(RFNode):
     s22_complex: complex | None = None
     s12_db: float = -40.0
     bypass_loss_db: float | None = Field(default=None, ge=0.0)
+    bypass_phase_shift_deg: float = 0.0
+    bias_recovery_time_s: float = Field(default=0.0, ge=0.0)
     v_gate_peak_max_v: float | None = Field(default=None, gt=0.0)
     # Optional Touchstone noise parameters (Rn strictly in SI Ohms)
     f_min_db: float | None = Field(default=None, ge=0.0)
@@ -425,6 +436,10 @@ class LNA(RFNode):
     # Optional active thermal drift scalars
     gain_tempco_db_per_c: float = 0.0
     nf_tempco_db_per_c: float = 0.0
+    # Optional direct datasheet harmonic overrides
+    hd2_dbc_ref: float | None = None
+    hd3_dbc_ref: float | None = None
+    hd_ref_pin_dbm: float | None = None
     # Strictly optional plugin field (inert unless populated)
     am_pm_deg_at_p1db: float | None = None
 
@@ -453,6 +468,8 @@ class DSA(RFNode):
     iip2_dbm: float | None = None
     p1db_dbm: float | None = None
     p_max_cw_dbm: float = 24.0
+    phase_shift_per_db_deg: float = 0.0
+    state_phase_deg: dict[float, float] | None = None
 
 
 class Multiplier(RFNode):
@@ -498,6 +515,179 @@ class Divider(RFNode):
         return 360.0 / float(self.factor)
 
 
+class ParametricPLL(BaseModel):
+    """5-parameter analytical PLL SSB phase-noise & lock-time generator (SPEC_v10 §3.2).
+
+    Couples loop bandwidth ``f_loop_hz`` directly between hop lock time
+    (``tau_lock = K / f_loop``) and in-band vs. VCO-filtered phase noise.
+    """
+
+    f_loop_hz: float = Field(default=100e3, gt=0.0)
+    fom_dbc_hz: float = -228.0
+    f_pfd_hz: float = Field(default=100e6, gt=0.0)
+    ref_floor_dbc_hz: float = -155.0
+    ref_freq_hz: float | None = Field(default=None, gt=0.0)
+    vco_pn_1mhz_dbc_hz: float = -125.0
+    vco_flicker_corner_hz: float = Field(default=100e3, ge=0.0)
+    broadband_floor_dbc_hz: float = -160.0
+    damping_zeta: float = Field(default=0.707, gt=0.0)
+    lock_time_k: float = Field(default=4.0, gt=0.0)
+
+    def lock_time_s(self) -> float:
+        """PLL settling/lock time tau_lock = K / f_loop (seconds)."""
+        return float(self.lock_time_k) / float(self.f_loop_hz)
+
+    def ssb_phase_noise_lin(
+        self,
+        offsets_hz: float | np.ndarray,
+        f_out_hz: float,
+    ) -> np.ndarray:
+        """Return linear SSB phase noise L(df) in Hz^-1 (where L = 0.5 * S_phi)."""
+        df = np.maximum(np.asarray(offsets_hz, dtype=float), 1e-3)
+        u = df / float(self.f_loop_hz)
+        z2 = (2.0 * float(self.damping_zeta) * u) ** 2
+        denom = (1.0 - u**2) ** 2 + z2
+        h_lp_sq = (1.0 + z2) / np.maximum(denom, 1e-30)
+        h_hp_sq = (u**4) / np.maximum(denom, 1e-30)
+
+        f_pfd = float(self.f_pfd_hz)
+        f_ref = float(self.ref_freq_hz) if self.ref_freq_hz is not None else f_pfd
+        l_pfd_dbc = float(self.fom_dbc_hz) + 20.0 * math.log10(f_out_hz / f_pfd) + 10.0 * math.log10(f_pfd)
+        l_ref_dbc = float(self.ref_floor_dbc_hz) + 20.0 * math.log10(f_out_hz / f_ref)
+
+        l_pfd = 10.0 ** (l_pfd_dbc / 10.0)
+        l_ref = 10.0 ** (l_ref_dbc / 10.0)
+        l_vco = (
+            (10.0 ** (float(self.vco_pn_1mhz_dbc_hz) / 10.0))
+            * ((1e6 / df) ** 2)
+            * (1.0 + float(self.vco_flicker_corner_hz) / df)
+        )
+        l_floor = 10.0 ** (float(self.broadband_floor_dbc_hz) / 10.0)
+        return (l_pfd + l_ref) * h_lp_sq + l_vco * h_hp_sq + l_floor
+
+    def ssb_phase_noise_dbc_hz(
+        self,
+        offsets_hz: float | np.ndarray,
+        f_out_hz: float,
+    ) -> np.ndarray:
+        """Return SSB phase noise L(df) in dBc/Hz."""
+        return 10.0 * np.log10(np.maximum(self.ssb_phase_noise_lin(offsets_hz, f_out_hz), 1e-300))
+
+
+class LO(BaseModel):
+    """Local oscillator / ADC clock source with tabulated or ParametricPLL phase noise."""
+
+    id: str = Field(min_length=1)
+    name: str = ""
+    freq_hz: float = Field(default=1e9, gt=0.0)
+    power_dbm: float = 13.0
+    parametric_pll: ParametricPLL | None = None
+    pn_table_dbc_hz: list[tuple[float, float]] | None = None
+    lock_time_override_s: float | None = Field(default=None, ge=0.0)
+    ping_pong_lo: bool = False
+    ping_pong_switch_time_s: float = Field(default=1e-6, ge=0.0)
+    pll_ref_hz: float | None = Field(default=None, gt=0.0)
+    pll_is_fractional: bool = False
+    dc_power_w: float = Field(default=0.5, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_lo_pn_table(self) -> Self:
+        if self.pn_table_dbc_hz is not None:
+            if len(self.pn_table_dbc_hz) < 1:
+                raise ValueError(f"LO '{self.id}' pn_table_dbc_hz cannot be empty when provided.")
+            prev_f = 0.0
+            for f_off, _ in self.pn_table_dbc_hz:
+                if f_off <= prev_f:
+                    raise ValueError(
+                        f"LO '{self.id}' pn_table_dbc_hz offsets must be > 0 and strictly increasing."
+                    )
+                prev_f = f_off
+        return self
+
+    def lock_time_s(self) -> float:
+        """Return effective LO tuning lock time (override > ParametricPLL > 0)."""
+        if self.lock_time_override_s is not None:
+            return float(self.lock_time_override_s)
+        if self.parametric_pll is not None:
+            return self.parametric_pll.lock_time_s()
+        return 0.0
+
+    def eval_ssb_pn_lin(
+        self,
+        offsets_hz: float | np.ndarray,
+        *,
+        multiplier_n: int = 1,
+        divider_n: int = 1,
+    ) -> np.ndarray:
+        """Evaluate linear SSB phase noise L(df) [Hz^-1] scaled by (N_mult / N_div)^2."""
+        df = np.maximum(np.asarray(offsets_hz, dtype=float), 1e-3)
+        scale = (float(multiplier_n) / float(max(divider_n, 1))) ** 2
+        if self.parametric_pll is not None:
+            return self.parametric_pll.ssb_phase_noise_lin(df, self.freq_hz) * scale
+        if self.pn_table_dbc_hz is not None:
+            knots_f = np.array([k[0] for k in self.pn_table_dbc_hz], dtype=float)
+            knots_dbc = np.array([k[1] for k in self.pn_table_dbc_hz], dtype=float)
+            dbc = np.interp(np.log10(df), np.log10(knots_f), knots_dbc)
+            return (10.0 ** (dbc / 10.0)) * scale
+        return np.zeros(df.shape, dtype=float)
+
+    def eval_ssb_pn_dbc_hz(
+        self,
+        offsets_hz: float | np.ndarray,
+        *,
+        multiplier_n: int = 1,
+        divider_n: int = 1,
+    ) -> np.ndarray:
+        """Evaluate SSB phase noise L(df) in dBc/Hz."""
+        l_lin = self.eval_ssb_pn_lin(offsets_hz, multiplier_n=multiplier_n, divider_n=divider_n)
+        return np.where(l_lin > 0.0, 10.0 * np.log10(np.maximum(l_lin, 1e-300)), -np.inf)
+
+
+class Splitter(RFNode):
+    """N-way passive RF / LO power splitter with excess loss, isolation, and imbalance."""
+
+    kind: Literal["splitter"] = "splitter"
+    is_passive: bool = True
+    n_ways: int = Field(default=2, ge=2)
+    excess_loss_db: float = Field(default=0.8, ge=0.0)
+    port_isolation_db: float = Field(default=22.0, ge=0.0)
+    phase_imbalance_deg: float = Field(default=1.0, ge=0.0)
+    amp_imbalance_db: float = Field(default=0.2, ge=0.0)
+    vswr: float = Field(default=1.25, ge=1.0)
+    additive_phase_noise_dbc_hz: float | None = None
+    group_delay_s: float = Field(default=0.0, ge=0.0)
+
+    @property
+    def total_loss_db(self) -> float:
+        """Nominal split + excess insertion loss per arm (dB)."""
+        return 10.0 * math.log10(self.n_ways) + float(self.excess_loss_db)
+
+
+class Coupler(RFNode):
+    """Directional coupler (calibration injection or monitoring) with explicit directivity."""
+
+    kind: Literal["coupler"] = "coupler"
+    is_passive: bool = True
+    coupling_db: float = Field(default=20.0, gt=0.0)
+    thru_loss_db: float = Field(default=0.4, ge=0.0)
+    directivity_db: float = Field(default=20.0, ge=0.0)
+    vswr: float = Field(default=1.2, ge=1.0)
+    group_delay_s: float = Field(default=0.0, ge=0.0)
+
+
+class LOBuffer(RFNode):
+    """Active LO distribution buffer amplifier with reverse isolation and saturation."""
+
+    kind: Literal["lo_buffer"] = "lo_buffer"
+    is_passive: bool = False
+    gain_db: float = 12.0
+    p_sat_dbm: float = 18.0
+    reverse_isolation_db: float = Field(default=35.0, ge=0.0)
+    vswr: float = Field(default=1.3, ge=1.0)
+    additive_phase_noise_dbc_hz: float | None = None
+    group_delay_s: float = Field(default=0.0, ge=0.0)
+
+
 class Mixer(RFNode):
     """Frequency-translating mixer (passive or active, SSB or DSB noise spec)."""
 
@@ -527,6 +717,7 @@ class Mixer(RFNode):
     spur_table_dbc: dict[tuple[int, int], float] | None = None
     spur_ref_rf_dbm: float = -10.0
     lo_multiplier: Multiplier | None = None
+    lo_source: LO | None = None
     pll_ref_hz: float | None = Field(default=None, gt=0.0)
     pll_is_fractional: bool = False
     gain_tempco_db_per_c: float = 0.0
@@ -627,7 +818,10 @@ class ADC(RFNode):
     dither_crest_db: float | None = None
     dither_band_hz: tuple[float, float] | None = None
     clock_skew_ps: float = 0.0
+    clock_skew_tempco_ps_per_c: float = 0.0
+    clock_lo: LO | None = None
     f_clk_bw_hz: float | None = Field(default=None, gt=0.0)
+    clk_filter_order: int | None = Field(default=None, ge=1, le=8)
     # Strictly optional plugin fields (inert unless populated)
     h_clk_curve: Any = None
     dnl_spur_floor_dbfs: float | None = None
@@ -714,6 +908,9 @@ AnyRFNode = Annotated[
         Mixer,
         Multiplier,
         Divider,
+        Splitter,
+        Coupler,
+        LOBuffer,
         Balun,
         ADC,
     ],
@@ -722,6 +919,270 @@ AnyRFNode = Annotated[
 
 FilterBranch.model_rebuild()
 SwitchedBank.model_rebuild()
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Co-Site Blocker & Multi-Channel Coherence Schemas (SPEC_v10 §3.2)
+# ---------------------------------------------------------------------------
+class CWBlocker(BaseModel):
+    """Single continuous or pulsed co-site CW aggressor (with optional TX PA harmonics)."""
+
+    id: str = Field(min_length=1)
+    freq_hz: float = Field(gt=0.0)
+    tx_power_dbm: float
+    tx_hd2_dbc: float | None = Field(default=None, le=0.0)
+    tx_hd3_dbc: float | None = Field(default=None, le=0.0)
+    is_pulsed: bool = False
+    pulse_width_s: float | None = Field(default=None, gt=0.0)
+    prf_hz: float | None = Field(default=None, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_pulsed(self) -> Self:
+        if self.is_pulsed and (self.pulse_width_s is None or self.prf_hz is None):
+            raise ValueError(f"Pulsed CWBlocker '{self.id}' requires pulse_width_s and prf_hz.")
+        return self
+
+
+class TwoToneBlockerPair(BaseModel):
+    """Two-tone out-of-band co-site blocker pair for IMD evaluation."""
+
+    id: str = Field(min_length=1)
+    f1_hz: float = Field(gt=0.0)
+    f2_hz: float = Field(gt=0.0)
+    p1_tx_dbm: float
+    p2_tx_dbm: float
+
+
+class SweptChirpBlocker(BaseModel):
+    """Swept-chirp co-site jammer crossing the tuned receiver RTBW."""
+
+    id: str = Field(min_length=1)
+    f_start_hz: float = Field(gt=0.0)
+    f_stop_hz: float = Field(gt=0.0)
+    tx_power_dbm: float
+    sweep_rate_hz_s: float = Field(gt=0.0)
+    sweep_span_hz: float | None = Field(default=None, gt=0.0)
+    retrace_time_s: float = Field(default=0.0, ge=0.0)
+    tx_hd2_dbc: float | None = Field(default=None, le=0.0)
+    tx_hd3_dbc: float | None = Field(default=None, le=0.0)
+
+    @property
+    def effective_span_hz(self) -> float:
+        """Total swept bandwidth span in Hz."""
+        if self.sweep_span_hz is not None:
+            return float(self.sweep_span_hz)
+        return abs(float(self.f_stop_hz) - float(self.f_start_hz))
+
+
+class WidebandBarrageBlocker(BaseModel):
+    """Bandlimited modulated / barrage co-site jammer PSD S_blocker(f)."""
+
+    id: str = Field(min_length=1)
+    f_low_hz: float = Field(gt=0.0)
+    f_high_hz: float = Field(gt=0.0)
+    tx_psd_dbm_hz: float | None = None
+    tx_total_power_dbm: float | None = None
+    psd_mask_dbm_hz: list[tuple[float, float]] | None = None
+
+    @model_validator(mode="after")
+    def _validate_barrage(self) -> Self:
+        if self.f_low_hz >= self.f_high_hz:
+            raise ValueError(f"WidebandBarrageBlocker '{self.id}' requires f_low_hz < f_high_hz.")
+        if self.tx_psd_dbm_hz is None and self.tx_total_power_dbm is None and self.psd_mask_dbm_hz is None:
+            raise ValueError(
+                f"WidebandBarrageBlocker '{self.id}' must specify tx_psd_dbm_hz, tx_total_power_dbm, or psd_mask_dbm_hz."
+            )
+        return self
+
+    def psd_dbm_hz_at(self, freqs_hz: float | np.ndarray) -> np.ndarray:
+        """Return flat or interpolated TX PSD in dBm/Hz inside [f_low_hz, f_high_hz]."""
+        f = np.asarray(freqs_hz, dtype=float)
+        in_band = (f >= self.f_low_hz) & (f <= self.f_high_hz)
+        if self.psd_mask_dbm_hz is not None:
+            kf = np.array([p[0] for p in self.psd_mask_dbm_hz], dtype=float)
+            kp = np.array([p[1] for p in self.psd_mask_dbm_hz], dtype=float)
+            val = np.interp(f, kf, kp)
+        elif self.tx_psd_dbm_hz is not None:
+            val = np.full(f.shape, float(self.tx_psd_dbm_hz), dtype=float)
+        else:
+            assert self.tx_total_power_dbm is not None
+            bw = self.f_high_hz - self.f_low_hz
+            val = np.full(f.shape, float(self.tx_total_power_dbm) - 10.0 * math.log10(bw), dtype=float)
+        return np.where(in_band, val, -np.inf)
+
+
+class SwitchedNotchState(BaseModel):
+    """Switched front-end notch filter state for co-site CW mitigation."""
+
+    enabled: bool = False
+    notch_freqs_hz: list[float] = Field(default_factory=list)
+    notch_bw_hz: float = Field(default=10e6, gt=0.0)
+    notch_depth_db: float = Field(default=35.0, ge=0.0)
+    passband_loss_db: float = Field(default=1.0, ge=0.0)
+
+
+class BlankingState(BaseModel):
+    """C2-synchronized (Pastka-class) time-domain blanking switch state."""
+
+    enabled: bool = False
+    blanking_duty_cycle: float = Field(default=0.0, ge=0.0, lt=1.0)
+    blanking_isolation_db: float = Field(default=45.0, ge=0.0)
+    blanking_rate_hz: float = Field(default=0.0, ge=0.0)
+    # Strictly optional plugin (inert when None)
+    switch_video_settling_s: float | None = Field(default=None, ge=0.0)
+
+
+class BlockerProfile(BaseModel):
+    """Co-site EW RF environment profile (CW, pulsed, swept-chirp, barrage, TX noise & spurs)."""
+
+    name: str = "cosite_profile"
+    cosite_coupling_db: float = Field(default=-35.0, le=0.0)
+    cosite_coupling_curve_db: list[tuple[float, float]] | None = None
+    cw_blockers: list[CWBlocker] = Field(default_factory=list)
+    two_tone_pairs: list[TwoToneBlockerPair] = Field(default_factory=list)
+    swept_chirps: list[SweptChirpBlocker] = Field(default_factory=list)
+    barrage_blockers: list[WidebandBarrageBlocker] = Field(default_factory=list)
+    tx_noise_floor_dbm_hz: float | None = None
+    tx_noise_mask_dbm_hz: list[tuple[float, float]] | None = None
+    notch_state: SwitchedNotchState = Field(default_factory=SwitchedNotchState)
+    blanking_state: BlankingState = Field(default_factory=BlankingState)
+    # Strictly optional plugin (inert unless explicitly enabled)
+    enable_noise_im3_regrowth: bool = False
+
+    def coupling_db_at(self, freqs_hz: float | np.ndarray) -> np.ndarray:
+        """Return co-site antenna coupling S21_cosite(f) in dB (<= 0)."""
+        f = np.asarray(freqs_hz, dtype=float)
+        if self.cosite_coupling_curve_db is not None and len(self.cosite_coupling_curve_db) >= 1:
+            kf = np.array([p[0] for p in self.cosite_coupling_curve_db], dtype=float)
+            kc = np.array([p[1] for p in self.cosite_coupling_curve_db], dtype=float)
+            return np.minimum(0.0, np.interp(f, kf, kc))
+        return np.full(f.shape, float(self.cosite_coupling_db), dtype=float)
+
+    def tx_noise_psd_dbm_hz_at(self, freqs_hz: float | np.ndarray) -> np.ndarray:
+        """Return jammer TX broadband noise / OOB regrowth PSD N_TX(f) in dBm/Hz."""
+        f = np.asarray(freqs_hz, dtype=float)
+        if self.tx_noise_mask_dbm_hz is not None and len(self.tx_noise_mask_dbm_hz) >= 1:
+            kf = np.array([p[0] for p in self.tx_noise_mask_dbm_hz], dtype=float)
+            kn = np.array([p[1] for p in self.tx_noise_mask_dbm_hz], dtype=float)
+            return np.interp(f, kf, kn)
+        if self.tx_noise_floor_dbm_hz is not None:
+            return np.full(f.shape, float(self.tx_noise_floor_dbm_hz), dtype=float)
+        return np.full(f.shape, -np.inf, dtype=float)
+
+
+class LOBranch(BaseModel):
+    """Per-channel distribution arm inside an LOTree."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    channel_id: str = Field(min_length=1)
+    stages: list[AnyRFNode] = Field(default_factory=list)
+    path_delay_s: float = Field(default=0.0, ge=0.0)
+    phase_offset_deg: float = 0.0
+
+
+class LOTree(BaseModel):
+    """Shared LO1, LO2, or ADC-clock distribution tree across N coherent channels."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    id: str = Field(min_length=1)
+    name: str = ""
+    lo_id: Literal["lo1", "lo2", "adc_clk"] = "lo1"
+    source: LO
+    common_stages: list[AnyRFNode] = Field(default_factory=list)
+    splitter: Splitter | None = None
+    branches: list[LOBranch] = Field(default_factory=list)
+    mixer_lo_drive_nom_dbm: float | None = None
+    lo_underdrive_margin_db: float = -2.0
+    target_mixer_id: str | None = None
+
+
+class CalTree(BaseModel):
+    """Internal DF calibration injection tree and uncalibrated external domains."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    id: str = Field(min_length=1)
+    name: str = ""
+    coupler: Coupler
+    antenna_isolated_during_cal: bool = False
+    cal_term_vswr: float = Field(default=1.15, ge=1.0)
+    antenna_iso_switch_db: float = Field(default=45.0, ge=0.0)
+    switch_repeatability_deg: float = Field(default=0.2, ge=0.0)
+    cal_cable_skew_ps: float = Field(default=2.0, ge=0.0)
+    cal_snr_db: float = Field(default=40.0, gt=0.0)
+    residual_amp_db: float = Field(default=0.1, ge=0.0)
+    antenna_manifold_error_deg: float = Field(default=1.5, ge=0.0)
+    antenna_to_coupler_cable_m: float = Field(default=0.0, ge=0.0)
+    antenna_to_coupler_tempco_ppm_per_c: float = 0.0
+    platform_heading_error_deg: float = Field(default=0.2, ge=0.0)
+
+
+class ChannelArray(BaseModel):
+    """Multi-channel coherent DF / TDOA receiver array architecture (SPEC_v10 §3.2 & §3.6)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    id: str = Field(min_length=1)
+    name: str = ""
+    base_chain: Chain
+    channel_chains: list[Chain] | None = None
+    n_antennas: int = Field(default=5, ge=2)
+    n_channels: int = Field(default=5, ge=1)
+    mux_reference_channel: bool = True
+    baseline_m: float = Field(default=0.5, gt=0.0)
+    baseline_over_lambda: float | None = Field(default=None, gt=0.0)
+    array_geometry: Literal["ula", "uca"] = "uca"
+    agc_mode: Literal["ganged", "independent"] = "ganged"
+    rf_switch_matrix_iso_db: float = Field(default=70.0, ge=0.0)
+    channel_amplitude_disparity_db: float = Field(default=0.0, ge=0.0)
+    per_channel_rf_delay_s: list[float] | None = None
+    per_channel_if1_delay_s: list[float] | None = None
+    per_channel_if2_delay_s: list[float] | None = None
+    per_channel_clock_skew_ps: list[float] | None = None
+    clock_skew_tempco_ps_per_c: float = 0.0
+    per_channel_dsa_step_delta_db: list[float] | None = None
+    lo1_tree: LOTree | None = None
+    lo2_tree: LOTree | None = None
+    adc_clk_tree: LOTree | None = None
+    cal_tree: CalTree | None = None
+    dwell_time_s: float = Field(default=1e-3, gt=0.0)
+    mux_switch_time_s: float = Field(default=10e-6, ge=0.0)
+    target_doppler_hz: float = 0.0
+    emitter_pn_dbc_hz: list[tuple[float, float]] | None = None
+    aoa_boresight_deg: float = 0.0
+    tdoa_clock_sync_ns: float = Field(default=60.0, ge=0.0)
+    tdoa_signal_bw_hz: float | None = Field(default=None, gt=0.0)
+    # Strictly optional plugin field (inert unless populated)
+    am_pm_deg_at_p1db: float | None = None
+
+    @model_validator(mode="after")
+    def _validate_array(self) -> Self:
+        if self.n_channels > self.n_antennas:
+            raise ValueError("ChannelArray requires n_channels <= n_antennas.")
+        if self.channel_chains is not None and len(self.channel_chains) != self.n_channels:
+            raise ValueError("ChannelArray channel_chains length must equal n_channels.")
+        for name, vec in (
+            ("per_channel_rf_delay_s", self.per_channel_rf_delay_s),
+            ("per_channel_if1_delay_s", self.per_channel_if1_delay_s),
+            ("per_channel_if2_delay_s", self.per_channel_if2_delay_s),
+            ("per_channel_clock_skew_ps", self.per_channel_clock_skew_ps),
+            ("per_channel_dsa_step_delta_db", self.per_channel_dsa_step_delta_db),
+        ):
+            if vec is not None and len(vec) != self.n_channels:
+                raise ValueError(f"ChannelArray.{name} length ({len(vec)}) must equal n_channels ({self.n_channels}).")
+        return self
+
+    @property
+    def is_time_multiplexed(self) -> bool:
+        """True when M antenna elements are time-multiplexed into N < M channels."""
+        return self.n_channels < self.n_antennas
+
+
+LOBranch.model_rebuild()
+LOTree.model_rebuild()
+CalTree.model_rebuild()
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +1289,9 @@ class Chain(BaseModel):
         if update:
             data.update(update)
         return type(self).model_validate(data)
+
+
+ChannelArray.model_rebuild()
 
 
 def insert_stage(
@@ -1289,6 +1753,106 @@ def GenericDivider(
         factor=factor,
         gain_db=gain_db,
         dc_power_w=dc_power_w,
+    )
+
+
+def GenericSplitter(
+    id: str,
+    *,
+    n_ways: int = 4,
+    excess_loss_db: float = 0.8,
+    port_isolation_db: float = 22.0,
+    phase_imbalance_deg: float = 1.0,
+    amp_imbalance_db: float = 0.2,
+    name: str = "",
+) -> Splitter:
+    """Construct a parametric N-way RF/LO power splitter."""
+    return Splitter(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        n_ways=n_ways,
+        excess_loss_db=excess_loss_db,
+        port_isolation_db=port_isolation_db,
+        phase_imbalance_deg=phase_imbalance_deg,
+        amp_imbalance_db=amp_imbalance_db,
+    )
+
+
+def GenericCoupler(
+    id: str,
+    *,
+    coupling_db: float = 20.0,
+    thru_loss_db: float = 0.4,
+    directivity_db: float = 20.0,
+    vswr: float = 1.2,
+    name: str = "",
+) -> Coupler:
+    """Construct a parametric directional calibration coupler."""
+    return Coupler(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        coupling_db=coupling_db,
+        thru_loss_db=thru_loss_db,
+        directivity_db=directivity_db,
+        vswr=vswr,
+    )
+
+
+def GenericLOBuffer(
+    id: str,
+    *,
+    gain_db: float = 12.0,
+    p_sat_dbm: float = 18.0,
+    reverse_isolation_db: float = 35.0,
+    dc_power_w: float = 0.25,
+    name: str = "",
+) -> LOBuffer:
+    """Construct a parametric LO distribution buffer amplifier."""
+    return LOBuffer(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        gain_db=gain_db,
+        p_sat_dbm=p_sat_dbm,
+        reverse_isolation_db=reverse_isolation_db,
+        dc_power_w=dc_power_w,
+    )
+
+
+def GenericLO(
+    id: str,
+    *,
+    freq_hz: float = 1e9,
+    power_dbm: float = 13.0,
+    f_loop_hz: float = 100e3,
+    fom_dbc_hz: float = -228.0,
+    f_pfd_hz: float = 100e6,
+    ref_floor_dbc_hz: float = -155.0,
+    vco_pn_1mhz_dbc_hz: float = -125.0,
+    vco_flicker_corner_hz: float = 100e3,
+    broadband_floor_dbc_hz: float = -160.0,
+    ping_pong_lo: bool = False,
+    name: str = "",
+) -> LO:
+    """Construct a ParametricPLL-backed LO / clock synthesizer."""
+    return LO(
+        id=id,
+        name=name or id,
+        freq_hz=freq_hz,
+        power_dbm=power_dbm,
+        parametric_pll=ParametricPLL(
+            f_loop_hz=f_loop_hz,
+            fom_dbc_hz=fom_dbc_hz,
+            f_pfd_hz=f_pfd_hz,
+            ref_floor_dbc_hz=ref_floor_dbc_hz,
+            vco_pn_1mhz_dbc_hz=vco_pn_1mhz_dbc_hz,
+            vco_flicker_corner_hz=vco_flicker_corner_hz,
+            broadband_floor_dbc_hz=broadband_floor_dbc_hz,
+        ),
+        ping_pong_lo=ping_pong_lo,
+        pll_ref_hz=f_pfd_hz,
     )
 
 

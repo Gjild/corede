@@ -14,7 +14,19 @@ from typing import Any
 from jinja2 import Environment, select_autoescape
 
 from engine.cascade import CascadeResult
-from engine.models import Balun, BiasTee, Chain, Mixer, SwitchedBank, TransmissionLine
+from engine.models import (
+    Balun,
+    BiasTee,
+    Chain,
+    ChannelArray,
+    Divider,
+    LOBuffer,
+    LOTree,
+    Mixer,
+    Multiplier,
+    SwitchedBank,
+    TransmissionLine,
+)
 
 _SYS_SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }}" height="{{ height }}" viewBox="0 0 {{ width }} {{ height }}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
   <defs>
@@ -70,8 +82,16 @@ def render_system_svg(
     freq_idx: int = 0,
     masthead_end_id: str | None = None,
     title: str | None = None,
+    channel_array: ChannelArray | None = None,
 ) -> str:
-    """Render deterministic pure-Python SVG multi-branch system topology diagram."""
+    """Render deterministic pure-Python SVG multi-branch or multi-channel system diagram."""
+    if channel_array is not None:
+        return render_multichannel_system_svg(
+            channel_array,
+            result=result,
+            freq_idx=freq_idx,
+            title=title,
+        )
     eval_freq_hz = (
         float(result.freqs_rf_hz[min(freq_idx, result.freqs_rf_hz.size - 1)])
         if result is not None
@@ -351,6 +371,292 @@ def render_system_svg(
     diag_title = title or f"{chain.name} — System Block Diagram"
     subtitle = f"f_RF={eval_freq_hz / 1e9:.3f} GHz | RTBW={chain.rtbw_hz / 1e6:.1f} MHz | RBW={chain.rbw_hz / 1e3:.1f} kHz"
 
+    return _SYS_ENV.from_string(_SYS_SVG_TEMPLATE).render(
+        width=total_w,
+        height=total_h,
+        title=diag_title,
+        subtitle=subtitle,
+        zones=zones,
+        edges=edges,
+        boxes=boxes,
+    )
+
+
+def render_multichannel_system_svg(
+    channel_array: ChannelArray,
+    *,
+    result: CascadeResult | None = None,
+    freq_idx: int = 0,
+    title: str | None = None,
+) -> str:
+    """Render deterministic pure-Python SVG showing ChannelArray, LOTree, and CalTree (Phase 3)."""
+    chain = channel_array.base_chain
+    eval_freq_hz = (
+        float(result.freqs_rf_hz[min(freq_idx, result.freqs_rf_hz.size - 1)])
+        if result is not None
+        else 1.0e9
+    )
+
+    boxes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    zones: list[dict[str, Any]] = []
+
+    def _connect(
+        x1: int, y1: int, x2: int, y2: int, *, color: str = "#475569", label: str = "", arrow: str = "rf"
+    ) -> None:
+        edges.append(
+            {
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "color": color,
+                "w": 1.7,
+                "arrow": arrow,
+                "label": label,
+                "lx": (x1 + x2) // 2,
+                "ly": min(y1, y2) - 4,
+            }
+        )
+
+    n_vis_ch = min(channel_array.n_channels, 5)
+    lane_h = 66
+    lane_gap = 12
+    top_y = 86
+    ch_span_h = n_vis_ch * lane_h + (n_vis_ch - 1) * lane_gap
+
+    # Column X coordinates
+    ant_x = 24
+    cal_x = 180
+    rf_x = 346
+    adc_x = 532
+    box_w = 132
+    rf_w = 152
+
+    # 1. Antenna array / M->N Switch Matrix box
+    ant_mid_y = top_y + ch_span_h // 2 - 36
+    is_mux = channel_array.is_time_multiplexed
+    boxes.append(
+        {
+            "x": ant_x,
+            "y": ant_mid_y,
+            "w": box_w,
+            "h": 72,
+            "fill": "#ecfeff",
+            "stroke": "#0891b2",
+            "stroke_w": 2.0,
+            "dashed": False,
+            "header_fill": "#0e7490",
+            "title": f"{channel_array.n_antennas}-Ant {channel_array.array_geometry.upper()}",
+            "line1": f"d={channel_array.baseline_m:.2f} m",
+            "line2": f"MUX {channel_array.n_antennas}->{channel_array.n_channels}" if is_mux else f"Simul {channel_array.n_channels}x",
+            "line3": f"Iso={channel_array.rf_switch_matrix_iso_db:.0f} dB",
+        }
+    )
+
+    # 2. CalTree Injection Coupler & Isolation Switch box
+    if channel_array.cal_tree is not None:
+        ct = channel_array.cal_tree
+        cal_iso_ok = ct.antenna_isolated_during_cal
+        boxes.append(
+            {
+                "x": cal_x,
+                "y": ant_mid_y,
+                "w": box_w,
+                "h": 72,
+                "fill": "#f0fdf4" if cal_iso_ok else "#fef2f2",
+                "stroke": "#16a34a" if cal_iso_ok else "#dc2626",
+                "stroke_w": 1.8,
+                "dashed": False,
+                "header_fill": "#15803d" if cal_iso_ok else "#b91c1c",
+                "title": f"CalTree: {ct.id}",
+                "line1": f"Cpl={ct.coupler.coupling_db:.0f} | D={ct.coupler.directivity_db:.0f} dB",
+                "line2": "ANT ISO SW: ON" if cal_iso_ok else "UNISOLATED ANT",
+                "line3": f"Hdg=+/-{ct.platform_heading_error_deg:.2f} deg",
+            }
+        )
+        _connect(ant_x + box_w, ant_mid_y + 36, cal_x - 3, ant_mid_y + 36)
+        fan_src_x = cal_x + box_w
+    else:
+        fan_src_x = ant_x + box_w
+        rf_x = 196
+        adc_x = 382
+
+    # 3. Parallel Receiver Channels CH1 .. CHN
+    ch_centers_y: list[int] = []
+    agc_tag = "GANGED" if channel_array.agc_mode == "ganged" else "INDEP-AGC"
+    for ch_i in range(n_vis_ch):
+        cy = top_y + ch_i * (lane_h + lane_gap)
+        mid_cy = cy + lane_h // 2
+        ch_centers_y.append(mid_cy)
+        _connect(fan_src_x, ant_mid_y + 36, rf_x - 3, mid_cy, arrow="rf")
+        _connect(rf_x + rf_w, mid_cy, adc_x - 3, mid_cy, arrow="rf")
+
+        ch_label = f"CH{ch_i + 1}" if ch_i < 4 or channel_array.n_channels <= 5 else f"CH{channel_array.n_channels}"
+        boxes.append(
+            {
+                "x": rf_x,
+                "y": cy,
+                "w": rf_w,
+                "h": lane_h,
+                "fill": "#ffffff",
+                "stroke": "#1e40af" if channel_array.agc_mode == "ganged" else "#d97706",
+                "stroke_w": 1.6,
+                "dashed": False,
+                "header_fill": "#1d4ed8" if channel_array.agc_mode == "ganged" else "#b45309",
+                "title": f"{ch_label}: {chain.name[:14]}",
+                "line1": f"{len(chain.stages)} stages | {agc_tag}",
+                "line2": f"RTBW={chain.rtbw_hz / 1e6:.0f} MHz",
+                "line3": f"dT_RF={(channel_array.per_channel_rf_delay_s[ch_i]*1e12 if channel_array.per_channel_rf_delay_s else 0.0):.1f} ps",
+            }
+        )
+        adc_info = chain.adc
+        boxes.append(
+            {
+                "x": adc_x,
+                "y": cy,
+                "w": box_w,
+                "h": lane_h,
+                "fill": "#f5f3ff",
+                "stroke": "#7c3aed",
+                "stroke_w": 1.5,
+                "dashed": False,
+                "header_fill": "#5b21b6",
+                "title": f"{ch_label} ADC",
+                "line1": f"fs={adc_info.fs_hz / 1e9:.2f} GHz" if adc_info else "Digital Out",
+                "line2": f"Skew={(channel_array.per_channel_clock_skew_ps[ch_i] if channel_array.per_channel_clock_skew_ps else 0.0):.1f} ps",
+                "line3": f"Sync={channel_array.tdoa_clock_sync_ns:.0f} ns",
+            }
+        )
+
+    # 4. Shared LO Trees (LO1, LO2, ADC_CLK) below channel stack
+    lo_trees: list[LOTree] = [
+        t for t in (channel_array.lo1_tree, channel_array.lo2_tree, channel_array.adc_clk_tree) if t is not None
+    ]
+    lo_y_curr = top_y + ch_span_h + 36
+    for tree in lo_trees:
+        f_loop_str = (
+            f"f_loop={tree.source.parametric_pll.f_loop_hz / 1e3:.0f}k"
+            if tree.source.parametric_pll
+            else "Tabulated PN"
+        )
+        pp_str = " | PING-PONG" if tree.source.ping_pong_lo else ""
+        boxes.append(
+            {
+                "x": ant_x,
+                "y": lo_y_curr,
+                "w": 172,
+                "h": 68,
+                "fill": "#f5f3ff",
+                "stroke": "#7c3aed",
+                "stroke_w": 1.8,
+                "dashed": False,
+                "header_fill": "#6d28d9",
+                "title": f"{tree.lo_id.upper()}: {tree.source.id}",
+                "line1": f"f={tree.source.freq_hz / 1e9:.2f} GHz | {tree.source.power_dbm:+.0f} dBm",
+                "line2": f"{f_loop_str}{pp_str}",
+                "line3": f"t_lock={tree.source.lock_time_s() * 1e6:.1f} us",
+            }
+        )
+        split_x = ant_x + 200
+        split_iso = tree.splitter.port_isolation_db if tree.splitter else 25.0
+        n_ways = tree.splitter.n_ways if tree.splitter else channel_array.n_channels
+        boxes.append(
+            {
+                "x": split_x,
+                "y": lo_y_curr,
+                "w": 146,
+                "h": 68,
+                "fill": "#faf5ff",
+                "stroke": "#7c3aed",
+                "stroke_w": 1.5,
+                "dashed": False,
+                "header_fill": "#7e22ce",
+                "title": f"{n_ways}-Way Splitter",
+                "line1": f"Port Iso={split_iso:.0f} dB",
+                "line2": f"Branches={len(tree.branches) or n_ways}",
+                "line3": "Shared LO Fan-Out",
+            }
+        )
+        _connect(ant_x + 172, lo_y_curr + 34, split_x - 3, lo_y_curr + 34, color="#7c3aed", arrow="lo")
+
+        # Fan-out summary box + vertical injection arrow up to RF / ADC lanes
+        br_summary_x = split_x + 176
+        has_div = any(isinstance(st, Divider) for br in tree.branches for st in br.stages)
+        has_mult = any(isinstance(st, Multiplier) for br in tree.branches for st in br.stages)
+        has_buf = any(isinstance(st, LOBuffer) for br in tree.branches for st in br.stages)
+        tags = []
+        if has_mult:
+            tags.append("xN Mult")
+        if has_div:
+            tags.append("/N Div (360/N)")
+        if has_buf:
+            tags.append("LO Buffers")
+        boxes.append(
+            {
+                "x": br_summary_x,
+                "y": lo_y_curr,
+                "w": 180,
+                "h": 68,
+                "fill": "#fff7ed" if has_div else "#f5f3ff",
+                "stroke": "#ea580c" if has_div else "#7c3aed",
+                "stroke_w": 1.5,
+                "dashed": False,
+                "header_fill": "#c2410c" if has_div else "#6d28d9",
+                "title": f"{tree.id} Branches",
+                "line1": ", ".join(tags) if tags else "Matched Traces",
+                "line2": f"Drive nom={tree.mixer_lo_drive_nom_dbm or tree.source.power_dbm:+.0f} dBm",
+                "line3": "Ambiguity Risk" if has_div else "Coherent Fan-Out",
+            }
+        )
+        _connect(split_x + 146, lo_y_curr + 34, br_summary_x - 3, lo_y_curr + 34, color="#7c3aed", arrow="lo")
+        target_x = adc_x + box_w // 2 if tree.lo_id == "adc_clk" else rf_x + rf_w // 2
+        _connect(
+            br_summary_x + 90,
+            lo_y_curr,
+            target_x,
+            ch_centers_y[-1] + lane_h // 2 + 3,
+            color="#7c3aed",
+            label=tree.lo_id.upper(),
+            arrow="lo",
+        )
+        lo_y_curr += 84
+
+    total_w = max(adc_x + box_w + 30, 740)
+    total_h = max(lo_y_curr + 20, top_y + ch_span_h + 40)
+
+    zones.append(
+        {
+            "x": 14,
+            "y": 58,
+            "w": total_w - 28,
+            "h": max(ch_span_h + 40, 140),
+            "fill": "rgba(14, 165, 233, 0.04)",
+            "stroke": "#0284c7",
+            "text_fill": "#0369a1",
+            "label": f"MULTI-CHANNEL RF / IF / ADC ARRAY ({channel_array.n_channels} CHANNELS, {channel_array.agc_mode.upper()} AGC)",
+        }
+    )
+    if lo_trees:
+        lo_zone_y = top_y + ch_span_h + 18
+        zones.append(
+            {
+                "x": 14,
+                "y": lo_zone_y,
+                "w": total_w - 28,
+                "h": total_h - lo_zone_y - 10,
+                "fill": "rgba(124, 58, 237, 0.04)",
+                "stroke": "#7c3aed",
+                "text_fill": "#6d28d9",
+                "label": "COHERENT LO & CLOCK DISTRIBUTION TREES",
+            }
+        )
+
+    diag_title = title or f"{channel_array.name or channel_array.id} — Multi-Channel Coherent Topology"
+    subtitle = (
+        f"f_RF={eval_freq_hz / 1e9:.3f} GHz | N={channel_array.n_channels} ch / M={channel_array.n_antennas} ant | "
+        f"Sync={channel_array.tdoa_clock_sync_ns:.0f} ns"
+    )
     return _SYS_ENV.from_string(_SYS_SVG_TEMPLATE).render(
         width=total_w,
         height=total_h,
