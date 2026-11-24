@@ -18,6 +18,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from engine.budget import SupplyRailRollup
 from engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, lin_to_db, w_to_dbm
 from engine.compare import ChainDiffResult, StageDiff
 from engine.models import Chain
@@ -496,6 +497,104 @@ def format_stage_table_html(table: StageTableData) -> str:
         body_rows.append(f'<tr class="{html.escape(row_cls)}">{tds}</tr>')
     return (
         '<table class="corede-stage-table">'
+        f"<thead><tr>{th_cells}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table>"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Per-Rail DC Supply & Regulator Loss Table
+# ---------------------------------------------------------------------------
+def build_supply_rail_table(rollup: SupplyRailRollup) -> list[dict[str, Any]]:
+    """Convert ``SupplyRailRollup`` into plain tabular dictionaries for UI or text/HTML."""
+    rows: list[dict[str, Any]] = []
+    for r in rollup.rails:
+        rows.append(
+            {
+                "rail_name": r.rail_name,
+                "voltage": f"{r.voltage_v:.2f} V" if r.voltage_v is not None else "-",
+                "current_ma": f"{r.total_current_ma:.1f}" if r.voltage_v is not None else "-",
+                "load_power_w": f"{r.load_power_w:.3f}",
+                "reg_loss_w": f"{r.regulator_loss_w:.3f}",
+                "input_power_w": f"{r.input_power_w:.3f}",
+                "limit_ma": f"{r.max_current_ma:.1f}" if r.max_current_ma is not None else "-",
+                "margin_pct": f"{r.margin_pct:+.1f}%" if r.margin_pct is not None else "-",
+                "status": "OVERCURRENT" if r.overcurrent else "OK",
+                "stages": ", ".join(r.stage_ids) or "-",
+            }
+        )
+    rows.append(
+        {
+            "rail_name": "TOTAL",
+            "voltage": "-",
+            "current_ma": "-",
+            "load_power_w": f"{rollup.total_load_power_w:.3f}",
+            "reg_loss_w": f"{rollup.total_regulator_loss_w:.3f}",
+            "input_power_w": f"{rollup.total_input_power_w:.3f}",
+            "limit_ma": "-",
+            "margin_pct": "-",
+            "status": "OVERCURRENT" if rollup.any_overcurrent else "OK",
+            "stages": f"x{rollup.channel_multiplier} ch",
+        }
+    )
+    return rows
+
+
+def format_supply_rail_table_text(rollup: SupplyRailRollup) -> str:
+    """Format a ``SupplyRailRollup`` as an aligned plain-text engineering table."""
+    dict_rows = build_supply_rail_table(rollup)
+    cols = [
+        ("rail_name", "Rail"),
+        ("voltage", "Voltage"),
+        ("current_ma", "Current (mA)"),
+        ("load_power_w", "Load (W)"),
+        ("reg_loss_w", "Reg Loss (W)"),
+        ("input_power_w", "Input (W)"),
+        ("limit_ma", "Limit (mA)"),
+        ("margin_pct", "Margin"),
+        ("status", "Status"),
+        ("stages", "Stages"),
+    ]
+    widths = [max(len(lbl), *(len(str(r[k])) for r in dict_rows)) for k, lbl in cols]
+
+    def _fmt(vals: list[str]) -> str:
+        return " | ".join(v.ljust(w) if i in (0, 8, 9) else v.rjust(w) for i, (v, w) in enumerate(zip(vals, widths)))
+
+    sep = "-+-".join("-" * w for w in widths)
+    lines = [
+        f"DC Supply-Rail Power Tree ({rollup.chain_name}, x{rollup.channel_multiplier} ch)",
+        _fmt([lbl for _, lbl in cols]),
+        sep,
+    ]
+    for r in dict_rows:
+        lines.append(_fmt([str(r[k]) for k, _ in cols]))
+    return "\n".join(lines)
+
+
+def format_supply_rail_table_html(rollup: SupplyRailRollup) -> str:
+    """Render ``SupplyRailRollup`` as a self-contained semantic HTML table."""
+    dict_rows = build_supply_rail_table(rollup)
+    cols = [
+        ("rail_name", "Rail"),
+        ("voltage", "Voltage"),
+        ("current_ma", "Current (mA)"),
+        ("load_power_w", "Load Power (W)"),
+        ("reg_loss_w", "Reg Loss (W)"),
+        ("input_power_w", "Input Power (W)"),
+        ("limit_ma", "Limit (mA)"),
+        ("margin_pct", "Margin"),
+        ("status", "Status"),
+        ("stages", "Stages"),
+    ]
+    th_cells = "".join(f"<th>{html.escape(lbl)}</th>" for _, lbl in cols)
+    body_rows: list[str] = []
+    for r in dict_rows:
+        cls = "row-total" if r["rail_name"] == "TOTAL" else ("row-overcurrent" if r["status"] == "OVERCURRENT" else "row-rail")
+        tds = "".join(f"<td>{html.escape(str(r[k]))}</td>" for k, _ in cols)
+        body_rows.append(f'<tr class="{cls}">{tds}</tr>')
+    return (
+        '<table class="corede-rail-table">'
         f"<thead><tr>{th_cells}</tr></thead>"
         f"<tbody>{''.join(body_rows)}</tbody>"
         "</table>"

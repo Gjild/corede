@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from engine.budget import SystemBudget
 from engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, w_to_dbm
-from engine.models import Chain, RequirementSpec, RFNode, replace_stage
+from engine.models import AuditWarning, Chain, ConservatismConfig, RequirementSpec, RFNode, replace_stage
 
 
 # ---------------------------------------------------------------------------
@@ -928,6 +928,187 @@ def sweep(
         min_p1db_margin_db=min_p1db_margin_db,
         dc_power_w=dc_power_w,
         feasible_mask=feasible_mask,
+    )
+
+
+class EVBCompareRecord(BaseModel):
+    """Metric comparison record for Before vs. After EVB diffing."""
+
+    metric: str
+    unit: str
+    before_value: float
+    after_value: float
+    delta: float
+    improved: bool | None = None
+
+
+class FidelityUpgradeRecord(BaseModel):
+    """Per-stage fidelity progression record across EVB characterization."""
+
+    stage_id: str
+    name: str
+    before_fidelity: str
+    after_fidelity: str
+    evb_source_path: str | None = None
+    thru_deembedded: bool = False
+
+
+class EVBDiffResult(BaseModel):
+    """Complete Before vs. After EVB overlay characterization delta (Phase 4)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    before_label: str
+    after_label: str
+    freqs_hz: np.ndarray
+    before_result: CascadeResult
+    after_result: CascadeResult
+    chain_diff: ChainDiffResult
+    metric_deltas: dict[str, EVBCompareRecord]
+    fidelity_upgrades: list[FidelityUpgradeRecord]
+    resolved_warnings: list[AuditWarning]
+    new_warnings: list[AuditWarning]
+    persistent_warnings: list[AuditWarning]
+    spec_margin_deltas: dict[str, float] = Field(default_factory=dict)
+
+
+def diff_before_after_evb(
+    before_chain: Chain,
+    after_chain: Chain,
+    freqs_hz: np.ndarray,
+    *,
+    before_label: str = "Datasheet Baseline",
+    after_label: str = "EVB-Measured",
+    conservatism: ConservatismConfig | None = None,
+    spec_limits: dict[str, float] | None = None,
+    max_blocker_dbm: float = -30.0,
+) -> EVBDiffResult:
+    """Compare a baseline Chain against an EVB-overlaid Chain across band metrics and warnings."""
+    freqs = np.asarray(freqs_hz, dtype=float)
+    mode = conservatism.linearity_mode if conservatism is not None else "coherent"
+    res_before = evaluate_cascade(
+        before_chain,
+        freqs,
+        p_avail_s_dbm=max_blocker_dbm,
+        linearity_mode=mode,
+        conservatism=conservatism,
+    )
+    res_after = evaluate_cascade(
+        after_chain,
+        freqs,
+        p_avail_s_dbm=max_blocker_dbm,
+        linearity_mode=mode,
+        conservatism=conservatism,
+    )
+    chain_diff = diff_chains(
+        before_chain,
+        after_chain,
+        freqs,
+        ref_freq_idx=min(freqs.size // 2, freqs.size - 1),
+        max_blocker_dbm=max_blocker_dbm,
+        linearity_mode=mode,
+    )
+
+    specs: list[tuple[str, str, float, float, bool]] = [
+        ("G_T_min", "dB", float(np.nanmin(res_before.g_t_tot_db)), float(np.nanmin(res_after.g_t_tot_db)), True),
+        ("NF_IEEE_max", "dB", float(np.nanmax(res_before.nf_ieee_db)), float(np.nanmax(res_after.nf_ieee_db)), False),
+        ("T_sys_max", "K", float(np.nanmax(res_before.t_sys_k)), float(np.nanmax(res_after.t_sys_k)), False),
+        ("MDS_max", "dBm", float(np.nanmax(res_before.mds_rbw_dbm)), float(np.nanmax(res_after.mds_rbw_dbm)), False),
+        ("IIP3_min", "dBm", float(np.nanmin(res_before.iip3_dbm)), float(np.nanmin(res_after.iip3_dbm)), True),
+        ("IIP2_min", "dBm", float(np.nanmin(res_before.iip2_dbm)), float(np.nanmin(res_after.iip2_dbm)), True),
+        ("SFDR3_min", "dB", float(np.nanmin(res_before.sfdr3_thermal_db)), float(np.nanmin(res_after.sfdr3_thermal_db)), True),
+        (
+            "dc_power_w",
+            "W",
+            before_chain.total_dc_power_w(),
+            after_chain.total_dc_power_w(),
+            False,
+        ),
+    ]
+    metric_deltas: dict[str, EVBCompareRecord] = {}
+    for m_name, unit, vb, va, hib in specs:
+        d = va - vb
+        imp = (None if abs(d) < 1e-12 else (d > 0.0 if hib else d < 0.0)) if (np.isfinite(vb) and np.isfinite(va)) else None
+        metric_deltas[m_name] = EVBCompareRecord(
+            metric=m_name,
+            unit=unit,
+            before_value=vb,
+            after_value=va,
+            delta=d,
+            improved=imp,
+        )
+
+    before_by_id = {st.id: st for st in before_chain.stages}
+    upgrades: list[FidelityUpgradeRecord] = []
+    for st in after_chain.stages:
+        b_st = before_by_id.get(st.id)
+        b_fid = b_st.fidelity.value if b_st is not None else "NONE"
+        if b_fid != st.fidelity.value or st.evb_source_path is not None or st.evb_deembedded_thru is not None:
+            upgrades.append(
+                FidelityUpgradeRecord(
+                    stage_id=st.id,
+                    name=st.name or st.id,
+                    before_fidelity=b_fid,
+                    after_fidelity=st.fidelity.value,
+                    evb_source_path=str(st.evb_source_path) if st.evb_source_path is not None else None,
+                    thru_deembedded=st.evb_deembedded_thru is not None,
+                )
+            )
+
+    def _wsig(w: AuditWarning) -> tuple[str, str | None]:
+        return (w.code, w.stage_id)
+
+    before_sigs = {_wsig(w): w for w in res_before.warnings}
+    after_sigs = {_wsig(w): w for w in res_after.warnings}
+    resolved_warnings = [w for sig, w in before_sigs.items() if sig not in after_sigs]
+    new_warnings = [w for sig, w in after_sigs.items() if sig not in before_sigs]
+    persistent_warnings = [w for sig, w in after_sigs.items() if sig in before_sigs]
+
+    margin_deltas: dict[str, float] = {}
+    if spec_limits:
+        metric_map_before = {
+            "NF_IEEE": float(np.nanmax(res_before.nf_ieee_db)),
+            "G_T": float(np.nanmin(res_before.g_t_tot_db)),
+            "T_sys": float(np.nanmax(res_before.t_sys_k)),
+            "MDS": float(np.nanmax(res_before.mds_rbw_dbm)),
+            "IIP3": float(np.nanmin(res_before.iip3_dbm)),
+            "IIP2": float(np.nanmin(res_before.iip2_dbm)),
+            "SFDR3": float(np.nanmin(res_before.sfdr3_thermal_db)),
+        }
+        metric_map_after = {
+            "NF_IEEE": float(np.nanmax(res_after.nf_ieee_db)),
+            "G_T": float(np.nanmin(res_after.g_t_tot_db)),
+            "T_sys": float(np.nanmax(res_after.t_sys_k)),
+            "MDS": float(np.nanmax(res_after.mds_rbw_dbm)),
+            "IIP3": float(np.nanmin(res_after.iip3_dbm)),
+            "IIP2": float(np.nanmin(res_after.iip2_dbm)),
+            "SFDR3": float(np.nanmin(res_after.sfdr3_thermal_db)),
+        }
+        upper_bounded = {"NF_IEEE", "T_sys", "MDS"}
+        for key, limit in spec_limits.items():
+            if key not in metric_map_before:
+                continue
+            if key in upper_bounded:
+                m_b = float(limit) - metric_map_before[key]
+                m_a = float(limit) - metric_map_after[key]
+            else:
+                m_b = metric_map_before[key] - float(limit)
+                m_a = metric_map_after[key] - float(limit)
+            margin_deltas[key] = m_a - m_b
+
+    return EVBDiffResult(
+        before_label=before_label,
+        after_label=after_label,
+        freqs_hz=freqs,
+        before_result=res_before,
+        after_result=res_after,
+        chain_diff=chain_diff,
+        metric_deltas=metric_deltas,
+        fidelity_upgrades=upgrades,
+        resolved_warnings=resolved_warnings,
+        new_warnings=new_warnings,
+        persistent_warnings=persistent_warnings,
+        spec_margin_deltas=margin_deltas,
     )
 
 

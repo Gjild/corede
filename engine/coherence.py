@@ -47,6 +47,7 @@ from engine.models import (
     BlockerProfile,
     Chain,
     ChannelArray,
+    ConservatismConfig,
     Divider,
     Filter,
     LOBuffer,
@@ -539,15 +540,23 @@ def evaluate_coherence(
     field_strength_uv_m: float | None = None,
     blocker_power_dbm: float | None = None,
     temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> CoherenceResult:
     """Evaluate multi-channel DF phase/amplitude coherence and AOA error domains.
 
     SPEC_v10 Section 3.6.
     """
+    if conservatism is not None and temp_c is None:
+        if conservatism.temp_corner == "min":
+            temp_c = conservatism.temp_min_c
+        elif conservatism.temp_corner in ("max", "worst"):
+            temp_c = conservatism.temp_max_c
+        else:
+            temp_c = conservatism.temp_nom_c
     freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
     n_freq = freqs_rf.size
     chain = channel_array.base_chain
-    casc = evaluate_cascade(chain, freqs_rf, temp_c=temp_c)
+    casc = evaluate_cascade(chain, freqs_rf, temp_c=temp_c, conservatism=conservatism)
     warnings: list[AuditWarning] = list(casc.warnings)
 
     _, mixers, _ = split_domain_segments(chain)
@@ -735,6 +744,8 @@ def evaluate_coherence(
     if lo2_res is not None:
         sneak_iso_lin += 10.0 ** (-lo2_res.rf_lo_rf_isolation_db / 10.0)
     eff_iso_db = -10.0 * math.log10(max(rf_iso_lin + sneak_iso_lin, 1e-18))
+    if conservatism is not None:
+        eff_iso_db = min(eff_iso_db, abs(float(conservatism.pcb_isolation_floor_db)))
     delta_p = float(channel_array.channel_amplitude_disparity_db)
     xtalk_arg = min(1.0, 10.0 ** (-(eff_iso_db - delta_p) / 20.0))
     xtalk_phase_deg = np.full(n_freq, math.degrees(math.asin(xtalk_arg)), dtype=float)

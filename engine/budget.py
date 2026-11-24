@@ -1332,3 +1332,168 @@ def synthesize_gain_distribution(
         converged=bool(all_ok or opt.success),
         warnings=warnings,
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Per-Rail DC Supply & Regulator Loss Rollup (SPEC_v10 §3.7)
+# ---------------------------------------------------------------------------
+class SupplyRailSummary(BaseModel):
+    """Aggregated current, load power, regulator loss, and margin for one DC supply rail."""
+
+    rail_name: str
+    voltage_v: float | None = None
+    total_current_ma: float = 0.0
+    load_power_w: float = 0.0
+    regulator_loss_w: float = 0.0
+    input_power_w: float = 0.0
+    max_current_ma: float | None = None
+    margin_ma: float | None = None
+    margin_pct: float | None = None
+    overcurrent: bool = False
+    stage_ids: list[str] = Field(default_factory=list)
+
+
+class SupplyRailRollup(BaseModel):
+    """Closed chain-level DC supply-rail power-tree rollup."""
+
+    chain_name: str
+    channel_multiplier: int = 1
+    rails: list[SupplyRailSummary]
+    total_load_power_w: float
+    total_regulator_loss_w: float
+    total_input_power_w: float
+    any_overcurrent: bool = False
+    warnings: list[AuditWarning] = Field(default_factory=list)
+
+
+def compute_supply_rail_rollup(
+    chain: Chain,
+    *,
+    rail_limits_ma: dict[str, float] | None = None,
+    channel_multiplier: int = 1,
+) -> SupplyRailRollup:
+    """Aggregate per-rail currents, DC powers, regulator losses, and rail margins across ``chain``.
+
+    Ensures exact conservation: ``total_load_power_w == chain.total_dc_power_w() * channel_multiplier``
+    by placing stages without ``power_rails`` (when ``dc_power_w > 0``) into ``UNASSIGNED_SCALAR``.
+    """
+    if channel_multiplier < 1:
+        raise ValueError("channel_multiplier must be >= 1.")
+
+    limits = rail_limits_ma or {}
+    buckets: dict[str, dict[str, object]] = {}
+
+    def _bucket(name: str, v_nom: float | None) -> dict[str, object]:
+        if name not in buckets:
+            buckets[name] = {
+                "voltage_v": v_nom,
+                "current_ma": 0.0,
+                "load_w": 0.0,
+                "input_w": 0.0,
+                "max_ma": limits.get(name),
+                "stages": [],
+            }
+        return buckets[name]
+
+    nodes_to_visit: list[tuple[str, RFNode]] = [
+        (st.id, st) for st in chain.stages if not st.bypassed
+    ]
+    if chain.antenna is not None:
+        nodes_to_visit.append((chain.antenna.id, chain.antenna))
+    if chain.adc is not None:
+        nodes_to_visit.append((chain.adc.id, chain.adc))
+
+    for nid, node in nodes_to_visit:
+        if node.power_rails:
+            for rail in node.power_rails:
+                b = _bucket(rail.rail_name, float(rail.voltage_v))
+                if b["voltage_v"] is None:
+                    b["voltage_v"] = float(rail.voltage_v)
+                i_ma = float(rail.current_ma) * channel_multiplier
+                p_load = float(rail.voltage_v) * float(rail.current_ma) * 1e-3 * channel_multiplier
+                eff = rail.regulator_efficiency
+                p_in = p_load / float(eff) if eff is not None else p_load
+                b["current_ma"] = float(b["current_ma"]) + i_ma
+                b["load_w"] = float(b["load_w"]) + p_load
+                b["input_w"] = float(b["input_w"]) + p_in
+                if rail.max_current_ma is not None and rail.rail_name not in limits:
+                    prev_lim = b["max_ma"]
+                    lim_val = float(rail.max_current_ma)
+                    b["max_ma"] = lim_val if prev_lim is None else min(float(prev_lim), lim_val)
+                stages_list = b["stages"]
+                assert isinstance(stages_list, list)
+                if nid not in stages_list:
+                    stages_list.append(nid)
+        elif node.dc_power_w > 0.0:
+            b = _bucket("UNASSIGNED_SCALAR", None)
+            p_load = float(node.dc_power_w) * channel_multiplier
+            b["load_w"] = float(b["load_w"]) + p_load
+            b["input_w"] = float(b["input_w"]) + p_load
+            stages_list = b["stages"]
+            assert isinstance(stages_list, list)
+            if nid not in stages_list:
+                stages_list.append(nid)
+
+    warnings: list[AuditWarning] = []
+    summaries: list[SupplyRailSummary] = []
+    tot_load = 0.0
+    tot_loss = 0.0
+    tot_in = 0.0
+    any_oc = False
+
+    ordered_names = sorted(k for k in buckets if k != "UNASSIGNED_SCALAR")
+    if "UNASSIGNED_SCALAR" in buckets:
+        ordered_names.append("UNASSIGNED_SCALAR")
+
+    for rname in ordered_names:
+        b = buckets[rname]
+        load_w = float(b["load_w"])
+        in_w = float(b["input_w"])
+        loss_w = max(0.0, in_w - load_w)
+        i_tot_ma = float(b["current_ma"])
+        max_ma = float(b["max_ma"]) if b["max_ma"] is not None else None
+        margin_ma = (max_ma - i_tot_ma) if max_ma is not None else None
+        margin_pct = ((margin_ma / max_ma) * 100.0) if (margin_ma is not None and max_ma and max_ma > 0.0) else None
+        oc = bool(margin_ma is not None and margin_ma < 0.0)
+        if oc:
+            any_oc = True
+            warnings.append(
+                AuditWarning(
+                    code="SUPPLY_RAIL_OVERCURRENT",
+                    severity=WarningSeverity.CRITICAL,
+                    message=(
+                        f"Supply rail '{rname}' draw {i_tot_ma:.1f} mA exceeds "
+                        f"limit {max_ma:.1f} mA by {-margin_ma:.1f} mA."
+                    ),
+                    details={"rail_name": rname, "current_ma": i_tot_ma, "max_current_ma": max_ma},
+                )
+            )
+        tot_load += load_w
+        tot_loss += loss_w
+        tot_in += in_w
+        summaries.append(
+            SupplyRailSummary(
+                rail_name=rname,
+                voltage_v=float(b["voltage_v"]) if b["voltage_v"] is not None else None,
+                total_current_ma=i_tot_ma,
+                load_power_w=load_w,
+                regulator_loss_w=loss_w,
+                input_power_w=in_w,
+                max_current_ma=max_ma,
+                margin_ma=margin_ma,
+                margin_pct=margin_pct,
+                overcurrent=oc,
+                stage_ids=list(b["stages"]),  # type: ignore[arg-type]
+            )
+        )
+
+    return SupplyRailRollup(
+        chain_name=chain.name,
+        channel_multiplier=channel_multiplier,
+        rails=summaries,
+        total_load_power_w=tot_load,
+        total_regulator_loss_w=tot_loss,
+        total_input_power_w=tot_in,
+        any_overcurrent=any_oc,
+        warnings=warnings,
+    )

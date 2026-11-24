@@ -33,7 +33,8 @@ from engine.cascade import (
 from engine.coherence import AOASNRSweepResult, CoherenceResult, PLLLoopBWSweepResult
 from engine.compare import ChainDiffResult, Sweep1DResult, Sweep2DResult
 from engine.cosite import CoSiteResult
-from engine.models import ADC, K_BOLTZMANN, LO, Chain, RequirementSpec
+from engine.models import ADC, K_BOLTZMANN, LO, Chain, Fidelity, RequirementSpec
+from engine.montecarlo import MonteCarloResult, TornadoResult
 from engine.spurs import SpurPlanResult
 from render.tables import StageTableData
 
@@ -1286,4 +1287,150 @@ def plot_aoa_tdoa_breakdown(
         x_title=f"RF Frequency ({freq_unit})",
         y_title="RMS AOA Error (deg)",
         height=560 if has_snr else 430,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 4 Plots: OAT Tornado Risk Register & Monte Carlo Distributions
+# ---------------------------------------------------------------------------
+_FIDELITY_COLORS: dict[Fidelity, str] = {
+    Fidelity.ESTIMATED: "#dc2626",
+    Fidelity.DATASHEET: "#d97706",
+    Fidelity.SPARAM: "#2563eb",
+    Fidelity.EVB_MEASURED: "#16a34a",
+}
+
+
+def plot_tornado_risk(
+    tornado: TornadoResult,
+    *,
+    top_n: int = 12,
+    title: str | None = None,
+) -> go.Figure:
+    """Plot horizontal diverging OAT sensitivity Tornado bars color-coded by stage fidelity.
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    fig = go.Figure()
+    items = list(tornado.entries[: max(1, top_n)])
+    items.reverse()  # Highest impact at top of y-axis
+
+    nom = float(tornado.nominal_metric)
+    for fid in (Fidelity.ESTIMATED, Fidelity.DATASHEET, Fidelity.SPARAM, Fidelity.EVB_MEASURED):
+        sub = [e for e in items if e.fidelity == fid]
+        if not sub:
+            continue
+        fig.add_trace(
+            go.Bar(
+                y=[f"{e.stage_id}.{e.parameter}" for e in sub],
+                x=[e.high_metric - e.low_metric for e in sub],
+                base=[e.low_metric for e in sub],
+                orientation="h",
+                name=fid.value,
+                marker_color=_FIDELITY_COLORS[fid],
+                customdata=[
+                    (e.delta_label, e.evb_priority_score, ", ".join(e.active_warnings) or "none")
+                    for e in sub
+                ],
+                hovertemplate=(
+                    "<b>%{y}</b> (" + fid.value + ")<br>"
+                    f"Range: %{{base:.2f}} .. %{{x:.2f}} delta ({tornado.unit})<br>"
+                    "Perturb: %{customdata[0]} | EVB Prio: %{customdata[1]:.2f}<br>"
+                    "Warnings: %{customdata[2]}<extra></extra>"
+                ),
+            )
+        )
+
+    if tornado.target_metric != "AOA":
+        fig.add_vline(
+            x=nom,
+            line_dash="solid",
+            line_color="#0f172a",
+            annotation_text=f"Nominal = {nom:.2f} {tornado.unit}",
+        )
+
+    fig = _apply_standard_layout(
+        fig,
+        title=title or f"OAT Tornado Sensitivity ({tornado.target_metric}) — {tornado.chain_name}",
+        x_title=f"{tornado.target_metric} ({tornado.unit})",
+        y_title="Stage Parameter",
+        height=max(380, 140 + 34 * len(items)),
+    )
+    fig.update_layout(barmode="overlay", hovermode="closest")
+    return fig
+
+
+def plot_monte_carlo_distributions(
+    mc: MonteCarloResult,
+    metric: str = "NF_IEEE",
+    *,
+    title: str | None = None,
+) -> go.Figure:
+    """Plot linear-domain-aggregated Monte Carlo histogram + 5%/50%/95% & 3-sigma markers.
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    if metric not in mc.distributions:
+        raise KeyError(f"Metric '{metric}' not found in MonteCarloResult distributions.")
+    dist = mc.distributions[metric]
+    fig = go.Figure()
+
+    if dist.samples is not None and np.any(np.isfinite(dist.samples)):
+        vals = dist.samples[np.isfinite(dist.samples)]
+        fig.add_trace(
+            go.Histogram(
+                x=vals,
+                nbinsx=min(40, max(10, vals.size // 20)),
+                name=f"{metric} ({mc.n_trials} trials)",
+                marker_color="#2563eb",
+                opacity=0.75,
+            )
+        )
+    else:
+        # Render +/-3sigma confidence summary bar when raw sample arrays were omitted
+        fig.add_trace(
+            go.Bar(
+                x=[dist.plus_3sigma - dist.minus_3sigma],
+                y=[metric],
+                base=[dist.minus_3sigma],
+                orientation="h",
+                name="Linear +/-3sigma Envelope",
+                marker_color="rgba(37,99,235,0.45)",
+            )
+        )
+
+    if math.isfinite(dist.mean):
+        fig.add_vline(
+            x=dist.mean,
+            line_color="#0f172a",
+            line_width=2.5,
+            annotation_text=f"Mean={dist.mean:.2f} {dist.unit}",
+        )
+    if math.isfinite(dist.p05) and math.isfinite(dist.p95):
+        fig.add_vrect(
+            x0=dist.p05,
+            x1=dist.p95,
+            fillcolor="rgba(22,163,74,0.12)",
+            line_width=0,
+            annotation_text="5%-95%",
+        )
+    if math.isfinite(dist.minus_3sigma) and math.isfinite(dist.plus_3sigma):
+        fig.add_vline(x=dist.minus_3sigma, line_dash="dot", line_color="#64748b")
+        fig.add_vline(x=dist.plus_3sigma, line_dash="dot", line_color="#64748b")
+    if dist.spec_limit is not None:
+        y_str = f" (Yield={dist.yield_pct:.1f}%)" if dist.yield_pct is not None else ""
+        fig.add_vline(
+            x=dist.spec_limit,
+            line_dash="dash",
+            line_color="#dc2626",
+            line_width=2.5,
+            annotation_text=f"Spec={dist.spec_limit:.2f}{y_str}",
+        )
+
+    return _apply_standard_layout(
+        fig,
+        title=title or f"Monte Carlo Distribution: {metric} (N={mc.n_trials}, seed={mc.seed})",
+        x_title=f"{metric} ({dist.unit})",
+        y_title="Trial Count" if dist.samples is not None else "Envelope",
+        height=410,
     )

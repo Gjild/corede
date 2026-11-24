@@ -28,6 +28,7 @@ from engine.models import (
     AuditWarning,
     Balun,
     BiasTee,
+    ConservatismConfig,
     Coupler,
     Divider,
     Filter,
@@ -191,6 +192,7 @@ def switched_bank_sparams(
     freqs_hz: np.ndarray,
     z0_ohm: float = 50.0,
     temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Evaluate SwitchedBank S-parameters with SPnT switches, C_junc, and leakage caveat.
 
@@ -209,7 +211,9 @@ def switched_bank_sparams(
     for br in ordered_branches:
         s_br = s_sw.copy()
         for sub in br.stages:
-            s_sub, w_sub, _ = stage_to_sparams(sub, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c)
+            s_sub, w_sub, _ = stage_to_sparams(
+                sub, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c, conservatism=conservatism
+            )
             warnings.extend(w_sub)
             s_br = redheffer_star(s_br, s_sub)
         s_br = redheffer_star(s_br, s_sw)
@@ -491,7 +495,46 @@ def transmission_line_sparams(
     return s
 
 
-def filter_sparams(stage: Filter, freqs_hz: np.ndarray) -> np.ndarray:
+def _select_state_s2p_path(stage: RFNode) -> Path | None:
+    """Resolve an active or bypassed state-specific .s2p path if populated on ``stage``."""
+    paths = stage.state_s2p_paths
+    if not paths:
+        return None
+    lower_map = {k.strip().lower(): Path(v) for k, v in paths.items()}
+    if stage.bypassed:
+        for cand in ("bypass", "bypassed", "off"):
+            if cand in lower_map:
+                return lower_map[cand]
+        return None
+    if isinstance(stage, DSA):
+        att = float(stage.attenuation_db)
+        for cand in (f"{att:g}", f"{att:.1f}", f"{att:.0f}", f"{att:g}db", f"{att:.1f}db", f"{att:.0f}db"):
+            if cand in lower_map:
+                return lower_map[cand]
+        # Numeric fallback (e.g. '10.0' or '10dB')
+        numeric_entries: list[tuple[float, Path]] = []
+        for k, p in lower_map.items():
+            cleaned = k.replace("db", "").strip()
+            try:
+                numeric_entries.append((float(cleaned), p))
+            except ValueError:
+                continue
+        if numeric_entries:
+            nearest_val, nearest_path = min(numeric_entries, key=lambda item: abs(item[0] - att))
+            if abs(nearest_val - att) <= 0.25:
+                return nearest_path
+    for cand in ("active", "on", "nominal", "nom", "thru"):
+        if cand in lower_map:
+            return lower_map[cand]
+    return None
+
+
+def filter_sparams(
+    stage: Filter,
+    freqs_hz: np.ndarray,
+    *,
+    stopband_floor_override_db: float | None = None,
+) -> np.ndarray:
     """Synthesize passive reciprocal 2-port S-parameters for analytical Filter nodes.
 
     SPEC_v10 Section 3.2:
@@ -532,7 +575,10 @@ def filter_sparams(stage: Filter, freqs_hz: np.ndarray) -> np.ndarray:
 
     _, h = signal.freqs_zpk(z, p, k, worN=w)
     il_lin = 10.0 ** (-stage.insertion_loss_db / 20.0)
-    floor_lin = 10.0 ** (stage.stopband_floor_db / 20.0)
+    eff_floor_db = stage.stopband_floor_db
+    if stopband_floor_override_db is not None:
+        eff_floor_db = max(eff_floor_db, float(stopband_floor_override_db))
+    floor_lin = 10.0 ** (eff_floor_db / 20.0)
 
     h_mag = np.minimum(np.abs(h), 1.0)
     s21_mag = np.maximum(h_mag * il_lin, floor_lin)
@@ -593,15 +639,15 @@ def _interp_complex_sparams(
         out_shape = (*raw_s.shape[:-3], target_freqs.size, 2, 2)
         return np.broadcast_to(raw_s, out_shape).copy()
 
-    lead_shape = raw_s.shape[:-3]
-    flat_s = raw_s.reshape(-1, raw_freqs.size, 4)
-    out_flat = np.empty((flat_s.shape[0], target_freqs.size, 4), dtype=np.complex128)
-    for b in range(flat_s.shape[0]):
-        for col in range(4):
-            re = np.interp(target_freqs, raw_freqs, np.real(flat_s[b, :, col]))
-            im = np.interp(target_freqs, raw_freqs, np.imag(flat_s[b, :, col]))
-            out_flat[b, :, col] = re + 1j * im
-    return out_flat.reshape(*lead_shape, target_freqs.size, 2, 2)
+    if raw_freqs.shape == target_freqs.shape and np.allclose(raw_freqs, target_freqs, rtol=1e-12, atol=1e-6):
+        return raw_s.copy()
+
+    t_clamped = np.clip(target_freqs, raw_freqs[0], raw_freqs[-1])
+    idx_hi = np.clip(np.searchsorted(raw_freqs, t_clamped, side="right"), 1, raw_freqs.size - 1)
+    idx_lo = idx_hi - 1
+    denom = np.maximum(raw_freqs[idx_hi] - raw_freqs[idx_lo], 1e-30)
+    w = ((t_clamped - raw_freqs[idx_lo]) / denom)[:, None, None]
+    return raw_s[..., idx_lo, :, :] * (1.0 - w) + raw_s[..., idx_hi, :, :] * w
 
 
 def _audit_full_span_active_stability(
@@ -639,29 +685,59 @@ def stage_to_sparams(
     freqs_hz: np.ndarray,
     z0_ohm: float = 50.0,
     temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> tuple[np.ndarray, list[AuditWarning], dict[str, float]]:
-    """Resolve any Phase 1 RFNode to complex 2-port S-parameters over ``freqs_hz``.
+    """Resolve any RFNode to complex 2-port S-parameters over ``freqs_hz``.
 
     Enforces:
+    - State-mapped `.s2p` selection via ``state_s2p_paths`` (DSA attenuation / active / bypass).
     - Bypassed active stages with ``bypass_loss_db`` act as passive loss pads.
     - Full-span active Rollett K/mu stability checks on .s2p / InlineSParams stages.
     - Typed ``gain_delta_db`` scaling (emitting ``SPARAM_OVERRIDE_APPLIED``).
+    - Optional ``EVB_THRU_DEEMBEDDED`` info notice when de-embedded fixture path is set.
+    - Optional ``ConservatismConfig`` overrides (PCB isolation floor, stopband floor, VSWR phase).
     - Passive passivity clamping via ``enforce_passive_passivity`` (never clamping active stages).
     """
     warnings: list[AuditWarning] = []
     stability_info: dict[str, float] = {}
     n_freq = freqs_hz.size
 
-    if stage.bypassed:
+    state_s2p = _select_state_s2p_path(stage)
+
+    if stage.bypassed and state_s2p is None:
         bypass_loss = getattr(stage, "bypass_loss_db", None)
         loss_db = float(bypass_loss) if bypass_loss is not None else 0.0
         s = _scalar_passive_sparams(n_freq, loss_db=loss_db, vswr=1.0)
         s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
         return s, [*warnings, *clamp_warns], stability_info
 
-    # 1. S-parameter backed stages (.s2p file or InlineSParams)
-    if stage.s_params is not None or stage.s2p_path is not None:
-        if stage.s_params is not None:
+    # 1. S-parameter backed stages (state .s2p dict, InlineSParams, or .s2p file)
+    if state_s2p is not None or stage.s_params is not None or stage.s2p_path is not None:
+        if state_s2p is not None:
+            if stage.evb_deembedded_thru is not None:
+                from engine.parts import deembed_2x_thru
+
+                de_sp = deembed_2x_thru(state_s2p, stage.evb_deembedded_thru)
+                if abs(de_sp.z0_ohm - z0_ohm) > 1e-9:
+                    net_tmp = skrf.Network(
+                        frequency=skrf.Frequency.from_f(de_sp.freqs_hz, unit="Hz"),
+                        s=de_sp.s,
+                        z0=de_sp.z0_ohm,
+                    )
+                    net_tmp.renormalize(z0_ohm)
+                    raw_freqs = np.asarray(net_tmp.f, dtype=float)
+                    raw_s = np.asarray(net_tmp.s, dtype=np.complex128)
+                else:
+                    raw_freqs = de_sp.freqs_hz
+                    raw_s = de_sp.s
+            else:
+                net = _load_touchstone(state_s2p)
+                if net.z0[0, 0] != z0_ohm:
+                    net = net.copy()
+                    net.renormalize(z0_ohm)
+                raw_freqs = np.asarray(net.f, dtype=float)
+                raw_s = np.asarray(net.s, dtype=np.complex128)
+        elif stage.s_params is not None:
             raw_freqs = stage.s_params.freqs_hz
             raw_s = stage.s_params.s
         else:
@@ -672,6 +748,20 @@ def stage_to_sparams(
                 net.renormalize(z0_ohm)
             raw_freqs = np.asarray(net.f, dtype=float)
             raw_s = np.asarray(net.s, dtype=np.complex128)
+
+        if stage.evb_deembedded_thru is not None:
+            warnings.append(
+                AuditWarning(
+                    code="EVB_THRU_DEEMBEDDED",
+                    severity=WarningSeverity.INFO,
+                    stage_id=stage.id,
+                    message=(
+                        f"Stage '{stage.id}' uses EVB 2x-thru de-embedded S-parameters "
+                        f"({stage.evb_deembedded_thru.name})."
+                    ),
+                    details={"thru_path": str(stage.evb_deembedded_thru)},
+                )
+            )
 
         if np.any(freqs_hz < raw_freqs[0]) or np.any(freqs_hz > raw_freqs[-1]):
             warnings.append(
@@ -722,16 +812,43 @@ def stage_to_sparams(
                 s = s.copy()
                 s[..., 1, 0] = s[..., 1, 0] * (10.0 ** (delta_db / 20.0))
 
+        if conservatism is not None and not stage.is_passive and conservatism.pcb_isolation_floor_db > -200.0:
+            iso_lin = 10.0 ** (conservatism.pcb_isolation_floor_db / 20.0)
+            s12_mag = np.abs(s[..., 0, 1])
+            mask_s12 = s12_mag < iso_lin
+            if np.any(mask_s12):
+                s = s.copy()
+                phase_12 = np.where(s12_mag > 1e-18, s[..., 0, 1] / np.maximum(s12_mag, 1e-18), 1.0 + 0.0j)
+                s[..., 0, 1] = np.where(mask_s12, np.maximum(s12_mag, iso_lin) * phase_12, s[..., 0, 1])
+
         if stage.is_passive:
             s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
             warnings.extend(clamp_warns)
         return s, warnings, stability_info
 
     # 2. Analytical and parametric stages
+    worst_vswr_phase = bool(conservatism is not None and conservatism.worst_case_vswr_phase)
+
+    def _passive_phase(vswr_val: float) -> tuple[complex | None, complex | None]:
+        if not worst_vswr_phase:
+            return None, None
+        rm = (vswr_val - 1.0) / (vswr_val + 1.0)
+        return complex(rm, 0.0), complex(-rm, 0.0)
+
     if isinstance(stage, TransmissionLine):
         s = transmission_line_sparams(stage, freqs_hz, z0_ref=z0_ohm, temp_c=temp_c)
     elif isinstance(stage, Filter):
-        s = filter_sparams(stage, freqs_hz)
+        sb_floor = conservatism.filter_stopband_floor_db if conservatism is not None else None
+        s = filter_sparams(stage, freqs_hz, stopband_floor_override_db=sb_floor)
+        if worst_vswr_phase and stage.topology == "scalar":
+            s11_wc, s22_wc = _passive_phase(stage.vswr)
+            s = _scalar_passive_sparams(
+                n_freq,
+                loss_db=stage.insertion_loss_db,
+                vswr=stage.vswr,
+                s11_complex=s11_wc,
+                s22_complex=s22_wc,
+            )
     elif isinstance(stage, BiasTee):
         hp_mag = np.ones_like(freqs_hz)
         if stage.f_low_cutoff_hz > 0.0:
@@ -748,8 +865,8 @@ def stage_to_sparams(
         gamma_sb = np.sqrt(np.maximum(0.0, 1.0 - s21_mag**2))
         s11_mag = np.minimum(gamma_sb, np.maximum(gamma_pb, gamma_sb * (1.0 - hp_mag)))
         s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
-        s[..., 0, 0] = 1j * s11_mag
-        s[..., 1, 1] = 1j * s11_mag
+        s[..., 0, 0] = s11_mag if worst_vswr_phase else (1j * s11_mag)
+        s[..., 1, 1] = -s11_mag if worst_vswr_phase else (1j * s11_mag)
         s[..., 0, 1] = s21_mag
         s[..., 1, 0] = s21_mag
     elif isinstance(stage, SurgeArrestor):
@@ -761,30 +878,41 @@ def stage_to_sparams(
         gamma_sb = np.sqrt(np.maximum(0.0, 1.0 - s21_mag**2))
         s11_mag = np.minimum(gamma_sb, np.maximum(gamma_pb, gamma_sb * (1.0 - hp_mag)))
         s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
-        s[..., 0, 0] = 1j * s11_mag
-        s[..., 1, 1] = 1j * s11_mag
+        s[..., 0, 0] = s11_mag if worst_vswr_phase else (1j * s11_mag)
+        s[..., 1, 1] = -s11_mag if worst_vswr_phase else (1j * s11_mag)
         s[..., 0, 1] = s21_mag
         s[..., 1, 0] = s21_mag
     elif isinstance(stage, DSA):
+        s11_wc, s22_wc = _passive_phase(stage.vswr)
         s = _scalar_passive_sparams(
             n_freq,
             loss_db=stage.min_loss_db + stage.attenuation_db,
             vswr=stage.vswr,
+            s11_complex=s11_wc,
+            s22_complex=s22_wc,
         )
     elif isinstance(stage, (Switch, Limiter, Balun)):
+        s11_wc, s22_wc = _passive_phase(stage.vswr)
         s = _scalar_passive_sparams(
             n_freq,
             loss_db=stage.insertion_loss_db,
             vswr=stage.vswr,
+            s11_complex=s11_wc,
+            s22_complex=s22_wc,
         )
     elif isinstance(stage, Coupler):
+        s11_wc, s22_wc = _passive_phase(stage.vswr)
         s = _scalar_passive_sparams(
             n_freq,
             loss_db=stage.thru_loss_db,
             vswr=stage.vswr,
+            s11_complex=s11_wc,
+            s22_complex=s22_wc,
         )
     elif isinstance(stage, SwitchedBank):
-        s, bank_warns = switched_bank_sparams(stage, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c)
+        s, bank_warns = switched_bank_sparams(
+            stage, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c, conservatism=conservatism
+        )
         warnings.extend(bank_warns)
     elif isinstance(stage, (Multiplier, Divider, Splitter, LOBuffer)):
         raise ValueError(
@@ -795,16 +923,23 @@ def stage_to_sparams(
         delta_db = 0.0 if temp_c is None else stage.gain_tempco_db_per_c * (temp_c - T_REF_C)
         g_eff_db = stage.gain_db + delta_db
         s21_val = 10.0 ** (g_eff_db / 20.0)
-        s12_val = 10.0 ** (stage.s12_db / 20.0)
+        eff_s12_db = (
+            max(stage.s12_db, conservatism.pcb_isolation_floor_db)
+            if conservatism is not None
+            else stage.s12_db
+        )
+        s12_val = 10.0 ** (eff_s12_db / 20.0)
+        r_in_mag = (stage.vswr_in - 1.0) / (stage.vswr_in + 1.0)
+        r_out_mag = (stage.vswr_out - 1.0) / (stage.vswr_out + 1.0)
         s11_val = (
             stage.s11_complex
             if stage.s11_complex is not None
-            else complex((stage.vswr_in - 1.0) / (stage.vswr_in + 1.0), 0.0)
+            else (complex(-r_in_mag, 0.0) if worst_vswr_phase else complex(r_in_mag, 0.0))
         )
         s22_val = (
             stage.s22_complex
             if stage.s22_complex is not None
-            else complex((stage.vswr_out - 1.0) / (stage.vswr_out + 1.0), 0.0)
+            else (complex(-r_out_mag, 0.0) if worst_vswr_phase else complex(r_out_mag, 0.0))
         )
         s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
         s[..., 0, 0] = s11_val
@@ -840,6 +975,7 @@ def evaluate_linear_segment(
     p_avail_s_w: float | np.ndarray = 1e-3,
     z0_ohm: float = 50.0,
     temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> SegmentEvalResult:
     """Evaluate a single-frequency-domain linear RF segment using forward power waves.
 
@@ -934,7 +1070,9 @@ def evaluate_linear_segment(
     for idx, stage in enumerate(stages):
         z_ref_stage[idx] = z_curr
         # Evaluate stage S-matrix in its local port impedance (balun scales downstream Z_ref)
-        s_k, w_k, stab_k = stage_to_sparams(stage, freqs, z0_ohm=z_curr, temp_c=temp_c)
+        s_k, w_k, stab_k = stage_to_sparams(
+            stage, freqs, z0_ohm=z_curr, temp_c=temp_c, conservatism=conservatism
+        )
         raw_s_list.append(s_k)
         all_warnings.extend(w_k)
         if "k_min" in stab_k:

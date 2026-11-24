@@ -1,0 +1,24 @@
+fidelity: EVB_MEASURED
+s2p_path: lna_wb_2_18g_evb_fixture.s2p
+nf_vs_freq_csv: lna_wb_2_18g_nf.csv
+iip3_vs_freq_csv: lna_wb_2_18g_iip3.csv
+sfdr_vs_freq_power_csv: lna_wb_2_18g_sfdr.csv
+am_pm_deg_at_p1db: 2.8
+gain_tol_db: 0.25
+nf_tol_db: 0.2
+iip3_tol_db: 0.6
+p1db_tol_db: 0.5
+phase_tol_deg: 2.5
+vswr_tol: 0.05
+delay_tol_ps: 2.0
+power_rails:
+  - rail_name: VDD_3V3
+    voltage_v: 3.3
+    current_ma: 150.0
+    regulator_efficiency: 0.90
+    max_current_ma: 250.0
+  - rail_name: VGG_NEG
+    voltage_v: 1.8
+    current_ma: 5.0
+    regulator_efficiency: 0.85
+    max_current_ma: 50.0

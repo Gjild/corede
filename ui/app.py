@@ -12,6 +12,7 @@ Rules enforced (.agents/rules/ui-nicegui.md & SPEC_v10 §3.8):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -40,24 +41,32 @@ from engine import (
     ChainDiffResult,
     ChannelArray,
     CoherenceResult,
+    ConservatismConfig,
     CoSiteResult,
+    EVBDiffResult,
     GenericCoupler,
     GenericDSA,
     GenericLO,
     LPIAuditResult,
     Mixer,
+    MonteCarloResult,
     PLLLoopBWSweepResult,
     RequirementSpec,
     RFNode,
     ScanBudgetResult,
     SpurPlanResult,
+    SupplyRailRollup,
     Sweep1DResult,
     Sweep2DResult,
     SystemBudget,
     TDOABudgetResult,
+    TornadoResult,
     analyze_spurs,
+    apply_evb_overlays,
     bypass_stage,
     compute_budget,
+    compute_supply_rail_rollup,
+    diff_before_after_evb,
     diff_chains,
     evaluate_agc_sweep,
     evaluate_cascade,
@@ -67,10 +76,13 @@ from engine import (
     evaluate_scan_budget,
     evaluate_tdoa_budget,
     export_chain_sidecar_json,
+    export_tuning_snapshot_yaml,
     generate_override_snippet,
     insert_stage,
     level_chain_gain,
     replace_stage,
+    run_monte_carlo,
+    run_oat_tornado,
     suggest_architectures,
     sweep,
     sweep_2d,
@@ -81,6 +93,8 @@ from engine import (
 from render import (
     StageTableData,
     build_stage_table,
+    format_supply_rail_table_html,
+    generate_pdr_cdr_report,
     plot_agc_sweep,
     plot_aoa_tdoa_breakdown,
     plot_bottleneck_breakdown,
@@ -88,11 +102,13 @@ from render import (
     plot_frequency_response,
     plot_level_ladder,
     plot_lpi_spectrum,
+    plot_monte_carlo_distributions,
     plot_pll_phase_noise_mask,
     plot_sfdr_waterfall,
     plot_spur_map,
     plot_sweep_1d,
     plot_sweep_2d,
+    plot_tornado_risk,
     render_chain_svg,
     render_multichannel_system_svg,
     render_system_svg,
@@ -183,6 +199,15 @@ class WorkbenchState:
     aoa_snr_sweep: AOASNRSweepResult | None = None
     scan_budget: ScanBudgetResult | None = None
     tdoa_budget: TDOABudgetResult | None = None
+    # Phase 4 Rev A Readiness, Conservatism, EVB Overlay, MC/Tornado & Report state
+    conservatism: ConservatismConfig = field(default_factory=ConservatismConfig.nominal)
+    evb_overlay_enabled: bool = False
+    evb_deembed_enabled: bool = True
+    reva_target_metric: Literal["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS"] = "NF_IEEE"
+    rail_rollup: SupplyRailRollup | None = None
+    evb_diff: EVBDiffResult | None = None
+    mc_result: MonteCarloResult | None = None
+    tornado_result: TornadoResult | None = None
     warnings: list[AuditWarning] = field(default_factory=list)
 
     def recompute(self) -> None:
@@ -246,6 +271,7 @@ class WorkbenchState:
             pcb_isolation_floor_db=self.spec.lpi_pcb_isolation_floor_db,
             max_lpi_dbm=self.spec.max_lpi_dbm,
             temp_c=self.temp_c,
+            conservatism=self.conservatism,
         )
 
         # Phase 3 Co-Site EW & Coherence computations (delegated strictly to engine/)
@@ -268,6 +294,7 @@ class WorkbenchState:
             prof,
             self.freqs_hz,
             temp_c=self.temp_c,
+            conservatism=self.conservatism,
         )
         self.pll_trade_result = sweep_pll_loop_bw(
             chain_with_lo,
@@ -328,6 +355,43 @@ class WorkbenchState:
             self.freqs_hz,
             signal_power_dbm=float(self.df_signal_power_dbm),
         )
+        # Phase 4 supply-rail rollup & baseline Rev A OAT/MC
+        self.rail_rollup = compute_supply_rail_rollup(self.chain)
+        evb_yaml = Path("parts/evb/lna_wb_2_18g_evb.yaml")
+        thru_s2p = Path("parts/evb/evb_2x_thru.s2p")
+        if self.evb_overlay_enabled and evb_yaml.exists():
+            first_lna = next((s.id for s in self.chain.stages if isinstance(s, LNA) and not s.bypassed), None)
+            if first_lna is not None:
+                thru_map = {first_lna: thru_s2p} if (self.evb_deembed_enabled and thru_s2p.exists()) else None
+                ov_chain = apply_evb_overlays(self.chain, {first_lna: evb_yaml}, deembed_thru_map=thru_map)
+                self.evb_diff = diff_before_after_evb(
+                    self.chain,
+                    ov_chain,
+                    self.freqs_hz,
+                    conservatism=self.conservatism,
+                    max_blocker_dbm=self.max_blocker_dbm,
+                )
+            else:
+                self.evb_diff = None
+        else:
+            self.evb_diff = None
+
+        if self.tornado_result is None or self.tornado_result.chain_name != self.chain.name:
+            self.tornado_result = run_oat_tornado(
+                self.chain,
+                self.freqs_hz,
+                target_metric=self.reva_target_metric,
+                conservatism=self.conservatism,
+            )
+        if self.mc_result is None or self.mc_result.chain_name != self.chain.name:
+            self.mc_result = run_monte_carlo(
+                self.chain,
+                self.freqs_hz,
+                n_trials=200,
+                conservatism=self.conservatism,
+                use_fidelity_defaults=True,
+                include_samples=True,
+            )
         self.warnings = list(self.result.warnings)
 
     def _build_active_lo(self) -> LO:
@@ -417,6 +481,8 @@ def index() -> None:
     cosite_plot: ui.plotly | None = None
     pll_plot: ui.plotly | None = None
     coherence_plot: ui.plotly | None = None
+    tornado_plot: ui.plotly | None = None
+    mc_plot: ui.plotly | None = None
     stage_table_el: ui.table | None = None
     ab_table_el: ui.table | None = None
     spur_table_el: ui.table | None = None
@@ -883,6 +949,11 @@ def index() -> None:
                 for sd in state.diff_result.stage_diffs
             ]
             ab_table_el.update()
+        reva_summary_panel.refresh()
+        if tornado_plot is not None and state.tornado_result is not None:
+            tornado_plot.update_figure(plot_tornado_risk(state.tornado_result))
+        if mc_plot is not None and state.mc_result is not None:
+            mc_plot.update_figure(plot_monte_carlo_distributions(state.mc_result, metric=state.reva_target_metric))
 
     def _select_stage(stage_id: str) -> None:
         state.selected_stage_id = stage_id
@@ -1010,6 +1081,64 @@ def index() -> None:
         await ui.clipboard.write(text)
         ui.notify("Copied Python .model_copy override to clipboard!", type="positive")
 
+    @ui.refreshable
+    def reva_summary_panel() -> None:
+        if state.rail_rollup is not None:
+            ui.label(
+                f"Supply-Rail Power Tree (Load={state.rail_rollup.total_load_power_w:.2f} W | "
+                f"Input={state.rail_rollup.total_input_power_w:.2f} W)"
+            ).classes("text-sm font-bold text-slate-800 mt-2")
+            ui.html(format_supply_rail_table_html(state.rail_rollup), sanitize=False).classes("w-full overflow-x-auto")
+        if state.evb_diff is not None:
+            ui.label(
+                f"Before vs. After EVB Characterization Diff ({state.evb_diff.before_label} -> {state.evb_diff.after_label})"
+            ).classes("text-sm font-bold text-slate-800 mt-3")
+            evb_cols = [
+                {"name": "metric", "label": "Metric", "field": "metric", "align": "left"},
+                {"name": "before", "label": "Before", "field": "before", "align": "right"},
+                {"name": "after", "label": "After", "field": "after", "align": "right"},
+                {"name": "delta", "label": "Delta", "field": "delta", "align": "right"},
+            ]
+            evb_rows = [
+                {
+                    "metric": f"{r.metric} ({r.unit})",
+                    "before": f"{r.before_value:.2f}",
+                    "after": f"{r.after_value:.2f}",
+                    "delta": f"{r.delta:+.2f}",
+                }
+                for r in state.evb_diff.metric_deltas.values()
+            ]
+            ui.table(columns=evb_cols, rows=evb_rows, row_key="metric").props("flat bordered dense").classes("w-full")
+
+    def _set_conservatism_preset(preset_name: str) -> None:
+        state.conservatism = ConservatismConfig.from_preset(preset_name)  # type: ignore[arg-type]
+        state.linearity_mode = state.conservatism.linearity_mode
+        refresh_all()
+
+    def _run_mc_1000() -> None:
+        state.mc_result = run_monte_carlo(
+            state.chain,
+            state.freqs_hz,
+            n_trials=1000,
+            conservatism=state.conservatism,
+            use_fidelity_defaults=True,
+            include_samples=True,
+        )
+        if mc_plot is not None and state.mc_result is not None:
+            mc_plot.update_figure(plot_monte_carlo_distributions(state.mc_result, metric=state.reva_target_metric))
+        ui.notify("Completed 1000-trial vectorized Monte Carlo.", type="positive")
+
+    def _run_oat_tornado() -> None:
+        state.tornado_result = run_oat_tornado(
+            state.chain,
+            state.freqs_hz,
+            target_metric=state.reva_target_metric,
+            conservatism=state.conservatism,
+        )
+        if tornado_plot is not None and state.tornado_result is not None:
+            tornado_plot.update_figure(plot_tornado_risk(state.tornado_result))
+        ui.notify(f"Updated OAT Tornado for {state.reva_target_metric}.", type="positive")
+
     def _run_sweep() -> None:
         if sweep_plot is None:
             return
@@ -1134,6 +1263,7 @@ def index() -> None:
             tab_lpi = ui.tab("LPI / EMSEC", icon="visibility_off")
             tab_cosite = ui.tab("Co-Site EW", icon="shield")
             tab_coherence = ui.tab("Coherence / DF & TDOA", icon="radar")
+            tab_reva = ui.tab("Rev A Readiness & Proof Report", icon="verified")
             tab_svg = ui.tab("SVG & Code Export", icon="schema")
 
         assert state.result is not None and state.table_data is not None and state.diff_result is not None
@@ -1548,6 +1678,113 @@ def index() -> None:
                     plot_aoa_tdoa_breakdown(state.coherence_result, snr_sweep=state.aoa_snr_sweep)
                 ).classes("w-full mt-2")
                 multich_svg_panel()
+
+            with ui.tab_panel(tab_reva):
+                with ui.row().classes("items-end gap-3 mb-3 flex-wrap"):
+                    ui.select(
+                        options=["nominal", "pdr_rss", "worst_case_revA"],
+                        value=state.conservatism.preset_name,
+                        label="Conservatism Preset",
+                        on_change=lambda e: _set_conservatism_preset(str(e.value)),
+                    ).props("outlined dense").classes("w-48")
+                    ui.select(
+                        options=["nom", "min", "max", "worst"],
+                        value=state.conservatism.temp_corner,
+                        label="Temp Corner",
+                        on_change=lambda e: (
+                            setattr(state, "conservatism", state.conservatism.model_copy(update={"temp_corner": e.value})),
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-32")
+                    ui.number(
+                        label="PCB Iso Floor (dB)",
+                        value=state.conservatism.pcb_isolation_floor_db,
+                        min=-90.0,
+                        max=-20.0,
+                        step=1.0,
+                        on_change=lambda e: (
+                            setattr(
+                                state,
+                                "conservatism",
+                                state.conservatism.model_copy(update={"pcb_isolation_floor_db": float(e.value)}),
+                            )
+                            if e.value is not None
+                            else None,
+                            refresh_all(),
+                        ),
+                    ).props("outlined dense").classes("w-36")
+                    ui.switch(
+                        "Worst VSWR Phase",
+                        value=state.conservatism.worst_case_vswr_phase,
+                        on_change=lambda e: (
+                            setattr(
+                                state,
+                                "conservatism",
+                                state.conservatism.model_copy(update={"worst_case_vswr_phase": bool(e.value)}),
+                            ),
+                            refresh_all(),
+                        ),
+                    )
+                    ui.switch(
+                        "Apply Sample EVB Overlay",
+                        value=state.evb_overlay_enabled,
+                        on_change=lambda e: (setattr(state, "evb_overlay_enabled", bool(e.value)), refresh_all()),
+                    )
+                    ui.switch(
+                        "De-embed 2x Thru",
+                        value=state.evb_deembed_enabled,
+                        on_change=lambda e: (setattr(state, "evb_deembed_enabled", bool(e.value)), refresh_all()),
+                    )
+                with ui.row().classes("items-center gap-2 mb-3 flex-wrap"):
+                    ui.select(
+                        options=["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS"],
+                        value=state.reva_target_metric,
+                        label="Target Metric",
+                        on_change=lambda e: setattr(state, "reva_target_metric", e.value),
+                    ).props("outlined dense").classes("w-36")
+                    ui.button("Run Monte Carlo (N=1000)", icon="casino", on_click=_run_mc_1000).props(
+                        "unelevated color=primary dense"
+                    )
+                    ui.button("Run OAT Tornado", icon="tornado", on_click=_run_oat_tornado).props(
+                        "unelevated color=teal dense"
+                    )
+                    ui.button(
+                        "Export YAML Snapshot",
+                        icon="description",
+                        on_click=lambda: ui.download(
+                            export_tuning_snapshot_yaml(state.chain, base_chain=state.baseline_chain).encode("utf-8"),
+                            filename=f"{state.chain.id if hasattr(state.chain, 'id') else state.chain.name}_snapshot.yaml",
+                        ),
+                    ).props("outline dense")
+                    ui.button(
+                        "Download PDR/CDR HTML Report",
+                        icon="picture_as_pdf",
+                        on_click=lambda: ui.download(
+                            generate_pdr_cdr_report(
+                                state.chain,
+                                state.freqs_hz,
+                                spec=state.spec,
+                                conservatism=state.conservatism,
+                                cascade_result=state.result,
+                                budget_result=state.budget,
+                                mc_result=state.mc_result,
+                                tornado_result=state.tornado_result,
+                                rail_rollup=state.rail_rollup,
+                                evb_diff=state.evb_diff,
+                                cosite_result=state.cosite_result,
+                                coherence_result=state.coherence_result,
+                                max_blocker_dbm=state.max_blocker_dbm,
+                            ).encode("utf-8"),
+                            filename=f"{state.chain.name}_pdr_cdr_report.html",
+                        ),
+                    ).props("unelevated color=deep-purple dense")
+
+                reva_summary_panel()
+                assert state.tornado_result is not None and state.mc_result is not None
+                tornado_plot = ui.plotly(plot_tornado_risk(state.tornado_result)).classes("w-full mt-2")
+                mc_plot = ui.plotly(
+                    plot_monte_carlo_distributions(state.mc_result, metric=state.reva_target_metric)
+                ).classes("w-full mt-2")
 
             with ui.tab_panel(tab_svg):
                 svg_export_panel()

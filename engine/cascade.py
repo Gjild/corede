@@ -39,6 +39,7 @@ from engine.models import (
     AuditWarning,
     Balun,
     Chain,
+    ConservatismConfig,
     DomainSegment,
     Filter,
     Limiter,
@@ -275,6 +276,23 @@ def _resolve_t_phys(stage: RFNode, temp_c: float | None) -> float:
     return T0_K
 
 
+def _interp_nf_table_db(pairs: list[tuple[float, float]], freqs_hz: np.ndarray) -> np.ndarray:
+    """Interpolate NF(f) strictly in linear noise-factor F = 10**(NF/10), returning dB."""
+    sorted_pairs = sorted(pairs, key=lambda x: x[0])
+    fp = np.array([p[0] for p in sorted_pairs], dtype=float)
+    f_lin_pts = np.array([10.0 ** (float(p[1]) / 10.0) for p in sorted_pairs], dtype=float)
+    f_lin = np.interp(freqs_hz, fp, f_lin_pts)
+    return 10.0 * np.log10(np.maximum(f_lin, 1.0))
+
+
+def _interp_power_table_w(pairs: list[tuple[float, float]], freqs_hz: np.ndarray) -> np.ndarray:
+    """Interpolate IIP3/P1dB(f) strictly in linear Watts (never dBm)."""
+    sorted_pairs = sorted(pairs, key=lambda x: x[0])
+    fp = np.array([p[0] for p in sorted_pairs], dtype=float)
+    w_pts = np.array([float(dbm_to_w(float(p[1]))) for p in sorted_pairs], dtype=float)
+    return np.maximum(np.interp(freqs_hz, fp, w_pts), 1e-30)
+
+
 def _stage_noise_temp(
     stage: RFNode,
     freqs_hz: np.ndarray,
@@ -282,15 +300,18 @@ def _stage_noise_temp(
     gamma_s_k: np.ndarray,
     z0_k: float,
     temp_c: float | None,
+    conservatism: ConservatismConfig | None = None,
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Compute single-stage input-referred excess noise temperature T_e,k (Kelvin).
 
     SPEC_v10 Section 3.3.1 Eq #3 & Pozar Eq. 12.23:
     - Passive (or bypassed active): F = 1 + (1/G_A - 1) * (T_phys / T0),
       i.e. T_e = T_phys * (1/G_A - 1).
+    - EVB measured NF(f) CSV table (`nf_vs_freq_hz`) interpolated in linear F domain.
     - Active with full noise parameters (F_min, Gamma_opt, R_n in SI Ohms):
       F = F_min + 4*(R_n/Z0)*|Gamma_S - Gamma_opt|^2 / ((1 - |Gamma_S|^2)*|1 + Gamma_opt|^2).
-    - Active with scalar 50-Ohm NF: emits ACTIVE_MISMATCH_NF_UNCERTAINTY when |Gamma_S| > 0.05.
+    - Active with scalar 50-Ohm NF: emits ACTIVE_MISMATCH_NF_UNCERTAINTY when |Gamma_S| > 0.05
+      and adds optional ConservatismConfig.active_mismatch_nf_penalty_db.
     """
     warnings: list[AuditWarning] = []
 
@@ -310,6 +331,19 @@ def _stage_noise_temp(
 
     assert isinstance(stage, LNA)
     delta_nf_db = 0.0 if temp_c is None else stage.nf_tempco_db_per_c * (temp_c - T_REF_C)
+    mismatch_penalty_db = (
+        float(conservatism.active_mismatch_nf_penalty_db)
+        if conservatism is not None
+        else 0.0
+    )
+
+    # 0. EVB measured NF vs frequency table (takes precedence over synthetic constant NF)
+    if stage.nf_vs_freq_hz:
+        nf_base_db = _interp_nf_table_db(stage.nf_vs_freq_hz, freqs_hz)
+        nf_eff_db = np.maximum(0.0, nf_base_db + delta_nf_db + mismatch_penalty_db)
+        f_lin = 10.0 ** (nf_eff_db / 10.0)
+        t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
+        return t_e, warnings
 
     # 1. Inline Touchstone noise parameters
     if (
@@ -337,7 +371,9 @@ def _stage_noise_temp(
         noise_tuple = load_touchstone_noise_si(stage.s2p_path)
         if noise_tuple is not None:
             raw_f, raw_fmin_db, raw_gopt, raw_rn_ohm, _ = noise_tuple
-            fmin_db = np.interp(freqs_hz, raw_f, raw_fmin_db) + delta_nf_db
+            is_synthetic = bool(np.all(raw_rn_ohm == 0.0) and np.all(np.abs(raw_gopt) == 0.0))
+            extra_db = mismatch_penalty_db if is_synthetic else 0.0
+            fmin_db = np.interp(freqs_hz, raw_f, raw_fmin_db) + delta_nf_db + extra_db
             rn_ohm = np.interp(freqs_hz, raw_f, raw_rn_ohm)
             gopt_re = np.interp(freqs_hz, raw_f, np.real(raw_gopt))
             gopt_im = np.interp(freqs_hz, raw_f, np.imag(raw_gopt))
@@ -348,7 +384,7 @@ def _stage_noise_temp(
                 denom, 1e-30
             )
             t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
-            if np.all(raw_rn_ohm == 0.0) and np.all(np.abs(raw_gopt) == 0.0) and np.any(np.abs(gamma_s_k) > 0.05):
+            if is_synthetic and np.any(np.abs(gamma_s_k) > 0.05):
                 worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
                 warnings.append(
                     AuditWarning(
@@ -391,7 +427,7 @@ def _stage_noise_temp(
             )
         )
 
-    nf_eff_db = max(0.0, stage.nf_db + delta_nf_db)
+    nf_eff_db = max(0.0, stage.nf_db + delta_nf_db + mismatch_penalty_db)
     f_lin = 10.0 ** (nf_eff_db / 10.0)
     t_e = np.where(np.isnan(g_a_k), np.nan, np.full_like(g_a_k, T0_K * (f_lin - 1.0)))
     return t_e, warnings
@@ -489,6 +525,7 @@ def _eval_segment_noise_temps(
     temp_c: float | None,
     *,
     collect_warnings: bool = True,
+    conservatism: ConservatismConfig | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[AuditWarning]]:
     """Compute per-stage (T_e, G_A) arrays broadcast to ``batch_shape``."""
     n_st = len(stages)
@@ -505,6 +542,7 @@ def _eval_segment_noise_temps(
             np.broadcast_to(seg_res.gamma_s_stage[k], batch_shape),
             float(seg_res.z_ref_stage[k]),
             temp_c,
+            conservatism=conservatism,
         )
         t_e_arr[k] = te_k
         if collect_warnings:
@@ -595,7 +633,11 @@ def _compute_linearity_cascade(
             )
 
         mismatch_50 = np.maximum(1.0 - np.abs(s11_stage[k]) ** 2, 1e-30)
-        if iip3_dbm is not None:
+        if stage.iip3_vs_freq_hz:
+            iip3_50_w = _interp_power_table_w(stage.iip3_vs_freq_hz, freqs_hz)
+            iip3_del_w = iip3_50_w * mismatch_50
+            r3[k] = g_t_cum_to_stage[k] / iip3_del_w
+        elif iip3_dbm is not None:
             iip3_50_w = dbm_to_w(float(iip3_dbm))
             iip3_del_w = iip3_50_w * mismatch_50
             r3[k] = g_t_cum_to_stage[k] / iip3_del_w
@@ -797,6 +839,125 @@ def compute_pulsed_elint_sensitivity(
 # ---------------------------------------------------------------------------
 # Main Multi-Domain Cascade Evaluator (M = 0, 1, 2)
 # ---------------------------------------------------------------------------
+def _combine_worst_case_cascade(results: Sequence[CascadeResult]) -> CascadeResult:
+    """Envelope-merge multiple temperature-corner CascadeResults cleanly."""
+    base = results[0]
+    g_a_tot = np.minimum.reduce([r.g_a_tot for r in results])
+    g_a_tot_db = np.minimum.reduce([r.g_a_tot_db for r in results])
+    g_t_tot = np.minimum.reduce([r.g_t_tot for r in results])
+    g_t_tot_db = np.minimum.reduce([r.g_t_tot_db for r in results])
+    p_del_load_w = np.minimum.reduce([r.p_del_load_w for r in results])
+    p_del_load_dbm = np.minimum.reduce([r.p_del_load_dbm for r in results])
+
+    t_rx_ieee_k = np.maximum.reduce([r.t_rx_ieee_k for r in results])
+    f_rx_ieee = np.maximum.reduce([r.f_rx_ieee for r in results])
+    nf_ieee_db = np.maximum.reduce([r.nf_ieee_db for r in results])
+    t_sys_k = np.maximum.reduce([r.t_sys_k for r in results])
+
+    iip3_coh_dbm = np.minimum.reduce([r.iip3_coh_dbm for r in results])
+    iip3_incoh_dbm = np.minimum.reduce([r.iip3_incoh_dbm for r in results])
+    iip2_coh_dbm = np.minimum.reduce([r.iip2_coh_dbm for r in results])
+    iip2_incoh_dbm = np.minimum.reduce([r.iip2_incoh_dbm for r in results])
+    iip3_dbm = np.minimum.reduce([r.iip3_dbm for r in results])
+    iip2_dbm = np.minimum.reduce([r.iip2_dbm for r in results])
+
+    noise_floor_rbw_dbm = np.maximum.reduce([r.noise_floor_rbw_dbm for r in results])
+    noise_floor_rtbw_dbm = np.maximum.reduce([r.noise_floor_rtbw_dbm for r in results])
+    mds_rbw_dbm = np.maximum.reduce([r.mds_rbw_dbm for r in results])
+    sfdr3_thermal_db = np.minimum.reduce([r.sfdr3_thermal_db for r in results])
+    sfdr2_thermal_db = np.minimum.reduce([r.sfdr2_thermal_db for r in results])
+
+    osc_mask = np.logical_or.reduce([r.oscillation_hazard_mask for r in results])
+    seen_w: set[tuple[str, str | None, str]] = set()
+    merged_warns: list[AuditWarning] = []
+    for r in results:
+        for w in r.warnings:
+            sig = (w.code, w.stage_id, w.message)
+            if sig not in seen_w:
+                seen_w.add(sig)
+                merged_warns.append(w)
+
+    nf_elint = (
+        np.maximum.reduce([r.noise_floor_elint_dbm for r in results if r.noise_floor_elint_dbm is not None])
+        if base.noise_floor_elint_dbm is not None
+        else None
+    )
+    mds_elint = (
+        np.maximum.reduce([r.mds_elint_dbm for r in results if r.mds_elint_dbm is not None])
+        if base.mds_elint_dbm is not None
+        else None
+    )
+
+    return CascadeResult(
+        freqs_rf_hz=base.freqs_rf_hz,
+        freqs_if_hz=base.freqs_if_hz,
+        freqs_im_hz=base.freqs_im_hz,
+        stage_ids=base.stage_ids,
+        segments=base.segments,
+        rf_segment_result=base.rf_segment_result,
+        rf_image_segment_result=base.rf_image_segment_result,
+        if_segment_result=base.if_segment_result,
+        g_a_stage=base.g_a_stage,
+        g_t_cum_to_stage=base.g_t_cum_to_stage,
+        p_del_stage_w=base.p_del_stage_w,
+        p_del_stage_dbm=base.p_del_stage_dbm,
+        v_port_stage=base.v_port_stage,
+        i_port_stage=base.i_port_stage,
+        s11_stage=base.s11_stage,
+        gamma_in_stage=base.gamma_in_stage,
+        t_e_stage_k=base.t_e_stage_k,
+        cum_gt_db=base.cum_gt_db,
+        cum_ga_db=base.cum_ga_db,
+        cum_nf_db=base.cum_nf_db,
+        cum_iip3_dbm=base.cum_iip3_dbm,
+        cum_iip2_dbm=base.cum_iip2_dbm,
+        g_a_tot=g_a_tot,
+        g_a_tot_db=g_a_tot_db,
+        g_t_tot=g_t_tot,
+        g_t_tot_db=g_t_tot_db,
+        p_del_load_w=p_del_load_w,
+        p_del_load_dbm=p_del_load_dbm,
+        t_rx_ieee_k=t_rx_ieee_k,
+        f_rx_ieee=f_rx_ieee,
+        nf_ieee_db=nf_ieee_db,
+        t_sys_k=t_sys_k,
+        t_ant_sig_k=base.t_ant_sig_k,
+        iip3_coh_dbm=iip3_coh_dbm,
+        iip3_incoh_dbm=iip3_incoh_dbm,
+        iip2_coh_dbm=iip2_coh_dbm,
+        iip2_incoh_dbm=iip2_incoh_dbm,
+        iip3_dbm=iip3_dbm,
+        iip2_dbm=iip2_dbm,
+        linearity_mode=base.linearity_mode,
+        nf_contrib_pct=base.nf_contrib_pct,
+        image_nf_contrib_pct=base.image_nf_contrib_pct,
+        t_sys_contrib_pct=base.t_sys_contrib_pct,
+        image_t_sys_contrib_pct=base.image_t_sys_contrib_pct,
+        antenna_t_sys_contrib_pct=base.antenna_t_sys_contrib_pct,
+        iip3_contrib_pct=base.iip3_contrib_pct,
+        noise_floor_rbw_dbm=noise_floor_rbw_dbm,
+        noise_floor_rtbw_dbm=noise_floor_rtbw_dbm,
+        mds_rbw_dbm=mds_rbw_dbm,
+        sfdr3_thermal_db=sfdr3_thermal_db,
+        sfdr2_thermal_db=sfdr2_thermal_db,
+        oscillation_hazard_mask=osc_mask,
+        warnings=merged_warns,
+        segment_results=base.segment_results,
+        if2_segment_result=base.if2_segment_result,
+        freqs_if1_hz=base.freqs_if1_hz,
+        freqs_if2_hz=base.freqs_if2_hz,
+        noise_leaf_freqs_hz=base.noise_leaf_freqs_hz,
+        s21_casc_complex=base.s21_casc_complex,
+        group_delay_tot_s=base.group_delay_tot_s,
+        image1_nf_contrib_pct=base.image1_nf_contrib_pct,
+        image2_nf_contrib_pct=base.image2_nf_contrib_pct,
+        image1_t_sys_contrib_pct=base.image1_t_sys_contrib_pct,
+        image2_t_sys_contrib_pct=base.image2_t_sys_contrib_pct,
+        noise_floor_elint_dbm=nf_elint,
+        mds_elint_dbm=mds_elint,
+    )
+
+
 def evaluate_cascade(
     chain: Chain,
     freqs_hz: np.ndarray,
@@ -813,6 +974,7 @@ def evaluate_cascade(
     pd: float = 0.9,
     pfa: float = 1e-6,
     n_pulses: int = 1,
+    conservatism: ConservatismConfig | None = None,
 ) -> CascadeResult:
     """Evaluate a Direct-RF (M=0), Single-Superhet (M=1), or Dual-Superhet (M=2) Chain.
 
@@ -823,7 +985,40 @@ def evaluate_cascade(
     - Conjugates complex RF transfer phase across high-side LOs with positive additive tau_g (Eq #5).
     - Computes 50-Ohm-exact IIP3/IIP2 referral (coherent default vs incoherent, Eq #6).
     - Produces closed-sum 100% NF Contrib %, T_sys Contrib %, and IIP3 Contrib %.
+    - Optionally applies ``ConservatismConfig`` corner & modeling assumptions.
     """
+    if conservatism is not None:
+        linearity_mode = conservatism.linearity_mode
+        if temp_c is None:
+            if conservatism.temp_corner == "nom":
+                temp_c = conservatism.temp_nom_c
+            elif conservatism.temp_corner == "min":
+                temp_c = conservatism.temp_min_c
+            elif conservatism.temp_corner == "max":
+                temp_c = conservatism.temp_max_c
+            else:
+                corner_results = [
+                    evaluate_cascade(
+                        chain,
+                        freqs_hz,
+                        p_avail_s_dbm=p_avail_s_dbm,
+                        t_ant_k=t_ant_k,
+                        t_ant_im_k=t_ant_im_k,
+                        t_ant_leaves_k=t_ant_leaves_k,
+                        gamma_s=gamma_s,
+                        gamma_l=gamma_l,
+                        linearity_mode=linearity_mode,
+                        temp_c=tc,
+                        pulse_width_s=pulse_width_s,
+                        pd=pd,
+                        pfa=pfa,
+                        n_pulses=n_pulses,
+                        conservatism=conservatism.model_copy(update={"temp_corner": "nom"}),
+                    )
+                    for tc in (conservatism.temp_min_c, conservatism.temp_nom_c, conservatism.temp_max_c)
+                ]
+                return _combine_worst_case_cascade(corner_results)
+
     freqs_rf = np.asarray(freqs_hz, dtype=float)
     if freqs_rf.ndim != 1 or freqs_rf.size < 1:
         raise ValueError("freqs_hz must be a non-empty 1D array.")
@@ -848,6 +1043,7 @@ def evaluate_cascade(
             gamma_l=gamma_l_eff,
             p_avail_s_w=p_avail_s_w,
             temp_c=temp_c,
+            conservatism=conservatism,
         )
         warnings.extend(rf_res.warnings)
 
@@ -857,7 +1053,7 @@ def evaluate_cascade(
         t_ieee_in = np.full(batch_shape, T0_K, dtype=float)
 
         t_e_stage, g_a_stage_b, w_te = _eval_segment_noise_temps(
-            chain.stages, freqs_rf, rf_res, batch_shape, temp_c
+            chain.stages, freqs_rf, rf_res, batch_shape, temp_c, conservatism=conservatism
         )
         warnings.extend(w_te)
 
@@ -940,10 +1136,10 @@ def evaluate_cascade(
         s11_m, s22_m, s21_m_sq = _mixer_ports_and_gain(mixer, temp_c)
 
         rf_sig = evaluate_linear_segment(
-            rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+            rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         rf_im = evaluate_linear_segment(
-            rf_stages, freqs_im, gamma_s=gamma_s_im, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+            rf_stages, freqs_im, gamma_s=gamma_s_im, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         warnings.extend(rf_sig.warnings)
 
@@ -969,6 +1165,7 @@ def evaluate_cascade(
             p_avail_s_w=p_avail_if_safe,
             z0_ohm=rf_sig.z_ref_load,
             temp_c=temp_c,
+            conservatism=conservatism,
         )
         warnings.extend(if_res.warnings)
 
@@ -987,10 +1184,10 @@ def evaluate_cascade(
         m_stages = len(chain.stages)
 
         t_e_rf_sig, g_a_rf_sig_b, w_rf = _eval_segment_noise_temps(
-            rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True
+            rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         t_e_rf_im, g_a_rf_im_b, _ = _eval_segment_noise_temps(
-            rf_stages, freqs_im, rf_im, batch_shape, temp_c, collect_warnings=False
+            rf_stages, freqs_im, rf_im, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         warnings.extend(w_rf)
 
@@ -1009,7 +1206,7 @@ def evaluate_cascade(
         t_out_m_op = g_ca_mix_b * (t_out_rf_sig_op + t_out_rf_im_op / r_irm + t_mix_equiv)
 
         t_e_if, g_a_if_b, w_if = _eval_segment_noise_temps(
-            if_stages, freqs_if, if_res, batch_shape, temp_c, collect_warnings=True
+            if_stages, freqs_if, if_res, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         warnings.extend(w_if)
         t_out_tot_ieee, g_a_pre_if = _propagate_segment_noise(t_out_m_ieee, g_a_if_b, t_e_if)
@@ -1156,7 +1353,7 @@ def evaluate_cascade(
 
         # 1. Forward Signal Wave Handoffs: RF -> Mix1 -> IF1 -> Mix2 -> IF2
         rf_sig = evaluate_linear_segment(
-            rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+            rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         warnings.extend(rf_sig.warnings)
         gamma_s_m1_sig = rf_sig.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_sig, rf_sig.g_a_tot.shape)
@@ -1177,6 +1374,7 @@ def evaluate_cascade(
             p_avail_s_w=p_avail_if1_safe,
             z0_ohm=rf_sig.z_ref_load,
             temp_c=temp_c,
+            conservatism=conservatism,
         )
         warnings.extend(if1_sig.warnings)
         gamma_s_m2_sig = (
@@ -1199,13 +1397,14 @@ def evaluate_cascade(
             p_avail_s_w=p_avail_if2_safe,
             z0_ohm=if1_sig.z_ref_load,
             temp_c=temp_c,
+            conservatism=conservatism,
         )
         warnings.extend(if2_res.warnings)
 
         # 2. Evaluate Image Paths across all remaining 2^2 - 1 = 3 RF leaves + IF1 image
         gamma_s_im1 = _resolve_ant_gamma(chain, freqs_im1, gamma_s)
         rf_im1 = evaluate_linear_segment(
-            rf_stages, freqs_im1, gamma_s=gamma_s_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+            rf_stages, freqs_im1, gamma_s=gamma_s_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         gamma_s_m1_im = rf_im1.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_im1, rf_im1.g_a_tot.shape)
         warnings.extend(_check_passive_mixer_reactive_image(mix1, rf_stages, gamma_s_m1_im))
@@ -1221,6 +1420,7 @@ def evaluate_cascade(
             p_avail_s_w=p_avail_s_w,
             z0_ohm=rf_sig.z_ref_load,
             temp_c=temp_c,
+            conservatism=conservatism,
         )
         gamma_s_m2_im = (
             if1_im2.gamma_out_stage[-1] if if1_stages else np.broadcast_to(s22_m1, if1_im2.g_a_tot.shape)
@@ -1236,10 +1436,10 @@ def evaluate_cascade(
         gs_im2_sig = _resolve_ant_gamma(chain, f_im2_sig_safe, gamma_s)
         gs_im2_im1 = _resolve_ant_gamma(chain, f_im2_im1_safe, gamma_s)
         rf_im2_sig = evaluate_linear_segment(
-            rf_stages, f_im2_sig_safe, gamma_s=gs_im2_sig, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+            rf_stages, f_im2_sig_safe, gamma_s=gs_im2_sig, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         rf_im2_im1 = evaluate_linear_segment(
-            rf_stages, f_im2_im1_safe, gamma_s=gs_im2_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+            rf_stages, f_im2_im1_safe, gamma_s=gs_im2_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
 
         # Unified batch shape & oscillation mask across signal & active image paths
@@ -1274,16 +1474,16 @@ def evaluate_cascade(
 
         # RF stage noise temps across all 4 leaves
         t_e_rf_sig, g_a_rf_sig_b, w_rf = _eval_segment_noise_temps(
-            rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True
+            rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         t_e_rf_im1, g_a_rf_im1_b, _ = _eval_segment_noise_temps(
-            rf_stages, freqs_im1, rf_im1, batch_shape, temp_c, collect_warnings=False
+            rf_stages, freqs_im1, rf_im1, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         t_e_rf_im2_s, g_a_rf_im2_s_b, _ = _eval_segment_noise_temps(
-            rf_stages, f_im2_sig_safe, rf_im2_sig, batch_shape, temp_c, collect_warnings=False
+            rf_stages, f_im2_sig_safe, rf_im2_sig, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         t_e_rf_im2_i, g_a_rf_im2_i_b, _ = _eval_segment_noise_temps(
-            rf_stages, f_im2_im1_safe, rf_im2_im1, batch_shape, temp_c, collect_warnings=False
+            rf_stages, f_im2_im1_safe, rf_im2_im1, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         warnings.extend(w_rf)
 
@@ -1352,10 +1552,10 @@ def evaluate_cascade(
 
         # Propagate IF1 segment on both signal IF1 and Mixer-2 image IF1
         t_e_if1, g_a_if1_b, w_if1 = _eval_segment_noise_temps(
-            if1_stages, freqs_if1, if1_sig, batch_shape, temp_c, collect_warnings=True
+            if1_stages, freqs_if1, if1_sig, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         t_e_if1_im2, g_a_if1_im2_b, _ = _eval_segment_noise_temps(
-            if1_stages, f_if1_im2_safe, if1_im2, batch_shape, temp_c, collect_warnings=False
+            if1_stages, f_if1_im2_safe, if1_im2, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         warnings.extend(w_if1)
 
@@ -1375,7 +1575,7 @@ def evaluate_cascade(
 
         # Propagate IF2 segment
         t_e_if2, g_a_if2_b, w_if2 = _eval_segment_noise_temps(
-            if2_stages, freqs_if2, if2_res, batch_shape, temp_c, collect_warnings=True
+            if2_stages, freqs_if2, if2_res, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         warnings.extend(w_if2)
 
@@ -2415,6 +2615,7 @@ def evaluate_lpi_audit(
     include_lna_bypass_worst_case: bool = True,
     default_adc_kickback_dbm: float | None = None,
     temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> LPIAuditResult:
     """Audit reverse-path LO, sub-harmonic, and ADC kickback leakage across all states.
 
@@ -2424,6 +2625,15 @@ def evaluate_lpi_audit(
     - Clamps missing/floor-limited reverse isolation to configurable pcb_isolation_floor_db
       and emits OOB_S12_CLAMPED.
     """
+    if conservatism is not None:
+        pcb_isolation_floor_db = max(pcb_isolation_floor_db, float(conservatism.pcb_isolation_floor_db))
+        if temp_c is None:
+            if conservatism.temp_corner == "min":
+                temp_c = conservatism.temp_min_c
+            elif conservatism.temp_corner in ("max", "worst"):
+                temp_c = conservatism.temp_max_c
+            else:
+                temp_c = conservatism.temp_nom_c
     states: list[AGCState] = [AGCState(name="nominal")]
     if agc_states:
         states.extend(agc_states)

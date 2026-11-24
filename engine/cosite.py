@@ -49,6 +49,7 @@ from engine.models import (
     Balun,
     BlockerProfile,
     Chain,
+    ConservatismConfig,
     Limiter,
     Mixer,
     RFNode,
@@ -490,6 +491,7 @@ def _eval_plane_gt(
     *,
     gamma_l_plane: complex | np.ndarray = 0.0,
     temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> np.ndarray:
     """Evaluate wave-derived transducer gain G_T from antenna to target mixer/ADC plane."""
     if freqs_hz.size == 0:
@@ -500,6 +502,7 @@ def _eval_plane_gt(
         gamma_s=_resolve_ant_gamma(chain, freqs_hz, None),
         gamma_l=gamma_l_plane,
         temp_c=temp_c,
+        conservatism=conservatism,
     )
     return seg.g_t_tot
 
@@ -522,6 +525,7 @@ def evaluate_reciprocal_mixing(
     *,
     temp_c: float | None = None,
     max_recip_nf_deg_db: float = 1.0,
+    conservatism: ConservatismConfig | None = None,
 ) -> ReciprocalMixingResult:
     """Evaluate RBW- vs RTBW-separated reciprocal mixing and co-channel desense.
 
@@ -532,7 +536,7 @@ def evaluate_reciprocal_mixing(
       from RBW victim reciprocal-mixing desense and RTBW reciprocal-noise loading.
     """
     freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
-    casc = evaluate_cascade(chain, freqs_rf, temp_c=temp_c)
+    casc = evaluate_cascade(chain, freqs_rf, temp_c=temp_c, conservatism=conservatism)
     segments, mixers, _ = split_domain_segments(chain)
     n_mix = len(mixers)
     n_freq = freqs_rf.size
@@ -562,6 +566,9 @@ def evaluate_reciprocal_mixing(
     for bar in profile.barrage_blockers:
         bar_bps.extend([float(bar.f_low_hz), float(bar.f_high_hz)])
 
+    def _plane_gt(stages: Sequence[RFNode], f_arr: np.ndarray) -> np.ndarray:
+        return _eval_plane_gt(chain, stages, f_arr, temp_c=temp_c, conservatism=conservatism)
+
     if n_mix == 0:
         # Direct-RF ADC plane
         adc = chain.adc
@@ -570,7 +577,7 @@ def evaluate_reciprocal_mixing(
         if cw_list:
             f_cw_arr = np.array([c[0] for c in cw_list], dtype=float)
             p_cw_ant = np.array([c[1] for c in cw_list], dtype=float)
-            gt_cw = _eval_plane_gt(chain, rf_stages, f_cw_arr, temp_c=temp_c)
+            gt_cw = _plane_gt(rf_stages, f_cw_arr)
             if adc is not None:
                 gt_cw = gt_cw * _adc_bw_mag_sq(adc, f_cw_arr)
             p_cw_plane = p_cw_ant * gt_cw
@@ -578,7 +585,7 @@ def evaluate_reciprocal_mixing(
             f_cw_arr = np.empty((0,), dtype=float)
             p_cw_plane = np.empty((0,), dtype=float)
 
-        gt_sig_plane = _eval_plane_gt(chain, rf_stages, freqs_rf, temp_c=temp_c)
+        gt_sig_plane = _plane_gt(rf_stages, freqs_rf)
         if adc is not None:
             gt_sig_plane = gt_sig_plane * _adc_bw_mag_sq(adc, freqs_rf)
 
@@ -680,7 +687,7 @@ def evaluate_reciprocal_mixing(
                         lo_b = max(1.0, fc_al - 0.5 * bw_val)
                         hi_b = fc_al + 0.5 * bw_val
                         grid_b = np.linspace(lo_b, hi_b, 9)
-                        gt_b = _eval_plane_gt(chain, rf_stages, grid_b, temp_c=temp_c) * _adc_bw_mag_sq(
+                        gt_b = _plane_gt(rf_stages, grid_b) * _adc_bw_mag_sq(
                             adc, grid_b
                         )
                         bar_w = float(np.trapezoid(_ant_barrage_psd_w_hz(profile, grid_b) * gt_b, grid_b)) / gt_v
@@ -694,7 +701,7 @@ def evaluate_reciprocal_mixing(
                     (rtbw, p_coch_rtbw_w, p_tx_noise_rtbw_w),
                 ):
                     grid_b = np.linspace(max(1.0, f_v - 0.5 * bw_val), f_v + 0.5 * bw_val, 9)
-                    gt_b = _eval_plane_gt(chain, rf_stages, grid_b, temp_c=temp_c)
+                    gt_b = _plane_gt(rf_stages, grid_b)
                     target_coch[idx] += float(np.trapezoid(_ant_barrage_psd_w_hz(profile, grid_b) * gt_b, grid_b)) / gt_v
                     target_tx[idx] += float(np.trapezoid(_ant_tx_noise_psd_w_hz(profile, grid_b) * gt_b, grid_b)) / gt_v
 
@@ -707,9 +714,9 @@ def evaluate_reciprocal_mixing(
 
         f_cw_arr = np.array([c[0] for c in cw_list], dtype=float) if cw_list else np.empty((0,), dtype=float)
         p_cw_ant = np.array([c[1] for c in cw_list], dtype=float) if cw_list else np.empty((0,), dtype=float)
-        gt_cw_m1 = _eval_plane_gt(chain, rf_stages, f_cw_arr, temp_c=temp_c) if cw_list else np.empty((0,), dtype=float)
+        gt_cw_m1 = _plane_gt(rf_stages, f_cw_arr) if cw_list else np.empty((0,), dtype=float)
         p_cw_m1 = p_cw_ant * gt_cw_m1
-        gt_sig_m1 = _eval_plane_gt(chain, rf_stages, freqs_rf, temp_c=temp_c)
+        gt_sig_m1 = _plane_gt(rf_stages, freqs_rf)
 
         f_if1_arr, f_im1_arr = _map_if_to_rf_pair(casc.freqs_if1_hz if casc.freqs_if1_hz is not None else casc.freqs_if_hz, m1)
         del f_if1_arr  # freqs_rf is signal RF
@@ -747,7 +754,7 @@ def evaluate_reciprocal_mixing(
                         psd_ant = _ant_barrage_psd_w_hz(profile, fb_vec)
                         if not np.any(psd_ant > 0.0):
                             return np.zeros_like(fb_vec)
-                        gt_fb = _eval_plane_gt(chain, rf_stages, fb_vec, temp_c=temp_c)
+                        gt_fb = _plane_gt(rf_stages, fb_vec)
                         mult1 = m1.lo_multiplier.factor if m1.lo_multiplier is not None else 1
                         df = np.abs(fb_vec - f_sig)
                         k_s = np.where(
@@ -761,7 +768,7 @@ def evaluate_reciprocal_mixing(
                         psd_ant = _ant_barrage_psd_w_hz(profile, fb_vec)
                         if not np.any(psd_ant > 0.0):
                             return np.zeros_like(fb_vec)
-                        gt_fb = _eval_plane_gt(chain, rf_stages, fb_vec, temp_c=temp_c)
+                        gt_fb = _plane_gt(rf_stages, fb_vec)
                         mult1 = m1.lo_multiplier.factor if m1.lo_multiplier is not None else 1
                         df = np.abs(fb_vec - _fim)
                         k_i = np.where(
@@ -792,7 +799,7 @@ def evaluate_reciprocal_mixing(
                 f_cw_if1, _ = _map_single_rf_to_if1(f_cw_arr, m1)
                 valid_if1 = f_cw_if1 > 0.0
                 if np.any(valid_if1):
-                    casc_cw = evaluate_cascade(chain, f_cw_arr[valid_if1], temp_c=temp_c)
+                    casc_cw = evaluate_cascade(chain, f_cw_arr[valid_if1], temp_c=temp_c, conservatism=conservatism)
                     # Power at Mixer 2 input
                     m2_stage_idx = next(i for i, s in enumerate(chain.stages) if s.id == m2.id)
                     p_cw_m2 = p_cw_ant[valid_if1] * casc_cw.g_t_cum_to_stage[m2_stage_idx]
@@ -816,9 +823,9 @@ def evaluate_reciprocal_mixing(
                 (rtbw, p_coch_rtbw_w, p_tx_noise_rtbw_w),
             ):
                 gs = np.linspace(max(1.0, f_sig - 0.5 * bw_val), f_sig + 0.5 * bw_val, 9)
-                gts = _eval_plane_gt(chain, rf_stages, gs, temp_c=temp_c)
+                gts = _plane_gt(rf_stages, gs)
                 gi = np.linspace(max(1.0, f_im - 0.5 * bw_val), f_im + 0.5 * bw_val, 9)
-                gti = _eval_plane_gt(chain, rf_stages, gi, temp_c=temp_c)
+                gti = _plane_gt(rf_stages, gi)
                 bar_w = (
                     float(np.trapezoid(_ant_barrage_psd_w_hz(profile, gs) * gts, gs))
                     + float(np.trapezoid(_ant_barrage_psd_w_hz(profile, gi) * gti, gi)) / r_irm1
@@ -833,7 +840,7 @@ def evaluate_reciprocal_mixing(
             # 4. Post-mixer IF ADC reciprocal mixing (when adc.clock_lo or sigma_t_int > 0)
             if chain.adc is not None and f_cw_arr.size > 0:
                 adc = chain.adc
-                casc_cw = evaluate_cascade(chain, f_cw_arr, temp_c=temp_c)
+                casc_cw = evaluate_cascade(chain, f_cw_arr, temp_c=temp_c, conservatism=conservatism)
                 f_cw_if = casc_cw.freqs_if_hz
                 p_cw_adc = p_cw_ant * casc_cw.g_t_tot * _adc_bw_mag_sq(adc, f_cw_if)
                 gt_sig_adc = max(float(casc.g_t_tot[idx] * _adc_bw_mag_sq(adc, np.array([casc.freqs_if_hz[idx]]))[0]), 1e-30)
@@ -982,11 +989,19 @@ def evaluate_cosite(
     elint_pulse_rate_hz: float = 0.0,
     agc_recovery_time_s: float = 0.0,
     max_recip_nf_deg_db: float = 1.0,
+    conservatism: ConservatismConfig | None = None,
 ) -> CoSiteResult:
     """Run complete Phase 3 co-site EW survivability, harmonic, IMD, POI & reciprocal mixing audit.
 
     SPEC_v10 Section 3.5.
     """
+    if conservatism is not None and temp_c is None:
+        if conservatism.temp_corner == "min":
+            temp_c = conservatism.temp_min_c
+        elif conservatism.temp_corner in ("max", "worst"):
+            temp_c = conservatism.temp_max_c
+        else:
+            temp_c = conservatism.temp_nom_c
     freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
     warnings: list[AuditWarning] = []
     segments, mixers, _ = split_domain_segments(chain)
@@ -1016,6 +1031,7 @@ def evaluate_cosite(
         gamma_s=_resolve_ant_gamma(chain, tone_freqs_arr, None),
         p_avail_s_w=tone_p_ant_arr,
         temp_c=temp_c,
+        conservatism=conservatism,
     )
     warnings.extend(seg0_tones.warnings)
 
@@ -1470,6 +1486,7 @@ def evaluate_cosite(
         freqs_rf,
         temp_c=temp_c,
         max_recip_nf_deg_db=max_recip_nf_deg_db,
+        conservatism=conservatism,
     )
     warnings.extend(recip_res.warnings)
 

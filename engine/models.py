@@ -155,6 +155,94 @@ class InlineS1P(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Phase 4 Supply Rail, Conservatism & Hardware Overlay Schemas
+# ---------------------------------------------------------------------------
+class SupplyRail(BaseModel):
+    """Per-rail DC supply draw and regulator efficiency for power-tree rollups."""
+
+    rail_name: str = Field(min_length=1)
+    voltage_v: float = Field(gt=0.0)
+    current_ma: float = Field(ge=0.0)
+    regulator_efficiency: float | None = Field(default=None, gt=0.0, le=1.0)
+    max_current_ma: float | None = Field(default=None, gt=0.0)
+
+
+class ConservatismConfig(BaseModel):
+    """Named preset + independent per-assumption conservatism toggles (SPEC_v10 §3.7)."""
+
+    preset_name: str = "nominal"
+    temp_corner: Literal["nom", "min", "max", "worst"] = "nom"
+    temp_min_c: float = -40.0
+    temp_nom_c: float = 25.0
+    temp_max_c: float = 85.0
+    linearity_mode: Literal["coherent", "incoherent"] = "incoherent"
+    pcb_isolation_floor_db: float = Field(default=-55.0, le=0.0)
+    active_mismatch_nf_penalty_db: float = Field(default=0.0, ge=0.0)
+    worst_case_vswr_phase: bool = False
+    filter_stopband_floor_db: float | None = Field(default=None, le=0.0)
+    sigma_multiplier: float = Field(default=1.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_temps(self) -> Self:
+        if not (self.temp_min_c <= self.temp_nom_c <= self.temp_max_c):
+            raise ValueError("ConservatismConfig requires temp_min_c <= temp_nom_c <= temp_max_c.")
+        return self
+
+    @classmethod
+    def nominal(cls) -> Self:
+        """Nominal ambient (+25 C), incoherent IIP3, -55 dB PCB floor, zero artificial penalties."""
+        return cls(
+            preset_name="nominal",
+            temp_corner="nom",
+            linearity_mode="incoherent",
+            pcb_isolation_floor_db=-55.0,
+            active_mismatch_nf_penalty_db=0.0,
+            worst_case_vswr_phase=False,
+            filter_stopband_floor_db=None,
+            sigma_multiplier=1.0,
+        )
+
+    @classmethod
+    def pdr_rss(cls) -> Self:
+        """PDR statistical RSS conservatism: hot corner, -52 dB PCB floor, +0.25 dB mismatch NF."""
+        return cls(
+            preset_name="pdr_rss",
+            temp_corner="max",
+            linearity_mode="incoherent",
+            pcb_isolation_floor_db=-52.0,
+            active_mismatch_nf_penalty_db=0.25,
+            worst_case_vswr_phase=False,
+            filter_stopband_floor_db=-65.0,
+            sigma_multiplier=1.0,
+        )
+
+    @classmethod
+    def worst_case_revA(cls) -> Self:
+        """Rev A tape-out worst-case corner: min/nom/max envelope, coherent IIP3, worst VSWR phase."""
+        return cls(
+            preset_name="worst_case_revA",
+            temp_corner="worst",
+            linearity_mode="coherent",
+            pcb_isolation_floor_db=-50.0,
+            active_mismatch_nf_penalty_db=0.5,
+            worst_case_vswr_phase=True,
+            filter_stopband_floor_db=-55.0,
+            sigma_multiplier=1.0,
+        )
+
+    @classmethod
+    def from_preset(cls, preset: Literal["nominal", "pdr_rss", "worst_case_revA"]) -> Self:
+        """Instantiate a named ConservatismConfig preset."""
+        if preset == "nominal":
+            return cls.nominal()
+        if preset == "pdr_rss":
+            return cls.pdr_rss()
+        if preset == "worst_case_revA":
+            return cls.worst_case_revA()
+        raise ValueError(f"Unknown ConservatismConfig preset '{preset}'.")
+
+
+# ---------------------------------------------------------------------------
 # Base RFNode & .s2p override contract
 # ---------------------------------------------------------------------------
 _SPARAM_PROTECTED_GAIN_FIELDS = frozenset({"gain_db", "insertion_loss_db", "conversion_gain_db"})
@@ -178,6 +266,21 @@ class RFNode(BaseModel):
     bypassed: bool = False
     dc_power_w: float = Field(default=0.0, ge=0.0)
     cost_usd: float | None = Field(default=None, ge=0.0)
+    # Phase 4 optional per-rail DC supply, statistical 3-sigma tolerances & EVB overlays (inert unless set)
+    power_rails: list[SupplyRail] | None = None
+    gain_tol_db: float | None = Field(default=None, ge=0.0)
+    nf_tol_db: float | None = Field(default=None, ge=0.0)
+    iip3_tol_db: float | None = Field(default=None, ge=0.0)
+    p1db_tol_db: float | None = Field(default=None, ge=0.0)
+    phase_tol_deg: float | None = Field(default=None, ge=0.0)
+    vswr_tol: float | None = Field(default=None, ge=0.0)
+    delay_tol_ps: float | None = Field(default=None, ge=0.0)
+    state_s2p_paths: dict[str, Path] | None = None
+    nf_vs_freq_hz: list[tuple[float, float]] | None = None
+    iip3_vs_freq_hz: list[tuple[float, float]] | None = None
+    sfdr_vs_freq_power: list[tuple[float, float, float]] | None = None
+    evb_deembedded_thru: Path | None = None
+    evb_source_path: Path | None = None
 
     @property
     def is_sparam_backed(self) -> bool:
@@ -186,7 +289,21 @@ class RFNode(BaseModel):
             self.fidelity in (Fidelity.SPARAM, Fidelity.EVB_MEASURED)
             or self.s2p_path is not None
             or self.s_params is not None
+            or self.state_s2p_paths is not None
         )
+
+    def effective_dc_power_w(self, *, include_regulator_loss: bool = False) -> float:
+        """Return effective DC power draw (sum of power_rails if present, else scalar dc_power_w)."""
+        if self.power_rails:
+            total = 0.0
+            for rail in self.power_rails:
+                p_load = float(rail.voltage_v) * float(rail.current_ma) * 1e-3
+                if include_regulator_loss and rail.regulator_efficiency is not None:
+                    total += p_load / float(rail.regulator_efficiency)
+                else:
+                    total += p_load
+            return total
+        return float(self.dc_power_w)
 
     def model_copy(
         self,
@@ -224,6 +341,7 @@ class RFNode(BaseModel):
         }
         data["s2p_path"] = None
         data["s_params"] = None
+        data["state_s2p_paths"] = None
         data["gain_delta_db"] = None
         if data["fidelity"] in (Fidelity.SPARAM, Fidelity.EVB_MEASURED):
             data["fidelity"] = Fidelity.DATASHEET
@@ -1289,6 +1407,19 @@ class Chain(BaseModel):
         if update:
             data.update(update)
         return type(self).model_validate(data)
+
+    def total_dc_power_w(self, *, include_regulator_loss: bool = False) -> float:
+        """Sum active stage + antenna + ADC DC power using per-rail draws when populated."""
+        total = sum(
+            st.effective_dc_power_w(include_regulator_loss=include_regulator_loss)
+            for st in self.stages
+            if not st.bypassed
+        )
+        if self.antenna is not None:
+            total += self.antenna.effective_dc_power_w(include_regulator_loss=include_regulator_loss)
+        if self.adc is not None:
+            total += self.adc.effective_dc_power_w(include_regulator_loss=include_regulator_loss)
+        return float(total)
 
 
 ChannelArray.model_rebuild()
