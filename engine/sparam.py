@@ -1,0 +1,911 @@
+"""Stateless single-domain S-parameter and traveling-wave cascade engine.
+
+Operates strictly within one frequency domain on broadcast-agnostic leading
+batch dimensions ``(..., n_freq)`` with zero Python loops over frequency.
+Uses singularity-free forward traveling-wave recurrence (a_k, b_k) and Redheffer
+star products — never T-matrix inversion and never np.cumprod(G_T_stage).
+
+Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1 and #2; Pozar (4th ed.) Ch. 4 & 12.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+import skrf
+from scipy import signal
+
+from engine.models import (
+    C_LIGHT,
+    T_REF_C,
+    AuditWarning,
+    Balun,
+    BiasTee,
+    DSA,
+    Filter,
+    Limiter,
+    LNA,
+    Mixer,
+    RFNode,
+    SurgeArrestor,
+    Switch,
+    TransmissionLine,
+    WarningSeverity,
+)
+
+
+@dataclass(frozen=True)
+class MultiToneStress:
+    """Multi-tone CW port stress metrics (SPEC_v10 Section 3.3.1 Eq #2)."""
+
+    v_peak_multi_v: np.ndarray
+    i_peak_multi_a: np.ndarray
+    i_rms_multi_a: np.ndarray
+    p_cw_total_w: np.ndarray
+
+
+@dataclass
+class SegmentEvalResult:
+    """Complete linear-domain evaluation result for a single DomainSegment."""
+
+    freqs_hz: np.ndarray
+    stage_ids: list[str]
+    s_stages: np.ndarray
+    s_casc: np.ndarray
+    gamma_s_stage: np.ndarray
+    gamma_out_stage: np.ndarray
+    gamma_l_stage: np.ndarray
+    gamma_in_stage: np.ndarray
+    g_a_stage: np.ndarray
+    g_a_tot: np.ndarray
+    a_stage: np.ndarray
+    b_stage: np.ndarray
+    a_load: np.ndarray
+    b_load: np.ndarray
+    p_inc_stage: np.ndarray
+    p_del_stage: np.ndarray
+    p_del_load: np.ndarray
+    g_t_cum_to_stage: np.ndarray
+    g_t_tot: np.ndarray
+    z_ref_stage: np.ndarray
+    z_ref_load: float
+    v_port_stage: np.ndarray
+    i_port_stage: np.ndarray
+    v_port_load: np.ndarray
+    i_port_load: np.ndarray
+    group_delay_s: np.ndarray
+    rollett_k_min: dict[str, float]
+    mu_min: dict[str, float]
+    oscillation_hazard_mask: np.ndarray
+    warnings: list[AuditWarning] = field(default_factory=list)
+
+
+@lru_cache(maxsize=64)
+def _load_touchstone_cached(resolved_path: str, mtime_ns: int) -> skrf.Network:
+    """Load and cache a Touchstone .s2p/.s1p file keyed by path and mtime."""
+    del mtime_ns  # Used strictly as cache key invalidation token
+    return skrf.Network(resolved_path)
+
+
+def _load_touchstone(path: Path) -> skrf.Network:
+    resolved = path.resolve()
+    mtime_ns = resolved.stat().st_mtime_ns
+    return _load_touchstone_cached(str(resolved), mtime_ns)
+
+
+def redheffer_star(s_a: np.ndarray, s_b: np.ndarray) -> np.ndarray:
+    """Cascade two 2-port S-parameter matrices via the Redheffer star product.
+
+    SPEC_v10 Section 3.3.1 Eq #2 / Pozar Ch. 4:
+    Singularity-free 2-port scattering cascade avoiding T-matrix inversion
+    (no 1/S21 blow-up in reflective filter stopbands).
+
+    Parameters
+    ----------
+    s_a, s_b : np.ndarray
+        Complex arrays of broadcast-compatible shape ``(..., n_freq, 2, 2)``.
+    """
+    a11, a12 = s_a[..., 0, 0], s_a[..., 0, 1]
+    a21, a22 = s_a[..., 1, 0], s_a[..., 1, 1]
+    b11, b12 = s_b[..., 0, 0], s_b[..., 0, 1]
+    b21, b22 = s_b[..., 1, 0], s_b[..., 1, 1]
+
+    denom = 1.0 - a22 * b11
+    safe_denom = np.where(np.abs(denom) > 1e-15, denom, 1e-15 + 0.0j)
+
+    s_out = np.empty(np.broadcast_shapes(s_a.shape, s_b.shape), dtype=np.complex128)
+    s_out[..., 0, 0] = a11 + (a12 * b11 * a21) / safe_denom
+    s_out[..., 0, 1] = (a12 * b12) / safe_denom
+    s_out[..., 1, 0] = (b21 * a21) / safe_denom
+    s_out[..., 1, 1] = b22 + (b21 * a22 * b12) / safe_denom
+    return s_out
+
+
+def compute_rollett_k_mu(s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Rollett stability factor K, |Delta|, and Edwards-Sinsky mu.
+
+    Pozar (4th ed.) Eq. 12.40 & Edwards-Sinsky (1992):
+        Delta = S11 * S22 - S12 * S21
+        K     = (1 - |S11|^2 - |S22|^2 + |Delta|^2) / (2 * |S12 * S21|)
+        mu    = (1 - |S11|^2) / (|S22 - Delta * conj(S11)| + |S12 * S21|)
+
+    Returns
+    -------
+    k, abs_delta, mu : tuple[np.ndarray, np.ndarray, np.ndarray]
+    """
+    s11 = s[..., 0, 0]
+    s12 = s[..., 0, 1]
+    s21 = s[..., 1, 0]
+    s22 = s[..., 1, 1]
+
+    delta = s11 * s22 - s12 * s21
+    abs_delta = np.abs(delta)
+    abs_s11_sq = np.abs(s11) ** 2
+    abs_s22_sq = np.abs(s22) ** 2
+    prod_12_21 = np.abs(s12 * s21)
+
+    num_k = 1.0 - abs_s11_sq - abs_s22_sq + abs_delta**2
+    unilateral_stable = (np.abs(s11) < 1.0) & (np.abs(s22) < 1.0)
+    k = np.where(
+        prod_12_21 > 1e-18,
+        num_k / (2.0 * np.maximum(prod_12_21, 1e-18)),
+        np.where(unilateral_stable, np.inf, -np.inf),
+    )
+
+    denom_mu = np.abs(s22 - delta * np.conj(s11)) + prod_12_21
+    mu = np.where(
+        denom_mu > 1e-18,
+        (1.0 - abs_s11_sq) / np.maximum(denom_mu, 1e-18),
+        np.where(np.abs(s11) < 1.0, np.inf, 0.0),
+    )
+    return k, abs_delta, mu
+
+
+def enforce_passive_passivity(
+    s: np.ndarray,
+    stage_id: str,
+    freqs_hz: np.ndarray,
+) -> tuple[np.ndarray, list[AuditWarning]]:
+    """Clamp passive 2-port S-matrices to sigma_max <= 1 - eps via vectorized SVD.
+
+    SPEC_v10 Section 3.3.1 Eq #1:
+    Real VNA-measured passive .s2p files routinely exhibit minor stopband
+    non-passivity (e.g. |S11| = 1.005). Clamp singular values to 1 - 1e-12
+    and emit a non-fatal PASSIVE_SPARAM_PASSIVITY_CLAMPED AuditWarning.
+    """
+    u_mat, sv, vh_mat = np.linalg.svd(s)
+    max_sv = np.max(sv, axis=-1)
+    warnings: list[AuditWarning] = []
+
+    if np.any(max_sv > 1.0 + 1e-9):
+        peak_sv = float(np.max(max_sv))
+        # Find representative frequency where overshoot is largest
+        flat_idx = int(np.argmax(max_sv))
+        freq_idx = flat_idx % freqs_hz.size
+        warnings.append(
+            AuditWarning(
+                code="PASSIVE_SPARAM_PASSIVITY_CLAMPED",
+                severity=WarningSeverity.WARNING,
+                stage_id=stage_id,
+                freq_hz=float(freqs_hz[freq_idx]),
+                message=(
+                    f"Passive stage '{stage_id}' exceeded unitary passivity "
+                    f"(sigma_max={peak_sv:.6f}); clamped to 1 - 1e-12."
+                ),
+                details={"sigma_max": peak_sv},
+            )
+        )
+
+    if np.any(max_sv > 1.0 - 1e-12):
+        # Clamp only where > 1 - 1e-12 to preserve lossless or slightly lossy matrices untouched
+        needs_clamp = max_sv > 1.0 + 1e-12
+        if np.any(needs_clamp):
+            sv_clamped = np.where(needs_clamp[..., None], np.minimum(sv, 1.0 - 1e-12), sv)
+            s = (u_mat * sv_clamped[..., None, :]) @ vh_mat
+
+    return s, warnings
+
+
+def transmission_line_sparams(
+    stage: TransmissionLine,
+    freqs_hz: np.ndarray,
+    z0_ref: float,
+    temp_c: float | None = None,
+) -> np.ndarray:
+    """Compute exact analytical 2-port S-matrix for a lossy dispersive line.
+
+    Pozar (4th ed.) Eq. 4.53 (lossy transmission line in reference impedance Z0):
+        gamma(f) = alpha(f) + j * beta(f)
+        Gamma0   = (Z_c - Z_0) / (Z_c + Z_0)
+        S11 = S22 = Gamma0 * (1 - exp(-2*gamma*l)) / (1 - Gamma0^2 * exp(-2*gamma*l))
+        S21 = S12 = (1 - Gamma0^2) * exp(-gamma*l) / (1 - Gamma0^2 * exp(-2*gamma*l))
+    """
+    f_ghz = freqs_hz / 1e9
+    alpha_db_per_m = stage.alpha_skin_db_per_m_sqrt_ghz * np.sqrt(f_ghz) + (
+        stage.alpha_diel_db_per_m_ghz * f_ghz
+    )
+    alpha_np_per_m = alpha_db_per_m * (np.log(10.0) / 20.0)
+
+    delta_t = 0.0 if temp_c is None else (temp_c - T_REF_C)
+    phase_scale = 1.0 + (stage.phase_tempco_ppm_per_c * 1e-6) * delta_t
+    beta = (2.0 * np.pi * freqs_hz / (C_LIGHT * stage.velocity_factor)) * phase_scale
+
+    gamma_len = (alpha_np_per_m + 1j * beta) * stage.length_m
+    exp_gl = np.exp(-gamma_len)
+    exp_2gl = exp_gl * exp_gl
+
+    gamma0 = (stage.z0_line_ohm - z0_ref) / (stage.z0_line_ohm + z0_ref)
+    denom = 1.0 - (gamma0 * gamma0) * exp_2gl
+    s11 = gamma0 * (1.0 - exp_2gl) / denom
+    s21 = (1.0 - gamma0 * gamma0) * exp_gl / denom
+
+    s = np.zeros((freqs_hz.size, 2, 2), dtype=np.complex128)
+    s[..., 0, 0] = s11
+    s[..., 1, 1] = s11
+    s[..., 0, 1] = s21
+    s[..., 1, 0] = s21
+    return s
+
+
+def filter_sparams(stage: Filter, freqs_hz: np.ndarray) -> np.ndarray:
+    """Synthesize passive reciprocal 2-port S-parameters for analytical Filter nodes.
+
+    SPEC_v10 Section 3.2:
+    Uses exact scipy.signal analog Butterworth/Chebyshev/Bessel prototypes with a
+    configurable stopband leakage floor and optional parasitic re-entry passband.
+    """
+    if stage.topology == "scalar":
+        return _scalar_passive_sparams(
+            freqs_hz.size,
+            loss_db=stage.insertion_loss_db,
+            vswr=stage.vswr,
+        )
+
+    w = 2.0 * np.pi * freqs_hz
+    if stage.filter_response == "bandpass":
+        assert stage.f_low_hz is not None and stage.f_high_hz is not None
+        wn = [2.0 * np.pi * stage.f_low_hz, 2.0 * np.pi * stage.f_high_hz]
+        btype = "bandpass"
+    elif stage.filter_response == "lowpass":
+        assert stage.f_high_hz is not None
+        wn = 2.0 * np.pi * stage.f_high_hz
+        btype = "lowpass"
+    else:
+        assert stage.f_low_hz is not None
+        wn = 2.0 * np.pi * stage.f_low_hz
+        btype = "highpass"
+
+    if stage.topology == "butterworth":
+        z, p, k = signal.butter(stage.order, wn, btype=btype, analog=True, output="zpk")
+    elif stage.topology == "chebyshev":
+        z, p, k = signal.cheby1(
+            stage.order, stage.ripple_db, wn, btype=btype, analog=True, output="zpk"
+        )
+    else:  # bessel
+        z, p, k = signal.bessel(
+            stage.order, wn, btype=btype, analog=True, output="zpk", norm="mag"
+        )
+
+    _, h = signal.freqs_zpk(z, p, k, worN=w)
+    il_lin = 10.0 ** (-stage.insertion_loss_db / 20.0)
+    floor_lin = 10.0 ** (stage.stopband_floor_db / 20.0)
+
+    h_mag = np.minimum(np.abs(h), 1.0)
+    s21_mag = np.maximum(h_mag * il_lin, floor_lin)
+
+    if stage.reentry_center_hz is not None and stage.reentry_depth_db is not None:
+        re_peak = 10.0 ** (stage.reentry_depth_db / 20.0)
+        bw_re = 0.15 * stage.reentry_center_hz
+        re_bump = re_peak * np.exp(-0.5 * ((freqs_hz - stage.reentry_center_hz) / bw_re) ** 2)
+        s21_mag = np.minimum(1.0, np.maximum(s21_mag, re_bump))
+
+    s21_phase = np.exp(1j * np.angle(h))
+    s21 = s21_mag * s21_phase
+
+    # Passive unitary reflection bound: |S11| = |S22| <= sqrt(1 - |S21|^2),
+    # placed in quadrature (+j) relative to S21 so sigma_max(S) = sqrt(|S11|^2 + |S21|^2) <= 1.
+    gamma_pb = (stage.vswr - 1.0) / (stage.vswr + 1.0)
+    gamma_sb = np.sqrt(np.maximum(0.0, 1.0 - np.abs(s21) ** 2))
+    s11_mag = np.minimum(gamma_sb, gamma_pb + (1.0 - h_mag) * np.maximum(0.0, gamma_sb - gamma_pb))
+    s11 = 1j * s11_mag * s21_phase
+
+    s = np.zeros((freqs_hz.size, 2, 2), dtype=np.complex128)
+    s[..., 0, 0] = s11
+    s[..., 1, 1] = s11
+    s[..., 0, 1] = s21
+    s[..., 1, 0] = s21
+    return s
+
+
+def _scalar_passive_sparams(
+    n_freq: int,
+    *,
+    loss_db: float,
+    vswr: float,
+    s11_complex: complex | None = None,
+    s22_complex: complex | None = None,
+) -> np.ndarray:
+    """Build passive symmetric/mismatched 2-port S-matrix with orthogonal reflection."""
+    t_lin = 10.0 ** (-loss_db / 20.0)
+    r_mag = (vswr - 1.0) / (vswr + 1.0)
+    s11_val = s11_complex if s11_complex is not None else 1j * r_mag
+    s22_val = s22_complex if s22_complex is not None else 1j * r_mag
+
+    s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
+    s[..., 0, 0] = s11_val
+    s[..., 1, 1] = s22_val
+    s[..., 0, 1] = t_lin
+    s[..., 1, 0] = t_lin
+    return s
+
+
+def _interp_complex_sparams(
+    raw_freqs: np.ndarray,
+    raw_s: np.ndarray,
+    target_freqs: np.ndarray,
+) -> np.ndarray:
+    """Interpolate complex S-parameters (..., n_raw, 2, 2) onto 1D target_freqs."""
+    if raw_freqs.size == 1:
+        out_shape = (*raw_s.shape[:-3], target_freqs.size, 2, 2)
+        return np.broadcast_to(raw_s, out_shape).copy()
+
+    lead_shape = raw_s.shape[:-3]
+    flat_s = raw_s.reshape(-1, raw_freqs.size, 4)
+    out_flat = np.empty((flat_s.shape[0], target_freqs.size, 4), dtype=np.complex128)
+    for b in range(flat_s.shape[0]):
+        for col in range(4):
+            re = np.interp(target_freqs, raw_freqs, np.real(flat_s[b, :, col]))
+            im = np.interp(target_freqs, raw_freqs, np.imag(flat_s[b, :, col]))
+            out_flat[b, :, col] = re + 1j * im
+    return out_flat.reshape(*lead_shape, target_freqs.size, 2, 2)
+
+
+def _audit_full_span_active_stability(
+    stage_id: str,
+    raw_freqs: np.ndarray,
+    raw_s: np.ndarray,
+) -> tuple[list[AuditWarning], float, float]:
+    """Audit Rollett K and Edwards-Sinsky mu across the entire S-parameter file span."""
+    k_arr, abs_delta, mu_arr = compute_rollett_k_mu(raw_s)
+    k_min = float(np.min(k_arr))
+    mu_min = float(np.min(mu_arr))
+    unstable = (k_arr < 1.0) | (abs_delta >= 1.0) | (mu_arr <= 1.0)
+
+    warnings: list[AuditWarning] = []
+    if np.any(unstable):
+        idx = int(np.argmin(mu_arr)) % raw_freqs.size
+        warnings.append(
+            AuditWarning(
+                code="CONDITIONAL_INSTABILITY_OOB",
+                severity=WarningSeverity.WARNING,
+                stage_id=stage_id,
+                freq_hz=float(raw_freqs[idx]),
+                message=(
+                    f"Active stage '{stage_id}' is conditionally unstable across its "
+                    f"S-parameter span (min K={k_min:.3f}, min mu={mu_min:.3f})."
+                ),
+                details={"k_min": k_min, "mu_min": mu_min},
+            )
+        )
+    return warnings, k_min, mu_min
+
+
+def stage_to_sparams(
+    stage: RFNode,
+    freqs_hz: np.ndarray,
+    z0_ohm: float = 50.0,
+    temp_c: float | None = None,
+) -> tuple[np.ndarray, list[AuditWarning], dict[str, float]]:
+    """Resolve any Phase 1 RFNode to complex 2-port S-parameters over ``freqs_hz``.
+
+    Enforces:
+    - Bypassed active stages with ``bypass_loss_db`` act as passive loss pads.
+    - Full-span active Rollett K/mu stability checks on .s2p / InlineSParams stages.
+    - Typed ``gain_delta_db`` scaling (emitting ``SPARAM_OVERRIDE_APPLIED``).
+    - Passive passivity clamping via ``enforce_passive_passivity`` (never clamping active stages).
+    """
+    warnings: list[AuditWarning] = []
+    stability_info: dict[str, float] = {}
+    n_freq = freqs_hz.size
+
+    if stage.bypassed:
+        bypass_loss = getattr(stage, "bypass_loss_db", None)
+        loss_db = float(bypass_loss) if bypass_loss is not None else 0.0
+        s = _scalar_passive_sparams(n_freq, loss_db=loss_db, vswr=1.0)
+        s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
+        return s, [*warnings, *clamp_warns], stability_info
+
+    # 1. S-parameter backed stages (.s2p file or InlineSParams)
+    if stage.s_params is not None or stage.s2p_path is not None:
+        if stage.s_params is not None:
+            raw_freqs = stage.s_params.freqs_hz
+            raw_s = stage.s_params.s
+        else:
+            assert stage.s2p_path is not None
+            net = _load_touchstone(stage.s2p_path)
+            if net.z0[0, 0] != z0_ohm:
+                net = net.copy()
+                net.renormalize(z0_ohm)
+            raw_freqs = np.asarray(net.f, dtype=float)
+            raw_s = np.asarray(net.s, dtype=np.complex128)
+
+        if np.any(freqs_hz < raw_freqs[0]) or np.any(freqs_hz > raw_freqs[-1]):
+            warnings.append(
+                AuditWarning(
+                    code="OOB_SPARAM_EXTRAPOLATED",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=stage.id,
+                    message=(
+                        f"Requested frequencies [{freqs_hz[0]:.3e}, {freqs_hz[-1]:.3e}] Hz "
+                        f"extend outside .s2p span [{raw_freqs[0]:.3e}, {raw_freqs[-1]:.3e}] Hz."
+                    ),
+                )
+            )
+
+        if not stage.is_passive:
+            stab_warns, k_min, mu_min = _audit_full_span_active_stability(
+                stage.id, raw_freqs, raw_s
+            )
+            warnings.extend(stab_warns)
+            stability_info["k_min"] = k_min
+            stability_info["mu_min"] = mu_min
+
+        s = _interp_complex_sparams(raw_freqs, raw_s, freqs_hz)
+
+        if stage.gain_delta_db is not None and stage.gain_delta_db != 0.0:
+            scale = 10.0 ** (stage.gain_delta_db / 20.0)
+            s = s.copy()
+            s[..., 1, 0] = s[..., 1, 0] * scale
+            if stage.is_passive:
+                s[..., 0, 1] = s[..., 0, 1] * scale
+            warnings.append(
+                AuditWarning(
+                    code="SPARAM_OVERRIDE_APPLIED",
+                    severity=WarningSeverity.INFO,
+                    stage_id=stage.id,
+                    message=(
+                        f"Applied typed gain_delta_db={stage.gain_delta_db:+.3f} dB "
+                        f"to .s2p-backed stage '{stage.id}'."
+                    ),
+                    details={"gain_delta_db": stage.gain_delta_db},
+                )
+            )
+
+        if not stage.is_passive and temp_c is not None:
+            tempco = getattr(stage, "gain_tempco_db_per_c", 0.0)
+            if tempco != 0.0:
+                delta_db = tempco * (temp_c - T_REF_C)
+                s = s.copy()
+                s[..., 1, 0] = s[..., 1, 0] * (10.0 ** (delta_db / 20.0))
+
+        if stage.is_passive:
+            s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
+            warnings.extend(clamp_warns)
+        return s, warnings, stability_info
+
+    # 2. Analytical and parametric stages
+    if isinstance(stage, TransmissionLine):
+        s = transmission_line_sparams(stage, freqs_hz, z0_ref=z0_ohm, temp_c=temp_c)
+    elif isinstance(stage, Filter):
+        s = filter_sparams(stage, freqs_hz)
+    elif isinstance(stage, BiasTee):
+        hp_mag = np.ones_like(freqs_hz)
+        if stage.f_low_cutoff_hz > 0.0:
+            ratio = stage.f_low_cutoff_hz / freqs_hz
+            hp_mag = 1.0 / np.sqrt(1.0 + ratio**4)
+        il_lin = 10.0 ** (-stage.insertion_loss_db / 20.0)
+        s21_mag = np.maximum(1e-4, il_lin * hp_mag)
+        for f0, depth_db, q_val in stage.resonance_notches:
+            notch_atten = 1.0 - (1.0 - 10.0 ** (-abs(depth_db) / 20.0)) / (
+                1.0 + (q_val * (freqs_hz / f0 - f0 / freqs_hz)) ** 2
+            )
+            s21_mag = s21_mag * notch_atten
+        gamma_pb = (stage.vswr - 1.0) / (stage.vswr + 1.0)
+        gamma_sb = np.sqrt(np.maximum(0.0, 1.0 - s21_mag**2))
+        s11_mag = np.minimum(gamma_sb, np.maximum(gamma_pb, gamma_sb * (1.0 - hp_mag)))
+        s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
+        s[..., 0, 0] = 1j * s11_mag
+        s[..., 1, 1] = 1j * s11_mag
+        s[..., 0, 1] = s21_mag
+        s[..., 1, 0] = s21_mag
+    elif isinstance(stage, SurgeArrestor):
+        hp_mag = np.ones_like(freqs_hz)
+        if stage.f_low_cutoff_hz > 0.0:
+            hp_mag = 1.0 / np.sqrt(1.0 + (stage.f_low_cutoff_hz / freqs_hz) ** 4)
+        s21_mag = np.maximum(1e-4, (10.0 ** (-stage.insertion_loss_db / 20.0)) * hp_mag)
+        gamma_pb = (stage.vswr - 1.0) / (stage.vswr + 1.0)
+        gamma_sb = np.sqrt(np.maximum(0.0, 1.0 - s21_mag**2))
+        s11_mag = np.minimum(gamma_sb, np.maximum(gamma_pb, gamma_sb * (1.0 - hp_mag)))
+        s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
+        s[..., 0, 0] = 1j * s11_mag
+        s[..., 1, 1] = 1j * s11_mag
+        s[..., 0, 1] = s21_mag
+        s[..., 1, 0] = s21_mag
+    elif isinstance(stage, DSA):
+        s = _scalar_passive_sparams(
+            n_freq,
+            loss_db=stage.min_loss_db + stage.attenuation_db,
+            vswr=stage.vswr,
+        )
+    elif isinstance(stage, (Switch, Limiter, Balun)):
+        s = _scalar_passive_sparams(
+            n_freq,
+            loss_db=stage.insertion_loss_db,
+            vswr=stage.vswr,
+        )
+    elif isinstance(stage, LNA):
+        delta_db = 0.0 if temp_c is None else stage.gain_tempco_db_per_c * (temp_c - T_REF_C)
+        g_eff_db = stage.gain_db + delta_db
+        s21_val = 10.0 ** (g_eff_db / 20.0)
+        s12_val = 10.0 ** (stage.s12_db / 20.0)
+        s11_val = (
+            stage.s11_complex
+            if stage.s11_complex is not None
+            else complex((stage.vswr_in - 1.0) / (stage.vswr_in + 1.0), 0.0)
+        )
+        s22_val = (
+            stage.s22_complex
+            if stage.s22_complex is not None
+            else complex((stage.vswr_out - 1.0) / (stage.vswr_out + 1.0), 0.0)
+        )
+        s = np.zeros((n_freq, 2, 2), dtype=np.complex128)
+        s[..., 0, 0] = s11_val
+        s[..., 0, 1] = s12_val
+        s[..., 1, 0] = s21_val
+        s[..., 1, 1] = s22_val
+
+        stab_warns, k_min, mu_min = _audit_full_span_active_stability(stage.id, freqs_hz, s)
+        warnings.extend(stab_warns)
+        stability_info["k_min"] = k_min
+        stability_info["mu_min"] = mu_min
+    elif isinstance(stage, Mixer):
+        raise ValueError(
+            f"Mixer '{stage.id}' cannot be evaluated inside a single-domain linear segment; "
+            "use engine.cascade.evaluate_cascade()."
+        )
+    else:
+        raise TypeError(f"Unsupported RFNode type '{type(stage).__name__}' in evaluate_linear_segment.")
+
+    if stage.is_passive:
+        s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
+        warnings.extend(clamp_warns)
+
+    return s, warnings, stability_info
+
+
+def evaluate_linear_segment(
+    stages: Sequence[RFNode],
+    freqs_hz: np.ndarray,
+    *,
+    gamma_s: complex | np.ndarray = 0.0,
+    gamma_l: complex | np.ndarray = 0.0,
+    p_avail_s_w: float | np.ndarray = 1e-3,
+    z0_ohm: float = 50.0,
+    temp_c: float | None = None,
+) -> SegmentEvalResult:
+    """Evaluate a single-frequency-domain linear RF segment using forward power waves.
+
+    Implements SPEC_v10 Section 3.3.1 Equations #1 and #2:
+    1. Bidirectional reflection sweeps (Gamma_out forward, Gamma_in backward).
+    2. Passive passivity clamping (non-fatal) vs active oscillation-hazard halt
+       (|Gamma_in| >= 1 or |Gamma_out| >= 1 -> NaN Friis + OSCILLATION_HAZARD).
+    3. Available Gain G_A for Friis thermal noise cascades.
+    4. Singularity-free forward traveling-wave recurrence (a_k, b_k) — no T-matrix
+       inversion and no np.cumprod(G_T_stage) — yielding exact P_del,k and G_T^(0..k-1).
+    5. Exact port peak voltage V_port and current I_port with Balun impedance scaling.
+    """
+    freqs = np.asarray(freqs_hz, dtype=float)
+    if freqs.ndim != 1 or freqs.size < 1:
+        raise ValueError("freqs_hz must be a non-empty 1D array.")
+
+    gs_arr = np.asarray(gamma_s, dtype=np.complex128)
+    gl_arr = np.asarray(gamma_l, dtype=np.complex128)
+    p_avail_arr = np.asarray(p_avail_s_w, dtype=float)
+    if gs_arr.ndim == 0:
+        gs_arr = np.broadcast_to(gs_arr, (freqs.size,))
+    if gl_arr.ndim == 0:
+        gl_arr = np.broadcast_to(gl_arr, (freqs.size,))
+    if p_avail_arr.ndim == 0:
+        p_avail_arr = np.broadcast_to(p_avail_arr, (freqs.size,))
+
+    # Handle empty segment cleanly (ideal lossless matched thru)
+    if len(stages) == 0:
+        batch_shape = np.broadcast_shapes(gs_arr.shape, gl_arr.shape, p_avail_arr.shape, (freqs.size,))
+        gs_b = np.broadcast_to(gs_arr, batch_shape)
+        gl_b = np.broadcast_to(gl_arr, batch_shape)
+        pa_b = np.broadcast_to(p_avail_arr, batch_shape)
+
+        s_casc = np.zeros((*batch_shape, 2, 2), dtype=np.complex128)
+        s_casc[..., 0, 1] = 1.0
+        s_casc[..., 1, 0] = 1.0
+
+        bs = np.sqrt(np.maximum(0.0, pa_b * (1.0 - np.abs(gs_b) ** 2)))
+        denom = 1.0 - gs_b * gl_b
+        a_load = bs / np.where(np.abs(denom) > 1e-15, denom, 1e-15 + 0.0j)
+        b_load = gl_b * a_load
+        p_del_load = (np.abs(a_load) ** 2) * (1.0 - np.abs(gl_b) ** 2)
+        g_t_tot = p_del_load / np.maximum(pa_b, 1e-30)
+
+        v_load = np.sqrt(2.0 * z0_ohm) * a_load * (1.0 + gl_b)
+        i_load = np.sqrt(2.0 / z0_ohm) * a_load * (1.0 - gl_b)
+
+        empty_stage_c = np.empty((0, *batch_shape), dtype=np.complex128)
+        empty_stage_f = np.empty((0, *batch_shape), dtype=float)
+        return SegmentEvalResult(
+            freqs_hz=freqs,
+            stage_ids=[],
+            s_stages=np.empty((0, *batch_shape, 2, 2), dtype=np.complex128),
+            s_casc=s_casc,
+            gamma_s_stage=empty_stage_c,
+            gamma_out_stage=empty_stage_c,
+            gamma_l_stage=empty_stage_c,
+            gamma_in_stage=empty_stage_c,
+            g_a_stage=empty_stage_f,
+            g_a_tot=np.ones(batch_shape, dtype=float),
+            a_stage=empty_stage_c,
+            b_stage=empty_stage_c,
+            a_load=a_load,
+            b_load=b_load,
+            p_inc_stage=empty_stage_f,
+            p_del_stage=empty_stage_f,
+            p_del_load=p_del_load,
+            g_t_cum_to_stage=empty_stage_f,
+            g_t_tot=g_t_tot,
+            z_ref_stage=np.empty((0,), dtype=float),
+            z_ref_load=z0_ohm,
+            v_port_stage=empty_stage_c,
+            i_port_stage=empty_stage_c,
+            v_port_load=v_load,
+            i_port_load=i_load,
+            group_delay_s=np.zeros(batch_shape, dtype=float),
+            rollett_k_min={},
+            mu_min={},
+            oscillation_hazard_mask=np.zeros(batch_shape, dtype=bool),
+            warnings=[],
+        )
+
+    m_stages = len(stages)
+    all_warnings: list[AuditWarning] = []
+    rollett_k_min: dict[str, float] = {}
+    mu_min: dict[str, float] = {}
+
+    raw_s_list: list[np.ndarray] = []
+    z_ref_stage = np.empty((m_stages,), dtype=float)
+    z_curr = float(z0_ohm)
+
+    for idx, stage in enumerate(stages):
+        z_ref_stage[idx] = z_curr
+        # Evaluate stage S-matrix in its local port impedance (balun scales downstream Z_ref)
+        s_k, w_k, stab_k = stage_to_sparams(stage, freqs, z0_ohm=z_curr, temp_c=temp_c)
+        raw_s_list.append(s_k)
+        all_warnings.extend(w_k)
+        if "k_min" in stab_k:
+            rollett_k_min[stage.id] = stab_k["k_min"]
+            mu_min[stage.id] = stab_k["mu_min"]
+        if isinstance(stage, Balun) and not stage.bypassed:
+            z_curr *= stage.impedance_ratio_nz
+
+    z_ref_load = z_curr
+
+    # Determine unified broadcast shape (..., n_freq) across stages and terminations
+    s_lead_shapes = [s_k.shape[:-2] for s_k in raw_s_list]
+    batch_shape = np.broadcast_shapes(
+        gs_arr.shape, gl_arr.shape, p_avail_arr.shape, (freqs.size,), *s_lead_shapes
+    )
+    gs_b = np.broadcast_to(gs_arr, batch_shape)
+    gl_b = np.broadcast_to(gl_arr, batch_shape)
+    pa_b = np.broadcast_to(p_avail_arr, batch_shape)
+
+    s_stages = np.stack(
+        [np.broadcast_to(s_k, (*batch_shape, 2, 2)) for s_k in raw_s_list],
+        axis=0,
+    )
+
+    # Track whether segment has any active stage (unbypassed non-passive)
+    has_active_stage = any((not st.is_passive) and (not st.bypassed) for st in stages)
+
+    # 1. Forward reflection sweep: Gamma_out,k
+    gamma_s_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+    gamma_out_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+    osc_mask = np.zeros(batch_shape, dtype=bool)
+
+    gamma_s_curr = gs_b
+    for k in range(m_stages):
+        gamma_s_stage[k] = gamma_s_curr
+        s11 = s_stages[k, ..., 0, 0]
+        s12 = s_stages[k, ..., 0, 1]
+        s21 = s_stages[k, ..., 1, 0]
+        s22 = s_stages[k, ..., 1, 1]
+        denom_f = 1.0 - s11 * gamma_s_curr
+        sing_f = np.abs(denom_f) <= 1e-15
+        safe_denom_f = np.where(~sing_f, denom_f, 1e-15 + 0.0j)
+        gamma_out = s22 + (s12 * s21 * gamma_s_curr) / safe_denom_f
+        gamma_out_stage[k] = gamma_out
+
+        stage_is_active = (not stages[k].is_passive) and (not stages[k].bypassed)
+        if has_active_stage and (stage_is_active or np.any(np.abs(gamma_out) >= 1.0)):
+            bad_out = (np.abs(gamma_out) >= 1.0) | sing_f
+            if np.any(bad_out):
+                osc_mask |= bad_out
+                worst_idx = int(np.argmax(np.abs(gamma_out))) % freqs.size
+                all_warnings.append(
+                    AuditWarning(
+                        code="OSCILLATION_HAZARD",
+                        severity=WarningSeverity.CRITICAL,
+                        stage_id=stages[k].id,
+                        freq_hz=float(freqs[worst_idx]),
+                        message=(
+                            f"Active oscillation hazard at output of stage '{stages[k].id}': "
+                            f"max |Gamma_out|={float(np.max(np.abs(gamma_out))):.4f} >= 1.0."
+                        ),
+                        details={"direction": "output", "max_abs_gamma_out": float(np.max(np.abs(gamma_out)))},
+                    )
+                )
+        gamma_s_curr = gamma_out
+
+    # 2. Backward reflection sweep: Gamma_in,k
+    gamma_l_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+    gamma_in_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+
+    gamma_l_curr = gl_b
+    for k in range(m_stages - 1, -1, -1):
+        gamma_l_stage[k] = gamma_l_curr
+        s11 = s_stages[k, ..., 0, 0]
+        s12 = s_stages[k, ..., 0, 1]
+        s21 = s_stages[k, ..., 1, 0]
+        s22 = s_stages[k, ..., 1, 1]
+        denom_b = 1.0 - s22 * gamma_l_curr
+        sing_b = np.abs(denom_b) <= 1e-15
+        safe_denom_b = np.where(~sing_b, denom_b, 1e-15 + 0.0j)
+        gamma_in = s11 + (s12 * s21 * gamma_l_curr) / safe_denom_b
+        gamma_in_stage[k] = gamma_in
+
+        stage_is_active = (not stages[k].is_passive) and (not stages[k].bypassed)
+        if has_active_stage and (stage_is_active or np.any(np.abs(gamma_in) >= 1.0)):
+            bad_in = (np.abs(gamma_in) >= 1.0) | sing_b
+            if np.any(bad_in):
+                osc_mask |= bad_in
+                worst_idx = int(np.argmax(np.abs(gamma_in))) % freqs.size
+                all_warnings.append(
+                    AuditWarning(
+                        code="OSCILLATION_HAZARD",
+                        severity=WarningSeverity.CRITICAL,
+                        stage_id=stages[k].id,
+                        freq_hz=float(freqs[worst_idx]),
+                        message=(
+                            f"Active oscillation hazard at input of stage '{stages[k].id}': "
+                            f"max |Gamma_in|={float(np.max(np.abs(gamma_in))):.4f} >= 1.0."
+                        ),
+                        details={"direction": "input", "max_abs_gamma_in": float(np.max(np.abs(gamma_in)))},
+                    )
+                )
+        gamma_l_curr = gamma_in
+
+    # 3. Available Gain G_A,k (Friis exclusively), halted to NaN on oscillation_hazard_mask
+    g_a_stage = np.empty((m_stages, *batch_shape), dtype=float)
+    for k in range(m_stages):
+        s11 = s_stages[k, ..., 0, 0]
+        s21 = s_stages[k, ..., 1, 0]
+        gs_k = gamma_s_stage[k]
+        gout_k = gamma_out_stage[k]
+
+        num = (np.abs(s21) ** 2) * (1.0 - np.abs(gs_k) ** 2)
+        den = (np.abs(1.0 - s11 * gs_k) ** 2) * (1.0 - np.abs(gout_k) ** 2)
+
+        zero_s21 = np.abs(s21) == 0.0
+        safe_den = np.where(np.abs(den) > 1e-30, den, 1.0)
+        ga_k = np.where(zero_s21 & (~osc_mask), 0.0, num / safe_den)
+        ga_k = np.where(osc_mask | (np.abs(den) <= 1e-30), np.nan, ga_k)
+        g_a_stage[k] = ga_k
+
+    g_a_tot = np.prod(g_a_stage, axis=0)
+
+    # 4. Singularity-free forward traveling-wave recurrence (a_k, b_k)
+    a_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+    b_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+
+    bs = np.sqrt(np.maximum(0.0, pa_b * (1.0 - np.abs(gs_b) ** 2)))
+    d0 = 1.0 - gs_b * gamma_in_stage[0]
+    a_curr = bs / np.where(np.abs(d0) > 1e-15, d0, 1e-15 + 0.0j)
+
+    for k in range(m_stages):
+        a_stage[k] = a_curr
+        b_stage[k] = gamma_in_stage[k] * a_curr
+        gamma_next = gamma_in_stage[k + 1] if (k + 1) < m_stages else gl_b
+        s21 = s_stages[k, ..., 1, 0]
+        s22 = s_stages[k, ..., 1, 1]
+        dk = 1.0 - s22 * gamma_next
+        a_curr = (s21 / np.where(np.abs(dk) > 1e-15, dk, 1e-15 + 0.0j)) * a_curr
+
+    a_load = a_curr
+    b_load = gl_b * a_load
+
+    p_inc_stage = np.abs(a_stage) ** 2
+    p_del_stage = p_inc_stage * (1.0 - np.abs(gamma_in_stage) ** 2)
+    p_del_load = (np.abs(a_load) ** 2) * (1.0 - np.abs(gl_b) ** 2)
+
+    pa_safe = np.maximum(pa_b, 1e-30)
+    g_t_cum_to_stage = p_del_stage / pa_safe[None, ...]
+    g_t_tot = p_del_load / pa_safe
+
+    # 5. Port peak voltage V_port and current I_port (with Balun impedance scaling)
+    z_shape = (m_stages,) + (1,) * len(batch_shape)
+    z_b = z_ref_stage.reshape(z_shape)
+    v_port_stage = np.sqrt(2.0 * z_b) * a_stage * (1.0 + gamma_in_stage)
+    i_port_stage = np.sqrt(2.0 / z_b) * a_stage * (1.0 - gamma_in_stage)
+
+    v_port_load = np.sqrt(2.0 * z_ref_load) * a_load * (1.0 + gl_b)
+    i_port_load = np.sqrt(2.0 / z_ref_load) * a_load * (1.0 - gl_b)
+
+    # 6. Cascaded 2-port S-matrix via Redheffer star product & group delay
+    s_casc = s_stages[0].copy()
+    for k in range(1, m_stages):
+        s_casc = redheffer_star(s_casc, s_stages[k])
+
+    if freqs.size >= 2:
+        phase = np.unwrap(np.angle(s_casc[..., 1, 0]), axis=-1)
+        group_delay_s = -np.gradient(phase, freqs, axis=-1) / (2.0 * np.pi)
+    else:
+        group_delay_s = np.zeros(batch_shape, dtype=float)
+
+    return SegmentEvalResult(
+        freqs_hz=freqs,
+        stage_ids=[st.id for st in stages],
+        s_stages=s_stages,
+        s_casc=s_casc,
+        gamma_s_stage=gamma_s_stage,
+        gamma_out_stage=gamma_out_stage,
+        gamma_l_stage=gamma_l_stage,
+        gamma_in_stage=gamma_in_stage,
+        g_a_stage=g_a_stage,
+        g_a_tot=g_a_tot,
+        a_stage=a_stage,
+        b_stage=b_stage,
+        a_load=a_load,
+        b_load=b_load,
+        p_inc_stage=p_inc_stage,
+        p_del_stage=p_del_stage,
+        p_del_load=p_del_load,
+        g_t_cum_to_stage=g_t_cum_to_stage,
+        g_t_tot=g_t_tot,
+        z_ref_stage=z_ref_stage,
+        z_ref_load=z_ref_load,
+        v_port_stage=v_port_stage,
+        i_port_stage=i_port_stage,
+        v_port_load=v_port_load,
+        i_port_load=i_port_load,
+        group_delay_s=group_delay_s,
+        rollett_k_min=rollett_k_min,
+        mu_min=mu_min,
+        oscillation_hazard_mask=osc_mask,
+        warnings=all_warnings,
+    )
+
+
+def aggregate_multitone_port_stress(
+    v_tones: np.ndarray,
+    i_tones: np.ndarray,
+    p_del_tones: np.ndarray,
+    *,
+    axis: int = 0,
+) -> MultiToneStress:
+    """Compute coherent peak V/I, RMS current, and aggregate CW thermal power.
+
+    SPEC_v10 Section 3.3.1 Eq #2:
+        |V_peak,multi| = sum_i |V_port(f_i)|
+        |I_peak,multi| = sum_i |I_port(f_i)|
+        I_RMS,multi    = sqrt(0.5 * sum_i |I_port(f_i)|^2)
+        P_CW,total     = sum_i P_del(f_i)
+    """
+    v_mag = np.abs(v_tones)
+    i_mag = np.abs(i_tones)
+    return MultiToneStress(
+        v_peak_multi_v=np.sum(v_mag, axis=axis),
+        i_peak_multi_a=np.sum(i_mag, axis=axis),
+        i_rms_multi_a=np.sqrt(0.5 * np.sum(i_mag**2, axis=axis)),
+        p_cw_total_w=np.sum(p_del_tones, axis=axis),
+    )

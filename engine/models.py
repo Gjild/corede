@@ -1,0 +1,1005 @@
+"""Core Pydantic schemas, immutable chain helpers, and parametric COTS factory.
+
+All physical quantities strictly use SI base units:
+Hz, dBm, dB, rad, s, K, W, V, A, Ohm.
+
+Reference: docs/SPEC_v10.md Section 3.2.
+"""
+
+from __future__ import annotations
+
+import copy
+from collections.abc import Mapping
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self, Union
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+# ---------------------------------------------------------------------------
+# Physical constants (SI)
+# ---------------------------------------------------------------------------
+K_BOLTZMANN: float = 1.380649e-23  # J/K (exact SI 2019 definition)
+T0_K: float = 290.0  # IEEE standard reference temperature (K)
+T_REF_C: float = 25.0  # Reference ambient temperature for thermal drift (C)
+C_LIGHT: float = 299_792_458.0  # Speed of light in vacuum (m/s)
+
+
+# ---------------------------------------------------------------------------
+# Enums & solver-emitted warnings
+# ---------------------------------------------------------------------------
+class Fidelity(str, Enum):
+    """Data fidelity tier for an RF stage."""
+
+    ESTIMATED = "ESTIMATED"
+    DATASHEET = "DATASHEET"
+    SPARAM = "SPARAM"
+    EVB_MEASURED = "EVB_MEASURED"
+
+
+class WarningSeverity(str, Enum):
+    """Severity level for solver-emitted audit warnings."""
+
+    INFO = "info"
+    WARNING = "warning"
+    CRITICAL = "critical"
+
+
+class AuditWarning(BaseModel):
+    """Structured diagnostic warning emitted by physics solvers."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: str
+    severity: WarningSeverity
+    stage_id: str | None = None
+    message: str
+    freq_hz: float | None = None
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# S-parameter container
+# ---------------------------------------------------------------------------
+class InlineSParams(BaseModel):
+    """In-memory 2-port S-parameter (and optional noise-parameter) data.
+
+    Supports both 1D ``(n_freq, 2, 2)`` and batched ``(..., n_freq, 2, 2)``
+    complex scattering arrays aligned with 1D strictly increasing ``freqs_hz``.
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    freqs_hz: np.ndarray
+    s: np.ndarray
+    z0_ohm: float = Field(default=50.0, gt=0.0)
+    f_min_db: np.ndarray | None = None
+    gamma_opt: np.ndarray | None = None
+    rn_ohm: np.ndarray | None = None
+
+    @model_validator(mode="after")
+    def _validate_shapes(self) -> Self:
+        freqs = np.asarray(self.freqs_hz, dtype=float)
+        if freqs.ndim != 1 or freqs.size < 1:
+            raise ValueError("InlineSParams.freqs_hz must be a non-empty 1D array.")
+        if not np.all(np.isfinite(freqs)) or np.any(freqs <= 0.0):
+            raise ValueError("InlineSParams.freqs_hz must be finite and > 0 Hz.")
+        if freqs.size > 1 and np.any(np.diff(freqs) <= 0.0):
+            raise ValueError("InlineSParams.freqs_hz must be strictly increasing.")
+
+        s_arr = np.asarray(self.s, dtype=np.complex128)
+        if s_arr.ndim < 3 or s_arr.shape[-2:] != (2, 2):
+            raise ValueError("InlineSParams.s must have shape (..., n_freq, 2, 2).")
+        if s_arr.shape[-3] != freqs.size:
+            raise ValueError(
+                f"InlineSParams.s frequency axis ({s_arr.shape[-3]}) does not match "
+                f"freqs_hz length ({freqs.size})."
+            )
+        if not np.all(np.isfinite(s_arr)):
+            raise ValueError("InlineSParams.s contains non-finite values.")
+
+        self.freqs_hz = freqs
+        self.s = s_arr
+
+        n_freq = freqs.size
+        if self.f_min_db is not None:
+            fmin = np.asarray(self.f_min_db, dtype=float)
+            if fmin.shape[-1] != n_freq or np.any(fmin < 0.0):
+                raise ValueError("InlineSParams.f_min_db must align with freqs_hz and be >= 0 dB.")
+            self.f_min_db = fmin
+        if self.gamma_opt is not None:
+            gopt = np.asarray(self.gamma_opt, dtype=np.complex128)
+            if gopt.shape[-1] != n_freq or np.any(np.abs(gopt) >= 1.0):
+                raise ValueError("InlineSParams.gamma_opt must align with freqs_hz and have |Gamma_opt| < 1.")
+            self.gamma_opt = gopt
+        if self.rn_ohm is not None:
+            rn = np.asarray(self.rn_ohm, dtype=float)
+            if rn.shape[-1] != n_freq or np.any(rn < 0.0):
+                raise ValueError("InlineSParams.rn_ohm must align with freqs_hz and be >= 0 Ohm.")
+            self.rn_ohm = rn
+
+        return self
+
+
+# ---------------------------------------------------------------------------
+# Base RFNode & .s2p override contract
+# ---------------------------------------------------------------------------
+_SPARAM_PROTECTED_GAIN_FIELDS = frozenset({"gain_db", "insertion_loss_db", "conversion_gain_db"})
+
+
+class RFNode(BaseModel):
+    """Base schema for any 1-port/2-port RF component in a receiver chain."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    id: str = Field(min_length=1)
+    name: str = ""
+    kind: str
+    fidelity: Fidelity = Fidelity.ESTIMATED
+    is_passive: bool = True
+    z0_ohm: float = Field(default=50.0, gt=0.0)
+    t_phys_k: float | None = Field(default=None, ge=0.0)
+    s2p_path: Path | None = None
+    s_params: InlineSParams | None = None
+    gain_delta_db: float | None = None
+    bypassed: bool = False
+    dc_power_w: float = Field(default=0.0, ge=0.0)
+    cost_usd: float | None = Field(default=None, ge=0.0)
+
+    @property
+    def is_sparam_backed(self) -> bool:
+        """True if stage frequency response comes from Touchstone or inline S-parameters."""
+        return (
+            self.fidelity in (Fidelity.SPARAM, Fidelity.EVB_MEASURED)
+            or self.s2p_path is not None
+            or self.s_params is not None
+        )
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Return a validated copy, blocking silent scalar gain overwrites on .s2p nodes.
+
+        SPEC_v10 Section 2 / 3.2: On `.s2p`-backed nodes (`SPARAM` / `EVB_MEASURED`),
+        scalar gain/loss fields are protected against silent overwrite; callers must set
+        `gain_delta_db` or explicitly call `.to_parametric()`.
+        """
+        if update:
+            forbidden = _SPARAM_PROTECTED_GAIN_FIELDS.intersection(update.keys())
+            if forbidden and self.is_sparam_backed:
+                raise ValueError(
+                    f"Node '{self.id}' is .s2p-backed; cannot silently overwrite {sorted(forbidden)}. "
+                    "Use .model_copy(update={'gain_delta_db': ...}) or call .to_parametric()."
+                )
+
+        data: dict[str, Any] = {}
+        for field_name in type(self).model_fields:
+            val = getattr(self, field_name)
+            data[field_name] = copy.deepcopy(val) if deep else val
+        if update:
+            data.update(update)
+        return type(self).model_validate(data)
+
+    def to_parametric(self, **overrides: Any) -> Self:
+        """Detach S-parameter backing and return a validated parametric node."""
+        data: dict[str, Any] = {
+            field_name: getattr(self, field_name)
+            for field_name in type(self).model_fields
+        }
+        data["s2p_path"] = None
+        data["s_params"] = None
+        data["gain_delta_db"] = None
+        if data["fidelity"] in (Fidelity.SPARAM, Fidelity.EVB_MEASURED):
+            data["fidelity"] = Fidelity.DATASHEET
+        data.update(overrides)
+        return type(self).model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# Concrete Phase 1 Core COTS RFNode Primitives
+# ---------------------------------------------------------------------------
+class Antenna(RFNode):
+    """Receive antenna interface (IEEE vs realized gain and ITU-R P.372 noise temp)."""
+
+    kind: Literal["antenna"] = "antenna"
+    is_passive: bool = True
+    vswr: float = Field(default=1.0, ge=1.0)
+    gamma_complex: complex | None = None
+    gain_type: Literal["ieee", "realized"] = "ieee"
+    gain_db: float = 0.0
+    t_ant_mode: Literal["ieee_290k", "quiet_rural", "residential", "urban", "custom"] = "ieee_290k"
+    t_ant_k: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_antenna(self) -> Self:
+        if self.gamma_complex is not None and abs(self.gamma_complex) >= 1.0:
+            raise ValueError("Antenna gamma_complex must satisfy |Gamma| < 1.")
+        if self.t_ant_mode == "custom" and self.t_ant_k is None:
+            raise ValueError("Antenna with t_ant_mode='custom' requires t_ant_k.")
+        return self
+
+    def reflection_coeff(self, freqs_hz: np.ndarray) -> np.ndarray:
+        """Return complex source reflection coefficient Gamma_ant over freqs_hz."""
+        freqs = np.asarray(freqs_hz, dtype=float)
+        if self.gamma_complex is not None:
+            return np.full(freqs.shape, self.gamma_complex, dtype=np.complex128)
+        mag = (self.vswr - 1.0) / (self.vswr + 1.0)
+        return np.full(freqs.shape, complex(mag, 0.0), dtype=np.complex128)
+
+    def noise_temp_k(self, freqs_hz: np.ndarray) -> np.ndarray:
+        """Return external antenna noise temperature T_ant(f) in Kelvin.
+
+        Uses IEEE T0=290 K, custom scalar T_ant, or ITU-R P.372 man-made + galactic curves.
+        """
+        freqs = np.asarray(freqs_hz, dtype=float)
+        if self.t_ant_mode == "ieee_290k":
+            return np.full(freqs.shape, T0_K, dtype=float)
+        if self.t_ant_mode == "custom":
+            assert self.t_ant_k is not None
+            return np.full(freqs.shape, float(self.t_ant_k), dtype=float)
+
+        # ITU-R P.372-16 man-made noise coefficients: Fa = c - d * log10(f_MHz)
+        coeffs = {
+            "quiet_rural": (53.6, 28.6),
+            "residential": (72.5, 27.7),
+            "urban": (76.8, 27.7),
+        }
+        c_val, d_val = coeffs[self.t_ant_mode]
+        f_mhz = np.maximum(freqs / 1e6, 0.1)
+        fa_manmade_db = c_val - d_val * np.log10(f_mhz)
+        fa_galactic_db = 52.0 - 23.0 * np.log10(f_mhz)
+        t_ext = T0_K * (10.0 ** (fa_manmade_db / 10.0) + 10.0 ** (fa_galactic_db / 10.0))
+        return np.maximum(t_ext, 50.0)
+
+
+class SurgeArrestor(RFNode):
+    """Coaxial lightning/EMP surge arrestor."""
+
+    kind: Literal["surge_arrestor"] = "surge_arrestor"
+    is_passive: bool = True
+    insertion_loss_db: float = Field(default=0.2, ge=0.0)
+    vswr: float = Field(default=1.15, ge=1.0)
+    f_low_cutoff_hz: float = Field(default=1e6, ge=0.0)
+    p_max_cw_dbm: float = 50.0
+    p_max_peak_dbm: float = 60.0
+
+
+class TransmissionLine(RFNode):
+    """Dispersive lossy coaxial cable / transmission line."""
+
+    kind: Literal["transmission_line"] = "transmission_line"
+    is_passive: bool = True
+    length_m: float = Field(default=1.0, ge=0.0)
+    velocity_factor: float = Field(default=0.82, gt=0.0, le=1.0)
+    z0_line_ohm: float = Field(default=50.0, gt=0.0)
+    alpha_skin_db_per_m_sqrt_ghz: float = Field(default=0.2, ge=0.0)
+    alpha_diel_db_per_m_ghz: float = Field(default=0.05, ge=0.0)
+    dc_resistance_ohm_per_m: float = Field(default=0.0, ge=0.0)
+    phase_tempco_ppm_per_c: float = 0.0
+
+
+class BiasTee(RFNode):
+    """Wideband RF/DC bias injector for remote mast-head LNA powering."""
+
+    kind: Literal["bias_tee"] = "bias_tee"
+    is_passive: bool = True
+    insertion_loss_db: float = Field(default=0.5, ge=0.0)
+    vswr: float = Field(default=1.25, ge=1.0)
+    f_low_cutoff_hz: float = Field(default=10e6, ge=0.0)
+    resonance_notches: list[tuple[float, float, float]] = Field(default_factory=list)
+    dc_resistance_ohm: float = Field(default=0.5, ge=0.0)
+    i_max_a: float = Field(default=0.5, gt=0.0)
+
+
+class Limiter(RFNode):
+    """PIN / Schottky RF power limiter."""
+
+    kind: Literal["limiter"] = "limiter"
+    is_passive: bool = True
+    insertion_loss_db: float = Field(default=0.5, ge=0.0)
+    vswr: float = Field(default=1.2, ge=1.0)
+    clamping_threshold_dbm: float = 10.0
+    flat_leakage_dbm: float = 15.0
+    iip3_dbm: float | None = None
+    iip2_dbm: float | None = None
+    p1db_dbm: float | None = None
+    p_max_cw_dbm: float = 40.0
+    p_max_peak_dbm: float = 50.0
+    i_rms_max_a: float = Field(default=1.0, gt=0.0)
+    v_peak_max_v: float = Field(default=50.0, gt=0.0)
+    recovery_time_s: float = Field(default=100e-9, ge=0.0)
+
+
+class Switch(RFNode):
+    """RF solid-state / electromechanical switch."""
+
+    kind: Literal["switch"] = "switch"
+    is_passive: bool = True
+    insertion_loss_db: float = Field(default=0.6, ge=0.0)
+    isolation_db: float = Field(default=50.0, ge=0.0)
+    vswr: float = Field(default=1.2, ge=1.0)
+    iip3_dbm: float | None = 55.0
+    iip2_dbm: float | None = 90.0
+    p1db_dbm: float | None = 30.0
+    p_max_cw_dbm: float = 30.0
+    # Strictly optional plugin fields (inert unless populated)
+    p_max_hot_switch_dbm: float | None = None
+    video_feedthrough_settling_s: float | None = None
+    sub_200mhz_iip3_curve: Any = None
+
+
+class Filter(RFNode):
+    """Analytical or .s2p RF/IF filter with configurable stopband leakage floor."""
+
+    kind: Literal["filter"] = "filter"
+    is_passive: bool = True
+    insertion_loss_db: float = Field(default=1.5, ge=0.0)
+    vswr: float = Field(default=1.3, ge=1.0)
+    filter_response: Literal["lowpass", "highpass", "bandpass"] = "bandpass"
+    topology: Literal["butterworth", "chebyshev", "bessel", "scalar"] = "butterworth"
+    order: int = Field(default=5, ge=1)
+    f_low_hz: float | None = Field(default=None, gt=0.0)
+    f_high_hz: float | None = Field(default=None, gt=0.0)
+    ripple_db: float = Field(default=0.1, gt=0.0)
+    stopband_floor_db: float = Field(default=-55.0, le=0.0)
+    reentry_center_hz: float | None = Field(default=None, gt=0.0)
+    reentry_depth_db: float | None = Field(default=None, le=0.0)
+    fc_tolerance_frac: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _validate_cutoffs(self) -> Self:
+        if self.topology == "scalar" or self.is_sparam_backed:
+            return self
+        if self.filter_response == "bandpass":
+            if self.f_low_hz is None or self.f_high_hz is None:
+                raise ValueError("Bandpass Filter requires both f_low_hz and f_high_hz.")
+            if self.f_low_hz >= self.f_high_hz:
+                raise ValueError("Bandpass Filter requires f_low_hz < f_high_hz.")
+        elif self.filter_response == "lowpass":
+            if self.f_high_hz is None:
+                raise ValueError("Lowpass Filter requires f_high_hz.")
+        elif self.filter_response == "highpass":
+            if self.f_low_hz is None:
+                raise ValueError("Highpass Filter requires f_low_hz.")
+        return self
+
+
+class LNA(RFNode):
+    """Active RF/IF amplifier stage (LNA, driver, VGA)."""
+
+    kind: Literal["lna"] = "lna"
+    is_passive: bool = False
+    gain_db: float = 15.0
+    nf_db: float = Field(default=1.5, ge=0.0)
+    iip3_dbm: float | None = 10.0
+    iip2_dbm: float | None = 40.0
+    p1db_dbm: float | None = 0.0
+    p_max_cw_dbm: float = 15.0
+    vswr_in: float = Field(default=1.0, ge=1.0)
+    vswr_out: float = Field(default=1.0, ge=1.0)
+    s11_complex: complex | None = None
+    s22_complex: complex | None = None
+    s12_db: float = -40.0
+    bypass_loss_db: float | None = Field(default=None, ge=0.0)
+    v_gate_peak_max_v: float | None = Field(default=None, gt=0.0)
+    # Optional Touchstone noise parameters (Rn strictly in SI Ohms)
+    f_min_db: float | None = Field(default=None, ge=0.0)
+    gamma_opt: complex | None = None
+    rn_ohm: float | None = Field(default=None, ge=0.0)
+    # Optional active thermal drift scalars
+    gain_tempco_db_per_c: float = 0.0
+    nf_tempco_db_per_c: float = 0.0
+    # Strictly optional plugin field (inert unless populated)
+    am_pm_deg_at_p1db: float | None = None
+
+    @model_validator(mode="after")
+    def _validate_lna(self) -> Self:
+        if self.s11_complex is not None and abs(self.s11_complex) >= 1.0:
+            raise ValueError("LNA s11_complex must satisfy |s11| < 1 for passive port reference.")
+        if self.s22_complex is not None and abs(self.s22_complex) >= 1.0:
+            raise ValueError("LNA s22_complex must satisfy |s22| < 1 for passive port reference.")
+        if self.gamma_opt is not None and abs(self.gamma_opt) >= 1.0:
+            raise ValueError("LNA gamma_opt must satisfy |Gamma_opt| < 1.")
+        return self
+
+
+class DSA(RFNode):
+    """Digital step attenuator."""
+
+    kind: Literal["dsa"] = "dsa"
+    is_passive: bool = True
+    attenuation_db: float = Field(default=0.0, ge=0.0)
+    min_loss_db: float = Field(default=0.0, ge=0.0)
+    step_db: float = Field(default=0.5, gt=0.0)
+    max_attenuation_db: float = Field(default=31.5, ge=0.0)
+    vswr: float = Field(default=1.0, ge=1.0)
+    iip3_dbm: float | None = None
+    iip2_dbm: float | None = None
+    p1db_dbm: float | None = None
+    p_max_cw_dbm: float = 24.0
+
+
+class Mixer(RFNode):
+    """Frequency-translating mixer (passive or active, SSB or DSB noise spec)."""
+
+    kind: Literal["mixer"] = "mixer"
+    is_passive: bool = True
+    conversion_gain_db: float = -7.0
+    nf_db: float = Field(default=7.5, gt=0.0)
+    nf_spec_type: Literal["ssb", "dsb"] = "ssb"
+    lo_side: Literal["high", "low"] = "low"
+    mixing_mode: Literal["diff", "sum"] = "diff"
+    lo_freq_hz: float = Field(default=1e9, gt=0.0)
+    r_irm_db: float = Field(default=0.0, ge=0.0)
+    lo_drive_nom_dbm: float = 13.0
+    iip3_dbm: float | None = 20.0
+    iip2_dbm: float | None = 50.0
+    p1db_dbm: float | None = 10.0
+    p_max_cw_dbm: float = 20.0
+    vswr_rf: float = Field(default=1.0, ge=1.0)
+    vswr_if: float = Field(default=1.0, ge=1.0)
+    s11_rf_complex: complex | None = None
+    s22_if_complex: complex | None = None
+    lo_to_rf_iso_db: float = Field(default=40.0, ge=0.0)
+    rf_to_if_iso_db: float = Field(default=30.0, ge=0.0)
+    gain_tempco_db_per_c: float = 0.0
+    nf_tempco_db_per_c: float = 0.0
+    # Strictly optional plugin field (inert unless populated)
+    lo_drive_derating_curve: Any = None
+
+    @model_validator(mode="after")
+    def _validate_mixer(self) -> Self:
+        if self.s11_rf_complex is not None and abs(self.s11_rf_complex) >= 1.0:
+            raise ValueError("Mixer s11_rf_complex must satisfy |s11_rf| < 1.")
+        if self.s22_if_complex is not None and abs(self.s22_if_complex) >= 1.0:
+            raise ValueError("Mixer s22_if_complex must satisfy |s22_if| < 1.")
+        return self
+
+
+class Balun(RFNode):
+    """Impedance-transforming single-ended-to-differential balun / transformer."""
+
+    kind: Literal["balun"] = "balun"
+    is_passive: bool = True
+    impedance_ratio_nz: float = Field(default=2.0, gt=0.0)
+    insertion_loss_db: float = Field(default=0.8, ge=0.0)
+    vswr: float = Field(default=1.2, ge=1.0)
+    amp_imbalance_db: float = Field(default=0.2, ge=0.0)
+    phase_imbalance_deg: float = Field(default=2.0, ge=0.0)
+
+
+class ADC(RFNode):
+    """High-speed RF/IF analog-to-digital converter."""
+
+    kind: Literal["adc"] = "adc"
+    is_passive: bool = False
+    fs_hz: float = Field(default=1e9, gt=0.0)
+    v_fs_pp_v: float | None = Field(default=None, gt=0.0)
+    p_fs_dbm: float | None = None
+    z_in_diff_ohm: float = Field(default=100.0, gt=0.0)
+    nsd_dbfs_hz: float = -155.0
+    enob: float = Field(default=10.5, gt=0.0)
+    sigma_t_int_s: float = Field(default=50e-15, ge=0.0)
+    f_adc_bw_hz: float = Field(default=6e9, gt=0.0)
+    noise_crest_sigma: float = Field(default=4.0, gt=0.0)
+    sfdr_db: float = Field(default=75.0, gt=0.0)
+    dither_power_dbfs: float | None = None
+    dither_crest_db: float | None = None
+    dither_band_hz: tuple[float, float] | None = None
+    clock_skew_ps: float = 0.0
+    f_clk_bw_hz: float | None = Field(default=None, gt=0.0)
+    # Strictly optional plugin fields (inert unless populated)
+    h_clk_curve: Any = None
+    dnl_spur_floor_dbfs: float | None = None
+    interleave_cal_poison_risk: bool | None = None
+
+
+AnyRFNode = Annotated[
+    Union[
+        Antenna,
+        SurgeArrestor,
+        TransmissionLine,
+        BiasTee,
+        Limiter,
+        Switch,
+        Filter,
+        LNA,
+        DSA,
+        Mixer,
+        Balun,
+        ADC,
+    ],
+    Field(discriminator="kind"),
+]
+
+
+# ---------------------------------------------------------------------------
+# System Requirements, DomainSegment, Chain & Native Python List Helpers
+# ---------------------------------------------------------------------------
+class RequirementSpec(BaseModel):
+    """Top-level receiver mission requirements (Phase 1 COMINT + Phase 2 nullable ELINT)."""
+
+    name: str = "spec"
+    f_min_hz: float = Field(gt=0.0)
+    f_max_hz: float = Field(gt=0.0)
+    rtbw_hz: float = Field(gt=0.0)
+    rbw_hz: float = Field(gt=0.0)
+    target_mds_dbm: float | None = None
+    target_field_uv_m: float | None = Field(default=None, gt=0.0)
+    ref_snr_db: float = 10.0
+    sfdr3_db: float = Field(default=70.0, gt=0.0)
+    sfdr2_db: float = Field(default=70.0, gt=0.0)
+    fixed_spur_sfdr_db: float = Field(default=75.0, gt=0.0)
+    image_rejection_db: float = Field(default=70.0, ge=0.0)
+    max_lpi_dbm: float = -90.0
+    temp_min_c: float = -40.0
+    temp_nom_c: float = 25.0
+    temp_max_c: float = 85.0
+    max_dc_power_w: float | None = Field(default=None, gt=0.0)
+    # Nullable Phase 2 Pulsed-ELINT fields (inert in Phase 1)
+    pulse_width_s: float | None = Field(default=None, gt=0.0)
+    pd: float | None = Field(default=None, gt=0.0, lt=1.0)
+    pfa: float | None = Field(default=None, gt=0.0, lt=1.0)
+    n_pulses: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_ranges(self) -> Self:
+        if self.f_min_hz >= self.f_max_hz:
+            raise ValueError("RequirementSpec requires f_min_hz < f_max_hz.")
+        if not (self.temp_min_c <= self.temp_nom_c <= self.temp_max_c):
+            raise ValueError("RequirementSpec requires temp_min_c <= temp_nom_c <= temp_max_c.")
+        return self
+
+
+class DomainSegment(BaseModel):
+    """Single-frequency-domain contiguous sub-chain between frequency translations."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    name: str
+    stages: list[AnyRFNode]
+    upstream_mixer_id: str | None = None
+
+
+class Chain(BaseModel):
+    """Ordered RF receiver chain enforcing unique node IDs across all stages."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    name: str = "chain"
+    stages: list[AnyRFNode] = Field(default_factory=list)
+    antenna: Antenna | None = None
+    adc: ADC | None = None
+    rbw_hz: float = Field(default=1e3, gt=0.0)
+    rtbw_hz: float = Field(default=20e6, gt=0.0)
+    snr_min_db: float = 10.0
+
+    @model_validator(mode="after")
+    def _validate_unique_ids(self) -> Self:
+        seen: set[str] = set()
+        nodes: list[RFNode] = list(self.stages)
+        if self.antenna is not None:
+            nodes.append(self.antenna)
+        if self.adc is not None:
+            nodes.append(self.adc)
+        for node in nodes:
+            if node.id in seen:
+                raise ValueError(f"Duplicate node.id '{node.id}' in Chain '{self.name}'.")
+            seen.add(node.id)
+        return self
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        """Return a validated Chain copy, re-enforcing unique node IDs."""
+        data: dict[str, Any] = {
+            field_name: copy.deepcopy(getattr(self, field_name)) if deep else getattr(self, field_name)
+            for field_name in type(self).model_fields
+        }
+        if update:
+            data.update(update)
+        return type(self).model_validate(data)
+
+
+def insert_stage(
+    chain: Chain,
+    before_id: str,
+    new_stage: RFNode,
+    *,
+    after: bool = False,
+) -> Chain:
+    """Return a new Chain with ``new_stage`` inserted before (or after) ``before_id``."""
+    idx = next((i for i, s in enumerate(chain.stages) if s.id == before_id), None)
+    if idx is None:
+        raise KeyError(f"Stage id '{before_id}' not found in Chain '{chain.name}'.")
+    insert_at = idx + 1 if after else idx
+    new_stages = [*chain.stages[:insert_at], new_stage, *chain.stages[insert_at:]]
+    return chain.model_copy(update={"stages": new_stages})
+
+
+def replace_stage(chain: Chain, node_id: str, new_stage: RFNode) -> Chain:
+    """Return a new Chain with stage ``node_id`` replaced by ``new_stage``."""
+    idx = next((i for i, s in enumerate(chain.stages) if s.id == node_id), None)
+    if idx is None:
+        raise KeyError(f"Stage id '{node_id}' not found in Chain '{chain.name}'.")
+    new_stages = [*chain.stages[:idx], new_stage, *chain.stages[idx + 1 :]]
+    return chain.model_copy(update={"stages": new_stages})
+
+
+def bypass_stage(chain: Chain, node_id: str, bypassed: bool = True) -> Chain:
+    """Return a new Chain with stage ``node_id`` marked bypassed (or un-bypassed)."""
+    idx = next((i for i, s in enumerate(chain.stages) if s.id == node_id), None)
+    if idx is None:
+        raise KeyError(f"Stage id '{node_id}' not found in Chain '{chain.name}'.")
+    updated = chain.stages[idx].model_copy(update={"bypassed": bypassed})
+    new_stages = [*chain.stages[:idx], updated, *chain.stages[idx + 1 :]]
+    return chain.model_copy(update={"stages": new_stages})
+
+
+# ---------------------------------------------------------------------------
+# Parametric Component Factory (Fidelity.ESTIMATED)
+# ---------------------------------------------------------------------------
+def ButterworthFilter(
+    id: str,
+    *,
+    f_low_hz: float | None = None,
+    f_high_hz: float | None = None,
+    order: int = 5,
+    insertion_loss_db: float = 1.5,
+    vswr: float = 1.3,
+    stopband_floor_db: float = -55.0,
+    reentry_center_hz: float | None = None,
+    reentry_depth_db: float | None = None,
+    t_phys_k: float | None = None,
+    name: str = "",
+) -> Filter:
+    """Construct a parametric Butterworth filter with configurable stopband floor."""
+    resp: Literal["lowpass", "highpass", "bandpass"]
+    if f_low_hz is not None and f_high_hz is not None:
+        resp = "bandpass"
+    elif f_high_hz is not None:
+        resp = "lowpass"
+    else:
+        resp = "highpass"
+    return Filter(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        filter_response=resp,
+        topology="butterworth",
+        order=order,
+        f_low_hz=f_low_hz,
+        f_high_hz=f_high_hz,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        stopband_floor_db=stopband_floor_db,
+        reentry_center_hz=reentry_center_hz,
+        reentry_depth_db=reentry_depth_db,
+        t_phys_k=t_phys_k,
+    )
+
+
+def ChebyshevFilter(
+    id: str,
+    *,
+    f_low_hz: float | None = None,
+    f_high_hz: float | None = None,
+    order: int = 5,
+    ripple_db: float = 0.1,
+    insertion_loss_db: float = 1.5,
+    vswr: float = 1.35,
+    stopband_floor_db: float = -55.0,
+    reentry_center_hz: float | None = None,
+    reentry_depth_db: float | None = None,
+    t_phys_k: float | None = None,
+    name: str = "",
+) -> Filter:
+    """Construct a parametric Chebyshev Type-I filter with configurable stopband floor."""
+    resp: Literal["lowpass", "highpass", "bandpass"]
+    if f_low_hz is not None and f_high_hz is not None:
+        resp = "bandpass"
+    elif f_high_hz is not None:
+        resp = "lowpass"
+    else:
+        resp = "highpass"
+    return Filter(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        filter_response=resp,
+        topology="chebyshev",
+        order=order,
+        ripple_db=ripple_db,
+        f_low_hz=f_low_hz,
+        f_high_hz=f_high_hz,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        stopband_floor_db=stopband_floor_db,
+        reentry_center_hz=reentry_center_hz,
+        reentry_depth_db=reentry_depth_db,
+        t_phys_k=t_phys_k,
+    )
+
+
+def BesselFilter(
+    id: str,
+    *,
+    f_low_hz: float | None = None,
+    f_high_hz: float | None = None,
+    order: int = 5,
+    insertion_loss_db: float = 1.5,
+    vswr: float = 1.25,
+    stopband_floor_db: float = -55.0,
+    reentry_center_hz: float | None = None,
+    reentry_depth_db: float | None = None,
+    t_phys_k: float | None = None,
+    name: str = "",
+) -> Filter:
+    """Construct a parametric Bessel linear-phase filter with configurable stopband floor."""
+    resp: Literal["lowpass", "highpass", "bandpass"]
+    if f_low_hz is not None and f_high_hz is not None:
+        resp = "bandpass"
+    elif f_high_hz is not None:
+        resp = "lowpass"
+    else:
+        resp = "highpass"
+    return Filter(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        filter_response=resp,
+        topology="bessel",
+        order=order,
+        f_low_hz=f_low_hz,
+        f_high_hz=f_high_hz,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        stopband_floor_db=stopband_floor_db,
+        reentry_center_hz=reentry_center_hz,
+        reentry_depth_db=reentry_depth_db,
+        t_phys_k=t_phys_k,
+    )
+
+
+def GenericLNA(
+    id: str,
+    *,
+    gain_db: float = 18.0,
+    nf_db: float = 1.5,
+    iip3_dbm: float = 10.0,
+    iip2_dbm: float = 40.0,
+    p1db_dbm: float = 0.0,
+    p_max_cw_dbm: float = 15.0,
+    vswr_in: float = 1.3,
+    vswr_out: float = 1.3,
+    s12_db: float = -40.0,
+    dc_power_w: float = 0.25,
+    name: str = "",
+) -> LNA:
+    """Construct a parametric LNA / gain block."""
+    return LNA(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        gain_db=gain_db,
+        nf_db=nf_db,
+        iip3_dbm=iip3_dbm,
+        iip2_dbm=iip2_dbm,
+        p1db_dbm=p1db_dbm,
+        p_max_cw_dbm=p_max_cw_dbm,
+        vswr_in=vswr_in,
+        vswr_out=vswr_out,
+        s12_db=s12_db,
+        dc_power_w=dc_power_w,
+    )
+
+
+def GenericMixer(
+    id: str,
+    *,
+    lo_freq_hz: float,
+    conversion_gain_db: float = -7.0,
+    nf_db: float = 7.5,
+    nf_spec_type: Literal["ssb", "dsb"] = "ssb",
+    lo_side: Literal["high", "low"] = "low",
+    r_irm_db: float = 0.0,
+    iip3_dbm: float = 20.0,
+    iip2_dbm: float = 50.0,
+    p1db_dbm: float = 10.0,
+    is_passive: bool = True,
+    vswr_rf: float = 1.3,
+    vswr_if: float = 1.3,
+    name: str = "",
+) -> Mixer:
+    """Construct a parametric frequency-translating mixer."""
+    return Mixer(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        is_passive=is_passive,
+        lo_freq_hz=lo_freq_hz,
+        conversion_gain_db=conversion_gain_db,
+        nf_db=nf_db,
+        nf_spec_type=nf_spec_type,
+        lo_side=lo_side,
+        r_irm_db=r_irm_db,
+        iip3_dbm=iip3_dbm,
+        iip2_dbm=iip2_dbm,
+        p1db_dbm=p1db_dbm,
+        vswr_rf=vswr_rf,
+        vswr_if=vswr_if,
+    )
+
+
+def GenericBalun(
+    id: str,
+    *,
+    impedance_ratio_nz: float = 2.0,
+    insertion_loss_db: float = 0.8,
+    vswr: float = 1.2,
+    amp_imbalance_db: float = 0.2,
+    phase_imbalance_deg: float = 2.0,
+    name: str = "",
+) -> Balun:
+    """Construct a parametric RF/IF impedance-transforming balun."""
+    return Balun(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        impedance_ratio_nz=impedance_ratio_nz,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        amp_imbalance_db=amp_imbalance_db,
+        phase_imbalance_deg=phase_imbalance_deg,
+    )
+
+
+def GenericDSA(
+    id: str,
+    *,
+    attenuation_db: float = 0.0,
+    min_loss_db: float = 0.8,
+    step_db: float = 0.5,
+    max_attenuation_db: float = 31.5,
+    vswr: float = 1.2,
+    iip3_dbm: float = 50.0,
+    name: str = "",
+) -> DSA:
+    """Construct a parametric digital step attenuator."""
+    return DSA(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        attenuation_db=attenuation_db,
+        min_loss_db=min_loss_db,
+        step_db=step_db,
+        max_attenuation_db=max_attenuation_db,
+        vswr=vswr,
+        iip3_dbm=iip3_dbm,
+    )
+
+
+def GenericSwitch(
+    id: str,
+    *,
+    insertion_loss_db: float = 0.6,
+    isolation_db: float = 50.0,
+    vswr: float = 1.2,
+    iip3_dbm: float = 55.0,
+    p_max_cw_dbm: float = 30.0,
+    name: str = "",
+) -> Switch:
+    """Construct a parametric RF switch."""
+    return Switch(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        insertion_loss_db=insertion_loss_db,
+        isolation_db=isolation_db,
+        vswr=vswr,
+        iip3_dbm=iip3_dbm,
+        p_max_cw_dbm=p_max_cw_dbm,
+    )
+
+
+def GenericLimiter(
+    id: str,
+    *,
+    insertion_loss_db: float = 0.5,
+    vswr: float = 1.2,
+    clamping_threshold_dbm: float = 10.0,
+    flat_leakage_dbm: float = 15.0,
+    p_max_cw_dbm: float = 40.0,
+    name: str = "",
+) -> Limiter:
+    """Construct a parametric PIN/Schottky limiter."""
+    return Limiter(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        clamping_threshold_dbm=clamping_threshold_dbm,
+        flat_leakage_dbm=flat_leakage_dbm,
+        p_max_cw_dbm=p_max_cw_dbm,
+    )
+
+
+def GenericBiasTee(
+    id: str,
+    *,
+    insertion_loss_db: float = 0.5,
+    vswr: float = 1.25,
+    f_low_cutoff_hz: float = 10e6,
+    dc_resistance_ohm: float = 0.5,
+    t_phys_k: float | None = None,
+    name: str = "",
+) -> BiasTee:
+    """Construct a parametric wideband bias-tee."""
+    return BiasTee(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        f_low_cutoff_hz=f_low_cutoff_hz,
+        dc_resistance_ohm=dc_resistance_ohm,
+        t_phys_k=t_phys_k,
+    )
+
+
+def GenericSurgeArrestor(
+    id: str,
+    *,
+    insertion_loss_db: float = 0.2,
+    vswr: float = 1.15,
+    f_low_cutoff_hz: float = 1e6,
+    t_phys_k: float | None = None,
+    name: str = "",
+) -> SurgeArrestor:
+    """Construct a parametric coaxial surge arrestor."""
+    return SurgeArrestor(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        insertion_loss_db=insertion_loss_db,
+        vswr=vswr,
+        f_low_cutoff_hz=f_low_cutoff_hz,
+        t_phys_k=t_phys_k,
+    )
+
+
+def CoaxCable(
+    id: str,
+    *,
+    length_m: float = 10.0,
+    velocity_factor: float = 0.82,
+    z0_line_ohm: float = 50.0,
+    alpha_skin_db_per_m_sqrt_ghz: float = 0.25,
+    alpha_diel_db_per_m_ghz: float = 0.05,
+    dc_resistance_ohm_per_m: float = 0.02,
+    phase_tempco_ppm_per_c: float = 0.0,
+    t_phys_k: float | None = None,
+    name: str = "",
+) -> TransmissionLine:
+    """Construct a parametric dispersive coaxial cable."""
+    return TransmissionLine(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        length_m=length_m,
+        velocity_factor=velocity_factor,
+        z0_line_ohm=z0_line_ohm,
+        alpha_skin_db_per_m_sqrt_ghz=alpha_skin_db_per_m_sqrt_ghz,
+        alpha_diel_db_per_m_ghz=alpha_diel_db_per_m_ghz,
+        dc_resistance_ohm_per_m=dc_resistance_ohm_per_m,
+        phase_tempco_ppm_per_c=phase_tempco_ppm_per_c,
+        t_phys_k=t_phys_k,
+    )
