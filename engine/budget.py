@@ -23,8 +23,16 @@ from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from scipy import optimize
 
-from engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, lin_to_db, w_to_dbm
+from engine.cascade import (
+    CascadeResult,
+    compute_pulsed_elint_sensitivity,
+    dbm_to_w,
+    evaluate_cascade,
+    lin_to_db,
+    w_to_dbm,
+)
 from engine.models import (
     ADC,
     C_LIGHT,
@@ -36,7 +44,16 @@ from engine.models import (
     AuditWarning,
     Balun,
     BiasTee,
+    ButterworthFilter,
     Chain,
+    FilterBranch,
+    GenericBalun,
+    GenericDSA,
+    GenericLimiter,
+    GenericLNA,
+    GenericMixer,
+    GenericMultiplier,
+    GenericSwitchedBank,
     Mixer,
     RequirementSpec,
     RFNode,
@@ -102,6 +119,12 @@ class BandBudgetResult(BaseModel):
     required_agc_dr_db: float | None = None
     nyquist_collisions_hz: list[float] = Field(default_factory=list)
     masthead_check: MastheadFeasibility | None = None
+    # Phase 2 Pulsed-ELINT companion fields (None when spec.pulse_width_s is None)
+    elint_b_det_hz: float | None = None
+    elint_snr_req_db: float | None = None
+    elint_req_mds_dbm: np.ndarray | None = None
+    elint_max_nf_db: np.ndarray | None = None
+    elint_min_iip3_dbm: np.ndarray | None = None
     warnings: list[AuditWarning] = Field(default_factory=list)
 
 
@@ -546,6 +569,40 @@ def compute_budget(
             masthead_res = check_masthead_feasibility(feed_stages, freqs, nf_budget_min)
             b_warns.extend(masthead_res.warnings)
 
+        # Companion Pulsed-ELINT matched-filter budget when spec.pulse_width_s is populated
+        elint_b_det: float | None = None
+        elint_snr_req: float | None = None
+        elint_req_mds: np.ndarray | None = None
+        elint_max_nf: np.ndarray | None = None
+        elint_min_iip3: np.ndarray | None = None
+        if spec.pulse_width_s is not None:
+            pd_val = spec.pd if spec.pd is not None else 0.9
+            pfa_val = spec.pfa if spec.pfa is not None else 1e-6
+            np_val = spec.n_pulses if spec.n_pulses is not None else 1
+            elint_b_det = 1.0 / float(spec.pulse_width_s)
+            ref_elint = compute_pulsed_elint_sensitivity(
+                t_ant_k + T0_K * (10.0 ** (ref_nf_db / 10.0) - 1.0),
+                spec.pulse_width_s,
+                pd=pd_val,
+                pfa=pfa_val,
+                n_pulses=np_val,
+            )
+            elint_snr_req = ref_elint.snr_required_db
+            if spec.target_elint_mds_dbm is not None:
+                elint_req_mds = np.full_like(freqs, float(spec.target_elint_mds_dbm))
+            else:
+                elint_req_mds = ref_elint.mds_elint_dbm
+            p_n_elint_max = dbm_to_w(elint_req_mds - elint_snr_req)
+            t_sys_elint_max = p_n_elint_max / (K_BOLTZMANN * elint_b_det)
+            t_rx_elint_max = t_sys_elint_max - t_ant_k
+            elint_max_nf = np.where(
+                t_rx_elint_max > 0.0,
+                lin_to_db(1.0 + np.maximum(t_rx_elint_max, 0.0) / T0_K),
+                np.nan,
+            )
+            elint_n_floor = w_to_dbm(K_BOLTZMANN * np.maximum(t_sys_elint_max, t_ant_k) * elint_b_det)
+            elint_min_iip3 = elint_n_floor + 1.5 * spec.sfdr3_db
+
         all_warnings.extend(b_warns)
         band_results[band.band_id] = BandBudgetResult(
             band_id=band.band_id,
@@ -569,6 +626,11 @@ def compute_budget(
             required_agc_dr_db=req_agc_dr_db,
             nyquist_collisions_hz=nyquist_collisions,
             masthead_check=masthead_res,
+            elint_b_det_hz=elint_b_det,
+            elint_snr_req_db=elint_snr_req,
+            elint_req_mds_dbm=elint_req_mds,
+            elint_max_nf_db=elint_max_nf,
+            elint_min_iip3_dbm=elint_min_iip3,
             warnings=b_warns,
         )
 
@@ -780,5 +842,493 @@ def level_chain_gain(
         stage_p1db_margins_db=stage_p1db_margins,
         bottleneck_p1db_stage_id=bottleneck_stage,
         converged=converged,
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Starter Architecture Synthesis & Multi-Band Gain Distribution
+# ---------------------------------------------------------------------------
+class SuggestedArchitecture(BaseModel):
+    """Editable starter RF receiver topology synthesized from RequirementSpec."""
+
+    architecture_kind: Literal["direct_rf", "single_superhet", "dual_superhet"]
+    title: str
+    rationale: str
+    chain: Chain
+    suboctave_breaks_hz: list[tuple[float, float]]
+    candidate_if1_hz: float | None = None
+    candidate_if2_hz: float | None = None
+
+
+def _build_suboctave_bank(
+    bank_id: str,
+    f_min_hz: float,
+    f_max_hz: float,
+    *,
+    ratio: float = 1.75,
+) -> tuple[RFNode, list[tuple[float, float]]]:
+    """Generate sub-octave SwitchedBank branches (or single Filter if f_max/f_min <= ratio)."""
+    breaks: list[tuple[float, float]] = []
+    f_curr = float(f_min_hz)
+    while f_curr < f_max_hz * 0.999:
+        f_hi = min(f_max_hz, f_curr * ratio)
+        breaks.append((f_curr, f_hi))
+        f_curr = f_hi
+
+    if len(breaks) == 1:
+        flt = ButterworthFilter(
+            f"{bank_id}_flt",
+            f_low_hz=max(1e6, 0.9 * breaks[0][0]),
+            f_high_hz=1.1 * breaks[0][1],
+            order=5,
+            insertion_loss_db=1.5,
+        )
+        return flt, breaks
+
+    branches: list[FilterBranch] = []
+    for idx, (flo, fhi) in enumerate(breaks):
+        flt = ButterworthFilter(
+            f"{bank_id}_b{idx + 1}_bpf",
+            f_low_hz=max(1e6, 0.92 * flo),
+            f_high_hz=1.08 * fhi,
+            order=5,
+            insertion_loss_db=1.8,
+        )
+        branches.append(
+            FilterBranch(
+                branch_id=f"band_{idx + 1}",
+                f_low_hz=flo,
+                f_high_hz=fhi,
+                stages=[flt],
+            )
+        )
+    bank = GenericSwitchedBank(
+        bank_id,
+        branches=branches,
+        switch_loss_db=0.7,
+        switch_isolation_db=50.0,
+        c_junc_f=0.05e-12,
+    )
+    return bank, breaks
+
+
+def suggest_architectures(
+    spec: RequirementSpec,
+    *,
+    antenna: Antenna | None = None,
+    adc: ADC | None = None,
+    max_blocker_dbm: float = -30.0,
+) -> list[SuggestedArchitecture]:
+    """Synthesize 2-3 clean, editable starter ReceiverArchitectures from RequirementSpec.
+
+    SPEC_v10 Section 3.1:
+    - Generates sub-octave preselector band breaks, candidate IFs, Nyquist dead-zone
+      avoidance, and initial parametric stage allocations.
+    - For f_max <= 6 GHz: Direct-RF Sampling + Single-Superheterodyne.
+    - For f_max > 6 GHz: Single-Superheterodyne + Dual-Superheterodyne (up-converting 1st IF).
+    """
+    del max_blocker_dbm
+    ant = antenna or Antenna(
+        id="ant1",
+        name="Wideband RX Antenna",
+        vswr=2.0,
+        gain_type="ieee",
+        gain_db=2.0,
+        t_ant_mode="residential" if spec.f_min_hz < 300e6 else "ieee_290k",
+    )
+    preselector, breaks = _build_suboctave_bank("presel_bank", spec.f_min_hz, spec.f_max_hz)
+    suggestions: list[SuggestedArchitecture] = []
+
+    if spec.f_max_hz <= 6.0e9:
+        # 1. Direct-RF Sampling
+        fs_cand = max(2.5 * spec.f_max_hz, 3.0e9) if spec.f_max_hz <= 2.4e9 else 4.0e9
+        adc_drf = adc or ADC(
+            id="adc1",
+            name=f"{fs_cand / 1e9:.1f} GSPS Direct-RF ADC",
+            fs_hz=fs_cand,
+            p_fs_dbm=10.0,
+            z_in_diff_ohm=100.0,
+            nsd_dbfs_hz=-153.0,
+            enob=10.5,
+            f_adc_bw_hz=max(1.5 * spec.f_max_hz, 6.0e9),
+            sfdr_db=76.0,
+            dc_power_w=2.8,
+        )
+        drf_chain = Chain(
+            name=f"{spec.name} (Direct-RF)",
+            antenna=ant,
+            adc=adc_drf,
+            rbw_hz=spec.rbw_hz,
+            rtbw_hz=spec.rtbw_hz,
+            snr_min_db=spec.ref_snr_db,
+            stages=[
+                GenericLimiter("lim1", insertion_loss_db=0.5, clamping_threshold_dbm=10.0),
+                preselector,
+                GenericLNA("lna1", gain_db=18.0, nf_db=1.4, iip3_dbm=14.0, p1db_dbm=2.0, dc_power_w=0.45),
+                GenericDSA("dsa1", attenuation_db=4.0, min_loss_db=0.8, iip3_dbm=52.0),
+                GenericLNA("lna2", gain_db=22.0, nf_db=2.5, iip3_dbm=24.0, p1db_dbm=15.0, dc_power_w=0.75),
+                GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
+            ],
+        )
+        suggestions.append(
+            SuggestedArchitecture(
+                architecture_kind="direct_rf",
+                title="Direct-RF Sampling Architecture",
+                rationale=(
+                    f"Direct digitization at fs={adc_drf.fs_hz / 1e9:.2f} GHz with sub-octave "
+                    f"SwitchedBank ({len(breaks)} band(s)); eliminates LO/mixer spurs below 6 GHz."
+                ),
+                chain=drf_chain,
+                suboctave_breaks_hz=breaks,
+            )
+        )
+
+    # 2. Single-Superheterodyne
+    if_center_sh = max(500e6, min(1.5e9, 0.25 * spec.f_max_hz + 350e6))
+    lo1_sh = spec.f_max_hz + if_center_sh
+    adc_sh = adc or ADC(
+        id="adc1",
+        name="1.5 GSPS IF ADC",
+        fs_hz=1.5e9 if if_center_sh > 300e6 else 500e6,
+        p_fs_dbm=10.0,
+        z_in_diff_ohm=100.0,
+        nsd_dbfs_hz=-155.0,
+        enob=11.0,
+        f_adc_bw_hz=2.5e9,
+        sfdr_db=78.0,
+        dc_power_w=2.0,
+    )
+    sh_chain = Chain(
+        name=f"{spec.name} (Single-Superhet)",
+        antenna=ant,
+        adc=adc_sh,
+        rbw_hz=spec.rbw_hz,
+        rtbw_hz=spec.rtbw_hz,
+        snr_min_db=spec.ref_snr_db,
+        stages=[
+            GenericLimiter("lim1", insertion_loss_db=0.5, clamping_threshold_dbm=10.0),
+            GenericLNA("lna1", gain_db=16.0, nf_db=1.5, iip3_dbm=14.0, p1db_dbm=2.0, dc_power_w=0.45),
+            preselector,
+            GenericMixer(
+                "mix1",
+                lo_freq_hz=lo1_sh,
+                lo_side="high",
+                conversion_gain_db=-7.5,
+                nf_db=8.0,
+                nf_spec_type="ssb",
+                r_irm_db=20.0,
+                iip3_dbm=22.0,
+                p1db_dbm=12.0,
+            ),
+            ButterworthFilter(
+                "if_bpf",
+                f_low_hz=max(50e6, if_center_sh - 0.6 * spec.rtbw_hz),
+                f_high_hz=lo1_sh - spec.f_min_hz + 0.6 * spec.rtbw_hz,
+                order=5,
+                insertion_loss_db=1.5,
+            ),
+            GenericDSA("dsa1", attenuation_db=4.0, min_loss_db=0.8, iip3_dbm=52.0),
+            GenericLNA("if_amp", gain_db=22.0, nf_db=2.5, iip3_dbm=25.0, p1db_dbm=15.0, dc_power_w=0.7),
+            GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
+        ],
+    )
+    suggestions.append(
+        SuggestedArchitecture(
+            architecture_kind="single_superhet",
+            title="Single-Superheterodyne (High-Side LO)",
+            rationale=(
+                f"High-side LO ({lo1_sh / 1e9:.2f} GHz) avoids in-band RF/image overlap across "
+                f"{len(breaks)} preselector sub-octave branch(es)."
+            ),
+            chain=sh_chain,
+            suboctave_breaks_hz=breaks,
+            candidate_if1_hz=if_center_sh,
+        )
+    )
+
+    if spec.f_max_hz > 6.0e9:
+        # 3. Dual-Superheterodyne (up/high IF1 -> clean IF2)
+        if1_nom = 6.0e9
+        if2_nom = 350e6
+        lo1_dual = spec.f_max_hz + if1_nom  # e.g. 24 GHz for 18 GHz top
+        lo2_dual = if1_nom - if2_nom
+        adc_dual = adc or ADC(
+            id="adc1",
+            name="1.2 GSPS IF2 ADC",
+            fs_hz=1.2e9,
+            p_fs_dbm=10.0,
+            z_in_diff_ohm=100.0,
+            nsd_dbfs_hz=-155.0,
+            enob=11.0,
+            f_adc_bw_hz=1.8e9,
+            sfdr_db=78.0,
+            n_interleave=2,
+            offset_spur_dbfs=-82.0,
+            timing_skew_rms_s=150e-15,
+            dc_power_w=1.8,
+        )
+        dual_chain = Chain(
+            name=f"{spec.name} (Dual-Superhet)",
+            antenna=ant,
+            adc=adc_dual,
+            rbw_hz=spec.rbw_hz,
+            rtbw_hz=spec.rtbw_hz,
+            snr_min_db=spec.ref_snr_db,
+            stages=[
+                GenericLimiter("lim1", insertion_loss_db=0.6, clamping_threshold_dbm=10.0),
+                GenericLNA("lna1", gain_db=17.0, nf_db=1.6, iip3_dbm=13.0, p1db_dbm=2.0, dc_power_w=0.55),
+                preselector,
+                GenericMixer(
+                    "mix1",
+                    lo_freq_hz=lo1_dual,
+                    lo_side="high",
+                    conversion_gain_db=-7.5,
+                    nf_db=8.0,
+                    nf_spec_type="ssb",
+                    r_irm_db=22.0,
+                    iip3_dbm=22.0,
+                    p1db_dbm=12.0,
+                ).model_copy(update={"lo_multiplier": GenericMultiplier("lo1_mult", factor=2)}),
+                ButterworthFilter(
+                    "if1_bpf",
+                    f_low_hz=max(1.0e9, if1_nom - 0.5 * spec.rtbw_hz),
+                    f_high_hz=lo1_dual - spec.f_min_hz + 0.5 * spec.rtbw_hz,
+                    order=5,
+                    insertion_loss_db=1.8,
+                ),
+                GenericLNA("if1_amp", gain_db=14.0, nf_db=2.2, iip3_dbm=22.0, p1db_dbm=12.0, dc_power_w=0.5),
+                GenericMixer(
+                    "mix2",
+                    lo_freq_hz=lo2_dual,
+                    lo_side="low",
+                    conversion_gain_db=-7.0,
+                    nf_db=7.5,
+                    nf_spec_type="ssb",
+                    r_irm_db=20.0,
+                    iip3_dbm=24.0,
+                    p1db_dbm=13.0,
+                ),
+                ButterworthFilter(
+                    "if2_bpf",
+                    f_low_hz=max(50e6, if2_nom - 0.8 * spec.rtbw_hz),
+                    f_high_hz=(lo1_dual - spec.f_min_hz - lo2_dual) + 0.8 * spec.rtbw_hz,
+                    order=5,
+                    insertion_loss_db=1.4,
+                ),
+                GenericDSA("dsa1", attenuation_db=4.0, min_loss_db=0.8, iip3_dbm=52.0),
+                GenericLNA("if2_amp", gain_db=20.0, nf_db=2.4, iip3_dbm=26.0, p1db_dbm=15.0, dc_power_w=0.7),
+                GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
+            ],
+        )
+        suggestions.append(
+            SuggestedArchitecture(
+                architecture_kind="dual_superhet",
+                title="Dual-Superheterodyne (High IF1 -> Clean IF2)",
+                rationale=(
+                    f"Microwave Dual-Superhet with LO1={lo1_dual / 1e9:.1f} GHz (x2 multiplier), "
+                    f"IF1 roofing filter, and IF2 digitization at fs={adc_dual.fs_hz / 1e9:.2f} GHz."
+                ),
+                chain=dual_chain,
+                suboctave_breaks_hz=breaks,
+                candidate_if1_hz=if1_nom,
+                candidate_if2_hz=if2_nom,
+            )
+        )
+
+    return suggestions
+
+
+class GainSynthesisResult(BaseModel):
+    """Multi-band constrained gain-distribution synthesis result."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    synthesized_chain: Chain
+    tunable_stage_ids: list[str]
+    parameter_values: dict[str, float]
+    band_loading_min_db: dict[str, float]
+    band_clipping_margin_min_db: dict[str, float]
+    band_p1db_margin_min_db: dict[str, float]
+    band_nf_max_db: dict[str, float]
+    band_iip3_min_dbm: dict[str, float]
+    converged: bool
+    warnings: list[AuditWarning] = Field(default_factory=list)
+
+
+def synthesize_gain_distribution(
+    chain: Chain,
+    tunable_stage_ids: Sequence[str],
+    bands: Sequence[BandSpec],
+    *,
+    adc: ADC | None = None,
+    target_adc_loading_db: float = 8.0,
+    min_p1db_margin_db: float = 3.0,
+    min_clip_margin_db: float = 3.0,
+    nf_weight: float = 1.0,
+    iip3_weight: float = 1.0,
+    temp_corners: Sequence[float] = (-40.0, 25.0, 85.0),
+    quantize_dsa_step: bool = True,
+) -> GainSynthesisResult:
+    """Multi-band constrained gain/attenuation distribution solver (SPEC_v10 §3.1).
+
+    Optimizes multiple tunable stages simultaneously across bands and temperature corners,
+    balancing ADC noise loading, stage P1dB margins, ADC die-pin clipping margins,
+    cascaded NF, and cascaded IIP3 (preserving .s2p gain_delta_db contract).
+    """
+    adc_eff = adc or chain.adc
+    if adc_eff is None:
+        raise ValueError("synthesize_gain_distribution requires an ADC on Chain.adc or adc argument.")
+    if len(tunable_stage_ids) == 0 or len(bands) == 0:
+        raise ValueError("synthesize_gain_distribution requires at least one stage ID and one BandSpec.")
+
+    p_fs_dbm, v_fs_die_pk, adc_nsd_dbm_hz, fs_warns = resolve_adc_fullscale(adc_eff)
+    warnings: list[AuditWarning] = list(fs_warns)
+
+    param_specs: list[tuple[str, RFNode, str, float, float, float]] = []
+    for sid in tunable_stage_ids:
+        st = next((s for s in chain.stages if s.id == sid), None)
+        if st is None:
+            raise KeyError(f"Stage id '{sid}' not found in Chain '{chain.name}'.")
+        pname, curr, lo, hi, _ = _resolve_levelable_param(st)
+        param_specs.append((sid, st, pname, curr, lo, hi))
+
+    band_grids = [(b, np.linspace(b.f_low_hz, b.f_high_hz, max(3, min(b.n_points, 7)))) for b in bands]
+    x0 = np.array([item[3] for item in param_specs], dtype=float)
+    bounds = [(item[4], item[5]) for item in param_specs]
+
+    def _build_chain(vec: np.ndarray) -> Chain:
+        ch = chain
+        for val, (sid, st, pname, _, _, _) in zip(vec, param_specs):
+            ch = replace_stage(ch, sid, st.model_copy(update={pname: float(val)}))
+        return ch
+
+    def _objective(vec: np.ndarray) -> float:
+        ch = _build_chain(vec)
+        loss = 0.0
+        for b, freqs in band_grids:
+            for tc in temp_corners:
+                res = evaluate_cascade(ch, freqs, p_avail_s_dbm=b.max_blocker_dbm, temp_c=float(tc))
+                if np.any(res.oscillation_hazard_mask):
+                    return 1e6
+                n0_adc_dbm_hz = w_to_dbm(K_BOLTZMANN * res.t_sys_k * res.g_t_tot)
+                load_db = n0_adc_dbm_hz - adc_nsd_dbm_hz
+                # Penalize deviation from target ADC loading
+                loss += float(np.mean((load_db - target_adc_loading_db) ** 2))
+
+                # Die-pin composite clipping margin
+                v_pk_blk = np.sqrt(2.0 * adc_eff.z_in_diff_ohm * np.maximum(res.p_del_load_w, 0.0))
+                v_rms_n = np.sqrt(
+                    adc_eff.z_in_diff_ohm * K_BOLTZMANN * res.t_sys_k * res.g_t_tot * adc_eff.f_adc_bw_hz
+                )
+                v_comp = v_pk_blk + adc_eff.noise_crest_sigma * v_rms_n
+                clip_mgn = float(np.nanmin(20.0 * np.log10(v_fs_die_pk / np.maximum(v_comp, 1e-30))))
+                if clip_mgn < min_clip_margin_db:
+                    loss += 25.0 * ((min_clip_margin_db - clip_mgn) ** 2)
+
+                # Stage P1dB margins
+                for k, st in enumerate(ch.stages):
+                    p1_50 = getattr(st, "p1db_dbm", None)
+                    if p1_50 is None or st.bypassed:
+                        continue
+                    mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
+                    p1_del = w_to_dbm(dbm_to_w(float(p1_50)) * mismatch_50)
+                    mgn = float(np.nanmin(p1_del - res.p_del_stage_dbm[k]))
+                    if mgn < min_p1db_margin_db:
+                        loss += 25.0 * ((min_p1db_margin_db - mgn) ** 2)
+
+                if abs(tc - 25.0) < 1e-6 or len(temp_corners) == 1:
+                    loss += 0.1 * nf_weight * float(np.nanmax(res.nf_ieee_db))
+                    loss -= 0.05 * iip3_weight * float(np.nanmin(res.iip3_dbm))
+        return loss
+
+    opt = optimize.minimize(
+        _objective,
+        x0,
+        method="Powell",
+        bounds=bounds,
+        options={"maxiter": 60, "ftol": 1e-4, "xtol": 1e-2},
+    )
+    best_vec = np.clip(opt.x, [b[0] for b in bounds], [b[1] for b in bounds])
+
+    # Optional DSA step quantization
+    final_vals: dict[str, float] = {}
+    for idx, (sid, st, pname, _, lo, hi) in enumerate(param_specs):
+        val = float(best_vec[idx])
+        if quantize_dsa_step and isinstance(st, DSA) and not st.is_sparam_backed:
+            val = float(np.clip(round(val / st.step_db) * st.step_db, lo, hi))
+        best_vec[idx] = val
+        final_vals[f"{sid}.{pname}"] = val
+
+    synth_chain = _build_chain(best_vec)
+
+    band_load: dict[str, float] = {}
+    band_clip: dict[str, float] = {}
+    band_p1db: dict[str, float] = {}
+    band_nf: dict[str, float] = {}
+    band_iip3: dict[str, float] = {}
+
+    all_ok = True
+    for b, freqs in band_grids:
+        worst_load = float("inf")
+        worst_clip = float("inf")
+        worst_p1 = float("inf")
+        max_nf = -float("inf")
+        min_iip3 = float("inf")
+        for tc in temp_corners:
+            res = evaluate_cascade(synth_chain, freqs, p_avail_s_dbm=b.max_blocker_dbm, temp_c=float(tc))
+            warnings.extend(res.warnings)
+            load_db = w_to_dbm(K_BOLTZMANN * res.t_sys_k * res.g_t_tot) - adc_nsd_dbm_hz
+            worst_load = min(worst_load, float(np.nanmin(load_db)))
+
+            v_pk_blk = np.sqrt(2.0 * adc_eff.z_in_diff_ohm * np.maximum(res.p_del_load_w, 0.0))
+            v_rms_n = np.sqrt(
+                adc_eff.z_in_diff_ohm * K_BOLTZMANN * res.t_sys_k * res.g_t_tot * adc_eff.f_adc_bw_hz
+            )
+            v_comp = v_pk_blk + adc_eff.noise_crest_sigma * v_rms_n
+            clip_mgn = float(np.nanmin(20.0 * np.log10(v_fs_die_pk / np.maximum(v_comp, 1e-30))))
+            worst_clip = min(worst_clip, clip_mgn)
+
+            for k, st in enumerate(synth_chain.stages):
+                p1_50 = getattr(st, "p1db_dbm", None)
+                if p1_50 is None or st.bypassed:
+                    continue
+                mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
+                p1_del = w_to_dbm(dbm_to_w(float(p1_50)) * mismatch_50)
+                worst_p1 = min(worst_p1, float(np.nanmin(p1_del - res.p_del_stage_dbm[k])))
+
+            max_nf = max(max_nf, float(np.nanmax(res.nf_ieee_db)))
+            min_iip3 = min(min_iip3, float(np.nanmin(res.iip3_dbm)))
+
+        band_load[b.band_id] = worst_load
+        band_clip[b.band_id] = worst_clip
+        band_p1db[b.band_id] = worst_p1
+        band_nf[b.band_id] = max_nf
+        band_iip3[b.band_id] = min_iip3
+        if worst_clip < min_clip_margin_db or worst_p1 < min_p1db_margin_db:
+            all_ok = False
+
+    if not all_ok:
+        warnings.append(
+            AuditWarning(
+                code="SYNTHESIS_CONSTRAINT_MARGIN_LOW",
+                severity=WarningSeverity.WARNING,
+                message=(
+                    "Multi-band gain synthesis completed with P1dB or ADC clipping margin "
+                    "below target across at least one band/temperature corner."
+                ),
+            )
+        )
+
+    return GainSynthesisResult(
+        synthesized_chain=synth_chain,
+        tunable_stage_ids=list(tunable_stage_ids),
+        parameter_values=final_vals,
+        band_loading_min_db=band_load,
+        band_clipping_margin_min_db=band_clip,
+        band_p1db_margin_min_db=band_p1db,
+        band_nf_max_db=band_nf,
+        band_iip3_min_dbm=band_iip3,
+        converged=bool(all_ok or opt.success),
         warnings=warnings,
     )

@@ -22,9 +22,17 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from engine.budget import BandBudgetResult, resolve_adc_fullscale
-from engine.cascade import CascadeResult, dbm_to_w, lin_to_db, w_to_dbm
-from engine.compare import ChainDiffResult, Sweep1DResult
+from engine.cascade import (
+    AGCSweepResult,
+    CascadeResult,
+    LPIAuditResult,
+    dbm_to_w,
+    lin_to_db,
+    w_to_dbm,
+)
+from engine.compare import ChainDiffResult, Sweep1DResult, Sweep2DResult
 from engine.models import ADC, K_BOLTZMANN, Chain, RequirementSpec
+from engine.spurs import SpurPlanResult
 from render.tables import StageTableData
 
 
@@ -82,34 +90,25 @@ def _per_stage_level_traces(
     t_curr = float(result.t_ant_sig_k[freq_idx])
     ga_cum = 1.0
 
-    # Find mixer index if Single-Superhet
-    mixer_idx = next(
-        (i for i, st in enumerate(chain.stages) if st.kind == "mixer" and not st.bypassed),
-        None,
-    )
+    # Support M=0 (Direct-RF), M=1 (Single-Superhet), and M=2 (Dual-Superhet) mixer image folding
+    mixer_indices = [
+        i for i, st in enumerate(chain.stages) if st.kind == "mixer" and not st.bypassed
+    ]
 
     for k in range(n_stages):
         t_avail_nodes[k] = t_curr
         ga_cum_nodes[k] = ga_cum
-        if mixer_idx is not None and k == mixer_idx:
-            # Propagate image-band noise temperature across RF segment to add folded image noise
-            t_im = float(result.t_ant_sig_k[freq_idx])
-            if chain.antenna is not None and result.freqs_im_hz is not None:
-                t_im = float(chain.antenna.noise_temp_k(np.array([result.freqs_im_hz[freq_idx]]))[0])
-            rf_im_res = result.rf_image_segment_result
-            if rf_im_res is not None:
-                # Use exact image noise folded from CascadeResult
-                r_irm = 10.0 ** (getattr(chain.stages[k], "r_irm_db", 0.0) / 10.0)
-                t_im_fold = float(result.image_t_sys_contrib_pct[freq_idx] / 100.0 * result.t_sys_k[freq_idx])
-                # Note: image_t_sys_contrib_pct * t_sys_k == t_out_rf_im_op / (r_irm * g_a_rf_tot)
-                t_out_im_over_rirm = t_im_fold * ga_cum
-                t_curr = (t_curr + t_out_im_over_rirm + float(result.t_e_stage_k[k, freq_idx])) * float(
-                    result.g_a_stage[k, freq_idx]
-                )
+        if k in mixer_indices:
+            m_pos = mixer_indices.index(k)
+            if m_pos == 0:
+                img_pct_arr = result.image1_t_sys_contrib_pct if result.image1_t_sys_contrib_pct is not None else result.image_t_sys_contrib_pct
             else:
-                t_curr = (t_curr + float(result.t_e_stage_k[k, freq_idx])) * float(
-                    result.g_a_stage[k, freq_idx]
-                )
+                img_pct_arr = result.image2_t_sys_contrib_pct if result.image2_t_sys_contrib_pct is not None else np.zeros_like(result.t_sys_k)
+            t_im_fold = float(img_pct_arr[freq_idx] / 100.0 * result.t_sys_k[freq_idx])
+            t_out_im_over_rirm = t_im_fold * ga_cum
+            t_curr = (t_curr + t_out_im_over_rirm + float(result.t_e_stage_k[k, freq_idx])) * float(
+                result.g_a_stage[k, freq_idx]
+            )
         else:
             t_curr = (t_curr + float(result.t_e_stage_k[k, freq_idx])) * float(
                 result.g_a_stage[k, freq_idx]
@@ -341,9 +340,10 @@ def plot_sfdr_waterfall(
     *,
     spec: RequirementSpec | None = None,
     baseline_result: CascadeResult | None = None,
+    spur_result: SpurPlanResult | None = None,
     freq_unit: str = "MHz",
 ) -> go.Figure:
-    """Plot MDS, Noise Floor, IIP3/IIP2, and Thermal SFDR3/SFDR2 across frequency."""
+    """Plot MDS (COMINT & Pulsed-ELINT), Noise Floor, IIP3/IIP2, and Thermal vs Fixed-Spur SFDR."""
     scale = 1e6 if freq_unit == "MHz" else 1e9
     f_x = result.freqs_rf_hz / scale
 
@@ -352,11 +352,22 @@ def plot_sfdr_waterfall(
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.10,
-        subplot_titles=("Absolute Sensitivity & Linearity Levels (dBm)", "Thermal SFDR Dynamic Range (dB)"),
+        subplot_titles=("Absolute Sensitivity & Linearity Levels (dBm)", "Thermal vs. Fixed-Spur SFDR (dB)"),
     )
     fig.add_trace(go.Scatter(x=f_x, y=result.iip3_dbm, name="IIP3 (dBm)", line=dict(color="#7e22ce")), row=1, col=1)
     fig.add_trace(go.Scatter(x=f_x, y=result.iip2_dbm, name="IIP2 (dBm)", line=dict(color="#be185d")), row=1, col=1)
     fig.add_trace(go.Scatter(x=f_x, y=result.mds_rbw_dbm, name="MDS RBW (dBm)", line=dict(color="#16a34a")), row=1, col=1)
+    if result.mds_elint_dbm is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=f_x,
+                y=result.mds_elint_dbm,
+                name="MDS Pulsed-ELINT (dBm)",
+                line=dict(color="#15803d", dash="dot"),
+            ),
+            row=1,
+            col=1,
+        )
     fig.add_trace(
         go.Scatter(
             x=f_x,
@@ -378,6 +389,28 @@ def plot_sfdr_waterfall(
         row=2,
         col=1,
     )
+    if spur_result is not None:
+        sx = spur_result.freqs_rf_hz / scale
+        fig.add_trace(
+            go.Scatter(
+                x=sx,
+                y=spur_result.fixed_spur_sfdr_db,
+                name="Fixed-Spur SFDR Ceiling (dB)",
+                line=dict(color="#dc2626", width=2, dash="dashdot"),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=sx,
+                y=spur_result.effective_sfdr_db,
+                name="Effective SFDR Ceiling (dB)",
+                line=dict(color="#0f172a", width=2, dash="dot"),
+            ),
+            row=2,
+            col=1,
+        )
 
     if baseline_result is not None:
         fb_x = baseline_result.freqs_rf_hz / scale
@@ -635,4 +668,263 @@ def plot_bottleneck_breakdown(table: StageTableData) -> go.Figure:
         x_title="Stage / Noise Source",
         y_title="Contribution (%)",
         height=400,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 2 Plots: 2D Pareto, Tracking/Dwell-Frozen AGC, Spurs, LPI
+# ---------------------------------------------------------------------------
+def plot_sweep_2d(
+    sweep2d: Sweep2DResult,
+    *,
+    metric: Literal["nf_ieee_db", "iip3_dbm", "sfdr3_thermal_db", "min_p1db_margin_db"] = "nf_ieee_db",
+    ref_freq_idx: int = 0,
+    show_pareto: bool = True,
+) -> go.Figure:
+    """Plot 2D trade-space heatmap + Pareto frontier (NF vs IIP3) with uirevision='constant'."""
+    f = ref_freq_idx
+    z = getattr(sweep2d, metric)[:, :, f].T  # shape (n_y, n_x) for Plotly Heatmap
+
+    fig = make_subplots(
+        rows=1,
+        cols=2 if show_pareto else 1,
+        horizontal_spacing=0.12,
+        subplot_titles=(
+            f"{metric} Surface @ {sweep2d.freqs_hz[f] / 1e6:.1f} MHz",
+            "NF_IEEE vs. IIP3 Pareto Frontier",
+        )
+        if show_pareto
+        else (f"{metric} Surface @ {sweep2d.freqs_hz[f] / 1e6:.1f} MHz",),
+    )
+    fig.add_trace(
+        go.Heatmap(
+            x=sweep2d.values_x,
+            y=sweep2d.values_y,
+            z=z,
+            colorscale="Viridis",
+            colorbar=dict(title=metric, x=0.44 if show_pareto else 1.02),
+            name=metric,
+        ),
+        row=1,
+        col=1,
+    )
+    if sweep2d.feasible_mask is not None:
+        feas_pts = np.argwhere(sweep2d.feasible_mask[:, :, f])
+        if feas_pts.size > 0:
+            fig.add_trace(
+                go.Scatter(
+                    x=sweep2d.values_x[feas_pts[:, 0]],
+                    y=sweep2d.values_y[feas_pts[:, 1]],
+                    mode="markers",
+                    name="Feasible Spec Region",
+                    marker=dict(symbol="circle-open", size=9, color="#22c55e", line=dict(width=2)),
+                ),
+                row=1,
+                col=1,
+            )
+
+    if show_pareto:
+        nf_all = sweep2d.nf_ieee_db[:, :, f].ravel()
+        i3_all = sweep2d.iip3_dbm[:, :, f].ravel()
+        fig.add_trace(
+            go.Scatter(
+                x=nf_all,
+                y=i3_all,
+                mode="markers",
+                name="Grid Points",
+                marker=dict(size=7, color="#94a3b8"),
+            ),
+            row=1,
+            col=2,
+        )
+        par_idx = np.argwhere(sweep2d.pareto_mask[:, :, f])
+        if par_idx.size > 0:
+            p_nf = sweep2d.nf_ieee_db[par_idx[:, 0], par_idx[:, 1], f]
+            p_i3 = sweep2d.iip3_dbm[par_idx[:, 0], par_idx[:, 1], f]
+            order = np.argsort(p_nf)
+            fig.add_trace(
+                go.Scatter(
+                    x=p_nf[order],
+                    y=p_i3[order],
+                    mode="lines+markers",
+                    name="Pareto Front",
+                    line=dict(color="#16a34a", width=2.5),
+                    marker=dict(size=10, color="#16a34a"),
+                ),
+                row=1,
+                col=2,
+            )
+        fig.update_xaxes(title_text="NF_IEEE (dB)", row=1, col=2)
+        fig.update_yaxes(title_text="IIP3 (dBm)", row=1, col=2)
+
+    fig.update_xaxes(title_text=sweep2d.param_path_x, row=1, col=1)
+    fig.update_yaxes(title_text=sweep2d.param_path_y, row=1, col=1)
+    return _apply_standard_layout(
+        fig,
+        title=f"2D Trade Sweep: {sweep2d.param_path_x} vs. {sweep2d.param_path_y}",
+        x_title=sweep2d.param_path_x,
+        y_title=sweep2d.param_path_y,
+        height=470,
+    )
+
+
+def plot_agc_sweep(
+    agc_tracking: AGCSweepResult,
+    agc_frozen: AGCSweepResult | None = None,
+) -> go.Figure:
+    """Plot tracking vs. dwell_frozen AGC P_out, NF, SFDR3, and compression curves."""
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        subplot_titles=("Output Power & Compression Transfer", "Instantaneous NF_IEEE & SFDR3"),
+    )
+    x = agc_tracking.p_in_dbm
+    fig.add_trace(
+        go.Scatter(x=x, y=agc_tracking.p_out_dbm, name="P_out (Tracking)", line=dict(color="#2563eb", width=2.5)),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x, y=agc_tracking.nf_ieee_db, name="NF_IEEE (Tracking)", line=dict(color="#dc2626", width=2.2)
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x, y=agc_tracking.sfdr3_thermal_db, name="SFDR3 (Tracking)", line=dict(color="#0f766e", width=2.2)
+        ),
+        row=2,
+        col=1,
+    )
+    if agc_frozen is not None:
+        xf = agc_frozen.p_in_dbm
+        fig.add_trace(
+            go.Scatter(
+                x=xf,
+                y=agc_frozen.p_out_dbm,
+                name="P_out (Dwell-Frozen)",
+                line=dict(color="#ea580c", width=2.2, dash="dash"),
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=xf,
+                y=agc_frozen.compression_db,
+                name="Compression dB (Dwell-Frozen)",
+                line=dict(color="#991b1b", dash="dot"),
+            ),
+            row=1,
+            col=1,
+        )
+
+    fig.update_yaxes(title_text="Level / Comp (dBm / dB)", row=1, col=1)
+    fig.update_yaxes(title_text="NF / SFDR3 (dB)", row=2, col=1)
+    return _apply_standard_layout(
+        fig,
+        title=f"AGC Transfer & Compression @ {agc_tracking.freq_hz / 1e6:.2f} MHz",
+        x_title="Input Signal / Blocker Power (dBm)",
+        y_title="Level (dBm)",
+        height=520,
+    )
+
+
+def plot_spur_map(
+    spur_result: SpurPlanResult,
+    *,
+    freq_unit: str = "MHz",
+) -> go.Figure:
+    """Plot amplitude-aware spur rejection (dBc) vs folded IF frequency."""
+    scale = 1e6 if freq_unit == "MHz" else 1e9
+    fig = go.Figure()
+
+    in_band = [s for s in spur_result.spurs if s.in_rtbw]
+    oob = [s for s in spur_result.spurs if not s.in_rtbw]
+
+    if oob:
+        fig.add_trace(
+            go.Scatter(
+                x=[s.spur_folded_hz / scale for s in oob],
+                y=[-s.rejection_dbc for s in oob],
+                mode="markers",
+                name="Out-of-RTBW Spurs",
+                marker=dict(size=7, color="#94a3b8", symbol="circle-open"),
+                text=[f"{s.source_id} ({s.category} {s.m_order}x{s.n_order})" for s in oob],
+            )
+        )
+    if in_band:
+        fig.add_trace(
+            go.Scatter(
+                x=[s.spur_folded_hz / scale for s in in_band],
+                y=[-s.rejection_dbc for s in in_band],
+                mode="markers",
+                name="In-RTBW Spurs",
+                marker=dict(
+                    size=10,
+                    color=["#dc2626" if s.is_fixed_spur else "#7e22ce" for s in in_band],
+                    symbol=["diamond" if s.is_fixed_spur else "circle" for s in in_band],
+                ),
+                text=[
+                    f"{s.source_id} ({s.category} {s.m_order}x{s.n_order}, RF={s.rf_freq_hz/1e6:.1f} MHz)"
+                    for s in in_band
+                ],
+            )
+        )
+
+    fixed_ceil = -float(np.min(spur_result.fixed_spur_sfdr_db))
+    if math.isfinite(fixed_ceil):
+        fig.add_hline(
+            y=fixed_ceil,
+            line_dash="dash",
+            line_color="#dc2626",
+            annotation_text=f"Fixed-Spur Ceiling ({fixed_ceil:+.1f} dBc)",
+        )
+
+    return _apply_standard_layout(
+        fig,
+        title=f"Amplitude-Aware Spur Map (P_RF={spur_result.p_rf_dbm:.1f} dBm)",
+        x_title=f"Folded ADC/IF Frequency ({freq_unit})",
+        y_title="Relative Spur Level (dBc)",
+        height=440,
+    )
+
+
+def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
+    """Plot multi-state reverse-path antenna-port LPI/EMSEC emission audit."""
+    fig = go.Figure()
+    if lpi_result.emissions:
+        labels = [
+            f"{e.state_name}: {e.emitter_id} ({e.freq_hz / 1e9:.2f} GHz)"
+            for e in lpi_result.emissions
+        ]
+        vals = [e.antenna_emission_dbm for e in lpi_result.emissions]
+        colors = [
+            "#dc2626" if v > lpi_result.max_lpi_dbm else ("#d97706" if e.oob_s12_clamped else "#16a34a")
+            for v, e in zip(vals, lpi_result.emissions)
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=labels,
+                y=vals,
+                name="Antenna-Port Emission (dBm)",
+                marker_color=colors,
+            )
+        )
+    fig.add_hline(
+        y=lpi_result.max_lpi_dbm,
+        line_dash="dash",
+        line_color="#991b1b",
+        annotation_text=f"LPI Limit ({lpi_result.max_lpi_dbm:.1f} dBm)",
+    )
+    return _apply_standard_layout(
+        fig,
+        title=f"Multi-State LPI Reverse-Isolation Audit (Worst={lpi_result.worst_case_emission_dbm:+.1f} dBm)",
+        x_title="Gain State & Internal Emitter",
+        y_title="Antenna-Port Emission (dBm)",
+        height=430,
     )

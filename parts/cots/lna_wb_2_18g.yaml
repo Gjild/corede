@@ -1,0 +1,20 @@
+id: lna_wb_2_18g
+name: Wideband 2-18 GHz LNA
+kind: lna
+fidelity: SPARAM
+is_passive: false
+z0_ohm: 50.0
+s2p_path: lna_wb_2_18g.s2p
+bypassed: false
+dc_power_w: 0.55
+gain_db: 17.000051721849218
+nf_db: 1.4
+iip3_dbm: 13.0
+iip2_dbm: 45.0
+p1db_dbm: 2.0
+p_max_cw_dbm: 18.0
+vswr_in: 1.564102564102564
+vswr_out: 1.380952380952381
+s12_db: -38.416375079047505
+gain_tempco_db_per_c: 0.0
+nf_tempco_db_per_c: 0.0

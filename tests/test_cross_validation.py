@@ -21,6 +21,7 @@ import sympy as sp
 from skrf.network import cascade_list
 
 from engine import (
+    ADC,
     LNA,
     T0_K,
     Antenna,
@@ -30,17 +31,22 @@ from engine import (
     Chain,
     CoaxCable,
     Fidelity,
+    FilterBranch,
     GenericBalun,
     GenericDSA,
     GenericLNA,
     GenericMixer,
     GenericSurgeArrestor,
+    GenericSwitchedBank,
     InlineSParams,
     Mixer,
     WarningSeverity,
+    adc_load_reflection_coeff,
     aggregate_multitone_port_stress,
     bypass_stage,
+    compute_pulsed_elint_sensitivity,
     compute_rollett_k_mu,
+    evaluate_adc_interface,
     evaluate_cascade,
     evaluate_linear_segment,
     insert_stage,
@@ -498,10 +504,13 @@ def test_mixer_limits_dsb_ssb_guards_and_dual_superhet_error() -> None:
     res_react = evaluate_cascade(Chain(stages=[filt, m_ok]), freqs)
     assert any(w.code == "REACTIVE_MIXER_IMAGE_TERMINATION" for w in res_react.warnings)
 
-    # 6. Dual-Superhet (M >= 2) explicitly raises NotImplementedError in Phase 1
+    # 6. Dual-Superhet (M = 2) succeeds cleanly; M >= 3 raises NotImplementedError
     m2 = GenericMixer("m2", lo_freq_hz=200e6)
-    with pytest.raises(NotImplementedError, match="Phase 2"):
-        evaluate_cascade(Chain(stages=[m_ok, m2]), freqs)
+    res_dual = evaluate_cascade(Chain(stages=[m_ok, m2]), freqs)
+    assert np.all(np.isfinite(res_dual.nf_ieee_db))
+    m3 = GenericMixer("m3", lo_freq_hz=50e6)
+    with pytest.raises(NotImplementedError, match="Dual-Superhet"):
+        evaluate_cascade(Chain(stages=[m_ok, m2, m3]), freqs)
 
 
 def test_50ohm_iip3_iip2_referral_standalone_and_full_noise_params() -> None:
@@ -560,3 +569,232 @@ def test_50ohm_iip3_iip2_referral_standalone_and_full_noise_params() -> None:
     assert c4.stages[1].bypassed is True
     with pytest.raises(ValueError, match="Duplicate node.id"):
         Chain(stages=[pad, pad])
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 2 Cross-Validation: Dual-Superhet 4-Leaf, Eq #5, SwitchedBank, ADC, ELINT
+# ---------------------------------------------------------------------------
+def test_dual_superhet_4leaf_noise_tree_vs_sympy() -> None:
+    """Validate Dual-Superhet (M=2) 4-leaf recursive noise tree & IF1 stopband noise vs sympy."""
+    freqs_rf = np.array([17.5e9])
+    # Mix1: high-side LO1 = 23.5 GHz -> f_IF1 = 6.0 GHz, f_im1 = 29.5 GHz
+    # Mix2: low-side  LO2 = 5.5 GHz  -> f_IF2 = 0.5 GHz, f_if1_im2 = 5.0 GHz
+    # Leaf #3 (im2_sig): 23.5 - 5.0 = 18.5 GHz; Leaf #4 (im2_im1): 23.5 + 5.0 = 28.5 GHz
+    ant = Antenna(id="ant", vswr=1.8, t_ant_mode="ieee_290k")
+    lna_rf = GenericLNA("lna_rf", gain_db=16.0, nf_db=1.8, iip3_dbm=14.0, vswr_in=1.2, vswr_out=1.2)
+    m1 = GenericMixer(
+        "mix1",
+        lo_freq_hz=23.5e9,
+        lo_side="high",
+        conversion_gain_db=-7.5,
+        nf_db=8.0,
+        nf_spec_type="ssb",
+        r_irm_db=15.0,
+        vswr_rf=1.2,
+        vswr_if=1.2,
+    ).model_copy(update={"t_phys_k": 320.0})
+    if1_flt = ButterworthFilter(
+        "if1_flt",
+        f_low_hz=5.7e9,
+        f_high_hz=6.3e9,
+        order=5,
+        insertion_loss_db=1.5,
+        t_phys_k=310.0,
+    )
+    m2 = GenericMixer(
+        "mix2",
+        lo_freq_hz=5.5e9,
+        lo_side="low",
+        conversion_gain_db=-7.0,
+        nf_db=7.5,
+        nf_spec_type="ssb",
+        r_irm_db=12.0,
+        vswr_rf=1.2,
+        vswr_if=1.2,
+    ).model_copy(update={"t_phys_k": 305.0})
+    if2_amp = GenericLNA("if2_amp", gain_db=20.0, nf_db=2.8, iip3_dbm=25.0, vswr_in=1.2)
+
+    chain = Chain(stages=[lna_rf, m1, if1_flt, m2, if2_amp], antenna=ant)
+    leaves = {
+        "sig_sig": 290.0,
+        "sig_im1": 900.0,
+        "im2_sig": 1500.0,
+        "im2_im1": 450.0,
+    }
+    res = evaluate_cascade(chain, freqs_rf, t_ant_leaves_k=leaves)
+    assert set(res.noise_leaf_freqs_hz.keys()) == {"sig_sig", "sig_im1", "im2_sig", "im2_im1"}
+    assert np.isclose(res.noise_leaf_freqs_hz["im2_sig"][0], 18.5e9)
+    assert np.isclose(res.noise_leaf_freqs_hz["im2_im1"][0], 28.5e9)
+
+    # Independent sympy 4-leaf symbolic derivation
+    ga_rf, ga_im1, ga_im2s, ga_im2i = sp.symbols("ga_rf ga_im1 ga_im2s ga_im2i", positive=True)
+    te_rf, te_m1, te_if1s, te_if1i, te_m2, te_if2 = sp.symbols(
+        "te_rf te_m1 te_if1s te_if1i te_m2 te_if2", nonnegative=True
+    )
+    gca1, gca1_im2, ga_if1s, ga_if1i, gca2, ga_if2 = sp.symbols(
+        "gca1 gca1_im2 ga_if1s ga_if1i gca2 ga_if2", positive=True
+    )
+    r1, r2 = sp.symbols("r1 r2", positive=True)
+    t1, t2, t3, t4 = sp.symbols("t1 t2 t3 t4", positive=True)
+
+    # Branch sig (leaves 1 & 2) -> Mix1 -> IF1_sig
+    tout_m1_sig = gca1 * ((t1 + te_rf) * ga_rf + (t2 + te_rf) * ga_im1 / r1 + te_m1)
+    tout_if1_sig = (tout_m1_sig + te_if1s) * ga_if1s
+    # Branch im2 (leaves 3 & 4) -> Mix1 -> IF1_im2 (includes IF1 stopband termination noise te_if1i)
+    tout_m1_im2 = gca1_im2 * ((t3 + te_rf) * ga_im2s + (t4 + te_rf) * ga_im2i / r1 + te_m1)
+    tout_if1_im2 = (tout_m1_im2 + te_if1i) * ga_if1i
+    # Mix2 -> IF2
+    tout_m2 = gca2 * (tout_if1_sig + tout_if1_im2 / r2 + te_m2)
+    tout_if2 = (tout_m2 + te_if2) * ga_if2
+    t_sys_sym = tout_if2 / (ga_rf * gca1 * ga_if1s * gca2 * ga_if2)
+
+    # Extract exact IF1 stopband and RF im2 available gains from segment evaluations
+    f_im2s = np.array([18.5e9])
+    f_im2i = np.array([28.5e9])
+    f_if1_im2 = np.array([5.0e9])
+    s11_m1 = res.s11_stage[1, 0]
+    s22_m1 = 1j * ((m1.vswr_if - 1.0) / (m1.vswr_if + 1.0))
+    gs_ant = ant.reflection_coeff(f_im2s)
+    ev_im2s = evaluate_linear_segment([lna_rf], f_im2s, gamma_s=gs_ant, gamma_l=s11_m1)
+    ev_im2i = evaluate_linear_segment([lna_rf], f_im2i, gamma_s=ant.reflection_coeff(f_im2i), gamma_l=s11_m1)
+    ev_if1_im2 = evaluate_linear_segment([if1_flt], f_if1_im2, gamma_s=s22_m1, gamma_l=res.s11_stage[3, 0])
+    gs_m1_im2s = ev_im2s.gamma_out_stage[-1, 0]
+    gca1_im2_val = (
+        10 ** (m1.conversion_gain_db / 10.0)
+        * (1.0 - abs(gs_m1_im2s) ** 2)
+        / ((abs(1.0 - s11_m1 * gs_m1_im2s) ** 2) * (1.0 - abs(s22_m1) ** 2))
+    )
+
+    subs = {
+        ga_rf: float(res.g_a_stage[0, 0]),
+        ga_im1: float(res.rf_image_segment_result.g_a_tot[0]),
+        ga_im2s: float(ev_im2s.g_a_tot[0]),
+        ga_im2i: float(ev_im2i.g_a_tot[0]),
+        te_rf: float(res.t_e_stage_k[0, 0]),
+        te_m1: float(res.t_e_stage_k[1, 0]),
+        te_if1s: float(res.t_e_stage_k[2, 0]),
+        te_if1i: float(310.0 * (1.0 / ev_if1_im2.g_a_tot[0] - 1.0)),
+        te_m2: float(res.t_e_stage_k[3, 0]),
+        te_if2: float(res.t_e_stage_k[4, 0]),
+        gca1: float(res.g_a_stage[1, 0]),
+        gca1_im2: float(gca1_im2_val),
+        ga_if1s: float(res.g_a_stage[2, 0]),
+        ga_if1i: float(ev_if1_im2.g_a_tot[0]),
+        gca2: float(res.g_a_stage[3, 0]),
+        ga_if2: float(res.g_a_stage[4, 0]),
+        r1: 10.0 ** (15.0 / 10.0),
+        r2: 10.0 ** (12.0 / 10.0),
+        t1: 290.0,
+        t2: 900.0,
+        t3: 1500.0,
+        t4: 450.0,
+    }
+    assert np.isclose(res.t_sys_k[0], float(t_sys_sym.evalf(subs=subs)), rtol=1e-11)
+    assert np.isclose(np.sum(res.nf_contrib_pct[:, 0]) + res.image_nf_contrib_pct[0], 100.0, rtol=1e-11)
+    assert np.isclose(
+        np.sum(res.t_sys_contrib_pct[:, 0])
+        + res.image_t_sys_contrib_pct[0]
+        + res.antenna_t_sys_contrib_pct[0],
+        100.0,
+        rtol=1e-11,
+    )
+
+
+def test_high_side_lo_phase_conjugation_and_positive_group_delay() -> None:
+    """SPEC Eq #5: High-side LO conjugates RF phase while group delay stitches positively."""
+    freqs_rf = np.linspace(1.7e9, 1.9e9, 21)
+    coax = CoaxCable("c_rf", length_m=5.0, velocity_factor=0.82)
+    mix_hi = GenericMixer("m_hi", lo_freq_hz=2.5e9, lo_side="high").model_copy(update={"group_delay_s": 0.4e-9})
+    if_flt = ButterworthFilter("if_flt", f_low_hz=400e6, f_high_hz=1000e6, order=4)
+
+    res = evaluate_cascade(Chain(stages=[coax, mix_hi, if_flt]), freqs_rf)
+    # 1. Group delay must be strictly positive and additive: tau_rf + tau_mix + tau_if
+    tau_expected = res.rf_segment_result.group_delay_s + 0.4e-9 + res.if_segment_result.group_delay_s
+    np.testing.assert_allclose(res.group_delay_tot_s, tau_expected, rtol=1e-12)
+    assert np.all(res.group_delay_tot_s > 0.0)
+    # 2. High-side LO conjugates upstream RF phase (angle(H_tot) reflects conjugated S21_RF)
+    phase_from_stitched = np.unwrap(np.angle(res.s21_casc_complex))
+    tau_from_stitched = -np.gradient(phase_from_stitched, res.freqs_if_hz) / (2.0 * np.pi)
+    # Interior points match additive group delay to high accuracy
+    np.testing.assert_allclose(tau_from_stitched[2:-2], tau_expected[2:-2], rtol=5e-3)
+
+
+def test_switched_bank_cjunc_and_balun_adc_complex_load_vs_skrf() -> None:
+    """Validate SwitchedBank (C_junc + 2-path Y-recomb) & Balun->ADC Gamma_L vs skrf."""
+    freqs = np.linspace(1.9e9, 2.2e9, 13)
+    bank = GenericSwitchedBank(
+        "sb",
+        branches=[
+            FilterBranch(
+                branch_id="b1",
+                f_low_hz=1.0e9,
+                f_high_hz=2.0e9,
+                stages=[ButterworthFilter("f1", f_low_hz=1.0e9, f_high_hz=2.05e9, order=4)],
+            ),
+            FilterBranch(
+                branch_id="b2",
+                f_low_hz=2.0e9,
+                f_high_hz=4.0e9,
+                stages=[ButterworthFilter("f2", f_low_hz=1.95e9, f_high_hz=4.0e9, order=4)],
+            ),
+        ],
+        c_junc_f=0.05e-12,
+        recombine_adjacent=True,
+    )
+    bal = GenericBalun("bal", impedance_ratio_nz=2.0, insertion_loss_db=0.8, vswr=1.2)
+    adc = ADC(id="adc", fs_hz=2.5e9, p_fs_dbm=10.0, r_in_diff_ohm=100.0, c_in_diff_f=0.3e-12)
+    gl_adc = adc_load_reflection_coeff(adc, freqs, z_ref_load=100.0)
+
+    seg = evaluate_linear_segment([bank, bal], freqs, gamma_l=gl_adc, z0_ohm=50.0)
+    nets = [
+        skrf.Network(frequency=skrf.Frequency.from_f(freqs, unit="Hz"), s=seg.s_stages[k], z0=50.0)
+        for k in range(2)
+    ]
+    np.testing.assert_allclose(seg.s_casc, cascade_list(nets).s, rtol=1e-11, atol=1e-11)
+    assert seg.z_ref_load == 100.0
+
+
+def test_pulsed_elint_adc_clipping_and_if_nyquist_aliasing() -> None:
+    """Validate Pulsed-ELINT Albersheim MDS, die-pin CW/stat clipping, and IF-grid aliasing."""
+    # 1. Pulsed-ELINT matched-filter MDS
+    elint_1 = compute_pulsed_elint_sensitivity(290.0, pulse_width_s=100e-9, pd=0.9, pfa=1e-6, n_pulses=1)
+    elint_10 = compute_pulsed_elint_sensitivity(290.0, pulse_width_s=100e-9, pd=0.9, pfa=1e-6, n_pulses=10)
+    assert np.isclose(elint_1.b_det_hz, 10e6)
+    assert elint_10.snr_required_db < elint_1.snr_required_db
+    assert np.isclose(elint_1.mds_elint_dbm - elint_10.mds_elint_dbm, elint_10.integration_gain_db)
+
+    # 2. Pure CW clipping at exact V_FS,die,pk (3.01 dB crest factor, zero noise/dither)
+    adc = ADC(
+        id="adc_clip",
+        fs_hz=1.0e9,
+        v_fs_pp_v=2.0,  # V_FS,die,pk = 1.0 V -> P_FS = 1^2 / (2*100) = 5 mW = +6.9897 dBm
+        z_in_diff_ohm=100.0,
+        f_adc_bw_hz=2.0e9,
+        sigma_t_int_s=0.0,
+    )
+    bal = GenericBalun("bal", impedance_ratio_nz=2.0, insertion_loss_db=0.0, vswr=1.0)
+    ch = Chain(stages=[bal], adc=adc)
+    p_fs_dbm = 10.0 * np.log10((0.5 * 2.0) ** 2 / (2.0 * 100.0) / 1e-3)
+    res_clip = evaluate_adc_interface(
+        ch,
+        np.array([150e6]),
+        cw_blockers=[(150e6, p_fs_dbm)],
+    )
+    # 1 CW tone at exact P_FS -> v_cw ~ 1.0 Vpk -> margin near 0 dB (slightly <0 due to tiny thermal noise)
+    assert abs(res_clip.clipping_margin_hard_db) < 0.05
+
+    # 14-tone statistical vs coherent hard ceiling separation (Choven-2 class: 14 / (4*sqrt(7)) ~ 2.43 dB)
+    tones_14 = [(100e6 + i * 20e6, -15.0) for i in range(14)]
+    res_14 = evaluate_adc_interface(ch, np.array([150e6]), cw_blockers=tones_14)
+    expected_sep_db = 20.0 * np.log10(14.0 / (4.0 * np.sqrt(7.0)))
+    assert res_14.clipping_margin_stat_db > res_14.clipping_margin_hard_db + 2.0
+    assert np.isclose(res_14.clipping_margin_stat_db - res_14.clipping_margin_hard_db, expected_sep_db, atol=0.05)
+
+    # 3. Dedicated IF-grid multi-Nyquist aliasing vs analytical flat-IF integral
+    adc_nyq = ADC(id="adc_nyq", fs_hz=500e6, v_fs_pp_v=2.0, z_in_diff_ohm=100.0, f_adc_bw_hz=1.5e9, bw_order=1)
+    if_amp = GenericLNA("if_a", gain_db=20.0, nf_db=3.0, vswr_in=1.0, vswr_out=1.0)
+    mix = GenericMixer("m", lo_freq_hz=1.5e9, lo_side="low", conversion_gain_db=-7.0, nf_db=7.5, r_irm_db=40.0, vswr_rf=1.0, vswr_if=1.0)
+    ch_sh = Chain(stages=[mix, if_amp], adc=adc_nyq, rtbw_hz=40e6)
+    res_if_nyq = evaluate_adc_interface(ch_sh, np.array([1.7e9]), n_if_grid=256)
+    # Out-of-band IF amp noise over [0, 1.5 GHz] aliases into [0, 250 MHz] -> measurable aliasing penalty > 1 dB
+    assert res_if_nyq.aliasing_penalty_db > 1.0

@@ -1,0 +1,16 @@
+id: bpf_if1_6g
+name: 6 GHz IF1 Bandpass Filter
+kind: filter
+fidelity: SPARAM
+is_passive: true
+z0_ohm: 50.0
+s2p_path: bpf_if1_6g.s2p
+bypassed: false
+dc_power_w: 0.0
+insertion_loss_db: 1.8000000000019605
+vswr: 98.99906949432447
+filter_response: bandpass
+topology: scalar
+order: 5
+ripple_db: 0.1
+stopband_floor_db: -55.0

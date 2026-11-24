@@ -9,12 +9,14 @@ Reference: docs/SPEC_v10.md Section 3.2.
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self, Union
 
 import numpy as np
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # ---------------------------------------------------------------------------
@@ -119,6 +121,36 @@ class InlineSParams(BaseModel):
                 raise ValueError("InlineSParams.rn_ohm must align with freqs_hz and be >= 0 Ohm.")
             self.rn_ohm = rn
 
+        return self
+
+
+class InlineS1P(BaseModel):
+    """In-memory 1-port reflection coefficient S11(f) for complex ADC/load models."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    freqs_hz: np.ndarray
+    gamma: np.ndarray
+    z0_ohm: float = Field(default=50.0, gt=0.0)
+
+    @model_validator(mode="after")
+    def _validate_s1p(self) -> Self:
+        freqs = np.asarray(self.freqs_hz, dtype=float)
+        if freqs.ndim != 1 or freqs.size < 1:
+            raise ValueError("InlineS1P.freqs_hz must be a non-empty 1D array.")
+        if not np.all(np.isfinite(freqs)) or np.any(freqs <= 0.0):
+            raise ValueError("InlineS1P.freqs_hz must be finite and > 0 Hz.")
+        if freqs.size > 1 and np.any(np.diff(freqs) <= 0.0):
+            raise ValueError("InlineS1P.freqs_hz must be strictly increasing.")
+
+        gamma_arr = np.asarray(self.gamma, dtype=np.complex128)
+        if gamma_arr.ndim != 1 or gamma_arr.shape[0] != freqs.size:
+            raise ValueError("InlineS1P.gamma must be 1D aligned with freqs_hz.")
+        if not np.all(np.isfinite(gamma_arr)) or np.any(np.abs(gamma_arr) >= 1.0):
+            raise ValueError("InlineS1P.gamma must be finite with |Gamma| < 1.")
+
+        self.freqs_hz = freqs
+        self.gamma = gamma_arr
         return self
 
 
@@ -423,6 +455,49 @@ class DSA(RFNode):
     p_max_cw_dbm: float = 24.0
 
 
+class Multiplier(RFNode):
+    """Frequency multiplier (xN) for LO chains with +20*log10(N) phase-noise scaling."""
+
+    kind: Literal["multiplier"] = "multiplier"
+    is_passive: bool = False
+    factor: int = Field(default=2, ge=2)
+    conversion_loss_db: float = Field(default=10.0, ge=0.0)
+    vswr: float = Field(default=1.3, ge=1.0)
+    p_out_dbm: float | None = None
+    subharmonic_rejection_dbc: float = Field(default=25.0, ge=0.0)
+    additive_phase_noise_dbc_hz: float | None = None
+
+    def phase_noise_scaling_db(self) -> float:
+        """Ideal 20*log10(N) phase-noise scaling in dB."""
+        return 20.0 * math.log10(self.factor)
+
+    @property
+    def hop_phase_ambiguity_deg(self) -> float:
+        """Multipliers introduce 0 deg deterministic hop ambiguity."""
+        return 0.0
+
+
+class Divider(RFNode):
+    """Frequency divider (/N) for LO chains with -20*log10(N) PN and 360/N hop ambiguity."""
+
+    kind: Literal["divider"] = "divider"
+    is_passive: bool = False
+    factor: int = Field(default=2, ge=2)
+    gain_db: float = 0.0
+    vswr: float = Field(default=1.25, ge=1.0)
+    p_out_dbm: float | None = None
+    additive_phase_noise_dbc_hz: float | None = None
+
+    def phase_noise_scaling_db(self) -> float:
+        """Ideal -20*log10(N) phase-noise scaling in dB."""
+        return -20.0 * math.log10(self.factor)
+
+    @property
+    def hop_phase_ambiguity_deg(self) -> float:
+        """Phase ambiguity per hop/power-cycle (360 / N degrees)."""
+        return 360.0 / float(self.factor)
+
+
 class Mixer(RFNode):
     """Frequency-translating mixer (passive or active, SSB or DSB noise spec)."""
 
@@ -446,6 +521,14 @@ class Mixer(RFNode):
     s22_if_complex: complex | None = None
     lo_to_rf_iso_db: float = Field(default=40.0, ge=0.0)
     rf_to_if_iso_db: float = Field(default=30.0, ge=0.0)
+    lo_to_if_iso_db: float = Field(default=35.0, ge=0.0)
+    lo_phase_rad: float = 0.0
+    group_delay_s: float = Field(default=0.0, ge=0.0)
+    spur_table_dbc: dict[tuple[int, int], float] | None = None
+    spur_ref_rf_dbm: float = -10.0
+    lo_multiplier: Multiplier | None = None
+    pll_ref_hz: float | None = Field(default=None, gt=0.0)
+    pll_is_fractional: bool = False
     gain_tempco_db_per_c: float = 0.0
     nf_tempco_db_per_c: float = 0.0
     # Strictly optional plugin field (inert unless populated)
@@ -471,6 +554,44 @@ class Balun(RFNode):
     amp_imbalance_db: float = Field(default=0.2, ge=0.0)
     phase_imbalance_deg: float = Field(default=2.0, ge=0.0)
 
+    @property
+    def voltage_ratio(self) -> float:
+        """Secondary-to-primary voltage transformation ratio sqrt(N_Z)."""
+        return math.sqrt(self.impedance_ratio_nz)
+
+    @property
+    def current_ratio(self) -> float:
+        """Secondary-to-primary current transformation ratio 1/sqrt(N_Z)."""
+        return 1.0 / math.sqrt(self.impedance_ratio_nz)
+
+    def transform_load_impedance(self, z_diff: complex | np.ndarray) -> complex | np.ndarray:
+        """Reflect differential load impedance Z_diff to primary side Z_se = Z_diff / N_Z."""
+        return z_diff / self.impedance_ratio_nz
+
+    def transform_load_gamma(
+        self,
+        gamma_diff: complex | np.ndarray,
+        *,
+        z0_se: float = 50.0,
+        z_diff_ref: float | None = None,
+    ) -> complex | np.ndarray:
+        """Map differential load Gamma_diff into primary single-ended Z0_se reference."""
+        z_diff_r = z0_se * self.impedance_ratio_nz if z_diff_ref is None else float(z_diff_ref)
+        if abs(z_diff_r - z0_se * self.impedance_ratio_nz) <= 1e-12:
+            return gamma_diff
+        z_diff = z_diff_r * (1.0 + gamma_diff) / np.where(np.abs(1.0 - gamma_diff) > 1e-15, 1.0 - gamma_diff, 1e-15)
+        z_se = self.transform_load_impedance(z_diff)
+        return (z_se - z0_se) / (z_se + z0_se)
+
+    def estimated_hd2_dbc(self) -> float:
+        """Estimate balun differential-balance HD2 rejection (dBc) from amplitude/phase imbalance."""
+        g_imb = 10.0 ** (self.amp_imbalance_db / 20.0)
+        phi = math.radians(self.phase_imbalance_deg)
+        num = abs(1.0 - g_imb * complex(math.cos(phi), math.sin(phi)))
+        den = abs(1.0 + g_imb * complex(math.cos(phi), math.sin(phi)))
+        ratio = max(num / max(den, 1e-15), 1e-12)
+        return -20.0 * math.log10(ratio)
+
 
 class ADC(RFNode):
     """High-speed RF/IF analog-to-digital converter."""
@@ -485,8 +606,23 @@ class ADC(RFNode):
     enob: float = Field(default=10.5, gt=0.0)
     sigma_t_int_s: float = Field(default=50e-15, ge=0.0)
     f_adc_bw_hz: float = Field(default=6e9, gt=0.0)
+    bw_order: int = Field(default=1, ge=1, le=4)
+    t_aperture_s: float = Field(default=0.0, ge=0.0)
     noise_crest_sigma: float = Field(default=4.0, gt=0.0)
     sfdr_db: float = Field(default=75.0, gt=0.0)
+    sfdr_vs_freq_hz: list[tuple[float, float]] | None = None
+    sfdr_envelope: list[tuple[float, float, float]] | None = None
+    s1p_path: Path | None = None
+    s1p_params: InlineS1P | None = None
+    r_in_diff_ohm: float | None = Field(default=None, gt=0.0)
+    c_in_diff_f: float | None = Field(default=None, ge=0.0)
+    n_interleave: int = Field(default=1, ge=1)
+    offset_spur_dbfs: float | None = None
+    gain_mismatch_db: float | None = None
+    timing_skew_rms_s: float | None = None
+    hd2_dbfs: float | None = None
+    hd3_dbfs: float | None = None
+    clock_kickback_dbm: float | None = None
     dither_power_dbfs: float | None = None
     dither_crest_db: float | None = None
     dither_band_hz: tuple[float, float] | None = None
@@ -498,6 +634,71 @@ class ADC(RFNode):
     interleave_cal_poison_risk: bool | None = None
 
 
+class FilterBranch(BaseModel):
+    """Single frequency-band branch inside a SwitchedBank."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    branch_id: str = Field(min_length=1)
+    f_low_hz: float = Field(gt=0.0)
+    f_high_hz: float = Field(gt=0.0)
+    stages: list[AnyRFNode] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_band(self) -> Self:
+        if self.f_low_hz >= self.f_high_hz:
+            raise ValueError(f"FilterBranch '{self.branch_id}' requires f_low_hz < f_high_hz.")
+        return self
+
+
+class SwitchedBank(RFNode):
+    """Switched sub-octave preselector / filter bank with SPnT switch parasitics & caveats."""
+
+    kind: Literal["switched_bank"] = "switched_bank"
+    is_passive: bool = True
+    branches: list[FilterBranch] = Field(min_length=1)
+    active_branch_id: str | None = None
+    switch_loss_db: float = Field(default=0.6, ge=0.0)
+    switch_vswr: float = Field(default=1.2, ge=1.0)
+    switch_isolation_db: float = Field(default=50.0, ge=0.0)
+    off_path_leakage_floor_db: float | None = Field(default=None, le=0.0)
+    c_junc_f: float | None = Field(default=None, ge=0.0)
+    recombine_adjacent: bool = False
+    crossover_guard_frac: float = Field(default=0.05, ge=0.0, lt=0.5)
+
+    @model_validator(mode="after")
+    def _validate_branches(self) -> Self:
+        ids = [b.branch_id for b in self.branches]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"Duplicate branch_id in SwitchedBank '{self.id}'.")
+        if self.active_branch_id is not None and self.active_branch_id not in ids:
+            raise ValueError(
+                f"SwitchedBank '{self.id}' active_branch_id='{self.active_branch_id}' not found."
+            )
+        return self
+
+    def select_branch_for_freq(self, freq_hz: float) -> FilterBranch:
+        """Select active branch explicitly or by frequency containment (nearest if outside)."""
+        if self.active_branch_id is not None:
+            return next(b for b in self.branches if b.branch_id == self.active_branch_id)
+        for b in self.branches:
+            if b.f_low_hz <= freq_hz <= b.f_high_hz:
+                return b
+        # Nearest branch center when evaluating out-of-band frequencies
+        return min(
+            self.branches,
+            key=lambda b: min(abs(freq_hz - b.f_low_hz), abs(freq_hz - b.f_high_hz)),
+        )
+
+    def crossover_frequencies_hz(self) -> list[float]:
+        """Return sorted crossover boundary frequencies between consecutive branches."""
+        ordered = sorted(self.branches, key=lambda b: b.f_low_hz)
+        crossovers: list[float] = []
+        for i in range(len(ordered) - 1):
+            crossovers.append(0.5 * (ordered[i].f_high_hz + ordered[i + 1].f_low_hz))
+        return crossovers
+
+
 AnyRFNode = Annotated[
     Union[
         Antenna,
@@ -507,14 +708,20 @@ AnyRFNode = Annotated[
         Limiter,
         Switch,
         Filter,
+        SwitchedBank,
         LNA,
         DSA,
         Mixer,
+        Multiplier,
+        Divider,
         Balun,
         ADC,
     ],
     Field(discriminator="kind"),
 ]
+
+FilterBranch.model_rebuild()
+SwitchedBank.model_rebuild()
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +752,14 @@ class RequirementSpec(BaseModel):
     pd: float | None = Field(default=None, gt=0.0, lt=1.0)
     pfa: float | None = Field(default=None, gt=0.0, lt=1.0)
     n_pulses: int | None = Field(default=None, ge=1)
+    target_elint_mds_dbm: float | None = None
+    max_group_delay_ripple_ns: float | None = Field(default=None, gt=0.0)
+    lpi_pcb_isolation_floor_db: float = Field(default=-55.0, le=0.0)
+
+    @property
+    def is_pulsed_elint(self) -> bool:
+        """True when Pulsed-ELINT matched-filter parameters are populated."""
+        return self.pulse_width_s is not None
 
     @model_validator(mode="after")
     def _validate_ranges(self) -> Self:
@@ -581,15 +796,22 @@ class Chain(BaseModel):
     @model_validator(mode="after")
     def _validate_unique_ids(self) -> Self:
         seen: set[str] = set()
-        nodes: list[RFNode] = list(self.stages)
-        if self.antenna is not None:
-            nodes.append(self.antenna)
-        if self.adc is not None:
-            nodes.append(self.adc)
-        for node in nodes:
+
+        def _visit(node: RFNode) -> None:
             if node.id in seen:
                 raise ValueError(f"Duplicate node.id '{node.id}' in Chain '{self.name}'.")
             seen.add(node.id)
+            if isinstance(node, SwitchedBank):
+                for br in node.branches:
+                    for sub in br.stages:
+                        _visit(sub)
+
+        for st in self.stages:
+            _visit(st)
+        if self.antenna is not None:
+            _visit(self.antenna)
+        if self.adc is not None:
+            _visit(self.adc)
         return self
 
     def model_copy(
@@ -1003,3 +1225,145 @@ def CoaxCable(
         phase_tempco_ppm_per_c=phase_tempco_ppm_per_c,
         t_phys_k=t_phys_k,
     )
+
+
+def GenericSwitchedBank(
+    id: str,
+    branches: list[FilterBranch],
+    *,
+    switch_loss_db: float = 0.6,
+    switch_vswr: float = 1.2,
+    switch_isolation_db: float = 50.0,
+    c_junc_f: float | None = None,
+    recombine_adjacent: bool = False,
+    name: str = "",
+) -> SwitchedBank:
+    """Construct a parametric switched sub-octave filter bank."""
+    return SwitchedBank(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        branches=branches,
+        switch_loss_db=switch_loss_db,
+        switch_vswr=switch_vswr,
+        switch_isolation_db=switch_isolation_db,
+        c_junc_f=c_junc_f,
+        recombine_adjacent=recombine_adjacent,
+    )
+
+
+def GenericMultiplier(
+    id: str,
+    *,
+    factor: int = 2,
+    conversion_loss_db: float = 10.0,
+    subharmonic_rejection_dbc: float = 25.0,
+    dc_power_w: float = 0.2,
+    name: str = "",
+) -> Multiplier:
+    """Construct a parametric LO frequency multiplier (xN)."""
+    return Multiplier(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        factor=factor,
+        conversion_loss_db=conversion_loss_db,
+        subharmonic_rejection_dbc=subharmonic_rejection_dbc,
+        dc_power_w=dc_power_w,
+    )
+
+
+def GenericDivider(
+    id: str,
+    *,
+    factor: int = 2,
+    gain_db: float = 0.0,
+    dc_power_w: float = 0.15,
+    name: str = "",
+) -> Divider:
+    """Construct a parametric LO frequency divider (/N)."""
+    return Divider(
+        id=id,
+        name=name or id,
+        fidelity=Fidelity.ESTIMATED,
+        factor=factor,
+        gain_db=gain_db,
+        dc_power_w=dc_power_w,
+    )
+
+
+def generate_adaptive_freq_grid(
+    chain: Chain,
+    f_min_hz: float,
+    f_max_hz: float,
+    *,
+    base_points: int = 41,
+    max_points: int = 401,
+) -> np.ndarray:
+    """Generate a compact 1D adaptive frequency grid (SPEC_v10 Section 3.2).
+
+    Refines around SwitchedBank crossovers, Filter band edges, and long
+    TransmissionLine standing-wave periods delta_f_sw = v_p / (2 * L).
+    """
+    if f_min_hz <= 0.0 or f_min_hz >= f_max_hz:
+        raise ValueError("generate_adaptive_freq_grid requires 0 < f_min_hz < f_max_hz.")
+
+    pts: list[float] = np.linspace(f_min_hz, f_max_hz, max(base_points, 3)).tolist()
+
+    def _add_edge_cluster(fc: float) -> None:
+        if fc <= 0.0:
+            return
+        for frac in (0.95, 0.985, 0.995, 1.0, 1.005, 1.015, 1.05):
+            f = fc * frac
+            if f_min_hz <= f <= f_max_hz:
+                pts.append(f)
+
+    def _visit_stage(st: RFNode) -> None:
+        if isinstance(st, Filter):
+            if st.f_low_hz is not None:
+                _add_edge_cluster(st.f_low_hz)
+            if st.f_high_hz is not None:
+                _add_edge_cluster(st.f_high_hz)
+        elif isinstance(st, SwitchedBank):
+            for f_c in st.crossover_frequencies_hz():
+                _add_edge_cluster(f_c)
+            for br in st.branches:
+                for sub in br.stages:
+                    _visit_stage(sub)
+        elif isinstance(st, TransmissionLine) and st.length_m > 0.5:
+            df_sw = (C_LIGHT * st.velocity_factor) / (2.0 * st.length_m)
+            n_sw = min(int((f_max_hz - f_min_hz) / max(df_sw / 4.0, 1.0)), 60)
+            if n_sw >= 4:
+                pts.extend(np.linspace(f_min_hz, f_max_hz, n_sw + 2).tolist())
+
+    for st in chain.stages:
+        if not st.bypassed:
+            _visit_stage(st)
+
+    arr = np.unique(np.round(np.asarray(pts, dtype=float), decimals=3))
+    arr = arr[(arr >= f_min_hz) & (arr <= f_max_hz)]
+    if arr.size > max_points:
+        idx = np.linspace(0, arr.size - 1, max_points, dtype=int)
+        arr = arr[np.unique(idx)]
+    return arr
+
+
+def load_cots_yaml(yaml_path: Path) -> AnyRFNode:
+    """Load and validate a COTS RFNode YAML file produced by tools/import_s2p.py."""
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected mapping in COTS YAML '{yaml_path}'.")
+    data = dict(raw)
+    if data.get("s2p_path") is not None:
+        p = Path(str(data["s2p_path"]))
+        if not p.is_absolute():
+            p = (yaml_path.parent / p).resolve()
+        data["s2p_path"] = p
+    if data.get("s1p_path") is not None:
+        p = Path(str(data["s1p_path"]))
+        if not p.is_absolute():
+            p = (yaml_path.parent / p).resolve()
+        data["s1p_path"] = p
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(AnyRFNode).validate_python(data)

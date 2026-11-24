@@ -17,41 +17,58 @@ from typing import Any, Literal
 import numpy as np
 from nicegui import ui
 
+from designs.presets.elint_dual_superhet import elint_default_bands, get_elint_presets
 from designs.presets.sub6_baseline import get_presets, sub6_default_bands
 from engine import (
     DSA,
     LNA,
+    AGCState,
+    AGCSweepResult,
     AuditWarning,
     BandSpec,
     CascadeResult,
     Chain,
     ChainDiffResult,
     GenericDSA,
+    LPIAuditResult,
     Mixer,
     RequirementSpec,
     RFNode,
+    SpurPlanResult,
     Sweep1DResult,
+    Sweep2DResult,
     SystemBudget,
+    analyze_spurs,
     bypass_stage,
     compute_budget,
     diff_chains,
+    evaluate_agc_sweep,
     evaluate_cascade,
+    evaluate_lpi_audit,
     export_chain_sidecar_json,
     generate_override_snippet,
     insert_stage,
     level_chain_gain,
     replace_stage,
+    suggest_architectures,
     sweep,
+    sweep_2d,
+    synthesize_gain_distribution,
 )
 from render import (
     StageTableData,
     build_stage_table,
+    plot_agc_sweep,
     plot_bottleneck_breakdown,
     plot_frequency_response,
     plot_level_ladder,
+    plot_lpi_spectrum,
     plot_sfdr_waterfall,
+    plot_spur_map,
     plot_sweep_1d,
+    plot_sweep_2d,
     render_chain_svg,
+    render_system_svg,
 )
 
 # Fields surfaced in the live stage edit drawer (core COTS parameters)
@@ -98,16 +115,26 @@ class WorkbenchState:
     sweep_min: float = 10.0
     sweep_max: float = 30.0
     sweep_steps: int = 11
-    sweep_result: Sweep1DResult | None = None
+    sweep_2d_enabled: bool = False
+    sweep_stage_id_2: str = "dsa1"
+    sweep_field_2: str = "attenuation_db"
+    sweep_min_2: float = 0.0
+    sweep_max_2: float = 20.0
+    sweep_steps_2: int = 7
+    sweep_result: Sweep1DResult | Sweep2DResult | None = None
     # Computed caches
     result: CascadeResult | None = None
     diff_result: ChainDiffResult | None = None
     table_data: StageTableData | None = None
     budget: SystemBudget | None = None
+    spur_result: SpurPlanResult | None = None
+    agc_tracking: AGCSweepResult | None = None
+    agc_frozen: AGCSweepResult | None = None
+    lpi_result: LPIAuditResult | None = None
     warnings: list[AuditWarning] = field(default_factory=list)
 
     def recompute(self) -> None:
-        """Re-run engine cascade, ID-aligned A/B diff, stage table, and budget."""
+        """Re-run engine cascade, ID-aligned A/B diff, stage table, budget, spurs, AGC, and LPI."""
         self.freq_idx = max(0, min(self.freq_idx, self.freqs_hz.size - 1))
         self.diff_result = diff_chains(
             self.baseline_chain,
@@ -133,13 +160,40 @@ class WorkbenchState:
             max_blocker_dbm=self.max_blocker_dbm,
             n_points=int(self.freqs_hz.size),
         )
-        all_bands = [band, *sub6_default_bands()]
+        extra_bands = elint_default_bands() if self.spec.is_pulsed_elint else sub6_default_bands()
         self.budget = compute_budget(
             self.spec,
-            bands=all_bands,
+            bands=[band, *extra_bands],
             antenna=self.chain.antenna,
             adc=self.chain.adc,
             max_blocker_dbm=self.max_blocker_dbm,
+        )
+        self.spur_result = analyze_spurs(
+            self.chain,
+            self.freqs_hz,
+            p_rf_dbm=self.max_blocker_dbm,
+            temp_c=self.temp_c,
+        )
+        dsa_ids = [s.id for s in self.chain.stages if isinstance(s, DSA) and not s.bypassed]
+        agc_states = [
+            AGCState(name="high_gain", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
+            AGCState(name="mid_atten", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
+            AGCState(name="high_atten", dsa_attenuations_db={sid: 24.0 for sid in dsa_ids}),
+        ]
+        p_grid = np.linspace(-100.0, 10.0, 23)
+        f_ref = float(self.freqs_hz[self.freq_idx])
+        self.agc_tracking = evaluate_agc_sweep(
+            self.chain, f_ref, p_grid, agc_states, agc_dynamics="tracking", temp_c=self.temp_c
+        )
+        self.agc_frozen = evaluate_agc_sweep(
+            self.chain, f_ref, p_grid, agc_states, agc_dynamics="dwell_frozen", temp_c=self.temp_c
+        )
+        self.lpi_result = evaluate_lpi_audit(
+            self.chain,
+            agc_states=agc_states,
+            pcb_isolation_floor_db=self.spec.lpi_pcb_isolation_floor_db,
+            max_lpi_dbm=self.spec.max_lpi_dbm,
+            temp_c=self.temp_c,
         )
         self.warnings = list(self.result.warnings)
 
@@ -166,7 +220,7 @@ def index() -> None:
     ui.page_title("corede — Coherent RF Receiver Chain Designer")
     ui.query("body").classes("bg-slate-50")
 
-    presets = get_presets()
+    presets = {**get_presets(), **get_elint_presets()}
     default_preset = next(iter(presets.keys()))
     init_chain, init_spec, init_freqs = presets[default_preset]
     # Use Shelter LNA as Baseline A when starting on Mast-Head LNA so A/B deltas appear immediately
@@ -190,8 +244,12 @@ def index() -> None:
     ab_ladder_plot: ui.plotly | None = None
     bottleneck_plot: ui.plotly | None = None
     sweep_plot: ui.plotly | None = None
+    agc_plot: ui.plotly | None = None
+    spur_plot: ui.plotly | None = None
+    lpi_plot: ui.plotly | None = None
     stage_table_el: ui.table | None = None
     ab_table_el: ui.table | None = None
+    spur_table_el: ui.table | None = None
 
     # -----------------------------------------------------------------------
     # Right Parameter Edit Drawer
@@ -408,18 +466,32 @@ def index() -> None:
             max_blocker_dbm=state.max_blocker_dbm,
             diff_result=state.diff_result,
         )
+        sys_svg_str = render_system_svg(
+            state.chain,
+            state.result,
+            freq_idx=state.freq_idx,
+        )
         snippet = generate_override_snippet(state.baseline_chain, state.chain)
         with ui.row().classes("gap-2 mb-2"):
             ui.button(
-                "Download SVG",
+                "Download Active-Path SVG",
                 icon="download",
                 on_click=lambda s=svg_str: ui.download(s.encode("utf-8"), filename="active_chain.svg"),
+            ).props("outline dense")
+            ui.button(
+                "Download System SVG",
+                icon="download",
+                on_click=lambda s=sys_svg_str: ui.download(s.encode("utf-8"), filename="system_diagram.svg"),
             ).props("outline dense")
             ui.button(
                 "Copy Python Override",
                 icon="content_copy",
                 on_click=lambda txt=snippet: _copy_to_clipboard(txt),
             ).props("unelevated color=primary dense")
+        ui.label("Multi-Branch System Topology (Pure-Python SVG):").classes("text-sm font-semibold mt-1")
+        with ui.scroll_area().classes("w-full border border-slate-200 rounded bg-white p-2 mb-3"):
+            ui.html(sys_svg_str, sanitize=False)
+        ui.label("Active Signal Path Strip (Pure-Python SVG):").classes("text-sm font-semibold mt-1")
         with ui.scroll_area().classes("w-full border border-slate-200 rounded bg-white p-2"):
             ui.html(svg_str, sanitize=False)
         ui.label("Generated Python .model_copy Override:").classes("text-sm font-semibold mt-3")
@@ -465,8 +537,29 @@ def index() -> None:
                     state.result,
                     spec=state.spec,
                     baseline_result=state.diff_result.result_a,
+                    spur_result=state.spur_result,
                 )
             )
+        if agc_plot is not None and state.agc_tracking is not None:
+            agc_plot.update_figure(plot_agc_sweep(state.agc_tracking, state.agc_frozen))
+        if spur_plot is not None and state.spur_result is not None:
+            spur_plot.update_figure(plot_spur_map(state.spur_result))
+        if spur_table_el is not None and state.spur_result is not None:
+            spur_table_el.rows = [
+                {
+                    "source": sp.source_id,
+                    "cat": sp.category,
+                    "order": f"{sp.m_order}x{sp.n_order}",
+                    "rf_mhz": f"{sp.rf_freq_hz / 1e6:.2f}",
+                    "if_mhz": f"{sp.spur_folded_hz / 1e6:.2f}",
+                    "rej_dbc": f"{sp.rejection_dbc:.1f}",
+                    "fixed": "YES" if sp.is_fixed_spur else "NO",
+                }
+                for sp in state.spur_result.in_band_spurs[:40]
+            ]
+            spur_table_el.update()
+        if lpi_plot is not None and state.lpi_result is not None:
+            lpi_plot.update_figure(plot_lpi_spectrum(state.lpi_result))
         if ab_ladder_plot is not None:
             ab_ladder_plot.update_figure(
                 plot_level_ladder(
@@ -556,7 +649,45 @@ def index() -> None:
         state.freqs_hz = freqs
         state.freq_idx = freqs.size // 2
         state.selected_stage_id = None
+        first_dsa = next((s.id for s in ch.stages if isinstance(s, DSA)), None)
+        if first_dsa:
+            state.level_target_stage_id = first_dsa
+        first_lna = next((s.id for s in ch.stages if isinstance(s, LNA)), None)
+        if first_lna:
+            state.sweep_stage_id = first_lna
         refresh_all()
+
+    def _synthesize_multiband() -> None:
+        try:
+            tunable = [s.id for s in state.chain.stages if isinstance(s, (DSA, LNA)) and not s.bypassed][:3]
+            if not tunable:
+                ui.notify("No tunable DSA/LNA stages found.", type="warning")
+                return
+            bands = list(state.budget.bands.values()) if state.budget else []
+            band_specs = [
+                BandSpec(
+                    band_id=b.band_id,
+                    f_low_hz=float(b.freqs_hz[0]),
+                    f_high_hz=float(b.freqs_hz[-1]),
+                    max_blocker_dbm=b.max_blocker_dbm,
+                    n_points=5,
+                )
+                for b in bands[:2]
+            ]
+            synth = synthesize_gain_distribution(state.chain, tunable, band_specs)
+            state.chain = synth.synthesized_chain
+            refresh_all()
+            ui.notify(f"Synthesized multi-band gain: {synth.parameter_values}", type="positive")
+        except Exception as exc:
+            ui.notify(f"Synthesis error: {exc}", type="negative")
+
+    def _apply_suggested(arch_kind: str) -> None:
+        for sug in suggest_architectures(state.spec, antenna=state.chain.antenna, adc=state.chain.adc):
+            if sug.architecture_kind == arch_kind:
+                state.chain = sug.chain
+                refresh_all()
+                ui.notify(f"Loaded suggested {sug.title}", type="info")
+                return
 
     def _auto_level() -> None:
         try:
@@ -588,19 +719,38 @@ def index() -> None:
             return
         try:
             vals = np.linspace(float(state.sweep_min), float(state.sweep_max), int(state.sweep_steps))
-            sw = sweep(
-                state.chain,
-                (state.sweep_stage_id, state.sweep_field),
-                vals,
-                state.freqs_hz,
-                max_blocker_dbm=state.max_blocker_dbm,
-                linearity_mode=state.linearity_mode,
-                temp_c=state.temp_c,
-                spec=state.spec,
-                budget=state.budget,
-            )
-            state.sweep_result = sw
-            sweep_plot.update_figure(plot_sweep_1d(sw, ref_freq_idx=state.freq_idx))
+            if state.sweep_2d_enabled:
+                vals2 = np.linspace(float(state.sweep_min_2), float(state.sweep_max_2), int(state.sweep_steps_2))
+                sw2 = sweep_2d(
+                    state.chain,
+                    (state.sweep_stage_id, state.sweep_field),
+                    vals,
+                    (state.sweep_stage_id_2, state.sweep_field_2),
+                    vals2,
+                    state.freqs_hz,
+                    max_blocker_dbm=state.max_blocker_dbm,
+                    linearity_mode=state.linearity_mode,
+                    temp_c=state.temp_c,
+                    spec=state.spec,
+                    budget=state.budget,
+                )
+                state.sweep_result = sw2
+                sweep_plot.update_figure(plot_sweep_2d(sw2, ref_freq_idx=state.freq_idx))
+            else:
+                sw = sweep(
+                    state.chain,
+                    (state.sweep_stage_id, state.sweep_field),
+                    vals,
+                    state.freqs_hz,
+                    max_blocker_dbm=state.max_blocker_dbm,
+                    linearity_mode=state.linearity_mode,
+                    temp_c=state.temp_c,
+                    spec=state.spec,
+                    budget=state.budget,
+                )
+                state.sweep_result = sw
+                assert isinstance(sw, Sweep1DResult)
+                sweep_plot.update_figure(plot_sweep_1d(sw, ref_freq_idx=state.freq_idx))
         except Exception as exc:
             ui.notify(f"Sweep error: {exc}", type="negative")
 
@@ -680,9 +830,12 @@ def index() -> None:
 
         with ui.tabs().classes("w-full bg-white rounded shadow-sm") as tabs:
             tab_ladder = ui.tab("Level Ladder & Table", icon="stacked_line_chart")
-            tab_budget = ui.tab("Budget & Frequency", icon="analytics")
+            tab_budget = ui.tab("Budget & Synthesis", icon="analytics")
             tab_ab = ui.tab("A/B Comparison", icon="compare_arrows")
-            tab_sweep = ui.tab("1D Trade Sweep", icon="tune")
+            tab_sweep = ui.tab("1D/2D Trade Sweep", icon="tune")
+            tab_agc = ui.tab("AGC & Compression", icon="compress")
+            tab_spurs = ui.tab("Spurs & Freq Plan", icon="blur_on")
+            tab_lpi = ui.tab("LPI / EMSEC", icon="visibility_off")
             tab_svg = ui.tab("SVG & Code Export", icon="schema")
 
         assert state.result is not None and state.table_data is not None and state.diff_result is not None
@@ -714,6 +867,13 @@ def index() -> None:
                     warnings_panel()
 
             with ui.tab_panel(tab_budget):
+                with ui.row().classes("items-center gap-2 mb-3 flex-wrap"):
+                    ui.button("Synthesize Multi-Band Gain", icon="auto_fix_high", on_click=_synthesize_multiband).props(
+                        "unelevated color=teal dense"
+                    )
+                    ui.button("Suggest Direct-RF", on_click=lambda: _apply_suggested("direct_rf")).props("outline dense")
+                    ui.button("Suggest Single-Superhet", on_click=lambda: _apply_suggested("single_superhet")).props("outline dense")
+                    ui.button("Suggest Dual-Superhet", on_click=lambda: _apply_suggested("dual_superhet")).props("outline dense")
                 budget_summary_panel()
                 assert state.budget is not None
                 freq_plot = ui.plotly(
@@ -728,6 +888,7 @@ def index() -> None:
                         state.result,
                         spec=state.spec,
                         baseline_result=state.diff_result.result_a,
+                        spur_result=state.spur_result,
                     )
                 ).classes("w-full mt-3")
 
@@ -811,9 +972,46 @@ def index() -> None:
                         step=1,
                         on_change=lambda e: setattr(state, "sweep_steps", int(e.value or 11)),
                     ).props("outlined dense").classes("w-24")
-                    ui.button("Run 1D Sweep", icon="play_arrow", on_click=_run_sweep).props(
+                    ui.switch(
+                        "2D Pareto Mode",
+                        value=state.sweep_2d_enabled,
+                        on_change=lambda e: setattr(state, "sweep_2d_enabled", bool(e.value)),
+                    )
+                    ui.button("Run Sweep", icon="play_arrow", on_click=_run_sweep).props(
                         "unelevated color=primary"
                     )
+
+                with ui.row().classes("items-end gap-2 mb-2 flex-wrap"):
+                    ui.select(
+                        options=[s.id for s in state.chain.stages],
+                        value=state.sweep_stage_id_2,
+                        label="Y Stage ID (2D)",
+                        on_change=lambda e: setattr(state, "sweep_stage_id_2", e.value),
+                    ).props("outlined dense").classes("w-40")
+                    ui.select(
+                        options=["attenuation_db", "gain_db", "gain_delta_db", "nf_db", "iip3_dbm"],
+                        value=state.sweep_field_2,
+                        label="Y Parameter",
+                        on_change=lambda e: setattr(state, "sweep_field_2", e.value),
+                    ).props("outlined dense").classes("w-44")
+                    ui.number(
+                        label="Y Min",
+                        value=state.sweep_min_2,
+                        on_change=lambda e: setattr(state, "sweep_min_2", float(e.value or 0.0)),
+                    ).props("outlined dense").classes("w-28")
+                    ui.number(
+                        label="Y Max",
+                        value=state.sweep_max_2,
+                        on_change=lambda e: setattr(state, "sweep_max_2", float(e.value or 0.0)),
+                    ).props("outlined dense").classes("w-28")
+                    ui.number(
+                        label="Y Pts",
+                        value=state.sweep_steps_2,
+                        min=2,
+                        max=31,
+                        step=1,
+                        on_change=lambda e: setattr(state, "sweep_steps_2", int(e.value or 7)),
+                    ).props("outlined dense").classes("w-24")
 
                 init_sw = sweep(
                     state.chain,
@@ -826,7 +1024,42 @@ def index() -> None:
                     spec=state.spec,
                     budget=state.budget,
                 )
+                assert isinstance(init_sw, Sweep1DResult)
                 sweep_plot = ui.plotly(plot_sweep_1d(init_sw, ref_freq_idx=state.freq_idx)).classes("w-full")
+
+            with ui.tab_panel(tab_agc):
+                assert state.agc_tracking is not None
+                agc_plot = ui.plotly(plot_agc_sweep(state.agc_tracking, state.agc_frozen)).classes("w-full")
+
+            with ui.tab_panel(tab_spurs):
+                assert state.spur_result is not None
+                spur_plot = ui.plotly(plot_spur_map(state.spur_result)).classes("w-full")
+                spur_cols = [
+                    {"name": "source", "label": "Source", "field": "source", "align": "left"},
+                    {"name": "cat", "label": "Category", "field": "cat", "align": "left"},
+                    {"name": "order", "label": "Order", "field": "order", "align": "center"},
+                    {"name": "rf_mhz", "label": "RF (MHz)", "field": "rf_mhz", "align": "right"},
+                    {"name": "if_mhz", "label": "Folded IF (MHz)", "field": "if_mhz", "align": "right"},
+                    {"name": "rej_dbc", "label": "Rej (dBc)", "field": "rej_dbc", "align": "right"},
+                    {"name": "fixed", "label": "Fixed", "field": "fixed", "align": "center"},
+                ]
+                spur_rows = [
+                    {
+                        "source": sp.source_id,
+                        "cat": sp.category,
+                        "order": f"{sp.m_order}x{sp.n_order}",
+                        "rf_mhz": f"{sp.rf_freq_hz / 1e6:.2f}",
+                        "if_mhz": f"{sp.spur_folded_hz / 1e6:.2f}",
+                        "rej_dbc": f"{sp.rejection_dbc:.1f}",
+                        "fixed": "YES" if sp.is_fixed_spur else "NO",
+                    }
+                    for sp in state.spur_result.in_band_spurs[:40]
+                ]
+                spur_table_el = ui.table(columns=spur_cols, rows=spur_rows).props("flat bordered dense").classes("w-full mt-2")
+
+            with ui.tab_panel(tab_lpi):
+                assert state.lpi_result is not None
+                lpi_plot = ui.plotly(plot_lpi_spectrum(state.lpi_result)).classes("w-full")
 
             with ui.tab_panel(tab_svg):
                 svg_export_panel()

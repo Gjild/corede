@@ -1,0 +1,20 @@
+id: lna_if_driver
+name: IF Driver Amp
+kind: lna
+fidelity: SPARAM
+is_passive: false
+z0_ohm: 50.0
+s2p_path: lna_if_driver.s2p
+bypassed: false
+dc_power_w: 0.8
+gain_db: 18.00001930306939
+nf_db: 2.4
+iip3_dbm: 26.0
+iip2_dbm: 45.0
+p1db_dbm: 15.0
+p_max_cw_dbm: 24.0
+vswr_in: 1.3255813953488373
+vswr_out: 1.3255813953488373
+s12_db: -41.938200260161125
+gain_tempco_db_per_c: 0.0
+nf_tempco_db_per_c: 0.0

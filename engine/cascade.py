@@ -1,38 +1,59 @@
-"""Multi-domain Direct-RF & Single-Superheterodyne RF cascade engine.
+"""Multi-domain Direct-RF, Single-Superhet & Dual-Superhet RF cascade engine.
 
-Orchestrates DomainSegments across mixer boundaries with:
-- Exact inter-segment mixer RF->IF available-power wave handoff (Eq #2).
-- Dual-pass noise evaluation: IEEE F_rx at 290 K vs operating T_sys under T_ant(f) (Eq #3).
+Orchestrates DomainSegments across up to M=2 mixer boundaries with:
+- Exact inter-segment mixer RF->IF1->IF2 available-power wave handoffs (SPEC Eq #2).
+- Dual-pass noise evaluation: IEEE F_rx at 290 K vs operating T_sys under T_ant(f)
+  across all 2^M antenna leaves (2 leaves M=1; 4 leaves M=2 + IF1 stopband noise, Eq #3).
 - Dual-sideband mixer noise folding with SSB/DSB separation, T_phys/T0 scaling,
   and physical-realizability / reactive-image guards (Eq #4).
+- High-side vs. low-side LO complex phase conjugation and additive positive group delay (Eq #5).
 - 50-Ohm-exact delivered-power IIP3/IIP2 referral with coherent-default vs
   incoherent exponents (Eq #6).
 - Closed-sum 100% bottleneck attribution: NF Contrib %, T_sys Contrib %, IIP3 Contrib %.
+- Pulsed-ELINT matched-filter sensitivity (B_det ~ 1/tau_p, Albersheim Pd/Pfa/Np).
+- Full ADC co-design: Gamma_L,ADC(f), die-pin voltage clipping (hard & statistical),
+  post-mixer IF aliasing grid, Direct-RF Nyquist co-channel leakage, dither & SFDR envelope.
+- Sequential large-signal compression, tracking vs. dwell-frozen AGC sweeps, and
+  honest multi-state reverse-path LPI bounding at f_LO, f_LO/N, f_clk.
 
-Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1-#4, #6 & Section 3.3.2.
+Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1-#6 & Section 3.3.2.
 """
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from engine.models import (
+    ADC,
+    DSA,
     K_BOLTZMANN,
+    LNA,
     T0_K,
     T_REF_C,
     AuditWarning,
+    Balun,
     Chain,
     DomainSegment,
     Filter,
-    LNA,
+    Limiter,
     Mixer,
     RFNode,
+    SwitchedBank,
     WarningSeverity,
+    replace_stage,
 )
-from engine.sparam import SegmentEvalResult, _interp_complex_sparams, evaluate_linear_segment
+from engine.sparam import (
+    SegmentEvalResult,
+    adc_load_reflection_coeff,
+    evaluate_linear_segment,
+    load_touchstone_noise_si,
+)
 
 
 def dbm_to_w(dbm: float | np.ndarray) -> np.ndarray:
@@ -61,7 +82,7 @@ def lin_to_db(val: float | np.ndarray) -> np.ndarray:
 
 @dataclass
 class CascadeResult:
-    """Complete multi-domain Direct-RF or Single-Superhet cascade result."""
+    """Complete multi-domain Direct-RF, Single-Superhet, or Dual-Superhet cascade result."""
 
     freqs_rf_hz: np.ndarray
     freqs_if_hz: np.ndarray
@@ -122,41 +143,75 @@ class CascadeResult:
     # Stability & warnings
     oscillation_hazard_mask: np.ndarray
     warnings: list[AuditWarning] = field(default_factory=list)
+    # Phase 2 extensions (Dual-Superhet, Eq #5 phase/delay, Pulsed-ELINT)
+    segment_results: list[SegmentEvalResult] = field(default_factory=list)
+    if2_segment_result: SegmentEvalResult | None = None
+    freqs_if1_hz: np.ndarray | None = None
+    freqs_if2_hz: np.ndarray | None = None
+    noise_leaf_freqs_hz: dict[str, np.ndarray] = field(default_factory=dict)
+    s21_casc_complex: np.ndarray | None = None
+    group_delay_tot_s: np.ndarray | None = None
+    image1_nf_contrib_pct: np.ndarray | None = None
+    image2_nf_contrib_pct: np.ndarray | None = None
+    image1_t_sys_contrib_pct: np.ndarray | None = None
+    image2_t_sys_contrib_pct: np.ndarray | None = None
+    noise_floor_elint_dbm: np.ndarray | None = None
+    mds_elint_dbm: np.ndarray | None = None
 
 
 def split_domain_segments(
     chain: Chain,
-) -> tuple[list[DomainSegment], Mixer | None, int | None]:
+) -> tuple[list[DomainSegment], list[Mixer], list[int]]:
     """Split a Chain at non-bypassed Mixer boundaries into DomainSegments.
 
-    Supports M=0 (Direct-RF) and M=1 (Single-Superhet) in Phase 1.
-    M>=2 raises NotImplementedError (Dual-Superhet recursion is Phase 2).
+    Supports M=0 (Direct-RF), M=1 (Single-Superhet), and M=2 (Dual-Superhet).
+    M >= 3 raises NotImplementedError.
     """
     mixer_indices = [
         i for i, st in enumerate(chain.stages) if isinstance(st, Mixer) and not st.bypassed
     ]
-    if len(mixer_indices) > 1:
+    if len(mixer_indices) > 2:
         raise NotImplementedError(
-            "Dual-Superhet (M >= 2 mixers) 4-leaf recursion is scheduled for Phase 2."
+            f"Chains with M={len(mixer_indices)} mixers exceed Dual-Superhet (M <= 2) scope."
         )
     if len(mixer_indices) == 0:
-        return [DomainSegment(name="RF", stages=list(chain.stages))], None, None
+        return [DomainSegment(name="RF", stages=list(chain.stages))], [], []
 
-    m_idx = mixer_indices[0]
-    mixer = chain.stages[m_idx]
-    assert isinstance(mixer, Mixer)
-    rf_seg = DomainSegment(name="RF", stages=list(chain.stages[:m_idx]))
-    if_seg = DomainSegment(
-        name="IF1",
-        stages=list(chain.stages[m_idx + 1 :]),
-        upstream_mixer_id=mixer.id,
+    mixers: list[Mixer] = []
+    segments: list[DomainSegment] = []
+    prev_idx = 0
+    seg_names = ["RF", "IF1", "IF2"]
+    upstream_id: str | None = None
+
+    for seg_i, m_idx in enumerate(mixer_indices):
+        mixer = chain.stages[m_idx]
+        assert isinstance(mixer, Mixer)
+        mixers.append(mixer)
+        segments.append(
+            DomainSegment(
+                name=seg_names[seg_i],
+                stages=list(chain.stages[prev_idx:m_idx]),
+                upstream_mixer_id=upstream_id,
+            )
+        )
+        upstream_id = mixer.id
+        prev_idx = m_idx + 1
+
+    segments.append(
+        DomainSegment(
+            name=seg_names[len(mixer_indices)],
+            stages=list(chain.stages[prev_idx:]),
+            upstream_mixer_id=upstream_id,
+        )
     )
-    return [rf_seg, if_seg], mixer, m_idx
+    return segments, mixers, mixer_indices
 
 
 def map_single_mixer_freqs(
     freqs_rf_hz: np.ndarray,
     mixer: Mixer,
+    *,
+    allow_nonpositive_image: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Map RF signal frequencies to IF and Image frequencies across a single Mixer.
 
@@ -182,11 +237,33 @@ def map_single_mixer_freqs(
             f"Mixer '{mixer.id}' (lo_freq_hz={f_lo:.3e}, lo_side={mixer.lo_side}, "
             f"mode={mixer.mixing_mode}) produced non-positive IF frequency."
         )
-    if np.any(f_im <= 0.0):
+    if not allow_nonpositive_image and np.any(f_im <= 0.0):
         raise ValueError(
             f"Mixer '{mixer.id}' produced non-positive image frequency (f_RF == 2*f_LO?)."
         )
     return f_if, f_im
+
+
+def _map_if_to_rf_pair(
+    freqs_if_hz: np.ndarray,
+    mixer: Mixer,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Inverse-map an IF frequency vector backward to (f_RF_sig, f_RF_im) across ``mixer``."""
+    f_lo = mixer.lo_freq_hz
+    if mixer.mixing_mode == "diff":
+        if mixer.lo_side == "low":
+            # Forward: f_IF = f_RF - f_LO -> f_RF_sig = f_LO + f_IF, f_RF_im = |f_LO - f_IF|
+            f_sig = f_lo + freqs_if_hz
+            f_im = np.abs(f_lo - freqs_if_hz)
+        else:
+            # Forward: f_IF = f_LO - f_RF -> f_RF_sig = f_LO - f_IF, f_RF_im = f_LO + f_IF
+            f_sig = f_lo - freqs_if_hz
+            f_im = f_lo + freqs_if_hz
+    else:
+        # Forward sum: f_IF = f_RF + f_LO -> f_RF_sig = f_IF - f_LO, f_RF_im = f_IF + f_LO
+        f_sig = freqs_if_hz - f_lo
+        f_im = freqs_if_hz + f_lo
+    return f_sig, f_im
 
 
 def _resolve_t_phys(stage: RFNode, temp_c: float | None) -> float:
@@ -234,7 +311,7 @@ def _stage_noise_temp(
     assert isinstance(stage, LNA)
     delta_nf_db = 0.0 if temp_c is None else stage.nf_tempco_db_per_c * (temp_c - T_REF_C)
 
-    # Check inline Touchstone noise parameters first, then scalar LNA noise fields
+    # 1. Inline Touchstone noise parameters
     if (
         stage.s_params is not None
         and stage.s_params.f_min_db is not None
@@ -255,6 +332,39 @@ def _stage_noise_temp(
         t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
         return t_e, warnings
 
+    # 2. File-backed Touchstone .s2p noise parameters (audited SI Ohms)
+    if stage.s2p_path is not None:
+        noise_tuple = load_touchstone_noise_si(stage.s2p_path)
+        if noise_tuple is not None:
+            raw_f, raw_fmin_db, raw_gopt, raw_rn_ohm, _ = noise_tuple
+            fmin_db = np.interp(freqs_hz, raw_f, raw_fmin_db) + delta_nf_db
+            rn_ohm = np.interp(freqs_hz, raw_f, raw_rn_ohm)
+            gopt_re = np.interp(freqs_hz, raw_f, np.real(raw_gopt))
+            gopt_im = np.interp(freqs_hz, raw_f, np.imag(raw_gopt))
+            gamma_opt = gopt_re + 1j * gopt_im
+            f_min = 10.0 ** (fmin_db / 10.0)
+            denom = (1.0 - np.abs(gamma_s_k) ** 2) * (np.abs(1.0 + gamma_opt) ** 2)
+            f_lin = f_min + (4.0 * (rn_ohm / z0_k) * (np.abs(gamma_s_k - gamma_opt) ** 2)) / np.maximum(
+                denom, 1e-30
+            )
+            t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
+            if np.all(raw_rn_ohm == 0.0) and np.all(np.abs(raw_gopt) == 0.0) and np.any(np.abs(gamma_s_k) > 0.05):
+                worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
+                warnings.append(
+                    AuditWarning(
+                        code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
+                        severity=WarningSeverity.WARNING,
+                        stage_id=stage.id,
+                        freq_hz=float(freqs_hz[worst_idx]),
+                        message=(
+                            f"Active stage '{stage.id}' uses synthetic constant-NF noise block "
+                            f"(Gamma_opt=0, Rn=0) under |Gamma_S|={float(np.max(np.abs(gamma_s_k))):.3f} > 0.05."
+                        ),
+                    )
+                )
+            return t_e, warnings
+
+    # 3. Scalar LNA full noise fields
     if stage.f_min_db is not None and stage.gamma_opt is not None and stage.rn_ohm is not None:
         f_min = 10.0 ** ((stage.f_min_db + delta_nf_db) / 10.0)
         denom = (1.0 - np.abs(gamma_s_k) ** 2) * (np.abs(1.0 + stage.gamma_opt) ** 2)
@@ -264,7 +374,7 @@ def _stage_noise_temp(
         t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
         return t_e, warnings
 
-    # Scalar 50-Ohm NF fallback
+    # 4. Scalar 50-Ohm NF fallback
     if np.any(np.abs(gamma_s_k) > 0.05):
         worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
         warnings.append(
@@ -371,6 +481,64 @@ def _propagate_segment_noise(
     return t_curr, g_a_pre
 
 
+def _eval_segment_noise_temps(
+    stages: Sequence[RFNode],
+    freqs_hz: np.ndarray,
+    seg_res: SegmentEvalResult,
+    batch_shape: tuple[int, ...],
+    temp_c: float | None,
+    *,
+    collect_warnings: bool = True,
+) -> tuple[np.ndarray, np.ndarray, list[AuditWarning]]:
+    """Compute per-stage (T_e, G_A) arrays broadcast to ``batch_shape``."""
+    n_st = len(stages)
+    warnings: list[AuditWarning] = []
+    if n_st == 0:
+        return np.empty((0, *batch_shape), dtype=float), np.empty((0, *batch_shape), dtype=float), warnings
+
+    t_e_arr = np.empty((n_st, *batch_shape), dtype=float)
+    for k, st in enumerate(stages):
+        te_k, w_k = _stage_noise_temp(
+            st,
+            freqs_hz,
+            np.broadcast_to(seg_res.g_a_stage[k], batch_shape),
+            np.broadcast_to(seg_res.gamma_s_stage[k], batch_shape),
+            float(seg_res.z_ref_stage[k]),
+            temp_c,
+        )
+        t_e_arr[k] = te_k
+        if collect_warnings:
+            warnings.extend(w_k)
+    g_a_arr = np.broadcast_to(seg_res.g_a_stage, (n_st, *batch_shape))
+    return t_e_arr, g_a_arr, warnings
+
+
+def _stitch_mixer_phase_and_delay(
+    h_up: np.ndarray,
+    tau_up_s: np.ndarray,
+    mixer: Mixer,
+    freqs_if_hz: np.ndarray,
+    s21_m_sq: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply SPEC_v10 Eq #5 high-side LO complex phase conjugation and positive additive delay."""
+    mag_m = math.sqrt(max(s21_m_sq, 0.0))
+    tau_m = float(mixer.group_delay_s)
+    phi_m_const = -2.0 * np.pi * freqs_if_hz * tau_m
+
+    if mixer.mixing_mode == "diff" and mixer.lo_side == "high":
+        # High-side LO spectral inversion: phi_IF = phi_LO - phi_RF(f_LO - f_IF) + phi_mix
+        h_out = np.conj(h_up) * mag_m * np.exp(1j * (mixer.lo_phase_rad + phi_m_const))
+    elif mixer.mixing_mode == "diff":
+        # Low-side non-inverting: phi_IF = phi_RF - phi_LO + phi_mix
+        h_out = h_up * mag_m * np.exp(1j * (-mixer.lo_phase_rad + phi_m_const))
+    else:
+        # Sum up-conversion non-inverting: phi_IF = phi_RF + phi_LO + phi_mix
+        h_out = h_up * mag_m * np.exp(1j * (mixer.lo_phase_rad + phi_m_const))
+
+    tau_out = tau_up_s + tau_m
+    return h_out, tau_out
+
+
 def _compute_linearity_cascade(
     stages: list[RFNode],
     s11_stage: np.ndarray,
@@ -446,7 +614,6 @@ def _compute_linearity_cascade(
     iip2_coh_w = np.where(sum_sqrt_r2 > 0.0, 1.0 / np.maximum(sum_sqrt_r2**2, 1e-300), np.inf)
     iip2_incoh_w = np.where(sum_r2 > 0.0, 1.0 / np.maximum(sum_r2, 1e-300), np.inf)
 
-    # Mode-consistent closed-sum IIP3 Contrib %
     if linearity_mode == "coherent":
         denom_w = sum_r3
         numer_w = r3
@@ -461,7 +628,6 @@ def _compute_linearity_cascade(
         np.where(np.isnan(denom_w[None, ...]), np.nan, 0.0),
     )
 
-    # Cumulative IIP3 & IIP2 up to stage k (inclusive)
     cum_r3 = np.cumsum(r3, axis=0)
     cum_r3_sq = np.cumsum(r3**2, axis=0)
     cum_sqrt_r2 = np.cumsum(np.sqrt(np.maximum(r2, 0.0)), axis=0)
@@ -486,6 +652,151 @@ def _compute_linearity_cascade(
     )
 
 
+def _check_passive_mixer_reactive_image(
+    mixer: Mixer,
+    up_stages: list[RFNode],
+    gamma_s_m_im: np.ndarray,
+) -> list[AuditWarning]:
+    """Emit REACTIVE_MIXER_IMAGE_TERMINATION if passive mixer sees reactive image termination."""
+    if not mixer.is_passive:
+        return []
+    last_active = next((st for st in reversed(up_stages) if not st.bypassed), None)
+    if isinstance(last_active, (Filter, SwitchedBank)) or np.any(np.abs(gamma_s_m_im) > 0.7):
+        return [
+            AuditWarning(
+                code="REACTIVE_MIXER_IMAGE_TERMINATION",
+                severity=WarningSeverity.WARNING,
+                stage_id=mixer.id,
+                message=(
+                    f"Passive mixer '{mixer.id}' sees reactive image-band termination "
+                    f"(max |Gamma_out,im|={float(np.max(np.abs(gamma_s_m_im))):.3f}); "
+                    "consider a diplexer or resistive pad."
+                ),
+            )
+        ]
+    return []
+
+
+def _resolve_final_load_gamma(
+    chain: Chain,
+    final_stages: Sequence[RFNode],
+    freqs_final: np.ndarray,
+    gamma_l: complex | np.ndarray | None,
+    z0_seg_in: float,
+) -> complex | np.ndarray:
+    """Resolve final segment load reflection (explicit override or complex ADC load)."""
+    if gamma_l is not None:
+        return gamma_l
+    if chain.adc is None:
+        return 0.0 + 0.0j
+    z_load = float(z0_seg_in)
+    for st in final_stages:
+        if isinstance(st, Balun) and not st.bypassed:
+            z_load *= st.impedance_ratio_nz
+    return adc_load_reflection_coeff(chain.adc, freqs_final, z_ref_load=z_load)
+
+
+def _resolve_ant_noise(
+    chain: Chain,
+    freqs: np.ndarray,
+    override: float | np.ndarray | None,
+) -> np.ndarray:
+    if override is not None:
+        return np.asarray(override, dtype=float)
+    if chain.antenna is not None:
+        return chain.antenna.noise_temp_k(freqs)
+    return np.full(freqs.shape, T0_K, dtype=float)
+
+
+def _resolve_ant_gamma(
+    chain: Chain,
+    freqs: np.ndarray,
+    override: complex | np.ndarray | None,
+) -> np.ndarray:
+    if override is not None:
+        return np.asarray(override, dtype=np.complex128)
+    if chain.antenna is not None:
+        return chain.antenna.reflection_coeff(freqs)
+    return np.zeros(freqs.shape, dtype=np.complex128)
+
+
+# ---------------------------------------------------------------------------
+# Pulsed-ELINT Matched-Filter Sensitivity (SPEC_v10 §3.1)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PulsedElintResult:
+    """Pulsed-ELINT matched-filter sensitivity & Albersheim integration summary."""
+
+    pulse_width_s: float
+    b_det_hz: float
+    pd: float
+    pfa: float
+    n_pulses: int
+    snr_single_pulse_db: float
+    snr_required_db: float
+    integration_gain_db: float
+    noise_floor_elint_dbm: np.ndarray
+    mds_elint_dbm: np.ndarray
+
+
+def _albersheim_snr_db(pd: float, pfa: float, n_pulses: int) -> float:
+    """Albersheim closed-form non-coherent radar detection SNR (Skolnik / Richards)."""
+    a_val = math.log(0.62 / pfa)
+    b_val = math.log(pd / (1.0 - pd))
+    return -5.0 * math.log10(n_pulses) + (6.2 + 4.54 / math.sqrt(n_pulses + 0.44)) * math.log10(
+        a_val + 0.12 * a_val * b_val + 1.7 * b_val
+    )
+
+
+def compute_pulsed_elint_sensitivity(
+    t_sys_k: float | np.ndarray,
+    pulse_width_s: float,
+    *,
+    pd: float = 0.9,
+    pfa: float = 1e-6,
+    n_pulses: int = 1,
+    bt_product: float = 1.0,
+) -> PulsedElintResult:
+    """Compute Pulsed-ELINT matched-filter sensitivity (B_det ~ 1/tau_p).
+
+    SPEC_v10 Section 3.1 (Archetype B — Minerva / Gekata / ARHONT):
+        B_det = bt_product / tau_p
+        SNR_req(Pd, Pfa, N_p) via Albersheim's equation
+        MDS_ELINT = 10*log10(k_B * T_sys * B_det / 1e-3) + SNR_req
+    """
+    if pulse_width_s <= 0.0:
+        raise ValueError("pulse_width_s must be > 0.")
+    if not (0.0 < pd < 1.0) or not (0.0 < pfa < 1.0):
+        raise ValueError("pd and pfa must lie in (0, 1).")
+    if n_pulses < 1:
+        raise ValueError("n_pulses must be >= 1.")
+
+    b_det_hz = float(bt_product) / float(pulse_width_s)
+    snr_single = _albersheim_snr_db(pd, pfa, 1)
+    snr_req = _albersheim_snr_db(pd, pfa, n_pulses)
+    int_gain = snr_single - snr_req
+
+    t_arr = np.asarray(t_sys_k, dtype=float)
+    n_floor_dbm = w_to_dbm(K_BOLTZMANN * t_arr * b_det_hz)
+    mds_dbm = n_floor_dbm + snr_req
+
+    return PulsedElintResult(
+        pulse_width_s=float(pulse_width_s),
+        b_det_hz=b_det_hz,
+        pd=float(pd),
+        pfa=float(pfa),
+        n_pulses=int(n_pulses),
+        snr_single_pulse_db=float(snr_single),
+        snr_required_db=float(snr_req),
+        integration_gain_db=float(int_gain),
+        noise_floor_elint_dbm=n_floor_dbm,
+        mds_elint_dbm=mds_dbm,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main Multi-Domain Cascade Evaluator (M = 0, 1, 2)
+# ---------------------------------------------------------------------------
 def evaluate_cascade(
     chain: Chain,
     freqs_hz: np.ndarray,
@@ -493,18 +804,24 @@ def evaluate_cascade(
     p_avail_s_dbm: float | np.ndarray = -100.0,
     t_ant_k: float | np.ndarray | None = None,
     t_ant_im_k: float | np.ndarray | None = None,
+    t_ant_leaves_k: dict[str, float | np.ndarray] | None = None,
     gamma_s: complex | np.ndarray | None = None,
-    gamma_l: complex | np.ndarray = 0.0,
+    gamma_l: complex | np.ndarray | None = None,
     linearity_mode: Literal["coherent", "incoherent"] = "coherent",
     temp_c: float | None = None,
+    pulse_width_s: float | None = None,
+    pd: float = 0.9,
+    pfa: float = 1e-6,
+    n_pulses: int = 1,
 ) -> CascadeResult:
-    """Evaluate a Direct-RF or Single-Superheterodyne Chain over ``freqs_hz``.
+    """Evaluate a Direct-RF (M=0), Single-Superhet (M=1), or Dual-Superhet (M=2) Chain.
 
-    Implements SPEC_v10 Section 3.3.1 Equations #1-#4 and #6:
+    Implements SPEC_v10 Section 3.3.1 Equations #1-#6:
     - Splits Chain into DomainSegments at non-bypassed Mixer boundaries.
-    - Executes exact mixer RF->IF available-power wave handoff (no scalar G_T product).
-    - Runs Dual-Pass noise propagation (Pass 1 IEEE 290 K vs Pass 2 T_ant(f)).
-    - Computes 50-Ohm-exact IIP3/IIP2 referral (coherent default vs incoherent).
+    - Executes exact mixer RF->IF1->IF2 available-power wave handoffs (Eq #2).
+    - Runs Dual-Pass recursive 2^M-leaf noise propagation (Pass 1 IEEE 290 K vs Pass 2 T_ant(f), Eq #3/#4).
+    - Conjugates complex RF transfer phase across high-side LOs with positive additive tau_g (Eq #5).
+    - Computes 50-Ohm-exact IIP3/IIP2 referral (coherent default vs incoherent, Eq #6).
     - Produces closed-sum 100% NF Contrib %, T_sys Contrib %, and IIP3 Contrib %.
     """
     freqs_rf = np.asarray(freqs_hz, dtype=float)
@@ -512,35 +829,23 @@ def evaluate_cascade(
         raise ValueError("freqs_hz must be a non-empty 1D array.")
 
     p_avail_s_w = dbm_to_w(p_avail_s_dbm)
-    segments, mixer, mixer_idx = split_domain_segments(chain)
+    segments, mixers, mixer_indices = split_domain_segments(chain)
+    n_mix = len(mixers)
     warnings: list[AuditWarning] = []
 
-    if gamma_s is not None:
-        gamma_s_sig = np.asarray(gamma_s, dtype=np.complex128)
-        gamma_s_im = gamma_s_sig
-    elif chain.antenna is not None:
-        gamma_s_sig = chain.antenna.reflection_coeff(freqs_rf)
-        gamma_s_im = None  # resolved after mapping freqs_im
-    else:
-        gamma_s_sig = np.zeros(freqs_rf.shape, dtype=np.complex128)
-        gamma_s_im = gamma_s_sig
-
-    if t_ant_k is not None:
-        t_ant_sig = np.asarray(t_ant_k, dtype=float)
-    elif chain.antenna is not None:
-        t_ant_sig = chain.antenna.noise_temp_k(freqs_rf)
-    else:
-        t_ant_sig = np.full(freqs_rf.shape, T0_K, dtype=float)
+    gamma_s_sig = _resolve_ant_gamma(chain, freqs_rf, gamma_s)
+    t_ant_sig = _resolve_ant_noise(chain, freqs_rf, t_ant_k)
 
     # -----------------------------------------------------------------------
     # Case A: Direct-RF (M = 0 mixers)
     # -----------------------------------------------------------------------
-    if mixer is None:
+    if n_mix == 0:
+        gamma_l_eff = _resolve_final_load_gamma(chain, segments[0].stages, freqs_rf, gamma_l, 50.0)
         rf_res = evaluate_linear_segment(
             segments[0].stages,
             freqs_rf,
             gamma_s=gamma_s_sig,
-            gamma_l=gamma_l,
+            gamma_l=gamma_l_eff,
             p_avail_s_w=p_avail_s_w,
             temp_c=temp_c,
         )
@@ -551,21 +856,13 @@ def evaluate_cascade(
         t_ant_sig_b = np.broadcast_to(t_ant_sig, batch_shape)
         t_ieee_in = np.full(batch_shape, T0_K, dtype=float)
 
-        t_e_stage = np.empty((m_stages, *batch_shape), dtype=float)
-        for k, st in enumerate(chain.stages):
-            te_k, w_te = _stage_noise_temp(
-                st,
-                freqs_rf,
-                rf_res.g_a_stage[k],
-                rf_res.gamma_s_stage[k],
-                float(rf_res.z_ref_stage[k]),
-                temp_c,
-            )
-            t_e_stage[k] = te_k
-            warnings.extend(w_te)
+        t_e_stage, g_a_stage_b, w_te = _eval_segment_noise_temps(
+            chain.stages, freqs_rf, rf_res, batch_shape, temp_c
+        )
+        warnings.extend(w_te)
 
-        t_out_ieee, g_a_pre = _propagate_segment_noise(t_ieee_in, rf_res.g_a_stage, t_e_stage)
-        t_out_op, _ = _propagate_segment_noise(t_ant_sig_b, rf_res.g_a_stage, t_e_stage)
+        t_out_ieee, g_a_pre = _propagate_segment_noise(t_ieee_in, g_a_stage_b, t_e_stage)
+        t_out_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_stage_b, t_e_stage)
 
         osc_mask = rf_res.oscillation_hazard_mask
         g_a_tot_safe = np.where(~osc_mask & (rf_res.g_a_tot > 0.0), rf_res.g_a_tot, np.nan)
@@ -575,19 +872,13 @@ def evaluate_cascade(
         nf_ieee_db = lin_to_db(f_rx_ieee)
         t_sys_k = t_out_op / g_a_tot_safe
 
-        # Closed-sum bottleneck attribution
-        delta_t_stage = np.where(
-            g_a_pre > 0.0,
-            t_e_stage / np.maximum(g_a_pre, 1e-300),
-            np.nan,
-        )
+        delta_t_stage = np.where(g_a_pre > 0.0, t_e_stage / np.maximum(g_a_pre, 1e-300), np.nan)
         nf_contrib_pct = np.where(
             np.isfinite(t_rx_ieee[None, ...]) & (t_rx_ieee[None, ...] > 0.0),
             100.0 * delta_t_stage / np.maximum(t_rx_ieee[None, ...], 1e-300),
             np.where(osc_mask[None, ...], np.nan, 0.0),
         )
         image_nf_contrib_pct = np.where(osc_mask, np.nan, 0.0)
-
         t_sys_contrib_pct = np.where(
             np.isfinite(t_sys_k[None, ...]) & (t_sys_k[None, ...] > 0.0),
             100.0 * delta_t_stage / np.maximum(t_sys_k[None, ...], 1e-300),
@@ -600,87 +891,65 @@ def evaluate_cascade(
             np.where(osc_mask, np.nan, 0.0),
         )
 
-        # Cumulative Gain & NF
-        cum_ga = np.cumprod(rf_res.g_a_stage, axis=0) if m_stages > 0 else np.empty((0, *batch_shape))
+        cum_ga = np.cumprod(g_a_stage_b, axis=0) if m_stages > 0 else np.empty((0, *batch_shape))
         g_t_cum_to_stage = rf_res.g_t_cum_to_stage
         cum_gt = g_t_cum_to_stage
         cum_t_rx = np.cumsum(delta_t_stage, axis=0) if m_stages > 0 else np.empty((0, *batch_shape))
         cum_nf_db = lin_to_db(1.0 + cum_t_rx / T0_K)
 
-        s11_stage = rf_res.s_stages[..., 0, 0] if m_stages > 0 else np.empty((0, *batch_shape), dtype=np.complex128)
+        s11_stage = (
+            rf_res.s_stages[..., 0, 0] if m_stages > 0 else np.empty((0, *batch_shape), dtype=np.complex128)
+        )
         gamma_in_stage = rf_res.gamma_in_stage
-        g_a_stage = rf_res.g_a_stage
+        g_a_stage = g_a_stage_b
         p_del_stage_w = rf_res.p_del_stage
         v_port_stage = rf_res.v_port_stage
         i_port_stage = rf_res.i_port_stage
         g_t_tot = rf_res.g_t_tot
         p_del_load_w = rf_res.p_del_load
+
         freqs_if = freqs_rf
+        freqs_if1 = None
+        freqs_if2 = None
         freqs_im = None
         rf_im_res = None
         if_res = None
+        if2_res = None
+        segment_results = [rf_res]
+        noise_leaf_freqs = {"sig": freqs_rf}
+        s21_casc_complex = np.broadcast_to(rf_res.s_casc[..., 1, 0], batch_shape)
+        group_delay_tot_s = np.broadcast_to(rf_res.group_delay_s, batch_shape)
+        image1_nf_pct = image_nf_contrib_pct
+        image2_nf_pct = np.where(osc_mask, np.nan, 0.0)
+        image1_tsys_pct = image_t_sys_contrib_pct
+        image2_tsys_pct = np.where(osc_mask, np.nan, 0.0)
+        g_a_tot_final = rf_res.g_a_tot
 
     # -----------------------------------------------------------------------
     # Case B: Single-Superheterodyne (M = 1 mixer)
     # -----------------------------------------------------------------------
-    else:
-        assert mixer_idx is not None
+    elif n_mix == 1:
+        mixer = mixers[0]
+        mixer_idx = mixer_indices[0]
         rf_stages = segments[0].stages
         if_stages = segments[1].stages
         freqs_if, freqs_im = map_single_mixer_freqs(freqs_rf, mixer)
 
-        if gamma_s_im is None:
-            assert chain.antenna is not None
-            gamma_s_im = chain.antenna.reflection_coeff(freqs_im)
-
-        if t_ant_im_k is not None:
-            t_ant_im = np.asarray(t_ant_im_k, dtype=float)
-        elif chain.antenna is not None:
-            t_ant_im = chain.antenna.noise_temp_k(freqs_im)
-        else:
-            t_ant_im = np.full(freqs_im.shape, T0_K, dtype=float)
-
+        gamma_s_im = _resolve_ant_gamma(chain, freqs_im, gamma_s)
+        t_ant_im = _resolve_ant_noise(chain, freqs_im, t_ant_im_k)
         s11_m, s22_m, s21_m_sq = _mixer_ports_and_gain(mixer, temp_c)
 
-        # 1. Evaluate RF segment at signal and image frequencies
         rf_sig = evaluate_linear_segment(
-            rf_stages,
-            freqs_rf,
-            gamma_s=gamma_s_sig,
-            gamma_l=s11_m,
-            p_avail_s_w=p_avail_s_w,
-            temp_c=temp_c,
+            rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c
         )
         rf_im = evaluate_linear_segment(
-            rf_stages,
-            freqs_im,
-            gamma_s=gamma_s_im,
-            gamma_l=s11_m,
-            p_avail_s_w=p_avail_s_w,
-            temp_c=temp_c,
+            rf_stages, freqs_im, gamma_s=gamma_s_im, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c
         )
         warnings.extend(rf_sig.warnings)
 
-        # 2. Exact Mixer RF->IF Available-Power Wave Handoff (SPEC_v10 Eq #2)
         gamma_s_m_sig = rf_sig.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_sig, rf_sig.g_a_tot.shape)
         gamma_s_m_im = rf_im.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_im, rf_im.g_a_tot.shape)
-
-        # Reactive mixer image-termination guard
-        if mixer.is_passive:
-            last_active_rf = next((st for st in reversed(rf_stages) if not st.bypassed), None)
-            if isinstance(last_active_rf, Filter) or np.any(np.abs(gamma_s_m_im) > 0.7):
-                warnings.append(
-                    AuditWarning(
-                        code="REACTIVE_MIXER_IMAGE_TERMINATION",
-                        severity=WarningSeverity.WARNING,
-                        stage_id=mixer.id,
-                        message=(
-                            f"Passive mixer '{mixer.id}' sees reactive image-band termination "
-                            f"(max |Gamma_out,im|={float(np.max(np.abs(gamma_s_m_im))):.3f}); "
-                            "consider a diplexer or resistive pad."
-                        ),
-                    )
-                )
+        warnings.extend(_check_passive_mixer_reactive_image(mixer, rf_stages, gamma_s_m_im))
 
         g_ca_mix_sig = (
             s21_m_sq
@@ -691,18 +960,18 @@ def evaluate_cascade(
         p_avail_if = p_avail_s_b * rf_sig.g_a_tot * g_ca_mix_sig
         p_avail_if_safe = np.where(np.isfinite(p_avail_if) & (p_avail_if >= 0.0), p_avail_if, 0.0)
 
+        gamma_l_eff = _resolve_final_load_gamma(chain, if_stages, freqs_if, gamma_l, rf_sig.z_ref_load)
         if_res = evaluate_linear_segment(
             if_stages,
             freqs_if,
             gamma_s=s22_m,
-            gamma_l=gamma_l,
+            gamma_l=gamma_l_eff,
             p_avail_s_w=p_avail_if_safe,
             z0_ohm=rf_sig.z_ref_load,
             temp_c=temp_c,
         )
         warnings.extend(if_res.warnings)
 
-        # Unified batch shape & oscillation mask across RF-sig, RF-im, IF
         batch_shape = np.broadcast_shapes(rf_sig.g_a_tot.shape, rf_im.g_a_tot.shape, if_res.g_a_tot.shape)
         osc_mask = (
             np.broadcast_to(rf_sig.oscillation_hazard_mask, batch_shape)
@@ -710,55 +979,26 @@ def evaluate_cascade(
             | np.broadcast_to(if_res.oscillation_hazard_mask, batch_shape)
         )
 
-        # 3. Dual-Pass Noise Propagation (Pass 1 IEEE 290 K vs Pass 2 Operating T_ant)
         t_ant_sig_b = np.broadcast_to(t_ant_sig, batch_shape)
         t_ant_im_b = np.broadcast_to(t_ant_im, batch_shape)
         t_ieee_b = np.full(batch_shape, T0_K, dtype=float)
 
-        n_rf = len(rf_stages)
-        n_if = len(if_stages)
+        n_rf, n_if = len(rf_stages), len(if_stages)
         m_stages = len(chain.stages)
 
-        # RF noise temps at signal & image frequencies
-        t_e_rf_sig = np.empty((n_rf, *batch_shape), dtype=float)
-        t_e_rf_im = np.empty((n_rf, *batch_shape), dtype=float)
-        for k, st in enumerate(rf_stages):
-            te_s, w_s = _stage_noise_temp(
-                st,
-                freqs_rf,
-                np.broadcast_to(rf_sig.g_a_stage[k], batch_shape),
-                np.broadcast_to(rf_sig.gamma_s_stage[k], batch_shape),
-                float(rf_sig.z_ref_stage[k]),
-                temp_c,
-            )
-            te_i, _ = _stage_noise_temp(
-                st,
-                freqs_im,
-                np.broadcast_to(rf_im.g_a_stage[k], batch_shape),
-                np.broadcast_to(rf_im.gamma_s_stage[k], batch_shape),
-                float(rf_im.z_ref_stage[k]),
-                temp_c,
-            )
-            t_e_rf_sig[k] = te_s
-            t_e_rf_im[k] = te_i
-            warnings.extend(w_s)
+        t_e_rf_sig, g_a_rf_sig_b, w_rf = _eval_segment_noise_temps(
+            rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True
+        )
+        t_e_rf_im, g_a_rf_im_b, _ = _eval_segment_noise_temps(
+            rf_stages, freqs_im, rf_im, batch_shape, temp_c, collect_warnings=False
+        )
+        warnings.extend(w_rf)
 
-        g_a_rf_sig_b = (
-            np.broadcast_to(rf_sig.g_a_stage, (n_rf, *batch_shape))
-            if n_rf > 0
-            else np.empty((0, *batch_shape))
-        )
-        g_a_rf_im_b = (
-            np.broadcast_to(rf_im.g_a_stage, (n_rf, *batch_shape))
-            if n_rf > 0
-            else np.empty((0, *batch_shape))
-        )
         t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig)
         t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig)
         t_out_rf_im_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im_b, t_e_rf_im)
         t_out_rf_im_op, _ = _propagate_segment_noise(t_ant_im_b, g_a_rf_im_b, t_e_rf_im)
 
-        # Mixer intrinsic excess noise T_mix,equiv (Eq #4)
         t_mix_scalar, w_mix = _mixer_equiv_noise_temp(mixer, temp_c)
         warnings.extend(w_mix)
         t_mix_equiv = np.full(batch_shape, t_mix_scalar, dtype=float)
@@ -768,25 +1008,10 @@ def evaluate_cascade(
         t_out_m_ieee = g_ca_mix_b * (t_out_rf_sig_ieee + t_out_rf_im_ieee / r_irm + t_mix_equiv)
         t_out_m_op = g_ca_mix_b * (t_out_rf_sig_op + t_out_rf_im_op / r_irm + t_mix_equiv)
 
-        # IF noise temps
-        t_e_if = np.empty((n_if, *batch_shape), dtype=float)
-        for j, st in enumerate(if_stages):
-            te_j, w_j = _stage_noise_temp(
-                st,
-                freqs_if,
-                np.broadcast_to(if_res.g_a_stage[j], batch_shape),
-                np.broadcast_to(if_res.gamma_s_stage[j], batch_shape),
-                float(if_res.z_ref_stage[j]),
-                temp_c,
-            )
-            t_e_if[j] = te_j
-            warnings.extend(w_j)
-
-        g_a_if_b = (
-            np.broadcast_to(if_res.g_a_stage, (n_if, *batch_shape))
-            if n_if > 0
-            else np.empty((0, *batch_shape))
+        t_e_if, g_a_if_b, w_if = _eval_segment_noise_temps(
+            if_stages, freqs_if, if_res, batch_shape, temp_c, collect_warnings=True
         )
+        warnings.extend(w_if)
         t_out_tot_ieee, g_a_pre_if = _propagate_segment_noise(t_out_m_ieee, g_a_if_b, t_e_if)
         t_out_tot_op, _ = _propagate_segment_noise(t_out_m_op, g_a_if_b, t_e_if)
 
@@ -800,11 +1025,9 @@ def evaluate_cascade(
         nf_ieee_db = lin_to_db(f_rx_ieee)
         t_sys_k = t_out_tot_op / g_a_tot_safe
 
-        # Assemble per-stage arrays across [RF, Mixer, IF]
         g_a_stage = np.empty((m_stages, *batch_shape), dtype=float)
         t_e_stage = np.empty((m_stages, *batch_shape), dtype=float)
         g_a_pre_tot = np.empty((m_stages, *batch_shape), dtype=float)
-
         if n_rf > 0:
             g_a_stage[:n_rf] = g_a_rf_sig_b
             t_e_stage[:n_rf] = t_e_rf_sig
@@ -817,11 +1040,7 @@ def evaluate_cascade(
             t_e_stage[mixer_idx + 1 :] = t_e_if
             g_a_pre_tot[mixer_idx + 1 :] = (g_a_rf_tot * g_ca_mix_b)[None, ...] * g_a_pre_if
 
-        delta_t_stage = np.where(
-            g_a_pre_tot > 0.0,
-            t_e_stage / np.maximum(g_a_pre_tot, 1e-300),
-            np.nan,
-        )
+        delta_t_stage = np.where(g_a_pre_tot > 0.0, t_e_stage / np.maximum(g_a_pre_tot, 1e-300), np.nan)
         delta_t_image_ieee = t_out_rf_im_ieee / (r_irm * np.maximum(g_a_rf_tot, 1e-300))
         delta_t_image_op = t_out_rf_im_op / (r_irm * np.maximum(g_a_rf_tot, 1e-300))
 
@@ -835,7 +1054,6 @@ def evaluate_cascade(
             100.0 * delta_t_image_ieee / np.maximum(t_rx_ieee, 1e-300),
             np.where(osc_mask, np.nan, 0.0),
         )
-
         t_sys_contrib_pct = np.where(
             np.isfinite(t_sys_k[None, ...]) & (t_sys_k[None, ...] > 0.0),
             100.0 * delta_t_stage / np.maximum(t_sys_k[None, ...], 1e-300),
@@ -852,14 +1070,12 @@ def evaluate_cascade(
             np.where(osc_mask, np.nan, 0.0),
         )
 
-        # Wave-derived delivered power, G_T^(0..k-1), S11, Gamma_in, V/I across RF + Mixer + IF
         p_del_stage_w = np.empty((m_stages, *batch_shape), dtype=float)
         g_t_cum_to_stage = np.empty((m_stages, *batch_shape), dtype=float)
         s11_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
         gamma_in_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
         v_port_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
         i_port_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
-
         pa_safe = np.maximum(np.broadcast_to(p_avail_s_w, batch_shape), 1e-30)
 
         if n_rf > 0:
@@ -893,16 +1109,465 @@ def evaluate_cascade(
 
         cum_ga = np.cumprod(g_a_stage, axis=0)
         cum_gt = g_t_cum_to_stage
-        # Cumulative IEEE noise temperature includes image noise once mixer is crossed
         cum_t_rx = np.cumsum(delta_t_stage, axis=0)
         cum_t_rx[mixer_idx:] = cum_t_rx[mixer_idx:] + delta_t_image_ieee[None, ...]
         cum_nf_db = lin_to_db(1.0 + cum_t_rx / T0_K)
 
+        h_m, tau_m = _stitch_mixer_phase_and_delay(
+            np.broadcast_to(rf_sig.s_casc[..., 1, 0], batch_shape),
+            np.broadcast_to(rf_sig.group_delay_s, batch_shape),
+            mixer,
+            freqs_if,
+            s21_m_sq,
+        )
+        s21_casc_complex = h_m * np.broadcast_to(if_res.s_casc[..., 1, 0], batch_shape)
+        group_delay_tot_s = tau_m + np.broadcast_to(if_res.group_delay_s, batch_shape)
+
         rf_res = rf_sig
         rf_im_res = rf_im
+        if2_res = None
+        freqs_if1 = freqs_if
+        freqs_if2 = None
+        segment_results = [rf_sig, if_res]
+        noise_leaf_freqs = {"sig": freqs_rf, "im1": freqs_im}
+        image1_nf_pct = image_nf_contrib_pct
+        image2_nf_pct = np.where(osc_mask, np.nan, 0.0)
+        image1_tsys_pct = image_t_sys_contrib_pct
+        image2_tsys_pct = np.where(osc_mask, np.nan, 0.0)
+        g_a_tot_final = g_a_tot_safe
 
     # -----------------------------------------------------------------------
-    # Linearity Cascade (Eq #6) & COMINT Sensitivity / Thermal SFDR
+    # Case C: Dual-Superheterodyne (M = 2 mixers, 4-leaf noise recursion)
+    # -----------------------------------------------------------------------
+    else:
+        mix1, mix2 = mixers[0], mixers[1]
+        m1_idx, m2_idx = mixer_indices[0], mixer_indices[1]
+        rf_stages = segments[0].stages
+        if1_stages = segments[1].stages
+        if2_stages = segments[2].stages
+
+        # Map signal path RF -> IF1 -> IF2 and Mixer-1 image + Mixer-2 image
+        freqs_if1, freqs_im1 = map_single_mixer_freqs(freqs_rf, mix1)
+        freqs_if2, freqs_if1_im2 = map_single_mixer_freqs(freqs_if1, mix2, allow_nonpositive_image=True)
+        freqs_im2_sig, freqs_im2_im1 = _map_if_to_rf_pair(np.maximum(freqs_if1_im2, 1.0), mix1)
+
+        s11_m1, s22_m1, s21_m1_sq = _mixer_ports_and_gain(mix1, temp_c)
+        s11_m2, s22_m2, s21_m2_sq = _mixer_ports_and_gain(mix2, temp_c)
+
+        # 1. Forward Signal Wave Handoffs: RF -> Mix1 -> IF1 -> Mix2 -> IF2
+        rf_sig = evaluate_linear_segment(
+            rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+        )
+        warnings.extend(rf_sig.warnings)
+        gamma_s_m1_sig = rf_sig.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_sig, rf_sig.g_a_tot.shape)
+        g_ca_m1_sig = (
+            s21_m1_sq
+            * (1.0 - np.abs(gamma_s_m1_sig) ** 2)
+            / np.maximum((np.abs(1.0 - s11_m1 * gamma_s_m1_sig) ** 2) * (1.0 - abs(s22_m1) ** 2), 1e-30)
+        )
+        p_avail_s_b = np.broadcast_to(np.asarray(p_avail_s_w, dtype=float), rf_sig.g_a_tot.shape)
+        p_avail_if1 = p_avail_s_b * rf_sig.g_a_tot * g_ca_m1_sig
+        p_avail_if1_safe = np.where(np.isfinite(p_avail_if1) & (p_avail_if1 >= 0.0), p_avail_if1, 0.0)
+
+        if1_sig = evaluate_linear_segment(
+            if1_stages,
+            freqs_if1,
+            gamma_s=s22_m1,
+            gamma_l=s11_m2,
+            p_avail_s_w=p_avail_if1_safe,
+            z0_ohm=rf_sig.z_ref_load,
+            temp_c=temp_c,
+        )
+        warnings.extend(if1_sig.warnings)
+        gamma_s_m2_sig = (
+            if1_sig.gamma_out_stage[-1] if if1_stages else np.broadcast_to(s22_m1, if1_sig.g_a_tot.shape)
+        )
+        g_ca_m2_sig = (
+            s21_m2_sq
+            * (1.0 - np.abs(gamma_s_m2_sig) ** 2)
+            / np.maximum((np.abs(1.0 - s11_m2 * gamma_s_m2_sig) ** 2) * (1.0 - abs(s22_m2) ** 2), 1e-30)
+        )
+        p_avail_if2 = np.broadcast_to(p_avail_if1_safe, if1_sig.g_a_tot.shape) * if1_sig.g_a_tot * g_ca_m2_sig
+        p_avail_if2_safe = np.where(np.isfinite(p_avail_if2) & (p_avail_if2 >= 0.0), p_avail_if2, 0.0)
+
+        gamma_l_eff = _resolve_final_load_gamma(chain, if2_stages, freqs_if2, gamma_l, if1_sig.z_ref_load)
+        if2_res = evaluate_linear_segment(
+            if2_stages,
+            freqs_if2,
+            gamma_s=s22_m2,
+            gamma_l=gamma_l_eff,
+            p_avail_s_w=p_avail_if2_safe,
+            z0_ohm=if1_sig.z_ref_load,
+            temp_c=temp_c,
+        )
+        warnings.extend(if2_res.warnings)
+
+        # 2. Evaluate Image Paths across all remaining 2^2 - 1 = 3 RF leaves + IF1 image
+        gamma_s_im1 = _resolve_ant_gamma(chain, freqs_im1, gamma_s)
+        rf_im1 = evaluate_linear_segment(
+            rf_stages, freqs_im1, gamma_s=gamma_s_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+        )
+        gamma_s_m1_im = rf_im1.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_im1, rf_im1.g_a_tot.shape)
+        warnings.extend(_check_passive_mixer_reactive_image(mix1, rf_stages, gamma_s_m1_im))
+
+        # IF1-image path for Mixer 2
+        if1_im2_valid = freqs_if1_im2 > 0.0
+        f_if1_im2_safe = np.where(if1_im2_valid, freqs_if1_im2, 1.0)
+        if1_im2 = evaluate_linear_segment(
+            if1_stages,
+            f_if1_im2_safe,
+            gamma_s=s22_m1,
+            gamma_l=s11_m2,
+            p_avail_s_w=p_avail_s_w,
+            z0_ohm=rf_sig.z_ref_load,
+            temp_c=temp_c,
+        )
+        gamma_s_m2_im = (
+            if1_im2.gamma_out_stage[-1] if if1_stages else np.broadcast_to(s22_m1, if1_im2.g_a_tot.shape)
+        )
+        warnings.extend(_check_passive_mixer_reactive_image(mix2, if1_stages, gamma_s_m2_im))
+
+        # RF leaves #3 (im2_sig) and #4 (im2_im1)
+        im2_sig_valid = if1_im2_valid & (freqs_im2_sig > 0.0)
+        im2_im1_valid = if1_im2_valid & (freqs_im2_im1 > 0.0)
+        f_im2_sig_safe = np.where(im2_sig_valid, freqs_im2_sig, 1.0)
+        f_im2_im1_safe = np.where(im2_im1_valid, freqs_im2_im1, 1.0)
+
+        gs_im2_sig = _resolve_ant_gamma(chain, f_im2_sig_safe, gamma_s)
+        gs_im2_im1 = _resolve_ant_gamma(chain, f_im2_im1_safe, gamma_s)
+        rf_im2_sig = evaluate_linear_segment(
+            rf_stages, f_im2_sig_safe, gamma_s=gs_im2_sig, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+        )
+        rf_im2_im1 = evaluate_linear_segment(
+            rf_stages, f_im2_im1_safe, gamma_s=gs_im2_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c
+        )
+
+        # Unified batch shape & oscillation mask across signal & active image paths
+        batch_shape = np.broadcast_shapes(
+            rf_sig.g_a_tot.shape,
+            rf_im1.g_a_tot.shape,
+            if1_sig.g_a_tot.shape,
+            if2_res.g_a_tot.shape,
+        )
+        osc_mask = (
+            np.broadcast_to(rf_sig.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(rf_im1.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(if1_sig.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(if2_res.oscillation_hazard_mask, batch_shape)
+        )
+
+        # 3. 4-Leaf Dual-Pass Noise Tree (SPEC Eq #3 & #4)
+        leaves_ov = t_ant_leaves_k or {}
+        t_ant_sig_b = np.broadcast_to(
+            _resolve_ant_noise(chain, freqs_rf, leaves_ov.get("sig_sig", t_ant_k)), batch_shape
+        )
+        t_ant_im1_b = np.broadcast_to(
+            _resolve_ant_noise(chain, freqs_im1, leaves_ov.get("sig_im1", t_ant_im_k)), batch_shape
+        )
+        t_ant_im2_sig_b = np.broadcast_to(
+            _resolve_ant_noise(chain, f_im2_sig_safe, leaves_ov.get("im2_sig")), batch_shape
+        )
+        t_ant_im2_im1_b = np.broadcast_to(
+            _resolve_ant_noise(chain, f_im2_im1_safe, leaves_ov.get("im2_im1")), batch_shape
+        )
+        t_ieee_b = np.full(batch_shape, T0_K, dtype=float)
+
+        # RF stage noise temps across all 4 leaves
+        t_e_rf_sig, g_a_rf_sig_b, w_rf = _eval_segment_noise_temps(
+            rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True
+        )
+        t_e_rf_im1, g_a_rf_im1_b, _ = _eval_segment_noise_temps(
+            rf_stages, freqs_im1, rf_im1, batch_shape, temp_c, collect_warnings=False
+        )
+        t_e_rf_im2_s, g_a_rf_im2_s_b, _ = _eval_segment_noise_temps(
+            rf_stages, f_im2_sig_safe, rf_im2_sig, batch_shape, temp_c, collect_warnings=False
+        )
+        t_e_rf_im2_i, g_a_rf_im2_i_b, _ = _eval_segment_noise_temps(
+            rf_stages, f_im2_im1_safe, rf_im2_im1, batch_shape, temp_c, collect_warnings=False
+        )
+        warnings.extend(w_rf)
+
+        # Propagate RF segment on all 4 leaves (Pass 1 IEEE & Pass 2 Operating)
+        t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig)
+        t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig)
+
+        t_out_rf_im1_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im1_b, t_e_rf_im1)
+        t_out_rf_im1_op, _ = _propagate_segment_noise(t_ant_im1_b, g_a_rf_im1_b, t_e_rf_im1)
+
+        t_out_rf_im2s_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im2_s_b, t_e_rf_im2_s)
+        t_out_rf_im2s_op, _ = _propagate_segment_noise(t_ant_im2_sig_b, g_a_rf_im2_s_b, t_e_rf_im2_s)
+
+        t_out_rf_im2i_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im2_i_b, t_e_rf_im2_i)
+        t_out_rf_im2i_op, _ = _propagate_segment_noise(t_ant_im2_im1_b, g_a_rf_im2_i_b, t_e_rf_im2_i)
+
+        # Zero out non-physical negative/zero RF leaf mappings cleanly (terminated at T_phys)
+        t_term_1 = _resolve_t_phys(mix1, temp_c)
+        t_out_rf_im2s_ieee = np.where(im2_sig_valid, t_out_rf_im2s_ieee, t_term_1)
+        t_out_rf_im2s_op = np.where(im2_sig_valid, t_out_rf_im2s_op, t_term_1)
+        t_out_rf_im2i_ieee = np.where(im2_im1_valid, t_out_rf_im2i_ieee, t_term_1)
+        t_out_rf_im2i_op = np.where(im2_im1_valid, t_out_rf_im2i_op, t_term_1)
+
+        # Mixer 1 outputs at signal IF1 and Mixer-2-image IF1
+        t_m1_scalar, w_m1 = _mixer_equiv_noise_temp(mix1, temp_c)
+        t_m2_scalar, w_m2 = _mixer_equiv_noise_temp(mix2, temp_c)
+        warnings.extend(w_m1)
+        warnings.extend(w_m2)
+
+        t_m1_equiv = np.full(batch_shape, t_m1_scalar, dtype=float)
+        t_m2_equiv = np.full(batch_shape, t_m2_scalar, dtype=float)
+        r_irm1 = 10.0 ** (mix1.r_irm_db / 10.0)
+        r_irm2 = 10.0 ** (mix2.r_irm_db / 10.0)
+
+        g_ca_m1_b = np.where(osc_mask, np.nan, np.broadcast_to(g_ca_m1_sig, batch_shape))
+        g_ca_m2_b = np.where(osc_mask, np.nan, np.broadcast_to(g_ca_m2_sig, batch_shape))
+
+        # Mixer 1 available conversion gain at im2_sig leaf
+        gs_m1_im2s = (
+            rf_im2_sig.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gs_im2_sig, rf_im2_sig.g_a_tot.shape)
+        )
+        g_ca_m1_im2s = np.where(
+            im2_sig_valid,
+            s21_m1_sq
+            * (1.0 - np.abs(gs_m1_im2s) ** 2)
+            / np.maximum((np.abs(1.0 - s11_m1 * gs_m1_im2s) ** 2) * (1.0 - abs(s22_m1) ** 2), 1e-30),
+            0.0,
+        )
+        g_ca_m1_im2s_b = np.broadcast_to(g_ca_m1_im2s, batch_shape)
+
+        # Signal branch exiting Mixer 1
+        t_out_m1_sig_ieee = g_ca_m1_b * (t_out_rf_sig_ieee + t_out_rf_im1_ieee / r_irm1 + t_m1_equiv)
+        t_out_m1_sig_op = g_ca_m1_b * (t_out_rf_sig_op + t_out_rf_im1_op / r_irm1 + t_m1_equiv)
+
+        # Image-2 branch exiting Mixer 1 at f_IF1,im2 (feeds IF1 stopband at f_IF1,im2)
+        t_out_m1_im2_ieee = np.where(
+            im2_sig_valid,
+            g_ca_m1_im2s_b * (t_out_rf_im2s_ieee + t_out_rf_im2i_ieee / r_irm1 + t_m1_equiv),
+            t_term_1,
+        )
+        t_out_m1_im2_op = np.where(
+            im2_sig_valid,
+            g_ca_m1_im2s_b * (t_out_rf_im2s_op + t_out_rf_im2i_op / r_irm1 + t_m1_equiv),
+            t_term_1,
+        )
+
+        # Propagate IF1 segment on both signal IF1 and Mixer-2 image IF1
+        t_e_if1, g_a_if1_b, w_if1 = _eval_segment_noise_temps(
+            if1_stages, freqs_if1, if1_sig, batch_shape, temp_c, collect_warnings=True
+        )
+        t_e_if1_im2, g_a_if1_im2_b, _ = _eval_segment_noise_temps(
+            if1_stages, f_if1_im2_safe, if1_im2, batch_shape, temp_c, collect_warnings=False
+        )
+        warnings.extend(w_if1)
+
+        t_out_if1_sig_ieee, g_a_pre_if1 = _propagate_segment_noise(t_out_m1_sig_ieee, g_a_if1_b, t_e_if1)
+        t_out_if1_sig_op, _ = _propagate_segment_noise(t_out_m1_sig_op, g_a_if1_b, t_e_if1)
+
+        t_out_if1_im2_ieee, _ = _propagate_segment_noise(t_out_m1_im2_ieee, g_a_if1_im2_b, t_e_if1_im2)
+        t_out_if1_im2_op, _ = _propagate_segment_noise(t_out_m1_im2_op, g_a_if1_im2_b, t_e_if1_im2)
+
+        t_term_if1 = _resolve_t_phys(mix2, temp_c)
+        t_out_if1_im2_ieee = np.where(if1_im2_valid, t_out_if1_im2_ieee, t_term_if1)
+        t_out_if1_im2_op = np.where(if1_im2_valid, t_out_if1_im2_op, t_term_if1)
+
+        # Mixer 2 output at IF2
+        t_out_m2_ieee = g_ca_m2_b * (t_out_if1_sig_ieee + t_out_if1_im2_ieee / r_irm2 + t_m2_equiv)
+        t_out_m2_op = g_ca_m2_b * (t_out_if1_sig_op + t_out_if1_im2_op / r_irm2 + t_m2_equiv)
+
+        # Propagate IF2 segment
+        t_e_if2, g_a_if2_b, w_if2 = _eval_segment_noise_temps(
+            if2_stages, freqs_if2, if2_res, batch_shape, temp_c, collect_warnings=True
+        )
+        warnings.extend(w_if2)
+
+        t_out_tot_ieee, g_a_pre_if2 = _propagate_segment_noise(t_out_m2_ieee, g_a_if2_b, t_e_if2)
+        t_out_tot_op, _ = _propagate_segment_noise(t_out_m2_op, g_a_if2_b, t_e_if2)
+
+        g_a_rf_tot = np.broadcast_to(rf_sig.g_a_tot, batch_shape)
+        g_a_if1_tot = np.broadcast_to(if1_sig.g_a_tot, batch_shape)
+        g_a_if2_tot = np.broadcast_to(if2_res.g_a_tot, batch_shape)
+        g_a_tot_chain = np.where(
+            osc_mask, np.nan, g_a_rf_tot * g_ca_m1_b * g_a_if1_tot * g_ca_m2_b * g_a_if2_tot
+        )
+        g_a_tot_safe = np.where(~osc_mask & (g_a_tot_chain > 0.0), g_a_tot_chain, np.nan)
+
+        t_rx_ieee = t_out_tot_ieee / g_a_tot_safe - T0_K
+        f_rx_ieee = 1.0 + t_rx_ieee / T0_K
+        nf_ieee_db = lin_to_db(f_rx_ieee)
+        t_sys_k = t_out_tot_op / g_a_tot_safe
+
+        # Assemble per-stage signal-path arrays across [RF, Mix1, IF1, Mix2, IF2]
+        n_rf, n_if1, n_if2 = len(rf_stages), len(if1_stages), len(if2_stages)
+        m_stages = len(chain.stages)
+        g_a_stage = np.empty((m_stages, *batch_shape), dtype=float)
+        t_e_stage = np.empty((m_stages, *batch_shape), dtype=float)
+        g_a_pre_tot = np.empty((m_stages, *batch_shape), dtype=float)
+
+        g_a_to_if1 = g_a_rf_tot * g_ca_m1_b
+        g_a_to_m2 = g_a_to_if1 * g_a_if1_tot
+        g_a_to_if2 = g_a_to_m2 * g_ca_m2_b
+
+        if n_rf > 0:
+            g_a_stage[:n_rf] = g_a_rf_sig_b
+            t_e_stage[:n_rf] = t_e_rf_sig
+            g_a_pre_tot[:n_rf] = g_a_pre_rf
+        g_a_stage[m1_idx] = g_ca_m1_b
+        t_e_stage[m1_idx] = t_m1_equiv
+        g_a_pre_tot[m1_idx] = g_a_rf_tot
+        if n_if1 > 0:
+            g_a_stage[m1_idx + 1 : m2_idx] = g_a_if1_b
+            t_e_stage[m1_idx + 1 : m2_idx] = t_e_if1
+            g_a_pre_tot[m1_idx + 1 : m2_idx] = g_a_to_if1[None, ...] * g_a_pre_if1
+        g_a_stage[m2_idx] = g_ca_m2_b
+        t_e_stage[m2_idx] = t_m2_equiv
+        g_a_pre_tot[m2_idx] = g_a_to_m2
+        if n_if2 > 0:
+            g_a_stage[m2_idx + 1 :] = g_a_if2_b
+            t_e_stage[m2_idx + 1 :] = t_e_if2
+            g_a_pre_tot[m2_idx + 1 :] = g_a_to_if2[None, ...] * g_a_pre_if2
+
+        delta_t_stage = np.where(g_a_pre_tot > 0.0, t_e_stage / np.maximum(g_a_pre_tot, 1e-300), np.nan)
+        delta_t_im1_ieee = t_out_rf_im1_ieee / (r_irm1 * np.maximum(g_a_rf_tot, 1e-300))
+        delta_t_im1_op = t_out_rf_im1_op / (r_irm1 * np.maximum(g_a_rf_tot, 1e-300))
+        delta_t_im2_ieee = t_out_if1_im2_ieee / (r_irm2 * np.maximum(g_a_to_m2, 1e-300))
+        delta_t_im2_op = t_out_if1_im2_op / (r_irm2 * np.maximum(g_a_to_m2, 1e-300))
+
+        delta_t_im_tot_ieee = delta_t_im1_ieee + delta_t_im2_ieee
+        delta_t_im_tot_op = delta_t_im1_op + delta_t_im2_op
+
+        nf_contrib_pct = np.where(
+            np.isfinite(t_rx_ieee[None, ...]) & (t_rx_ieee[None, ...] > 0.0),
+            100.0 * delta_t_stage / np.maximum(t_rx_ieee[None, ...], 1e-300),
+            np.where(osc_mask[None, ...], np.nan, 0.0),
+        )
+        image1_nf_pct = np.where(
+            np.isfinite(t_rx_ieee) & (t_rx_ieee > 0.0),
+            100.0 * delta_t_im1_ieee / np.maximum(t_rx_ieee, 1e-300),
+            np.where(osc_mask, np.nan, 0.0),
+        )
+        image2_nf_pct = np.where(
+            np.isfinite(t_rx_ieee) & (t_rx_ieee > 0.0),
+            100.0 * delta_t_im2_ieee / np.maximum(t_rx_ieee, 1e-300),
+            np.where(osc_mask, np.nan, 0.0),
+        )
+        image_nf_contrib_pct = image1_nf_pct + image2_nf_pct
+
+        t_sys_contrib_pct = np.where(
+            np.isfinite(t_sys_k[None, ...]) & (t_sys_k[None, ...] > 0.0),
+            100.0 * delta_t_stage / np.maximum(t_sys_k[None, ...], 1e-300),
+            np.where(osc_mask[None, ...], np.nan, 0.0),
+        )
+        image1_tsys_pct = np.where(
+            np.isfinite(t_sys_k) & (t_sys_k > 0.0),
+            100.0 * delta_t_im1_op / np.maximum(t_sys_k, 1e-300),
+            np.where(osc_mask, np.nan, 0.0),
+        )
+        image2_tsys_pct = np.where(
+            np.isfinite(t_sys_k) & (t_sys_k > 0.0),
+            100.0 * delta_t_im2_op / np.maximum(t_sys_k, 1e-300),
+            np.where(osc_mask, np.nan, 0.0),
+        )
+        image_t_sys_contrib_pct = image1_tsys_pct + image2_tsys_pct
+        antenna_t_sys_contrib_pct = np.where(
+            np.isfinite(t_sys_k) & (t_sys_k > 0.0),
+            100.0 * t_ant_sig_b / np.maximum(t_sys_k, 1e-300),
+            np.where(osc_mask, np.nan, 0.0),
+        )
+
+        # Wave-derived delivered powers, G_T^(0..k-1), S11, Gamma_in, V/I across all stages
+        p_del_stage_w = np.empty((m_stages, *batch_shape), dtype=float)
+        g_t_cum_to_stage = np.empty((m_stages, *batch_shape), dtype=float)
+        s11_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+        gamma_in_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+        v_port_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+        i_port_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
+        pa_safe = np.maximum(np.broadcast_to(p_avail_s_w, batch_shape), 1e-30)
+
+        if n_rf > 0:
+            p_del_stage_w[:n_rf] = np.broadcast_to(rf_sig.p_del_stage, (n_rf, *batch_shape))
+            g_t_cum_to_stage[:n_rf] = np.broadcast_to(rf_sig.g_t_cum_to_stage, (n_rf, *batch_shape))
+            s11_stage[:n_rf] = np.broadcast_to(rf_sig.s_stages[..., 0, 0], (n_rf, *batch_shape))
+            gamma_in_stage[:n_rf] = np.broadcast_to(rf_sig.gamma_in_stage, (n_rf, *batch_shape))
+            v_port_stage[:n_rf] = np.broadcast_to(rf_sig.v_port_stage, (n_rf, *batch_shape))
+            i_port_stage[:n_rf] = np.broadcast_to(rf_sig.i_port_stage, (n_rf, *batch_shape))
+
+        a_m1 = np.broadcast_to(rf_sig.a_load, batch_shape)
+        p_del_m1 = (np.abs(a_m1) ** 2) * (1.0 - abs(s11_m1) ** 2)
+        p_del_stage_w[m1_idx] = p_del_m1
+        g_t_cum_to_stage[m1_idx] = p_del_m1 / pa_safe
+        s11_stage[m1_idx] = s11_m1
+        gamma_in_stage[m1_idx] = s11_m1
+        v_port_stage[m1_idx] = np.broadcast_to(rf_sig.v_port_load, batch_shape)
+        i_port_stage[m1_idx] = np.broadcast_to(rf_sig.i_port_load, batch_shape)
+
+        if n_if1 > 0:
+            p_del_if1 = np.broadcast_to(if1_sig.p_del_stage, (n_if1, *batch_shape))
+            p_del_stage_w[m1_idx + 1 : m2_idx] = p_del_if1
+            g_t_cum_to_stage[m1_idx + 1 : m2_idx] = p_del_if1 / pa_safe[None, ...]
+            s11_stage[m1_idx + 1 : m2_idx] = np.broadcast_to(if1_sig.s_stages[..., 0, 0], (n_if1, *batch_shape))
+            gamma_in_stage[m1_idx + 1 : m2_idx] = np.broadcast_to(if1_sig.gamma_in_stage, (n_if1, *batch_shape))
+            v_port_stage[m1_idx + 1 : m2_idx] = np.broadcast_to(if1_sig.v_port_stage, (n_if1, *batch_shape))
+            i_port_stage[m1_idx + 1 : m2_idx] = np.broadcast_to(if1_sig.i_port_stage, (n_if1, *batch_shape))
+
+        a_m2 = np.broadcast_to(if1_sig.a_load, batch_shape)
+        p_del_m2 = (np.abs(a_m2) ** 2) * (1.0 - abs(s11_m2) ** 2)
+        p_del_stage_w[m2_idx] = p_del_m2
+        g_t_cum_to_stage[m2_idx] = p_del_m2 / pa_safe
+        s11_stage[m2_idx] = s11_m2
+        gamma_in_stage[m2_idx] = s11_m2
+        v_port_stage[m2_idx] = np.broadcast_to(if1_sig.v_port_load, batch_shape)
+        i_port_stage[m2_idx] = np.broadcast_to(if1_sig.i_port_load, batch_shape)
+
+        if n_if2 > 0:
+            p_del_if2 = np.broadcast_to(if2_res.p_del_stage, (n_if2, *batch_shape))
+            p_del_stage_w[m2_idx + 1 :] = p_del_if2
+            g_t_cum_to_stage[m2_idx + 1 :] = p_del_if2 / pa_safe[None, ...]
+            s11_stage[m2_idx + 1 :] = np.broadcast_to(if2_res.s_stages[..., 0, 0], (n_if2, *batch_shape))
+            gamma_in_stage[m2_idx + 1 :] = np.broadcast_to(if2_res.gamma_in_stage, (n_if2, *batch_shape))
+            v_port_stage[m2_idx + 1 :] = np.broadcast_to(if2_res.v_port_stage, (n_if2, *batch_shape))
+            i_port_stage[m2_idx + 1 :] = np.broadcast_to(if2_res.i_port_stage, (n_if2, *batch_shape))
+
+        p_del_load_w = np.broadcast_to(if2_res.p_del_load, batch_shape)
+        g_t_tot = p_del_load_w / pa_safe
+
+        cum_ga = np.cumprod(g_a_stage, axis=0)
+        cum_gt = g_t_cum_to_stage
+        cum_t_rx = np.cumsum(delta_t_stage, axis=0)
+        cum_t_rx[m1_idx:] = cum_t_rx[m1_idx:] + delta_t_im1_ieee[None, ...]
+        cum_t_rx[m2_idx:] = cum_t_rx[m2_idx:] + delta_t_im2_ieee[None, ...]
+        cum_nf_db = lin_to_db(1.0 + cum_t_rx / T0_K)
+
+        # Eq #5 phase conjugation & positive additive group delay across both mixers
+        h_m1, tau_m1 = _stitch_mixer_phase_and_delay(
+            np.broadcast_to(rf_sig.s_casc[..., 1, 0], batch_shape),
+            np.broadcast_to(rf_sig.group_delay_s, batch_shape),
+            mix1,
+            freqs_if1,
+            s21_m1_sq,
+        )
+        h_if1 = h_m1 * np.broadcast_to(if1_sig.s_casc[..., 1, 0], batch_shape)
+        tau_if1 = tau_m1 + np.broadcast_to(if1_sig.group_delay_s, batch_shape)
+        h_m2, tau_m2 = _stitch_mixer_phase_and_delay(h_if1, tau_if1, mix2, freqs_if2, s21_m2_sq)
+        s21_casc_complex = h_m2 * np.broadcast_to(if2_res.s_casc[..., 1, 0], batch_shape)
+        group_delay_tot_s = tau_m2 + np.broadcast_to(if2_res.group_delay_s, batch_shape)
+
+        rf_res = rf_sig
+        rf_im_res = rf_im1
+        if_res = if1_sig
+        freqs_if = freqs_if2
+        freqs_if1 = freqs_if1
+        freqs_if2 = freqs_if2
+        freqs_im = freqs_im1
+        segment_results = [rf_sig, if1_sig, if2_res]
+        noise_leaf_freqs = {
+            "sig_sig": freqs_rf,
+            "sig_im1": freqs_im1,
+            "im2_sig": freqs_im2_sig,
+            "im2_im1": freqs_im2_im1,
+        }
+        g_a_tot_final = g_a_tot_safe
+
+    # -----------------------------------------------------------------------
+    # Linearity Cascade (Eq #6), COMINT & Optional Pulsed-ELINT Sensitivity
     # -----------------------------------------------------------------------
     g_t_for_lin = np.where(~osc_mask[None, ...], g_t_cum_to_stage, np.nan)
     (
@@ -936,7 +1601,12 @@ def evaluate_cascade(
     sfdr3_thermal_db = (2.0 / 3.0) * (iip3_dbm - noise_floor_rbw_dbm)
     sfdr2_thermal_db = 0.5 * (iip2_dbm - noise_floor_rbw_dbm)
 
-    g_a_tot_final = rf_res.g_a_tot if mixer is None else g_a_tot_safe
+    noise_floor_elint_dbm: np.ndarray | None = None
+    mds_elint_dbm: np.ndarray | None = None
+    if pulse_width_s is not None:
+        elint_res = compute_pulsed_elint_sensitivity(t_sys_k, pulse_width_s, pd=pd, pfa=pfa, n_pulses=n_pulses)
+        noise_floor_elint_dbm = elint_res.noise_floor_elint_dbm
+        mds_elint_dbm = elint_res.mds_elint_dbm
 
     return CascadeResult(
         freqs_rf_hz=freqs_rf,
@@ -991,5 +1661,945 @@ def evaluate_cascade(
         sfdr3_thermal_db=sfdr3_thermal_db,
         sfdr2_thermal_db=sfdr2_thermal_db,
         oscillation_hazard_mask=osc_mask,
+        warnings=warnings,
+        segment_results=segment_results,
+        if2_segment_result=if2_res,
+        freqs_if1_hz=freqs_if1,
+        freqs_if2_hz=freqs_if2,
+        noise_leaf_freqs_hz=noise_leaf_freqs,
+        s21_casc_complex=s21_casc_complex,
+        group_delay_tot_s=group_delay_tot_s,
+        image1_nf_contrib_pct=image1_nf_pct,
+        image2_nf_contrib_pct=image2_nf_pct,
+        image1_t_sys_contrib_pct=image1_tsys_pct,
+        image2_t_sys_contrib_pct=image2_tsys_pct,
+        noise_floor_elint_dbm=noise_floor_elint_dbm,
+        mds_elint_dbm=mds_elint_dbm,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Full ADC Co-Design (SPEC_v10 §3.3.2)
+# ---------------------------------------------------------------------------
+class ADCInterfaceResult(BaseModel):
+    """Complete RF-to-ADC co-design evaluation (clipping, aliasing, SFDR, jitter)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    adc_id: str
+    v_fs_die_pk_v: float
+    p_fs_dbm: float
+    adc_nsd_dbm_hz: float
+    v_pk_hard_v: float
+    v_pk_stat_v: float
+    v_pk_dither_v: float
+    v_rms_noise_v: float
+    v_rms_barrage_v: float
+    clipping_margin_hard_db: float
+    clipping_margin_stat_db: float
+    aliased_noise_psd_dbm_hz: float
+    aliasing_penalty_db: float
+    adc_loading_db: float
+    nyquist_cochannel_leakage_dbm: float
+    sfdr_adc_db: np.ndarray
+    snr_jitter_db: np.ndarray
+    dither_collision: bool
+    nyquist_collisions_hz: list[float] = Field(default_factory=list)
+    warnings: list[AuditWarning] = Field(default_factory=list)
+
+
+def _fold_freq_to_nyquist1(f_hz: float | np.ndarray, fs_hz: float) -> np.ndarray:
+    """Mirror-fold any frequency f >= 0 into the first Nyquist zone [0, fs/2]."""
+    return np.abs(np.asarray(f_hz, dtype=float) - fs_hz * np.round(np.asarray(f_hz, dtype=float) / fs_hz))
+
+
+def _adc_analog_bw_mag_sq(adc: ADC, freqs_hz: np.ndarray) -> np.ndarray:
+    """ADC analog front-end BW roll-off (Butterworth RLC + tiny aperture window, NO DAC sinc)."""
+    ratio = freqs_hz / adc.f_adc_bw_hz
+    h_bw_sq = 1.0 / (1.0 + ratio ** (2 * adc.bw_order))
+    if adc.t_aperture_s > 0.0:
+        h_bw_sq = h_bw_sq * (np.sinc(freqs_hz * adc.t_aperture_s) ** 2)
+    return h_bw_sq
+
+
+def _resolve_adc_sfdr_envelope(
+    adc: ADC,
+    freqs_in_hz: np.ndarray,
+    p_in_dbfs: float | np.ndarray,
+) -> np.ndarray:
+    """Evaluate frequency- and power-indexed SFDR_ADC(f_in, P_in) envelope."""
+    f_arr = np.asarray(freqs_in_hz, dtype=float)
+    p_arr = np.broadcast_to(np.asarray(p_in_dbfs, dtype=float), f_arr.shape)
+    if adc.sfdr_envelope:
+        pts = np.asarray(adc.sfdr_envelope, dtype=float)
+        # Nearest-neighbor / inverse-distance weighting on log10(f) and P_in
+        lf_pts = np.log10(np.maximum(pts[:, 0], 1.0))
+        p_pts = pts[:, 1]
+        sfdr_pts = pts[:, 2]
+        out = np.empty(f_arr.shape, dtype=float)
+        for i, (f_val, p_val) in enumerate(zip(f_arr.flat, p_arr.flat)):
+            d = np.hypot((math.log10(max(f_val, 1.0)) - lf_pts) / 0.5, (p_val - p_pts) / 10.0)
+            w = 1.0 / np.maximum(d**2, 1e-12)
+            out.flat[i] = float(np.sum(w * sfdr_pts) / np.sum(w))
+        return out
+    if adc.sfdr_vs_freq_hz:
+        pairs = sorted(adc.sfdr_vs_freq_hz, key=lambda x: x[0])
+        fp = np.array([x[0] for x in pairs], dtype=float)
+        sp = np.array([x[1] for x in pairs], dtype=float)
+        return np.interp(f_arr, fp, sp)
+    return np.full(f_arr.shape, float(adc.sfdr_db), dtype=float)
+
+
+def evaluate_adc_interface(
+    chain: Chain,
+    freqs_rf_hz: np.ndarray,
+    *,
+    cw_blockers: Sequence[tuple[float, float]] = (),
+    barrage_psd_dbm_hz: float | None = None,
+    clock_jitter_s: float = 0.0,
+    n_if_grid: int = 128,
+    temp_c: float | None = None,
+    nyquist_guard_frac: float = 0.05,
+) -> ADCInterfaceResult:
+    """Full RF-to-ADC co-design check across 0 -> f_ADC,BW (SPEC_v10 §3.3.2).
+
+    Evaluates:
+    - Complex Gamma_L,ADC(f) behind Balun and analog BW roll-off (no DAC sinc null).
+    - Dedicated post-mixer IF-domain frequency grid (0 -> f_ADC,BW) for superhet
+      multi-Nyquist noise aliasing.
+    - Direct-RF Nyquist-aliased out-of-band co-channel leakage (k*f_s +/- RTBW).
+    - Die-pin voltage-domain composite clipping (deterministic V_pk,hard & statistical
+      V_pk,stat for N_CW >= 4) against V_FS,die,pk = V_FS,pp / 2.
+    - DITHER_BAND_COLLISION, NYQUIST_DEAD_ZONE_COLLISION, SFDR_ADC(f_in, P_in), and
+      quadrature clock + internal aperture jitter SNR.
+    """
+    if chain.adc is None:
+        raise ValueError(f"Chain '{chain.name}' has no ADC attached.")
+    adc = chain.adc
+    freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
+    warnings: list[AuditWarning] = []
+
+    if adc.v_fs_pp_v is not None:
+        v_fs_die_pk = 0.5 * float(adc.v_fs_pp_v)
+        p_fs_w = (v_fs_die_pk**2) / (2.0 * float(adc.z_in_diff_ohm))
+        p_fs_dbm = float(w_to_dbm(p_fs_w))
+    elif adc.p_fs_dbm is not None:
+        p_fs_dbm = float(adc.p_fs_dbm)
+        v_fs_die_pk = math.sqrt(2.0 * float(adc.z_in_diff_ohm) * float(dbm_to_w(p_fs_dbm)))
+    else:
+        raise ValueError(f"ADC '{adc.id}' must define v_fs_pp_v or p_fs_dbm.")
+    adc_nsd_dbm_hz = p_fs_dbm + float(adc.nsd_dbfs_hz)
+
+    res = evaluate_cascade(chain, freqs_rf, p_avail_s_dbm=-30.0, temp_c=temp_c)
+    warnings.extend(res.warnings)
+
+    segments, mixers, _ = split_domain_segments(chain)
+    n_mix = len(mixers)
+    final_seg = segments[-1]
+    z_in_final_seg = res.segment_results[-1].z_ref_stage[0] if res.segment_results[-1].z_ref_stage.size else 50.0
+    z_load_final = res.segment_results[-1].z_ref_load
+
+    # 1. Dedicated 0 -> f_ADC,BW frequency grid for multi-Nyquist noise aliasing
+    f_grid_lo = max(1e6, 0.005 * adc.f_adc_bw_hz)
+    f_grid = np.linspace(f_grid_lo, adc.f_adc_bw_hz, max(n_if_grid, 32))
+    h_bw_grid = _adc_analog_bw_mag_sq(adc, f_grid)
+    gamma_l_grid = adc_load_reflection_coeff(adc, f_grid, z_ref_load=z_load_final)
+
+    if n_mix == 0:
+        grid_res = evaluate_linear_segment(
+            final_seg.stages,
+            f_grid,
+            gamma_s=_resolve_ant_gamma(chain, f_grid, None),
+            gamma_l=gamma_l_grid,
+            temp_c=temp_c,
+        )
+        t_ant_grid = _resolve_ant_noise(chain, f_grid, None)
+        t_e_grid, g_a_grid, _ = _eval_segment_noise_temps(
+            final_seg.stages, f_grid, grid_res, (f_grid.size,), temp_c, collect_warnings=False
+        )
+        t_out_grid, _ = _propagate_segment_noise(t_ant_grid, g_a_grid, t_e_grid)
+        # Convert available noise output to delivered noise PSD at ADC load via G_T / G_A
+        gt_over_ga = np.where(
+            grid_res.g_a_tot > 0.0, grid_res.g_t_tot / np.maximum(grid_res.g_a_tot, 1e-300), 1.0
+        )
+        n0_grid_w_hz = K_BOLTZMANN * t_out_grid * gt_over_ga * h_bw_grid
+    else:
+        # Superhet: evaluate post-final-mixer IF segment on dedicated IF grid 0 -> f_ADC,BW
+        last_mix = mixers[-1]
+        _, s22_last, _ = _mixer_ports_and_gain(last_mix, temp_c)
+        grid_res = evaluate_linear_segment(
+            final_seg.stages,
+            f_grid,
+            gamma_s=s22_last,
+            gamma_l=gamma_l_grid,
+            z0_ohm=z_in_final_seg,
+            temp_c=temp_c,
+        )
+        # Upstream noise exiting final mixer inside tuned IF passband vs T_phys outside
+        f_if_sig = res.freqs_if_hz
+        f_if_lo, f_if_hi = float(np.min(f_if_sig)), float(np.max(f_if_sig))
+        half_rtbw = 0.5 * chain.rtbw_hz
+        in_if_band = (f_grid >= f_if_lo - half_rtbw) & (f_grid <= f_if_hi + half_rtbw)
+
+        # Estimate upstream noise entering final IF segment from Pass 2 cascade
+        g_a_if_final_tot = np.maximum(res.segment_results[-1].g_a_tot, 1e-300)
+        t_up_sig_med = float(np.nanmedian(res.t_sys_k * res.g_a_tot / g_a_if_final_tot))
+        t_in_grid = np.where(in_if_band, t_up_sig_med, _resolve_t_phys(last_mix, temp_c))
+
+        t_e_grid, g_a_grid, _ = _eval_segment_noise_temps(
+            final_seg.stages, f_grid, grid_res, (f_grid.size,), temp_c, collect_warnings=False
+        )
+        t_out_grid, _ = _propagate_segment_noise(t_in_grid, g_a_grid, t_e_grid)
+        gt_over_ga = np.where(
+            grid_res.g_a_tot > 0.0, grid_res.g_t_tot / np.maximum(grid_res.g_a_tot, 1e-300), 1.0
+        )
+        n0_grid_w_hz = K_BOLTZMANN * t_out_grid * gt_over_ga * h_bw_grid
+
+    p_noise_wideband_w = float(np.trapezoid(n0_grid_w_hz, f_grid))
+    aliased_noise_w_hz = p_noise_wideband_w / (0.5 * adc.fs_hz)
+    aliased_noise_psd_dbm_hz = float(w_to_dbm(aliased_noise_w_hz))
+
+    # Compare against nominal in-band single-zone delivered noise PSD
+    n0_inband_w_hz = K_BOLTZMANN * float(np.nanmedian(res.t_sys_k * res.g_t_tot))
+    aliasing_penalty_db = max(0.0, aliased_noise_psd_dbm_hz - float(w_to_dbm(n0_inband_w_hz)))
+    adc_loading_db = aliased_noise_psd_dbm_hz - adc_nsd_dbm_hz
+
+    # 2. Die-pin voltage-domain composite clipping across 0 -> f_ADC,BW
+    v_rms_noise_v = math.sqrt(max(0.0, z_load_final * p_noise_wideband_w))
+    v_rms_barrage_v = 0.0
+    if barrage_psd_dbm_hz is not None:
+        p_bar_w_hz = float(dbm_to_w(barrage_psd_dbm_hz)) * grid_res.g_t_tot * h_bw_grid
+        p_bar_tot_w = float(np.trapezoid(p_bar_w_hz, f_grid))
+        v_rms_barrage_v = math.sqrt(max(0.0, z_load_final * p_bar_tot_w))
+
+    v_pk_dither_v = 0.0
+    if adc.dither_power_dbfs is not None:
+        v_rms_dither = math.sqrt(float(adc.z_in_diff_ohm) * float(dbm_to_w(p_fs_dbm + adc.dither_power_dbfs)))
+        dither_crest_lin = 10.0 ** ((adc.dither_crest_db or 6.0) / 20.0)
+        v_pk_dither_v = v_rms_dither * dither_crest_lin
+
+    cw_v_pk_list: list[float] = []
+    cochannel_leakage_w = 0.0
+    f_tuned_fold = _fold_freq_to_nyquist1(res.freqs_if_hz, adc.fs_hz)
+    f_fold_lo = float(np.min(f_tuned_fold)) - 0.5 * chain.rtbw_hz
+    f_fold_hi = float(np.max(f_tuned_fold)) + 0.5 * chain.rtbw_hz
+
+    for f_b, p_b_dbm in cw_blockers:
+        f_b_arr = np.array([float(f_b)])
+        p_b_w = float(dbm_to_w(p_b_dbm))
+        if n_mix == 0:
+            gl_b = adc_load_reflection_coeff(adc, f_b_arr, z_ref_load=z_load_final)
+            seg_b = evaluate_linear_segment(
+                final_seg.stages,
+                f_b_arr,
+                gamma_s=_resolve_ant_gamma(chain, f_b_arr, None),
+                gamma_l=gl_b,
+                p_avail_s_w=p_b_w,
+                temp_c=temp_c,
+            )
+            f_adc_in = float(f_b)
+            v_die_pk = float(np.abs(seg_b.v_port_load[0])) * math.sqrt(float(_adc_analog_bw_mag_sq(adc, f_b_arr)[0]))
+            p_del_b_w = float(seg_b.p_del_load[0]) * float(_adc_analog_bw_mag_sq(adc, f_b_arr)[0])
+            # Direct-RF Nyquist-aliased out-of-band co-channel leakage check
+            f_b_fold = float(_fold_freq_to_nyquist1(f_b, adc.fs_hz))
+            if f_b <= adc.f_adc_bw_hz * 2.0 and (f_fold_lo <= f_b_fold <= f_fold_hi):
+                # Only count out-of-band Nyquist aliases (outside main tuned RF span)
+                if f_b < float(np.min(freqs_rf)) - 0.5 * chain.rtbw_hz or f_b > float(np.max(freqs_rf)) + 0.5 * chain.rtbw_hz:
+                    cochannel_leakage_w += p_del_b_w
+        else:
+            # Map blocker RF tone through mixers to IF ADC input
+            res_b = evaluate_cascade(chain, f_b_arr, p_avail_s_dbm=p_b_dbm, temp_c=temp_c)
+            f_adc_in = float(res_b.freqs_if_hz[0])
+            f_in_arr = np.array([f_adc_in])
+            v_die_pk = float(np.abs(res_b.segment_results[-1].v_port_load[0])) * math.sqrt(
+                float(_adc_analog_bw_mag_sq(adc, f_in_arr)[0])
+            )
+        if f_adc_in <= adc.f_adc_bw_hz * 1.5:
+            cw_v_pk_list.append(v_die_pk)
+
+    if cochannel_leakage_w > 0.0:
+        warnings.append(
+            AuditWarning(
+                code="NYQUIST_ALIASED_COCHANNEL_LEAKAGE",
+                severity=WarningSeverity.WARNING,
+                stage_id=adc.id,
+                message=(
+                    f"Direct-RF ADC '{adc.id}' receives {float(w_to_dbm(cochannel_leakage_w)):.1f} dBm "
+                    "of out-of-band Nyquist-aliased co-channel blocker leakage inside k*fs +/- RTBW."
+                ),
+            )
+        )
+
+    v_cw_sum = float(sum(cw_v_pk_list))
+    v_cw_rms_sq = float(sum((v / math.sqrt(2.0)) ** 2 for v in cw_v_pk_list))
+    v_pk_hard = v_cw_sum + v_pk_dither_v + adc.noise_crest_sigma * math.hypot(v_rms_noise_v, v_rms_barrage_v)
+    v_pk_stat = v_pk_dither_v + adc.noise_crest_sigma * math.sqrt(v_cw_rms_sq + v_rms_noise_v**2 + v_rms_barrage_v**2)
+
+    margin_hard_db = 20.0 * math.log10(v_fs_die_pk / max(v_pk_hard, 1e-30))
+    margin_stat_db = 20.0 * math.log10(v_fs_die_pk / max(v_pk_stat, 1e-30))
+    if margin_hard_db < 0.0:
+        warnings.append(
+            AuditWarning(
+                code="ADC_CLIPPING_EXCEEDED",
+                severity=WarningSeverity.CRITICAL if margin_stat_db < 0.0 else WarningSeverity.WARNING,
+                stage_id=adc.id,
+                message=(
+                    f"ADC '{adc.id}' die-pin peak envelope ({v_pk_hard:.3f} Vpk) exceeds "
+                    f"V_FS,die,pk ({v_fs_die_pk:.3f} Vpk) by {-margin_hard_db:.2f} dB."
+                ),
+                details={"clipping_margin_hard_db": margin_hard_db, "clipping_margin_stat_db": margin_stat_db},
+            )
+        )
+
+    # 3. Dither band collision & Nyquist dead-zone guards
+    dither_collision = False
+    if adc.dither_band_hz is not None:
+        d_pts = np.linspace(adc.dither_band_hz[0], adc.dither_band_hz[1], 17)
+        d_fold = _fold_freq_to_nyquist1(d_pts, adc.fs_hz)
+        if np.any((d_fold >= f_fold_lo) & (d_fold <= f_fold_hi)):
+            dither_collision = True
+            warnings.append(
+                AuditWarning(
+                    code="DITHER_BAND_COLLISION",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=adc.id,
+                    message=(
+                        f"ADC '{adc.id}' folded dither band {adc.dither_band_hz} Hz overlaps "
+                        "active tuned RTBW."
+                    ),
+                )
+            )
+
+    nyquist_collisions: list[float] = []
+    f_adc_lo, f_adc_hi = float(np.min(res.freqs_if_hz)), float(np.max(res.freqs_if_hz))
+    guard_hz = nyquist_guard_frac * 0.5 * adc.fs_hz
+    k_nyq = 1
+    while True:
+        f_nyq = 0.5 * k_nyq * adc.fs_hz
+        if f_nyq - guard_hz > f_adc_hi:
+            break
+        if (f_adc_lo - guard_hz) <= f_nyq <= (f_adc_hi + guard_hz):
+            nyquist_collisions.append(float(f_nyq))
+            warnings.append(
+                AuditWarning(
+                    code="NYQUIST_DEAD_ZONE_COLLISION",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=adc.id,
+                    freq_hz=float(f_nyq),
+                    message=f"ADC '{adc.id}' tuned band overlaps Nyquist boundary k*fs/2 = {f_nyq/1e6:.2f} MHz.",
+                )
+            )
+        k_nyq += 1
+
+    # 4. SFDR envelope, quadrature jitter SNR & inert optional plugins
+    p_sig_dbfs = float(np.nanmedian(res.p_del_load_dbm)) - p_fs_dbm
+    sfdr_adc_db = _resolve_adc_sfdr_envelope(adc, res.freqs_if_hz, p_sig_dbfs)
+    sigma_t_tot = math.hypot(clock_jitter_s, adc.sigma_t_int_s)
+    if sigma_t_tot > 0.0:
+        snr_jitter_db = -20.0 * np.log10(np.maximum(2.0 * np.pi * res.freqs_if_hz * sigma_t_tot, 1e-30))
+    else:
+        snr_jitter_db = np.full(res.freqs_if_hz.shape, np.inf, dtype=float)
+
+    if adc.dnl_spur_floor_dbfs is not None:
+        warnings.append(
+            AuditWarning(
+                code="ADC_DNL_SPUR_FLOOR",
+                severity=WarningSeverity.INFO,
+                stage_id=adc.id,
+                message=f"Optional ADC DNL spur floor populated ({adc.dnl_spur_floor_dbfs:.1f} dBFS).",
+            )
+        )
+    if adc.interleave_cal_poison_risk:
+        warnings.append(
+            AuditWarning(
+                code="ADC_INTERLEAVE_CAL_POISON_RISK",
+                severity=WarningSeverity.WARNING,
+                stage_id=adc.id,
+                message=f"ADC '{adc.id}' flagged for interleaving background-calibration poison risk.",
+            )
+        )
+
+    coch_dbm = float(w_to_dbm(cochannel_leakage_w)) if cochannel_leakage_w > 0.0 else -np.inf
+    return ADCInterfaceResult(
+        adc_id=adc.id,
+        v_fs_die_pk_v=v_fs_die_pk,
+        p_fs_dbm=p_fs_dbm,
+        adc_nsd_dbm_hz=adc_nsd_dbm_hz,
+        v_pk_hard_v=v_pk_hard,
+        v_pk_stat_v=v_pk_stat,
+        v_pk_dither_v=v_pk_dither_v,
+        v_rms_noise_v=v_rms_noise_v,
+        v_rms_barrage_v=v_rms_barrage_v,
+        clipping_margin_hard_db=margin_hard_db,
+        clipping_margin_stat_db=margin_stat_db,
+        aliased_noise_psd_dbm_hz=aliased_noise_psd_dbm_hz,
+        aliasing_penalty_db=aliasing_penalty_db,
+        adc_loading_db=adc_loading_db,
+        nyquist_cochannel_leakage_dbm=coch_dbm,
+        sfdr_adc_db=sfdr_adc_db,
+        snr_jitter_db=snr_jitter_db,
+        dither_collision=dither_collision,
+        nyquist_collisions_hz=nyquist_collisions,
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sequential Large-Signal Compression & Tracking vs Dwell-Frozen AGC Sweeps
+# ---------------------------------------------------------------------------
+class CompressionSweepResult(BaseModel):
+    """Sequential large-signal gain compression sweep across P_in."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    freq_hz: float
+    p_in_dbm: np.ndarray
+    p_out_dbm: np.ndarray
+    total_gain_db: np.ndarray
+    total_compression_db: np.ndarray
+    stage_ids: list[str]
+    stage_compression_db: np.ndarray
+    in_compression_mask: np.ndarray
+    limiter_clamped_mask: np.ndarray
+    warnings: list[AuditWarning] = Field(default_factory=list)
+
+
+def _stage_large_signal_output(
+    stage: RFNode,
+    p_in_del_w: float,
+    g_ss_lin: float,
+    s11_mag: float,
+) -> tuple[float, float, bool]:
+    """Return (p_out_w, compression_db, clamped) for one stage under sequential drive.
+
+    - LNA: 2-tone small-signal blocker suppression (P1dB_eff = P1dB_del - 3 dB).
+    - Limiter: piecewise clamping above clamping_threshold_dbm toward flat_leakage_dbm.
+    - Passive Mixer: LO-overdrive compression governed by min(P1dB_del, P_LO - 6 dB).
+    """
+    if stage.bypassed:
+        return p_in_del_w * g_ss_lin, 0.0, False
+
+    if isinstance(stage, Limiter):
+        p_in_dbm = float(w_to_dbm(max(p_in_del_w, 1e-30)))
+        if p_in_dbm <= stage.clamping_threshold_dbm:
+            return p_in_del_w * g_ss_lin, 0.0, False
+        p_flat_w = float(dbm_to_w(stage.flat_leakage_dbm))
+        p_lin_w = p_in_del_w * g_ss_lin
+        # Smoothly clamped piecewise ceiling at flat_leakage_dbm
+        p_out_w = min(p_lin_w, p_flat_w)
+        comp_db = max(0.0, 10.0 * math.log10(max(p_lin_w, 1e-30) / max(p_out_w, 1e-30)))
+        return p_out_w, comp_db, True
+
+    p1db_50 = getattr(stage, "p1db_dbm", None)
+    if p1db_50 is None:
+        return p_in_del_w * g_ss_lin, 0.0, False
+
+    mismatch_50 = max(1.0 - s11_mag**2, 1e-30)
+    p1db_del_w = float(dbm_to_w(float(p1db_50))) * mismatch_50
+
+    if isinstance(stage, LNA):
+        # 2-tone small-signal blocker suppression (~3 dB worse than 1-tone)
+        p1db_eff_w = p1db_del_w * (10.0 ** (-3.0 / 10.0))
+    elif isinstance(stage, Mixer) and stage.is_passive:
+        lo_overdrive_w = float(dbm_to_w(stage.lo_drive_nom_dbm - 6.0))
+        p1db_eff_w = min(p1db_del_w, lo_overdrive_w)
+    else:
+        p1db_eff_w = p1db_del_w
+
+    # Calibrated smooth saturation curve (exact 1 dB gain drop at p_in_del_w == p1db_eff_w)
+    # G_comp = G_ss / sqrt(1 + c * (P_in / P1dB)^2), where sqrt(1 + c) = 10^(1/10) -> c = 10^0.2 - 1
+    c_coeff = 10.0**0.2 - 1.0
+    g_ratio = 1.0 / math.sqrt(1.0 + c_coeff * ((p_in_del_w / max(p1db_eff_w, 1e-30)) ** 2))
+    p_out_w = p_in_del_w * g_ss_lin * g_ratio
+    comp_db = max(0.0, -10.0 * math.log10(max(g_ratio, 1e-30)))
+    return p_out_w, comp_db, False
+
+
+def evaluate_compression_sweep(
+    chain: Chain,
+    freq_hz: float,
+    p_in_dbm_grid: Sequence[float] | np.ndarray,
+    *,
+    temp_c: float | None = None,
+) -> CompressionSweepResult:
+    """Evaluate sequential stage-by-stage large-signal gain compression (SPEC_v10 §3.3.2)."""
+    p_grid = np.asarray(p_in_dbm_grid, dtype=float)
+    f_arr = np.array([float(freq_hz)])
+    res_ss = evaluate_cascade(chain, f_arr, p_avail_s_dbm=-80.0, temp_c=temp_c)
+
+    m_stages = len(chain.stages)
+    n_pts = p_grid.size
+    g_ss_tot_db = float(res_ss.g_t_tot_db[0])
+
+    # Small-signal per-stage gain ratios from wave-derived G_T^(0..k-1)
+    g_ss_stage = np.ones((m_stages,), dtype=float)
+    for k in range(m_stages):
+        g_in = float(res_ss.g_t_cum_to_stage[k, 0])
+        g_out = float(res_ss.g_t_cum_to_stage[k + 1, 0]) if (k + 1) < m_stages else float(res_ss.g_t_tot[0])
+        g_ss_stage[k] = g_out / max(g_in, 1e-30)
+    g_pre_stage0 = float(res_ss.g_t_cum_to_stage[0, 0]) if m_stages > 0 else float(res_ss.g_t_tot[0])
+
+    p_out_dbm = np.empty((n_pts,), dtype=float)
+    tot_gain_db = np.empty((n_pts,), dtype=float)
+    tot_comp_db = np.empty((n_pts,), dtype=float)
+    stage_comp_db = np.zeros((m_stages, n_pts), dtype=float)
+    in_comp_mask = np.zeros((n_pts,), dtype=bool)
+    lim_clamp_mask = np.zeros((n_pts,), dtype=bool)
+
+    for idx, p_in_dbm in enumerate(p_grid):
+        p_curr_w = float(dbm_to_w(p_in_dbm)) * g_pre_stage0
+        any_clamped = False
+        for k, st in enumerate(chain.stages):
+            p_curr_w, comp_k, clamped_k = _stage_large_signal_output(
+                st,
+                p_curr_w,
+                float(g_ss_stage[k]),
+                float(abs(res_ss.s11_stage[k, 0])),
+            )
+            stage_comp_db[k, idx] = comp_k
+            any_clamped = any_clamped or clamped_k
+        p_out_dbm[idx] = float(w_to_dbm(p_curr_w))
+        tot_gain_db[idx] = p_out_dbm[idx] - float(p_in_dbm)
+        tot_comp_db[idx] = max(0.0, g_ss_tot_db - tot_gain_db[idx])
+        lim_clamp_mask[idx] = any_clamped
+        in_comp_mask[idx] = any_clamped or (tot_comp_db[idx] > 1.0) or bool(np.any(stage_comp_db[:, idx] > 1.0))
+
+    warnings = list(res_ss.warnings)
+    if np.any(in_comp_mask):
+        first_idx = int(np.argmax(in_comp_mask))
+        warnings.append(
+            AuditWarning(
+                code="IN_COMPRESSION_LINEARITY_INVALID",
+                severity=WarningSeverity.WARNING,
+                freq_hz=float(freq_hz),
+                message=(
+                    f"Chain '{chain.name}' enters >1 dB compression or limiter clamping at "
+                    f"P_in >= {p_grid[first_idx]:+.1f} dBm; small-signal IIP3/IIP2 is invalid."
+                ),
+                details={"p_in_onset_dbm": float(p_grid[first_idx])},
+            )
+        )
+
+    return CompressionSweepResult(
+        freq_hz=float(freq_hz),
+        p_in_dbm=p_grid,
+        p_out_dbm=p_out_dbm,
+        total_gain_db=tot_gain_db,
+        total_compression_db=tot_comp_db,
+        stage_ids=[st.id for st in chain.stages],
+        stage_compression_db=stage_comp_db,
+        in_compression_mask=in_comp_mask,
+        limiter_clamped_mask=lim_clamp_mask,
+        warnings=warnings,
+    )
+
+
+class AGCState(BaseModel):
+    """Single discrete AGC/DSA/LNA-bypass configuration."""
+
+    name: str
+    dsa_attenuations_db: dict[str, float] = Field(default_factory=dict)
+    bypassed_stage_ids: list[str] = Field(default_factory=list)
+
+
+class AGCSweepResult(BaseModel):
+    """Tracking vs. dwell-frozen AGC power-transfer sweep across P_in."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    freq_hz: float
+    agc_dynamics: Literal["tracking", "dwell_frozen"]
+    state_names: list[str]
+    p_in_dbm: np.ndarray
+    active_state_idx: np.ndarray
+    p_out_dbm: np.ndarray
+    gain_db: np.ndarray
+    nf_ieee_db: np.ndarray
+    mds_rbw_dbm: np.ndarray
+    sfdr3_thermal_db: np.ndarray
+    compression_db: np.ndarray
+    clipping_margin_db: np.ndarray
+    warnings: list[AuditWarning] = Field(default_factory=list)
+
+
+def _apply_agc_state(chain: Chain, state: AGCState) -> Chain:
+    ch = chain
+    bypass_set = set(state.bypassed_stage_ids)
+    for st in chain.stages:
+        updates: dict[str, Any] = {}
+        if st.id in bypass_set and not st.bypassed:
+            updates["bypassed"] = True
+        elif st.id not in bypass_set and st.bypassed:
+            updates["bypassed"] = False
+        if isinstance(st, DSA) and st.id in state.dsa_attenuations_db:
+            updates["attenuation_db"] = float(state.dsa_attenuations_db[st.id])
+        if updates:
+            ch = replace_stage(ch, st.id, st.model_copy(update=updates))
+    return ch
+
+
+def evaluate_agc_sweep(
+    chain: Chain,
+    freq_hz: float,
+    p_in_dbm_grid: Sequence[float] | np.ndarray,
+    agc_states: Sequence[AGCState],
+    *,
+    agc_dynamics: Literal["tracking", "dwell_frozen"] = "tracking",
+    target_adc_backoff_db: float = 6.0,
+    hysteresis_db: float = 2.0,
+    frozen_state_idx: int = 0,
+    temp_c: float | None = None,
+) -> AGCSweepResult:
+    """Evaluate AGC transfer curves under tracking or dwell_frozen dynamics (SPEC_v10 §3.3.2)."""
+    if len(agc_states) == 0:
+        raise ValueError("evaluate_agc_sweep requires at least one AGCState.")
+    p_grid = np.asarray(p_in_dbm_grid, dtype=float)
+    f_arr = np.array([float(freq_hz)])
+
+    state_chains = [_apply_agc_state(chain, st) for st in agc_states]
+    state_casc = [evaluate_cascade(ch, f_arr, p_avail_s_dbm=-80.0, temp_c=temp_c) for ch in state_chains]
+    # Order states from highest gain to lowest gain when tracking
+    if agc_dynamics == "tracking":
+        order = sorted(range(len(agc_states)), key=lambda i: float(state_casc[i].g_t_tot_db[0]), reverse=True)
+        agc_states = [agc_states[i] for i in order]
+        state_chains = [state_chains[i] for i in order]
+        state_casc = [state_casc[i] for i in order]
+
+    state_comp = [evaluate_compression_sweep(ch, freq_hz, p_grid, temp_c=temp_c) for ch in state_chains]
+
+    p_fs_dbm = 10.0
+    if chain.adc is not None:
+        if chain.adc.v_fs_pp_v is not None:
+            v_pk = 0.5 * float(chain.adc.v_fs_pp_v)
+            p_fs_dbm = float(w_to_dbm((v_pk**2) / (2.0 * float(chain.adc.z_in_diff_ohm))))
+        elif chain.adc.p_fs_dbm is not None:
+            p_fs_dbm = float(chain.adc.p_fs_dbm)
+    p_target_out = p_fs_dbm - float(target_adc_backoff_db)
+
+    n_pts = p_grid.size
+    active_idx = np.empty((n_pts,), dtype=int)
+    p_out_dbm = np.empty((n_pts,), dtype=float)
+    gain_db = np.empty((n_pts,), dtype=float)
+    nf_db = np.empty((n_pts,), dtype=float)
+    mds_dbm = np.empty((n_pts,), dtype=float)
+    sfdr3_db = np.empty((n_pts,), dtype=float)
+    comp_db = np.empty((n_pts,), dtype=float)
+    clip_mgn_db = np.empty((n_pts,), dtype=float)
+    warnings: list[AuditWarning] = []
+
+    curr_state = max(0, min(frozen_state_idx, len(agc_states) - 1))
+    for i in range(n_pts):
+        if agc_dynamics == "tracking":
+            # Step down in gain if output exceeds target; step up only after hysteresis margin
+            while curr_state + 1 < len(agc_states) and state_comp[curr_state].p_out_dbm[i] > p_target_out:
+                curr_state += 1
+            while curr_state > 0 and state_comp[curr_state - 1].p_out_dbm[i] <= p_target_out - hysteresis_db:
+                curr_state -= 1
+
+        active_idx[i] = curr_state
+        p_out_dbm[i] = float(state_comp[curr_state].p_out_dbm[i])
+        gain_db[i] = float(state_comp[curr_state].total_gain_db[i])
+        comp_db[i] = float(state_comp[curr_state].total_compression_db[i])
+        nf_db[i] = float(state_casc[curr_state].nf_ieee_db[0])
+        mds_dbm[i] = float(state_casc[curr_state].mds_rbw_dbm[0])
+        sfdr3_db[i] = float(state_casc[curr_state].sfdr3_thermal_db[0])
+        clip_mgn_db[i] = p_fs_dbm - p_out_dbm[i]
+
+    if np.any(comp_db > 1.0):
+        warnings.append(
+            AuditWarning(
+                code="IN_COMPRESSION_LINEARITY_INVALID",
+                severity=WarningSeverity.WARNING,
+                freq_hz=float(freq_hz),
+                message=f"AGC sweep ({agc_dynamics}) experienced >1 dB compression (max {float(np.max(comp_db)):.2f} dB).",
+            )
+        )
+    if np.any(clip_mgn_db < 0.0):
+        warnings.append(
+            AuditWarning(
+                code="ADC_CLIPPING_EXCEEDED",
+                severity=WarningSeverity.CRITICAL,
+                freq_hz=float(freq_hz),
+                message=f"ADC full-scale exceeded in AGC ({agc_dynamics}) mode (min margin {float(np.min(clip_mgn_db)):+.2f} dB).",
+            )
+        )
+
+    return AGCSweepResult(
+        freq_hz=float(freq_hz),
+        agc_dynamics=agc_dynamics,
+        state_names=[s.name for s in agc_states],
+        p_in_dbm=p_grid,
+        active_state_idx=active_idx,
+        p_out_dbm=p_out_dbm,
+        gain_db=gain_db,
+        nf_ieee_db=nf_db,
+        mds_rbw_dbm=mds_dbm,
+        sfdr3_thermal_db=sfdr3_db,
+        compression_db=comp_db,
+        clipping_margin_db=clip_mgn_db,
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Honest Multi-State Reverse-Path LPI / EMSEC Bounding (SPEC_v10 §3.3.2)
+# ---------------------------------------------------------------------------
+class LPIStateEmission(BaseModel):
+    """Single (gain state, emitter) reverse-path antenna emission audit record."""
+
+    state_name: str
+    emitter_id: str
+    emitter_kind: str
+    freq_hz: float
+    source_power_dbm: float
+    reverse_iso_db: float
+    antenna_emission_dbm: float
+    margin_db: float
+    oob_s12_clamped: bool = False
+
+
+class LPIAuditResult(BaseModel):
+    """Honest multi-state reverse-path LPI/EMSEC bounding summary."""
+
+    max_lpi_dbm: float
+    pcb_isolation_floor_db: float
+    emissions: list[LPIStateEmission]
+    worst_case_emission_dbm: float
+    worst_case_state_name: str
+    worst_case_emitter_id: str
+    worst_case_freq_hz: float
+    margin_db: float
+    compliant: bool
+    warnings: list[AuditWarning] = Field(default_factory=list)
+
+
+def _reverse_path_loss_db(
+    stages: Sequence[RFNode],
+    freq_hz: float,
+    pcb_isolation_floor_db: float,
+    temp_c: float | None,
+) -> tuple[float, bool, list[AuditWarning]]:
+    """Evaluate reverse |S12|^2 attenuation strictly at ``freq_hz`` with OOB_S12_CLAMPED."""
+    if len(stages) == 0:
+        return 0.0, False, []
+    f_arr = np.array([float(freq_hz)])
+    seg = evaluate_linear_segment(stages, f_arr, temp_c=temp_c)
+    s12_mag = float(np.abs(seg.s_casc[0, 0, 1]))
+    s12_db = 20.0 * math.log10(max(s12_mag, 1e-15))
+    extrap = any(w.code == "OOB_SPARAM_EXTRAPOLATED" for w in seg.warnings)
+    clamped = False
+    warnings: list[AuditWarning] = []
+    if s12_db < pcb_isolation_floor_db or extrap:
+        s12_db = max(s12_db, pcb_isolation_floor_db)
+        clamped = True
+        warnings.append(
+            AuditWarning(
+                code="OOB_S12_CLAMPED",
+                severity=WarningSeverity.WARNING,
+                freq_hz=float(freq_hz),
+                message=(
+                    f"Reverse isolation at {freq_hz / 1e6:.2f} MHz bounded by PCB/cavity "
+                    f"isolation floor ({pcb_isolation_floor_db:.1f} dB)."
+                ),
+            )
+        )
+    return s12_db, clamped, warnings
+
+
+def evaluate_lpi_audit(
+    chain: Chain,
+    *,
+    agc_states: Sequence[AGCState] | None = None,
+    pcb_isolation_floor_db: float = -55.0,
+    max_lpi_dbm: float = -90.0,
+    include_lna_bypass_worst_case: bool = True,
+    default_adc_kickback_dbm: float | None = None,
+    temp_c: float | None = None,
+) -> LPIAuditResult:
+    """Audit reverse-path LO, sub-harmonic, and ADC kickback leakage across all states.
+
+    SPEC_v10 Section 3.3.2:
+    - Evaluates evaluate_linear_segment strictly at f_LO, f_LO/N, and f_clk (never tuned f_RF).
+    - Sweeps ALL AGC, DSA, and LNA-bypass states (capturing LNA-bypass reverse-isolation collapse).
+    - Clamps missing/floor-limited reverse isolation to configurable pcb_isolation_floor_db
+      and emits OOB_S12_CLAMPED.
+    """
+    states: list[AGCState] = [AGCState(name="nominal")]
+    if agc_states:
+        states.extend(agc_states)
+    if include_lna_bypass_worst_case:
+        bypassable_lna_ids = [
+            st.id for st in chain.stages if isinstance(st, LNA) and not st.bypassed
+        ]
+        if bypassable_lna_ids:
+            states.append(AGCState(name="lna_bypass_worst_case", bypassed_stage_ids=bypassable_lna_ids))
+
+    _, mixers, mixer_indices = split_domain_segments(chain)
+    emissions: list[LPIStateEmission] = []
+    warnings: list[AuditWarning] = []
+    seen_clamped_freqs: set[float] = set()
+
+    for state in states:
+        ch_state = _apply_agc_state(chain, state)
+        segs_s, mixes_s, mix_idxs_s = split_domain_segments(ch_state)
+
+        # 1. Mixer LO & Multiplier sub-harmonic emitters
+        for m_i, (mix, m_idx) in enumerate(zip(mixes_s, mix_idxs_s)):
+            upstream_rf = list(ch_state.stages[: mix_idxs_s[0]])
+            # Spot frequencies: f_LO and optional LO multiplier sub-harmonics f_LO/N
+            emit_list: list[tuple[str, str, float, float]] = [
+                (
+                    f"{mix.id}_LO",
+                    "lo_fundamental",
+                    float(mix.lo_freq_hz),
+                    float(mix.lo_drive_nom_dbm - mix.lo_to_rf_iso_db),
+                )
+            ]
+            if mix.lo_multiplier is not None:
+                n_mult = mix.lo_multiplier.factor
+                emit_list.append(
+                    (
+                        f"{mix.id}_LO_div{n_mult}",
+                        "lo_subharmonic",
+                        float(mix.lo_freq_hz) / float(n_mult),
+                        float(
+                            mix.lo_drive_nom_dbm
+                            - mix.lo_multiplier.subharmonic_rejection_dbc
+                            - mix.lo_to_rf_iso_db
+                        ),
+                    )
+                )
+
+            for emit_id, emit_kind, f_emit, p_src_dbm in emit_list:
+                if m_i == 0:
+                    s12_db, clamped, w_lpi = _reverse_path_loss_db(
+                        upstream_rf, f_emit, pcb_isolation_floor_db, temp_c
+                    )
+                else:
+                    # LO2 propagates backward through IF1 -> Mixer 1 (rf_to_if_iso_db) -> RF
+                    if1_stages = segs_s[1].stages
+                    s12_if1_db, c_if1, w_if1 = _reverse_path_loss_db(
+                        if1_stages, f_emit, pcb_isolation_floor_db, temp_c
+                    )
+                    s12_rf_db, c_rf, w_rf = _reverse_path_loss_db(
+                        upstream_rf, f_emit, pcb_isolation_floor_db, temp_c
+                    )
+                    s12_db = max(
+                        s12_if1_db - mixes_s[0].rf_to_if_iso_db + s12_rf_db,
+                        pcb_isolation_floor_db,
+                    )
+                    clamped = c_if1 or c_rf or (s12_db <= pcb_isolation_floor_db + 1e-9)
+                    w_lpi = [*w_if1, *w_rf]
+
+                for w in w_lpi:
+                    if f_emit not in seen_clamped_freqs:
+                        warnings.append(w)
+                        seen_clamped_freqs.add(f_emit)
+
+                p_ant_dbm = p_src_dbm + s12_db
+                emissions.append(
+                    LPIStateEmission(
+                        state_name=state.name,
+                        emitter_id=emit_id,
+                        emitter_kind=emit_kind,
+                        freq_hz=f_emit,
+                        source_power_dbm=p_src_dbm,
+                        reverse_iso_db=s12_db,
+                        antenna_emission_dbm=p_ant_dbm,
+                        margin_db=max_lpi_dbm - p_ant_dbm,
+                        oob_s12_clamped=clamped,
+                    )
+                )
+
+        # 2. Direct-RF / IF ADC clock kickback at f_clk = f_s
+        if ch_state.adc is not None:
+            kickback = (
+                ch_state.adc.clock_kickback_dbm
+                if ch_state.adc.clock_kickback_dbm is not None
+                else default_adc_kickback_dbm
+            )
+            if kickback is not None:
+                f_clk = float(ch_state.adc.fs_hz)
+                if len(mixes_s) == 0:
+                    s12_db, clamped, w_clk = _reverse_path_loss_db(
+                        ch_state.stages, f_clk, pcb_isolation_floor_db, temp_c
+                    )
+                else:
+                    # Propagate backward through all segments + mixer rf_to_if isolation
+                    s12_sum = 0.0
+                    clamped = False
+                    w_clk = []
+                    for seg in segs_s:
+                        s_seg, c_seg, w_seg = _reverse_path_loss_db(
+                            seg.stages, f_clk, pcb_isolation_floor_db, temp_c
+                        )
+                        s12_sum += s_seg
+                        clamped = clamped or c_seg
+                        w_clk.extend(w_seg)
+                    s12_sum -= sum(m.rf_to_if_iso_db for m in mixes_s)
+                    s12_db = max(s12_sum, pcb_isolation_floor_db)
+                    if s12_db <= pcb_isolation_floor_db + 1e-9:
+                        clamped = True
+
+                for w in w_clk:
+                    if f_clk not in seen_clamped_freqs:
+                        warnings.append(w)
+                        seen_clamped_freqs.add(f_clk)
+
+                p_ant_dbm = float(kickback) + s12_db
+                emissions.append(
+                    LPIStateEmission(
+                        state_name=state.name,
+                        emitter_id=f"{ch_state.adc.id}_fclk",
+                        emitter_kind="adc_clock_kickback",
+                        freq_hz=f_clk,
+                        source_power_dbm=float(kickback),
+                        reverse_iso_db=s12_db,
+                        antenna_emission_dbm=p_ant_dbm,
+                        margin_db=max_lpi_dbm - p_ant_dbm,
+                        oob_s12_clamped=clamped,
+                    )
+                )
+
+    if not emissions:
+        return LPIAuditResult(
+            max_lpi_dbm=max_lpi_dbm,
+            pcb_isolation_floor_db=pcb_isolation_floor_db,
+            emissions=[],
+            worst_case_emission_dbm=-np.inf,
+            worst_case_state_name="none",
+            worst_case_emitter_id="none",
+            worst_case_freq_hz=0.0,
+            margin_db=np.inf,
+            compliant=True,
+            warnings=warnings,
+        )
+
+    worst = max(emissions, key=lambda e: e.antenna_emission_dbm)
+    compliant = worst.antenna_emission_dbm <= max_lpi_dbm
+    if not compliant:
+        warnings.append(
+            AuditWarning(
+                code="LPI_LIMIT_EXCEEDED",
+                severity=WarningSeverity.CRITICAL,
+                freq_hz=worst.freq_hz,
+                message=(
+                    f"Worst-case LPI emission {worst.antenna_emission_dbm:+.1f} dBm "
+                    f"(state='{worst.state_name}', emitter='{worst.emitter_id}' @ "
+                    f"{worst.freq_hz / 1e6:.2f} MHz) exceeds max_lpi_dbm={max_lpi_dbm:.1f} dBm."
+                ),
+            )
+        )
+
+    return LPIAuditResult(
+        max_lpi_dbm=max_lpi_dbm,
+        pcb_isolation_floor_db=pcb_isolation_floor_db,
+        emissions=emissions,
+        worst_case_emission_dbm=worst.antenna_emission_dbm,
+        worst_case_state_name=worst.state_name,
+        worst_case_emitter_id=worst.emitter_id,
+        worst_case_freq_hz=worst.freq_hz,
+        margin_db=max_lpi_dbm - worst.antenna_emission_dbm,
+        compliant=compliant,
         warnings=warnings,
     )

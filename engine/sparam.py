@@ -20,19 +20,23 @@ import skrf
 from scipy import signal
 
 from engine.models import (
+    ADC,
     C_LIGHT,
+    DSA,
+    LNA,
     T_REF_C,
     AuditWarning,
     Balun,
     BiasTee,
-    DSA,
+    Divider,
     Filter,
     Limiter,
-    LNA,
     Mixer,
+    Multiplier,
     RFNode,
     SurgeArrestor,
     Switch,
+    SwitchedBank,
     TransmissionLine,
     WarningSeverity,
 )
@@ -95,6 +99,239 @@ def _load_touchstone(path: Path) -> skrf.Network:
     resolved = path.resolve()
     mtime_ns = resolved.stat().st_mtime_ns
     return _load_touchstone_cached(str(resolved), mtime_ns)
+
+
+@lru_cache(maxsize=64)
+def _load_touchstone_noise_cached(
+    resolved_path: str, mtime_ns: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
+    """Load Touchstone noise parameters strictly in SI Ohms (v1.0 r_n*Z0 vs v2.0 R_n)."""
+    del mtime_ns
+    from skrf.io import touchstone as skrf_touchstone
+
+    ts = skrf_touchstone.Touchstone(resolved_path)
+    if ts.noise is None or len(ts.noise) == 0:
+        return None
+    net = skrf.Network(resolved_path)
+    z0_ohm = float(np.real(net.z0[0, 0]))
+    arr = np.asarray(ts.noise, dtype=float)
+    f_noise = arr[:, 0].copy()
+    fmin_db = arr[:, 1].copy()
+    gopt = arr[:, 2] * np.exp(1j * np.deg2rad(arr[:, 3]))
+    raw_ver = str(getattr(ts, "_version", "1.0"))
+    version_str = "2.0" if "2" in raw_ver else "1.0"
+    rn_ohm = arr[:, 4] * z0_ohm if version_str == "1.0" else arr[:, 4].copy()
+    return f_noise, fmin_db, gopt, rn_ohm, version_str
+
+
+def load_touchstone_noise_si(
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
+    """Return cached (freqs_hz, f_min_db, gamma_opt, rn_ohm, version) or None."""
+    resolved = path.resolve()
+    mtime_ns = resolved.stat().st_mtime_ns
+    return _load_touchstone_noise_cached(str(resolved), mtime_ns)
+
+
+def _shunt_capacitance_sparams(
+    c_f: float,
+    freqs_hz: np.ndarray,
+    z0_ohm: float,
+) -> np.ndarray:
+    """Lossless 2-port S-matrix for shunt capacitance C (SPnT common-junction loading)."""
+    yc_z0 = 1j * 2.0 * np.pi * freqs_hz * c_f * z0_ohm
+    denom = 2.0 + yc_z0
+    s11 = -yc_z0 / denom
+    s21 = 2.0 / denom
+    s = np.zeros((freqs_hz.size, 2, 2), dtype=np.complex128)
+    s[..., 0, 0] = s11
+    s[..., 1, 1] = s11
+    s[..., 0, 1] = s21
+    s[..., 1, 0] = s21
+    return s
+
+
+def _s_to_y(s: np.ndarray, z0: float) -> np.ndarray:
+    """Convert 2-port S-parameters to Y-parameters (Pozar Ch. 4): Y = Y0*(I-S)*(I+S)^-1."""
+    s11, s12 = s[..., 0, 0], s[..., 0, 1]
+    s21, s22 = s[..., 1, 0], s[..., 1, 1]
+    denom = (1.0 + s11) * (1.0 + s22) - s12 * s21
+    # Regularize singular stopband points (I + S ~ 0) cleanly
+    safe_den = np.where(np.abs(denom) > 1e-12, denom, 1e-12 + 0.0j)
+    y0 = 1.0 / z0
+    y = np.empty_like(s)
+    y[..., 0, 0] = y0 * ((1.0 - s11) * (1.0 + s22) + s12 * s21) / safe_den
+    y[..., 0, 1] = y0 * (-2.0 * s12) / safe_den
+    y[..., 1, 0] = y0 * (-2.0 * s21) / safe_den
+    y[..., 1, 1] = y0 * ((1.0 + s11) * (1.0 - s22) + s12 * s21) / safe_den
+    return y
+
+
+def _y_to_s(y: np.ndarray, z0: float) -> np.ndarray:
+    """Convert 2-port Y-parameters to S-parameters (Pozar Ch. 4): S = (I-Z0*Y)*(I+Z0*Y)^-1."""
+    y11 = y[..., 0, 0] * z0
+    y12 = y[..., 0, 1] * z0
+    y21 = y[..., 1, 0] * z0
+    y22 = y[..., 1, 1] * z0
+    denom = (1.0 + y11) * (1.0 + y22) - y12 * y21
+    safe_den = np.where(np.abs(denom) > 1e-12, denom, 1e-12 + 0.0j)
+    s = np.empty_like(y)
+    s[..., 0, 0] = ((1.0 - y11) * (1.0 + y22) + y12 * y21) / safe_den
+    s[..., 0, 1] = (-2.0 * y12) / safe_den
+    s[..., 1, 0] = (-2.0 * y21) / safe_den
+    s[..., 1, 1] = ((1.0 + y11) * (1.0 - y22) + y12 * y21) / safe_den
+    return s
+
+
+def switched_bank_sparams(
+    bank: SwitchedBank,
+    freqs_hz: np.ndarray,
+    z0_ohm: float = 50.0,
+    temp_c: float | None = None,
+) -> tuple[np.ndarray, list[AuditWarning]]:
+    """Evaluate SwitchedBank S-parameters with SPnT switches, C_junc, and leakage caveat.
+
+    SPEC_v10 Section 3.2:
+    - Evaluates each branch between input/output SPnT switches.
+    - Enforces off-path switch-isolation leakage floor (`SWITCHED_BANK_OFF_PATH_LEAKAGE`).
+    - Supports optional SPnT common-junction shunt capacitance C_junc.
+    - Supports optional adjacent-band 2-path parallel Y-matrix recombination near crossovers.
+    """
+    n_freq = freqs_hz.size
+    warnings: list[AuditWarning] = []
+    s_sw = _scalar_passive_sparams(n_freq, loss_db=bank.switch_loss_db, vswr=bank.switch_vswr)
+
+    ordered_branches = sorted(bank.branches, key=lambda b: b.f_low_hz)
+    branch_s: dict[str, np.ndarray] = {}
+    for br in ordered_branches:
+        s_br = s_sw.copy()
+        for sub in br.stages:
+            s_sub, w_sub, _ = stage_to_sparams(sub, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c)
+            warnings.extend(w_sub)
+            s_br = redheffer_star(s_br, s_sub)
+        s_br = redheffer_star(s_br, s_sw)
+        branch_s[br.branch_id] = s_br
+
+    # Select active branch per frequency
+    s_out = np.empty((n_freq, 2, 2), dtype=np.complex128)
+    selected_idx = np.empty((n_freq,), dtype=int)
+    for idx, f in enumerate(freqs_hz):
+        br = bank.select_branch_for_freq(float(f))
+        b_i = next(i for i, b in enumerate(ordered_branches) if b.branch_id == br.branch_id)
+        selected_idx[idx] = b_i
+        s_out[idx] = branch_s[br.branch_id][idx]
+
+    # Optional adjacent-band 2-path parallel recombination near crossover frequencies
+    if bank.recombine_adjacent and len(ordered_branches) >= 2 and bank.active_branch_id is None:
+        crossovers = bank.crossover_frequencies_hz()
+        for idx, f in enumerate(freqs_hz):
+            near_cross = any(abs(f - fc) <= bank.crossover_guard_frac * fc for fc in crossovers)
+            if not near_cross:
+                continue
+            b_i = selected_idx[idx]
+            # Pick nearest neighbor branch
+            if b_i == 0:
+                adj_i = 1
+            elif b_i == len(ordered_branches) - 1:
+                adj_i = len(ordered_branches) - 2
+            else:
+                d_left = abs(f - ordered_branches[b_i - 1].f_high_hz)
+                d_right = abs(f - ordered_branches[b_i + 1].f_low_hz)
+                adj_i = b_i - 1 if d_left <= d_right else b_i + 1
+            s_a = branch_s[ordered_branches[b_i].branch_id][idx : idx + 1]
+            s_b = branch_s[ordered_branches[adj_i].branch_id][idx : idx + 1]
+            # Adjacent off-path branch attenuated by switch isolation
+            iso_lin = 10.0 ** (-bank.switch_isolation_db / 20.0)
+            s_b_att = s_b.copy()
+            s_b_att[..., 0, 1] *= iso_lin
+            s_b_att[..., 1, 0] *= iso_lin
+            y_tot = _s_to_y(s_a, z0_ohm) + _s_to_y(s_b_att, z0_ohm)
+            s_out[idx] = _y_to_s(y_tot, z0_ohm)[0]
+
+    # Optional SPnT common-junction capacitance at bank input and output
+    if bank.c_junc_f is not None and bank.c_junc_f > 0.0:
+        s_c = _shunt_capacitance_sparams(bank.c_junc_f, freqs_hz, z0_ohm)
+        s_out = redheffer_star(redheffer_star(s_c, s_out), s_c)
+
+    # Off-path switch-isolation leakage caveat
+    floor_db = (
+        float(bank.off_path_leakage_floor_db)
+        if bank.off_path_leakage_floor_db is not None
+        else -min(2.0 * bank.switch_isolation_db, 80.0)
+    )
+    floor_lin = 10.0 ** (floor_db / 20.0)
+    s21_mag = np.abs(s_out[..., 1, 0])
+    leak_mask = s21_mag < floor_lin
+    if np.any(leak_mask):
+        phase_21 = np.where(s21_mag > 1e-18, s_out[..., 1, 0] / np.maximum(s21_mag, 1e-18), 1.0 + 0.0j)
+        phase_12 = np.where(
+            np.abs(s_out[..., 0, 1]) > 1e-18,
+            s_out[..., 0, 1] / np.maximum(np.abs(s_out[..., 0, 1]), 1e-18),
+            1.0 + 0.0j,
+        )
+        s_out[..., 1, 0] = np.where(leak_mask, floor_lin * phase_21, s_out[..., 1, 0])
+        s_out[..., 0, 1] = np.where(leak_mask, floor_lin * phase_12, s_out[..., 0, 1])
+        worst_idx = int(np.argmin(s21_mag))
+        warnings.append(
+            AuditWarning(
+                code="SWITCHED_BANK_OFF_PATH_LEAKAGE",
+                severity=WarningSeverity.INFO,
+                stage_id=bank.id,
+                freq_hz=float(freqs_hz[worst_idx]),
+                message=(
+                    f"SwitchedBank '{bank.id}' stopband attenuation bounded by off-path "
+                    f"switch isolation leakage floor ({floor_db:.1f} dB)."
+                ),
+                details={"off_path_leakage_floor_db": floor_db},
+            )
+        )
+
+    return s_out, warnings
+
+
+def adc_load_reflection_coeff(
+    adc: ADC,
+    freqs_hz: np.ndarray,
+    z_ref_load: float = 100.0,
+) -> np.ndarray:
+    """Compute complex frequency-dependent ADC input load reflection Gamma_L,ADC(f).
+
+    SPEC_v10 Section 3.3.2:
+    Supports Touchstone .s1p files, InlineS1P arrays, or lumped R_in,diff || C_in,diff
+    models normalized to ``z_ref_load`` (which includes any Balun N_Z scaling).
+    """
+    freqs = np.asarray(freqs_hz, dtype=float)
+    if adc.s1p_params is not None:
+        g_raw = adc.s1p_params.gamma
+        f_raw = adc.s1p_params.freqs_hz
+        z_src = float(adc.s1p_params.z0_ohm)
+        re = np.interp(freqs, f_raw, np.real(g_raw))
+        im = np.interp(freqs, f_raw, np.imag(g_raw))
+        g_interp = re + 1j * im
+        if abs(z_src - z_ref_load) <= 1e-9:
+            return g_interp
+        z_l = z_src * (1.0 + g_interp) / np.where(np.abs(1.0 - g_interp) > 1e-15, 1.0 - g_interp, 1e-15)
+        return (z_l - z_ref_load) / (z_l + z_ref_load)
+
+    if adc.s1p_path is not None:
+        net = _load_touchstone(adc.s1p_path)
+        if float(np.real(net.z0[0, 0])) != z_ref_load:
+            net = net.copy()
+            net.renormalize(z_ref_load)
+        f_raw = np.asarray(net.f, dtype=float)
+        g_raw = np.asarray(net.s[:, 0, 0], dtype=np.complex128)
+        re = np.interp(freqs, f_raw, np.real(g_raw))
+        im = np.interp(freqs, f_raw, np.imag(g_raw))
+        return re + 1j * im
+
+    if adc.r_in_diff_ohm is not None or adc.c_in_diff_f is not None:
+        r_in = float(adc.r_in_diff_ohm) if adc.r_in_diff_ohm is not None else float(adc.z_in_diff_ohm)
+        c_in = float(adc.c_in_diff_f) if adc.c_in_diff_f is not None else 0.0
+        y_l = (1.0 / r_in) + 1j * 2.0 * np.pi * freqs * c_in
+        z_l = 1.0 / y_l
+        return (z_l - z_ref_load) / (z_l + z_ref_load)
+
+    return np.zeros(freqs.shape, dtype=np.complex128)
 
 
 def redheffer_star(s_a: np.ndarray, s_b: np.ndarray) -> np.ndarray:
@@ -536,6 +773,14 @@ def stage_to_sparams(
             n_freq,
             loss_db=stage.insertion_loss_db,
             vswr=stage.vswr,
+        )
+    elif isinstance(stage, SwitchedBank):
+        s, bank_warns = switched_bank_sparams(stage, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c)
+        warnings.extend(bank_warns)
+    elif isinstance(stage, (Multiplier, Divider)):
+        raise ValueError(
+            f"{type(stage).__name__} '{stage.id}' belongs in an LO tree / mixer LO port, "
+            "not inside a linear RF/IF signal segment."
         )
     elif isinstance(stage, LNA):
         delta_db = 0.0 if temp_c is None else stage.gain_tempco_db_per_c * (temp_c - T_REF_C)

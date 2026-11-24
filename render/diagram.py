@@ -156,9 +156,15 @@ def render_chain_svg(
 
         p1db_m = r.p1db_margin_db if r else None
         pmax_m = r.p_max_cw_margin_db if r else None
-        k_min = result.rf_segment_result.rollett_k_min.get(st.id)
-        if k_min is None and result.if_segment_result is not None:
-            k_min = result.if_segment_result.rollett_k_min.get(st.id)
+        k_min = None
+        for seg_res in result.segment_results:
+            if st.id in seg_res.rollett_k_min:
+                k_min = seg_res.rollett_k_min[st.id]
+                break
+        if k_min is None:
+            k_min = result.rf_segment_result.rollett_k_min.get(st.id)
+            if k_min is None and result.if_segment_result is not None:
+                k_min = result.if_segment_result.rollett_k_min.get(st.id)
 
         # PASS / MARGIN / FAIL border status
         stroke = "#16a34a"  # PASS

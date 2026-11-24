@@ -137,6 +137,31 @@ class Sweep1DResult(BaseModel):
     feasible_mask: np.ndarray | None = None
 
 
+class Sweep2DResult(BaseModel):
+    """Vectorized 2D Pareto parametric trade-sweep result."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    param_path_x: str
+    param_path_y: str
+    values_x: np.ndarray
+    values_y: np.ndarray
+    freqs_hz: np.ndarray
+    g_t_tot_db: np.ndarray
+    g_a_tot_db: np.ndarray
+    nf_ieee_db: np.ndarray
+    t_sys_k: np.ndarray
+    mds_rbw_dbm: np.ndarray
+    iip3_dbm: np.ndarray
+    iip2_dbm: np.ndarray
+    sfdr3_thermal_db: np.ndarray
+    sfdr2_thermal_db: np.ndarray
+    min_p1db_margin_db: np.ndarray
+    dc_power_w: np.ndarray
+    feasible_mask: np.ndarray | None = None
+    pareto_mask: np.ndarray
+
+
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
@@ -592,10 +617,84 @@ def _apply_param_override(
     return replace_stage(chain, target, updated_stage), temp_c
 
 
-def sweep(
+def _compute_feasible_mask(
+    freqs: np.ndarray,
+    nf_ieee_db: np.ndarray,
+    iip3_dbm: np.ndarray,
+    mds_rbw_dbm: np.ndarray,
+    sfdr3_thermal_db: np.ndarray,
+    sfdr2_thermal_db: np.ndarray,
+    min_p1db_margin_db: np.ndarray,
+    g_t_tot_db: np.ndarray,
+    dc_power_w: np.ndarray,
+    spec: RequirementSpec | None,
+    budget: SystemBudget | None,
+) -> np.ndarray | None:
+    if spec is None and budget is None:
+        return None
+    mask = np.isfinite(nf_ieee_db) & (min_p1db_margin_db >= 0.0)
+    if spec is not None:
+        mask &= sfdr3_thermal_db >= spec.sfdr3_db
+        mask &= sfdr2_thermal_db >= spec.sfdr2_db
+        if spec.target_mds_dbm is not None:
+            mask &= mds_rbw_dbm <= spec.target_mds_dbm
+        if spec.max_dc_power_w is not None:
+            mask &= (dc_power_w[..., None] <= spec.max_dc_power_w)
+    if budget is not None and len(budget.bands) > 0:
+        band = next(iter(budget.bands.values()))
+        b_shape = (1,) * (nf_ieee_db.ndim - 1) + (freqs.size,)
+        if np.any(np.isfinite(band.max_nf_db)):
+            max_nf_interp = np.interp(freqs, band.freqs_hz, np.nan_to_num(band.max_nf_db, nan=100.0))
+            mask &= nf_ieee_db <= max_nf_interp.reshape(b_shape)
+        min_iip3_interp = np.interp(freqs, band.freqs_hz, band.min_iip3_dbm)
+        mask &= iip3_dbm >= min_iip3_interp.reshape(b_shape)
+        if band.g_min_db is not None and band.g_max_db is not None:
+            g_min_interp = np.interp(freqs, band.freqs_hz, band.g_min_db)
+            g_max_interp = np.interp(freqs, band.freqs_hz, band.g_max_db)
+            mask &= (g_t_tot_db >= g_min_interp.reshape(b_shape)) & (
+                g_t_tot_db <= g_max_interp.reshape(b_shape)
+            )
+    return mask
+
+
+def _compute_pareto_mask(
+    nf_ieee_db: np.ndarray,
+    iip3_dbm: np.ndarray,
+    feasible_mask: np.ndarray | None,
+) -> np.ndarray:
+    """Identify non-dominated points (min NF, max IIP3) at each frequency index."""
+    nx, ny, n_freq = nf_ieee_db.shape
+    pareto = np.zeros((nx, ny, n_freq), dtype=bool)
+    for f in range(n_freq):
+        nf_f = nf_ieee_db[:, :, f]
+        iip3_f = iip3_dbm[:, :, f]
+        elig = np.isfinite(nf_f) & np.isfinite(iip3_f)
+        if feasible_mask is not None and np.any(feasible_mask[:, :, f]):
+            elig &= feasible_mask[:, :, f]
+        pts = np.argwhere(elig)
+        for ix, iy in pts:
+            nf_p = nf_f[ix, iy]
+            i3_p = iip3_f[ix, iy]
+            dominated = False
+            for jx, jy in pts:
+                if jx == ix and jy == iy:
+                    continue
+                if (nf_f[jx, jy] <= nf_p + 1e-12 and iip3_f[jx, jy] >= i3_p - 1e-12) and (
+                    nf_f[jx, jy] < nf_p - 1e-12 or iip3_f[jx, jy] > i3_p + 1e-12
+                ):
+                    dominated = True
+                    break
+            if not dominated:
+                pareto[ix, iy, f] = True
+    return pareto
+
+
+def sweep_2d(
     chain: Chain,
-    param_path: str | tuple[str, str],
-    values: Sequence[float] | np.ndarray,
+    param_path_x: str | tuple[str, str],
+    values_x: Sequence[float] | np.ndarray,
+    param_path_y: str | tuple[str, str],
+    values_y: Sequence[float] | np.ndarray,
     freqs_hz: np.ndarray,
     *,
     max_blocker_dbm: float = -30.0,
@@ -604,13 +703,142 @@ def sweep(
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
     **eval_kwargs: Any,
-) -> Sweep1DResult:
-    """Evaluate a 1D parametric trade sweep using native Pydantic .model_copy(update=...).
+) -> Sweep2DResult:
+    """Evaluate a 2D Pareto parametric grid using native Pydantic .model_copy(update=...)."""
+    vx = np.asarray(values_x, dtype=float)
+    vy = np.asarray(values_y, dtype=float)
+    if vx.ndim != 1 or vx.size < 1 or vy.ndim != 1 or vy.size < 1:
+        raise ValueError("sweep_2d() values_x and values_y must be non-empty 1D sequences.")
+    freqs = np.asarray(freqs_hz, dtype=float)
+    nx, ny, nf = vx.size, vy.size, freqs.size
+
+    lbl_x = ".".join(param_path_x) if isinstance(param_path_x, tuple) else param_path_x
+    lbl_y = ".".join(param_path_y) if isinstance(param_path_y, tuple) else param_path_y
+
+    shape3 = (nx, ny, nf)
+    g_t_tot_db = np.empty(shape3, dtype=float)
+    g_a_tot_db = np.empty(shape3, dtype=float)
+    nf_ieee_db = np.empty(shape3, dtype=float)
+    t_sys_k = np.empty(shape3, dtype=float)
+    mds_rbw_dbm = np.empty(shape3, dtype=float)
+    iip3_dbm = np.empty(shape3, dtype=float)
+    iip2_dbm = np.empty(shape3, dtype=float)
+    sfdr3_thermal_db = np.empty(shape3, dtype=float)
+    sfdr2_thermal_db = np.empty(shape3, dtype=float)
+    min_p1db_margin_db = np.empty(shape3, dtype=float)
+    dc_power_w = np.empty((nx, ny), dtype=float)
+
+    for ix, val_x in enumerate(vx):
+        ch_x, t_x = _apply_param_override(chain, param_path_x, float(val_x), temp_c)
+        for iy, val_y in enumerate(vy):
+            ch_xy, t_xy = _apply_param_override(ch_x, param_path_y, float(val_y), t_x)
+            res = evaluate_cascade(
+                ch_xy,
+                freqs,
+                p_avail_s_dbm=max_blocker_dbm,
+                linearity_mode=linearity_mode,
+                temp_c=t_xy,
+                **eval_kwargs,
+            )
+            g_t_tot_db[ix, iy] = res.g_t_tot_db
+            g_a_tot_db[ix, iy] = res.g_a_tot_db
+            nf_ieee_db[ix, iy] = res.nf_ieee_db
+            t_sys_k[ix, iy] = res.t_sys_k
+            mds_rbw_dbm[ix, iy] = res.mds_rbw_dbm
+            iip3_dbm[ix, iy] = res.iip3_dbm
+            iip2_dbm[ix, iy] = res.iip2_dbm
+            sfdr3_thermal_db[ix, iy] = res.sfdr3_thermal_db
+            sfdr2_thermal_db[ix, iy] = res.sfdr2_thermal_db
+            dc_power_w[ix, iy] = _chain_dc_power_w(ch_xy)
+
+            stage_margins = []
+            for k, st in enumerate(ch_xy.stages):
+                p1db_50 = getattr(st, "p1db_dbm", None)
+                if p1db_50 is not None and not st.bypassed:
+                    mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
+                    p1db_del_dbm = w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)
+                    p_in_blk = max_blocker_dbm + 10.0 * np.log10(np.maximum(res.g_t_cum_to_stage[k], 1e-30))
+                    stage_margins.append(p1db_del_dbm - p_in_blk)
+            min_p1db_margin_db[ix, iy] = (
+                np.min(np.stack(stage_margins, axis=0), axis=0) if stage_margins else np.inf
+            )
+
+    feasible_mask = _compute_feasible_mask(
+        freqs,
+        nf_ieee_db,
+        iip3_dbm,
+        mds_rbw_dbm,
+        sfdr3_thermal_db,
+        sfdr2_thermal_db,
+        min_p1db_margin_db,
+        g_t_tot_db,
+        dc_power_w,
+        spec,
+        budget,
+    )
+    pareto_mask = _compute_pareto_mask(nf_ieee_db, iip3_dbm, feasible_mask)
+
+    return Sweep2DResult(
+        param_path_x=lbl_x,
+        param_path_y=lbl_y,
+        values_x=vx,
+        values_y=vy,
+        freqs_hz=freqs,
+        g_t_tot_db=g_t_tot_db,
+        g_a_tot_db=g_a_tot_db,
+        nf_ieee_db=nf_ieee_db,
+        t_sys_k=t_sys_k,
+        mds_rbw_dbm=mds_rbw_dbm,
+        iip3_dbm=iip3_dbm,
+        iip2_dbm=iip2_dbm,
+        sfdr3_thermal_db=sfdr3_thermal_db,
+        sfdr2_thermal_db=sfdr2_thermal_db,
+        min_p1db_margin_db=min_p1db_margin_db,
+        dc_power_w=dc_power_w,
+        feasible_mask=feasible_mask,
+        pareto_mask=pareto_mask,
+    )
+
+
+def sweep(
+    chain: Chain,
+    param_path: str | tuple[str, str],
+    values: Sequence[float] | np.ndarray,
+    freqs_hz: np.ndarray,
+    *,
+    param_path_2: str | tuple[str, str] | None = None,
+    values_2: Sequence[float] | np.ndarray | None = None,
+    max_blocker_dbm: float = -30.0,
+    linearity_mode: Literal["coherent", "incoherent"] = "coherent",
+    temp_c: float | None = None,
+    spec: RequirementSpec | None = None,
+    budget: SystemBudget | None = None,
+    **eval_kwargs: Any,
+) -> Sweep1DResult | Sweep2DResult:
+    """Evaluate a 1D or 2D parametric trade sweep using native Pydantic .model_copy(update=...).
 
     Inherits ``RFNode.model_copy``'s typed ``.s2p`` guard: attempting to sweep scalar
     ``gain_db`` on an ``.s2p``-backed stage raises ``ValueError``, while sweeping
     ``gain_delta_db`` scales ``S21(f)`` cleanly.
     """
+    if param_path_2 is not None or values_2 is not None:
+        if param_path_2 is None or values_2 is None:
+            raise ValueError("Both param_path_2 and values_2 must be provided for a 2D sweep.")
+        return sweep_2d(
+            chain,
+            param_path,
+            values,
+            param_path_2,
+            values_2,
+            freqs_hz,
+            max_blocker_dbm=max_blocker_dbm,
+            linearity_mode=linearity_mode,
+            temp_c=temp_c,
+            spec=spec,
+            budget=budget,
+            **eval_kwargs,
+        )
+
     vals = np.asarray(values, dtype=float)
     if vals.ndim != 1 or vals.size < 1:
         raise ValueError("sweep() values must be a non-empty 1D sequence.")
@@ -669,29 +897,19 @@ def sweep(
         else:
             min_p1db_margin_db[idx] = np.inf
 
-    feasible_mask: np.ndarray | None = None
-    if spec is not None or budget is not None:
-        mask = np.isfinite(nf_ieee_db) & (min_p1db_margin_db >= 0.0)
-        if spec is not None:
-            mask &= sfdr3_thermal_db >= spec.sfdr3_db
-            mask &= sfdr2_thermal_db >= spec.sfdr2_db
-            if spec.target_mds_dbm is not None:
-                mask &= mds_rbw_dbm <= spec.target_mds_dbm
-            if spec.max_dc_power_w is not None:
-                mask &= (dc_power_w[:, None] <= spec.max_dc_power_w)
-        if budget is not None and len(budget.bands) > 0:
-            # Interpolate first matching band budget onto sweep frequencies
-            band = next(iter(budget.bands.values()))
-            if np.any(np.isfinite(band.max_nf_db)):
-                max_nf_interp = np.interp(freqs, band.freqs_hz, np.nan_to_num(band.max_nf_db, nan=100.0))
-                mask &= nf_ieee_db <= max_nf_interp[None, :]
-            min_iip3_interp = np.interp(freqs, band.freqs_hz, band.min_iip3_dbm)
-            mask &= iip3_dbm >= min_iip3_interp[None, :]
-            if band.g_min_db is not None and band.g_max_db is not None:
-                g_min_interp = np.interp(freqs, band.freqs_hz, band.g_min_db)
-                g_max_interp = np.interp(freqs, band.freqs_hz, band.g_max_db)
-                mask &= (g_t_tot_db >= g_min_interp[None, :]) & (g_t_tot_db <= g_max_interp[None, :])
-        feasible_mask = mask
+    feasible_mask = _compute_feasible_mask(
+        freqs,
+        nf_ieee_db,
+        iip3_dbm,
+        mds_rbw_dbm,
+        sfdr3_thermal_db,
+        sfdr2_thermal_db,
+        min_p1db_margin_db,
+        g_t_tot_db,
+        dc_power_w,
+        spec,
+        budget,
+    )
 
     return Sweep1DResult(
         param_path=path_label,

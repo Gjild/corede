@@ -20,13 +20,18 @@ from engine import (
     LNA,
     T0_K,
     Antenna,
+    ButterworthFilter,
     Chain,
     GenericDSA,
+    GenericLimiter,
     GenericLNA,
     GenericMixer,
     InlineSParams,
+    analyze_spurs,
     evaluate_cascade,
+    evaluate_compression_sweep,
     evaluate_linear_segment,
+    evaluate_lpi_audit,
 )
 
 
@@ -332,3 +337,85 @@ def test_zero_kelvin_passive_limit_and_active_instability_halt(loss_db: float) -
     assert np.all(res_bad.oscillation_hazard_mask)
     assert np.all(np.isnan(res_bad.nf_ieee_db))
     assert any(w.code == "OSCILLATION_HAZARD" for w in res_bad.warnings)
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 2 Invariants: Dual-Superhet 100%, High-Side tau_g, Compression, Spurs, LPI
+# ---------------------------------------------------------------------------
+@settings(max_examples=30)
+@given(
+    g_rf=st.floats(min_value=8.0, max_value=22.0),
+    g_if1=st.floats(min_value=6.0, max_value=18.0),
+    r_irm1=st.floats(min_value=5.0, max_value=25.0),
+    r_irm2=st.floats(min_value=5.0, max_value=25.0),
+    lin_mode=st.sampled_from(["coherent", "incoherent"]),
+)
+def test_dual_superhet_closed_sum_and_high_side_tau_g_positivity(
+    g_rf: float,
+    g_if1: float,
+    r_irm1: float,
+    r_irm2: float,
+    lin_mode: str,
+) -> None:
+    """Dual-Superhet NF%, T_sys%, IIP3% sum to 100% and high-side LO tau_g > 0."""
+    freqs = np.linspace(17.3e9, 17.7e9, 5)
+    ant = Antenna(id="ant", vswr=1.8, t_ant_mode="custom", t_ant_k=400.0)
+    lna = GenericLNA("lna", gain_db=g_rf, nf_db=1.6, iip3_dbm=12.0)
+    m1 = GenericMixer("m1", lo_freq_hz=23.5e9, lo_side="high", r_irm_db=r_irm1, iip3_dbm=20.0)
+    if1_flt = ButterworthFilter("if1_f", f_low_hz=5.4e9, f_high_hz=6.6e9, order=4)
+    if1_a = GenericLNA("if1_a", gain_db=g_if1, nf_db=2.2, iip3_dbm=22.0)
+    m2 = GenericMixer("m2", lo_freq_hz=5.4e9, lo_side="low", r_irm_db=r_irm2, iip3_dbm=24.0)
+    if2_a = GenericLNA("if2_a", gain_db=16.0, nf_db=2.5, iip3_dbm=25.0)
+
+    res = evaluate_cascade(
+        Chain(stages=[lna, m1, if1_flt, if1_a, m2, if2_a], antenna=ant),
+        freqs,
+        linearity_mode=lin_mode,  # type: ignore[arg-type]
+    )
+    assert np.allclose(np.sum(res.nf_contrib_pct, axis=0) + res.image_nf_contrib_pct, 100.0, rtol=1e-10)
+    assert np.allclose(
+        np.sum(res.t_sys_contrib_pct, axis=0) + res.image_t_sys_contrib_pct + res.antenna_t_sys_contrib_pct,
+        100.0,
+        rtol=1e-10,
+    )
+    assert np.allclose(np.sum(res.iip3_contrib_pct, axis=0), 100.0, rtol=1e-10)
+    assert res.group_delay_tot_s is not None and np.all(res.group_delay_tot_s > 0.0)
+
+
+@settings(max_examples=25)
+@given(p_in=st.floats(min_value=-10.0, max_value=25.0))
+def test_sequential_compression_limiter_protection_invariant(p_in: float) -> None:
+    """Early limiter clamping strictly lowers downstream compression & triggers warning."""
+    lna = GenericLNA("lna", gain_db=20.0, nf_db=1.5, p1db_dbm=0.0, vswr_in=1.0, vswr_out=1.0)
+    lim = GenericLimiter("lim", insertion_loss_db=0.5, clamping_threshold_dbm=5.0, flat_leakage_dbm=8.0)
+
+    comp_no_lim = evaluate_compression_sweep(Chain(stages=[lna]), 1e9, [p_in])
+    comp_with_lim = evaluate_compression_sweep(Chain(stages=[lim, lna]), 1e9, [p_in])
+
+    assert comp_with_lim.stage_compression_db[1, 0] <= comp_no_lim.stage_compression_db[0, 0] + 1e-9
+    if p_in > 5.0:
+        assert bool(comp_with_lim.in_compression_mask[0]) is True
+        assert any(w.code == "IN_COMPRESSION_LINEARITY_INVALID" for w in comp_with_lim.warnings)
+
+
+@settings(max_examples=20)
+@given(delta_p_db=st.floats(min_value=3.0, max_value=15.0))
+def test_spur_backoff_monotonicity_and_lpi_lna_bypass_invariant(delta_p_db: float) -> None:
+    """Order-m mixer spur rejection scales at (m-1) dB/dB; LNA-bypass is >= active LPI."""
+    freqs = np.array([2.0e9])
+    m = GenericMixer("m", lo_freq_hz=1.7e9, lo_side="low", conversion_gain_db=-7.0, p1db_dbm=20.0)
+    lna = GenericLNA("lna", gain_db=18.0, s12_db=-40.0).model_copy(update={"bypass_loss_db": 1.5})
+    ch = Chain(stages=[lna, m], rtbw_hz=200e6)
+
+    sp_hi = analyze_spurs(ch, freqs, p_rf_dbm=-25.0, max_order=5)
+    sp_lo = analyze_spurs(ch, freqs, p_rf_dbm=-25.0 - delta_p_db, max_order=5)
+
+    m2_hi = [s for s in sp_hi.spurs if s.category == "mixer_mn" and s.m_order == 2 and s.n_order == 2]
+    m2_lo = [s for s in sp_lo.spurs if s.category == "mixer_mn" and s.m_order == 2 and s.n_order == 2]
+    if m2_hi and m2_lo:
+        assert np.isclose(m2_lo[0].rejection_dbc - m2_hi[0].rejection_dbc, delta_p_db, atol=1e-6)
+
+    lpi = evaluate_lpi_audit(ch, pcb_isolation_floor_db=-70.0)
+    nom_em = max(e.antenna_emission_dbm for e in lpi.emissions if e.state_name == "nominal")
+    byp_em = max(e.antenna_emission_dbm for e in lpi.emissions if e.state_name == "lna_bypass_worst_case")
+    assert byp_em >= nom_em - 1e-9
