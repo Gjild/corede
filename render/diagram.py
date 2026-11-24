@@ -1,0 +1,270 @@
+"""Deterministic pure-Python Jinja2 SVG active-path diagram generator (Phase 1).
+
+Implements SPEC_v10 Section 3.8:
+- Renders the currently selected active RF signal path as a crisp, Git-diffable,
+  deterministic SVG horizontal stage strip.
+- Shows stage ID, kind, fidelity pill, G_A, NF %, T_sys %, IIP3 %, P1dB margin,
+  DC power, Rollett K/mu warning badge, bypassed dashed styling, PASS/MARGIN/FAIL
+  border colors, and ID-aligned A/B diff annotations.
+- 100% UI-independent (zero nicegui imports, zero external Go/D2 binaries).
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from jinja2 import Environment, select_autoescape
+
+from engine.cascade import CascadeResult
+from engine.compare import ChainDiffResult
+from engine.models import Chain
+from render.tables import build_stage_table
+
+_SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }}" height="{{ height }}" viewBox="0 0 {{ width }} {{ height }}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="{{ width }}" height="{{ height }}" fill="#f8fafc" rx="8" />
+  <rect x="12" y="10" width="{{ width - 24 }}" height="38" fill="#0f172a" rx="6" />
+  <text x="24" y="34" fill="#f8fafc" font-size="13" font-weight="bold">{{ title }}</text>
+  <text x="{{ width - 24 }}" y="34" fill="#cbd5e1" font-size="11" text-anchor="end">{{ kpi_summary }}</text>
+
+  {% for edge in edges %}
+  <line x1="{{ edge.x1 }}" y1="{{ edge.y }}" x2="{{ edge.x2 }}" y2="{{ edge.y }}" stroke="#475569" stroke-width="2" marker-end="url(#arrow)" />
+  <text x="{{ edge.mid_x }}" y="{{ edge.y - 7 }}" fill="#334155" font-size="10" text-anchor="middle">{{ edge.label }}</text>
+  {% endfor %}
+
+  {% for box in boxes %}
+  <g>
+    <rect x="{{ box.x }}" y="{{ box.y }}" width="{{ box.w }}" height="{{ box.h }}" rx="8"
+          fill="{{ box.fill }}" stroke="{{ box.stroke }}" stroke-width="{{ box.stroke_w }}"
+          {% if box.dashed %}stroke-dasharray="6,4" opacity="0.72"{% endif %} />
+    <rect x="{{ box.x + 8 }}" y="{{ box.y + 8 }}" width="{{ box.w - 16 }}" height="18" rx="4" fill="{{ box.header_fill }}" />
+    <text x="{{ box.x + 14 }}" y="{{ box.y + 21 }}" fill="#ffffff" font-size="11" font-weight="bold">{{ box.id }}</text>
+    <text x="{{ box.x + box.w - 12 }}" y="{{ box.y + 21 }}" fill="#e2e8f0" font-size="9" text-anchor="end">{{ box.fidelity }}</text>
+    <text x="{{ box.x + 12 }}" y="{{ box.y + 42 }}" fill="#334155" font-size="10">{{ box.kind_line }}</text>
+    <text x="{{ box.x + 12 }}" y="{{ box.y + 58 }}" fill="#0f172a" font-size="10" font-weight="bold">{{ box.line1 }}</text>
+    <text x="{{ box.x + 12 }}" y="{{ box.y + 74 }}" fill="#334155" font-size="10">{{ box.line2 }}</text>
+    <text x="{{ box.x + 12 }}" y="{{ box.y + 90 }}" fill="#334155" font-size="10">{{ box.line3 }}</text>
+    <text x="{{ box.x + 12 }}" y="{{ box.y + 106 }}" fill="{{ box.status_color }}" font-size="10" font-weight="bold">{{ box.line4 }}</text>
+    {% if box.badge %}
+    <rect x="{{ box.x + 8 }}" y="{{ box.y + box.h - 24 }}" width="{{ box.w - 16 }}" height="16" rx="4" fill="{{ box.badge_fill }}" />
+    <text x="{{ box.x + box.w / 2 }}" y="{{ box.y + box.h - 12 }}" fill="#ffffff" font-size="9" font-weight="bold" text-anchor="middle">{{ box.badge }}</text>
+    {% endif %}
+  </g>
+  {% endfor %}
+</svg>
+"""
+
+_JINJA_ENV = Environment(autoescape=select_autoescape(enabled_extensions=("svg", "xml", "html"), default=True))
+
+
+def render_chain_svg(
+    chain: Chain,
+    result: CascadeResult,
+    *,
+    freq_idx: int = 0,
+    max_blocker_dbm: float = -30.0,
+    diff_result: ChainDiffResult | None = None,
+    title: str | None = None,
+) -> str:
+    """Render deterministic pure-Python SVG diagram of the active RF chain path."""
+    n_freq = result.freqs_rf_hz.size
+    if not (0 <= freq_idx < n_freq):
+        raise IndexError(f"freq_idx={freq_idx} out of range for {n_freq} frequencies.")
+
+    table = build_stage_table(
+        chain,
+        result,
+        freq_idx=freq_idx,
+        max_blocker_dbm=max_blocker_dbm,
+        diff_result=diff_result,
+    )
+    row_by_id = {r.stage_id: r for r in table.rows if r.row_kind == "stage"}
+
+    box_w = 166
+    box_h = 142
+    gap = 46
+    pad_x = 24
+    y_top = 66
+
+    boxes: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+
+    curr_x = pad_x
+    prev_right_x: int | None = None
+
+    def _add_edge(label: str) -> None:
+        if prev_right_x is not None:
+            edges.append(
+                {
+                    "x1": prev_right_x,
+                    "x2": curr_x - 3,
+                    "y": y_top + box_h // 2,
+                    "mid_x": (prev_right_x + curr_x) / 2.0,
+                    "label": label,
+                }
+            )
+
+    # Optional Antenna endcap
+    if chain.antenna is not None:
+        ant = chain.antenna
+        ant_tsys = float(result.t_ant_sig_k[freq_idx])
+        boxes.append(
+            {
+                "x": curr_x,
+                "y": y_top,
+                "w": box_w,
+                "h": box_h,
+                "fill": "#ecfeff",
+                "stroke": "#0891b2",
+                "stroke_w": 2,
+                "dashed": False,
+                "header_fill": "#0e7490",
+                "id": ant.id,
+                "fidelity": ant.fidelity.value,
+                "kind_line": f"antenna ({ant.gain_type})",
+                "line1": f"G={ant.gain_db:+.1f} dBi | VSWR={ant.vswr:.2f}",
+                "line2": f"T_ant={ant_tsys:.0f} K",
+                "line3": f"T_sys%={float(result.antenna_t_sys_contrib_pct[freq_idx]):.1f}%",
+                "line4": f"Blk={max_blocker_dbm:.1f} dBm",
+                "status_color": "#0e7490",
+                "badge": "",
+                "badge_fill": "#0e7490",
+            }
+        )
+        prev_right_x = curr_x + box_w
+        curr_x += box_w + gap
+
+    # Stage cards
+    for k, st in enumerate(chain.stages):
+        r = row_by_id.get(st.id)
+        p_in_label = f"{r.p_in_blocker_dbm:+.1f} dBm" if (r and r.p_in_blocker_dbm is not None) else ""
+        _add_edge(p_in_label)
+
+        ga_db = (
+            float(10.0 * math.log10(max(result.g_a_stage[k, freq_idx], 1e-30)))
+            if math.isfinite(result.g_a_stage[k, freq_idx])
+            else float("nan")
+        )
+        nf_pct = r.nf_contrib_pct if (r and r.nf_contrib_pct is not None) else 0.0
+        tsys_pct = r.t_sys_contrib_pct if (r and r.t_sys_contrib_pct is not None) else 0.0
+        iip3_pct = r.iip3_contrib_pct if (r and r.iip3_contrib_pct is not None) else 0.0
+
+        p1db_m = r.p1db_margin_db if r else None
+        pmax_m = r.p_max_cw_margin_db if r else None
+        k_min = result.rf_segment_result.rollett_k_min.get(st.id)
+        if k_min is None and result.if_segment_result is not None:
+            k_min = result.if_segment_result.rollett_k_min.get(st.id)
+
+        # PASS / MARGIN / FAIL border status
+        stroke = "#16a34a"  # PASS
+        status_color = "#15803d"
+        if (p1db_m is not None and p1db_m < 0.0) or (pmax_m is not None and pmax_m < 0.0):
+            stroke = "#dc2626"
+            status_color = "#b91c1c"
+        elif (p1db_m is not None and p1db_m < 3.0) or (k_min is not None and k_min < 1.0):
+            stroke = "#d97706"
+            status_color = "#b45309"
+
+        badge_parts: list[str] = []
+        badge_fill = "#334155"
+        if r and r.diff_status:
+            badge_parts.append(r.diff_status)
+            badge_fill = "#2563eb"
+        if k_min is not None and k_min < 1.0:
+            badge_parts.append(f"K={k_min:.2f}<1")
+            badge_fill = "#d97706"
+
+        p1_str = f"P1dB mgn {p1db_m:+.1f} dB" if p1db_m is not None else "Linear/Passive"
+        dc_val = 0.0 if st.bypassed else float(st.dc_power_w)
+
+        boxes.append(
+            {
+                "x": curr_x,
+                "y": y_top,
+                "w": box_w,
+                "h": box_h,
+                "fill": "#ffffff" if not st.bypassed else "#f1f5f9",
+                "stroke": stroke,
+                "stroke_w": 2.2,
+                "dashed": st.bypassed,
+                "header_fill": "#1e293b" if not st.is_passive else "#334155",
+                "id": st.id,
+                "fidelity": st.fidelity.value,
+                "kind_line": f"{st.kind} {'[BYP]' if st.bypassed else ''}".strip(),
+                "line1": f"G_A={ga_db:+.2f} dB" if math.isfinite(ga_db) else "G_A=NaN (OSC)",
+                "line2": f"NF:{nf_pct:.1f}% Tsys:{tsys_pct:.1f}%",
+                "line3": f"IIP3:{iip3_pct:.1f}% | {dc_val:.2f}W",
+                "line4": p1_str,
+                "status_color": status_color,
+                "badge": " | ".join(badge_parts),
+                "badge_fill": badge_fill,
+            }
+        )
+        prev_right_x = curr_x + box_w
+        curr_x += box_w + gap
+
+    # Optional ADC endcap
+    if chain.adc is not None:
+        adc = chain.adc
+        tot_blk_out = max_blocker_dbm + float(result.g_t_tot_db[freq_idx])
+        _add_edge(f"{tot_blk_out:+.1f} dBm")
+        boxes.append(
+            {
+                "x": curr_x,
+                "y": y_top,
+                "w": box_w,
+                "h": box_h,
+                "fill": "#f5f3ff",
+                "stroke": "#7c3aed",
+                "stroke_w": 2,
+                "dashed": False,
+                "header_fill": "#5b21b6",
+                "id": adc.id,
+                "fidelity": adc.fidelity.value,
+                "kind_line": f"adc (fs={adc.fs_hz / 1e9:.2f} GHz)",
+                "line1": f"NSD={adc.nsd_dbfs_hz:.1f} dBFS/Hz",
+                "line2": f"SFDR={adc.sfdr_db:.1f} dB",
+                "line3": f"Z_in={adc.z_in_diff_ohm:.0f} Ohm | {adc.dc_power_w:.2f}W",
+                "line4": f"Out Blk={tot_blk_out:+.1f} dBm",
+                "status_color": "#5b21b6",
+                "badge": "",
+                "badge_fill": "#5b21b6",
+            }
+        )
+        curr_x += box_w + pad_x
+    else:
+        curr_x = max(curr_x - gap + pad_x, 560)
+
+    total_w = max(curr_x, 760)
+    total_h = y_top + box_h + 26
+    freq_mhz = float(result.freqs_rf_hz[freq_idx]) / 1e6
+    diag_title = title or f"{chain.name} — Active Signal Path @ {freq_mhz:.2f} MHz"
+
+    tot_row = next(r for r in table.rows if r.row_kind == "total")
+    kpi = (
+        f"G_T={float(result.g_t_tot_db[freq_idx]):+.2f} dB | "
+        f"NF={float(result.nf_ieee_db[freq_idx]):.2f} dB | "
+        f"MDS={float(result.mds_rbw_dbm[freq_idx]):.1f} dBm | "
+        f"IIP3={float(result.iip3_dbm[freq_idx]):+.1f} dBm | "
+        f"SFDR3={float(result.sfdr3_thermal_db[freq_idx]):.1f} dB | "
+        f"DC={tot_row.dc_power_w or 0.0:.2f} W"
+    )
+    if diff_result is not None:
+        nf_d = diff_result.summary_deltas["nf_ieee_db"].delta
+        iip3_d = diff_result.summary_deltas["iip3_dbm"].delta
+        kpi += f"  [dNF={nf_d:+.2f}, dIIP3={iip3_d:+.2f}]"
+
+    tpl = _JINJA_ENV.from_string(_SVG_TEMPLATE)
+    return tpl.render(
+        width=total_w,
+        height=total_h,
+        title=diag_title,
+        kpi_summary=kpi,
+        boxes=boxes,
+        edges=edges,
+    )
