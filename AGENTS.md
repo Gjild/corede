@@ -1,0 +1,24 @@
+# corede — Coherent RF Receiver Chain Designer
+
+## Reference Specification
+- Authoritative design spec: `docs/SPEC_v10.md`.
+- Always check the spec before inventing new schemas, warning codes, or physics equations.
+
+## Python & `uv` Tooling (Windows / Python 3.14)
+- **Always** run Python, scripts, and tests via `uv run` (e.g., `uv run pytest`, `uv run python ...`). Never invoke bare `python` or `pytest`.
+- **Always** manage dependencies via `uv add` / `uv add --dev`. Never edit `uv.lock` manually or invoke `pip`.
+- Keep `engine/` and `render/` 100% UI-independent (zero `nicegui` imports inside `engine/` or `render/`).
+
+## Repository Layout
+- `engine/` — 100% generic RF physics, budgeter, and comparison library (zero vendor/program hardcoding).
+- `render/` — Plotly plots, terminal/HTML tables, and pure-Python SVG diagrams.
+- `ui/` — Thin NiceGUI web workbench (`ui/app.py`, zero physics logic).
+- `parts/cots/` — Human-verified COTS component YAML and Touchstone `.s2p`/`.s1p` files.
+- `designs/presets/` — Domain presets (Infozahyst/Unwave/MITS reference archetypes).
+- `tests/` — Automated verification (`test_cross_validation.py`, `test_invariants.py`, `test_physics_benchmarks.py`, `test_integration.py`).
+
+## Scope & Safety Discipline
+- Implement **only** the phase explicitly requested by the user. Do not prematurely scaffold later phases.
+- Core `RFNode` schemas require only standard COTS datasheet parameters; optional plugin fields must remain `None`/inert unless explicitly populated.
+- **Never** modify, relax tolerances on, or skip tests in `tests/test_physics_benchmarks.py` or `tests/fixtures/`.
+- Prefer native Python list helpers (`insert_stage`, `replace_stage`, `bypass_stage`) and Pydantic `.model_copy(update=...)` over string-parsed DSLs.
