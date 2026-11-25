@@ -785,3 +785,16 @@ def test_print_wrapped_svgs_report_figure_captions_and_multichannel_shared_bus()
     assert "ADC_CLK -&gt; All 5 Ch" in mc_svg or "ADC_CLK -> All 5 Ch" in mc_svg
     # 5 tap arrows to ADC lanes + 2 splitter/branch arrows = at least 7 lo-arrow markers
     assert mc_svg.count('marker-end="url(#mc-lo-arrow)"') >= 7
+
+
+def test_wrapping_stage_chain_threads_and_no_scroll_strip() -> None:
+    """Stage chain wraps across rows with SVG signal threads instead of a fixed-height horizontal scroll strip."""
+    ui_src = (Path(__file__).resolve().parents[1] / "src" / "corede" / "ui" / "app.py").read_text(encoding="utf-8")
+    assert "corede-stage-wrap" in ui_src
+    assert "corede-stage-cards" in ui_src
+    assert "corede-stage-threads" in ui_src
+    assert "__coredeInitStageThreads" in ui_src
+    assert "corede-stage-scroll" not in ui_src
+    assert "_scroll_stage_strip" not in ui_src
+    assert 'data-stage-id="' in ui_src
+    assert "emitEvent" not in ui_src

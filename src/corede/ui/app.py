@@ -2,7 +2,7 @@
 
 Rules enforced (.agents/rules/ui-nicegui.md & SPEC_v10 §3.8):
 - Zero RF physics math inside ui/: delegates strictly to engine/ and render/.
-- Native NiceGUI Quasar cards for the horizontal clickable stage strip.
+- Native NiceGUI Quasar cards for the responsive wrapping clickable stage chain.
 - Preserves Plotly camera zoom via layout.uirevision = "constant" and
   in-place plot.update_figure(fig).
 - Three-tier evaluation: display-slice (<10 ms), hot-path cascade (<100 ms),
@@ -1975,18 +1975,6 @@ def index() -> None:
                     on_click=_jump_to_warnings,
                 ).props(f"dense outline color={w_btn_col} no-caps").classes("text-xs")
 
-    def _scroll_stage_strip(delta_px: int) -> None:
-        ui.run_javascript(
-            f"""
-            (() => {{
-              const host = document.getElementById('corede-stage-scroll');
-              if (!host) return;
-              const target = host.querySelector('.q-scrollarea__container') || host;
-              target.scrollBy({{ left: {int(delta_px)}, behavior: 'smooth' }});
-            }})();
-            """
-        )
-
     def _build_or_update_stage_strip() -> None:
         """Update stage strip cards in-place when topology IDs are unchanged (preserves scroll & focus)."""
         nonlocal rendered_card_order
@@ -2017,7 +2005,7 @@ def index() -> None:
                     ant = state.chain.antenna
                     card = (
                         ui.card()
-                        .classes("w-36 shrink-0 p-1.5 border-2 border-cyan-600 bg-cyan-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500")
+                        .classes("w-44 shrink-0 p-1.5 border-2 border-cyan-600 bg-cyan-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500")
                         .props('tabindex="0" role="button" data-stage-id="__antenna__"')
                         .on("click", lambda: _select_stage("__antenna__", from_keyboard=False))
                         .on("keydown.enter", lambda: _select_stage("__antenna__", from_keyboard=True))
@@ -2032,9 +2020,10 @@ def index() -> None:
                     card_refs["__antenna__"] = {"card": card, "l_id": l_id, "l_sub": l_sub, "l_g": l_g, "l_t": l_t, "l_v": l_v}
 
                 for st in state.chain.stages:
+                    byp_init = " corede-stage-bypassed" if st.bypassed else ""
                     card = (
                         ui.card()
-                        .classes("w-44 shrink-0 p-1.5 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500")
+                        .classes(f"w-44 shrink-0 p-1.5 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500{byp_init}")
                         .props(f'tabindex="0" role="button" data-stage-id="{st.id}"')
                         .on("click", lambda sid=st.id: _select_stage(sid, from_keyboard=False))
                         .on("keydown.enter", lambda sid=st.id: _select_stage(sid, from_keyboard=True))
@@ -2069,7 +2058,7 @@ def index() -> None:
                     adc = state.chain.adc
                     card = (
                         ui.card()
-                        .classes("w-40 shrink-0 p-1.5 border-2 border-violet-600 bg-violet-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500")
+                        .classes("w-44 shrink-0 p-1.5 border-2 border-violet-600 bg-violet-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500")
                         .props('tabindex="0" role="button" data-stage-id="__adc__"')
                         .on("click", lambda: _select_stage("__adc__", from_keyboard=False))
                         .on("keydown.enter", lambda: _select_stage("__adc__", from_keyboard=True))
@@ -2091,7 +2080,7 @@ def index() -> None:
             ref = card_refs["__antenna__"]
             sel_ring = " ring-2 ring-blue-500" if state.selected_stage_id == "__antenna__" else ""
             ref["card"].classes(
-                replace=f"w-36 shrink-0 p-1.5 border-2 border-cyan-600 bg-cyan-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500{sel_ring}"
+                replace=f"w-44 shrink-0 p-1.5 border-2 border-cyan-600 bg-cyan-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500{sel_ring}"
             )
             ref["l_id"].set_text(ant.id)
             ref["l_sub"].set_text(f"antenna ({ant.gain_type})")
@@ -2107,9 +2096,10 @@ def index() -> None:
             sd = diff_map.get(st.id)
             k_min = _stage_rollett_k(state.result, st.id)
             cls = _stage_border_classes(st, row, k_min=k_min)
+            byp_cls = " corede-stage-bypassed" if st.bypassed else ""
             sel_ring = " ring-2 ring-blue-500" if state.selected_stage_id == st.id else ""
             ref["card"].classes(
-                replace=f"w-44 shrink-0 p-1.5 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500 {cls}{sel_ring}"
+                replace=f"w-44 shrink-0 p-1.5 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500 {cls}{byp_cls}{sel_ring}"
             )
             ref["b_fid"].set_text(st.fidelity.value[:4])
             ref["l_kind"].set_text(f"{st.kind}{' [BYP]' if st.bypassed else ''}")
@@ -2173,7 +2163,7 @@ def index() -> None:
             ref = card_refs["__adc__"]
             sel_ring = " ring-2 ring-blue-500" if state.selected_stage_id == "__adc__" else ""
             ref["card"].classes(
-                replace=f"w-40 shrink-0 p-1.5 border-2 border-violet-600 bg-violet-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500{sel_ring}"
+                replace=f"w-44 shrink-0 p-1.5 border-2 border-violet-600 bg-violet-50 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500{sel_ring}"
             )
             ref["l_id"].set_text(adc.id)
             ref["l_fs"].set_text(f"adc fs={adc.fs_hz / 1e9:.2f} GHz")
@@ -3901,13 +3891,204 @@ def index() -> None:
         .corede-stage-table tr:has(.corede-row-selected) td { background: #dbeafe; }
         .corede-plot-scroll { overflow-x: auto; max-width: 100%; }
         #corede-warnings-section, #corede-candidate, #corede-ladder { scroll-margin-top: 7rem; }
+        #corede-stage-wrap { position: relative; padding: 12px 24px; }
+        #corede-stage-cards {
+          position: relative; z-index: 1; display: flex; flex-wrap: wrap; align-items: stretch;
+          column-gap: 28px; row-gap: 28px;
+        }
+        .corede-stage-threads-host { position: absolute; inset: 0; pointer-events: none; z-index: 0; overflow: visible; }
+        .corede-stage-threads { display: block; width: 100%; height: 100%; overflow: visible; }
         @media (max-width: 767px) {
           .corede-mobile-only { display: inline-flex !important; }
           .corede-mobile-collapsible:not(.corede-open) { display: none !important; }
           .corede-design-details:not(.corede-open) { display: none !important; }
           .corede-plot-scroll .js-plotly-plot { min-width: 660px; }
+          #corede-stage-wrap { padding: 10px 18px; }
+          #corede-stage-cards { column-gap: 22px; row-gap: 24px; }
         }
-        </style>"""
+        </style>
+        <script>
+        (() => {
+          let rafId = 0;
+          function schedule() {
+            if (rafId) return;
+            rafId = requestAnimationFrame(() => {
+              rafId = 0;
+              redraw();
+            });
+          }
+          function redraw() {
+            const wrap = document.getElementById('corede-stage-wrap');
+            const cardsHost = document.getElementById('corede-stage-cards');
+            const svg = document.getElementById('corede-stage-threads');
+            if (!wrap || !cardsHost || !svg) return;
+            const cards = Array.from(cardsHost.querySelectorAll('[data-stage-id]'));
+            if (cards.length < 2 || wrap.clientWidth === 0) {
+              svg.innerHTML = '';
+              return;
+            }
+            const wrapRect = wrap.getBoundingClientRect();
+            const wrapW = Math.ceil(wrapRect.width);
+            const wrapH = Math.ceil(wrapRect.height);
+            svg.setAttribute('width', String(wrapW));
+            svg.setAttribute('height', String(wrapH));
+            svg.setAttribute('viewBox', `0 0 ${wrapW} ${wrapH}`);
+
+            const boxes = cards.map((el) => {
+              const r = el.getBoundingClientRect();
+              const top = r.top - wrapRect.top;
+              const bottom = r.bottom - wrapRect.top;
+              return {
+                left: r.left - wrapRect.left,
+                right: r.right - wrapRect.left,
+                top,
+                bottom,
+                midY: (top + bottom) / 2,
+                height: r.height,
+                bypassed: el.classList.contains('corede-stage-bypassed'),
+                rowIndex: 0,
+              };
+            });
+
+            const rows = [];
+            for (const box of boxes) {
+              if (rows.length === 0) {
+                box.rowIndex = 0;
+                rows.push({ top: box.top, bottom: box.bottom, last: box });
+              } else {
+                const cur = rows[rows.length - 1];
+                const prev = cur.last;
+                const sameRow =
+                  box.left >= prev.right - 2 &&
+                  Math.abs(box.midY - prev.midY) < Math.max(prev.height, box.height) * 0.6;
+                if (sameRow) {
+                  box.rowIndex = rows.length - 1;
+                  cur.top = Math.min(cur.top, box.top);
+                  cur.bottom = Math.max(cur.bottom, box.bottom);
+                  cur.last = box;
+                } else {
+                  box.rowIndex = rows.length;
+                  rows.push({ top: box.top, bottom: box.bottom, last: box });
+                }
+              }
+            }
+
+            const parts = [
+              '<defs>',
+              '<marker id="corede-thread-arrow" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto">',
+              '<polygon points="0 0, 8 3.5, 0 7" fill="#475569" />',
+              '</marker>',
+              '<marker id="corede-thread-arrow-muted" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto">',
+              '<polygon points="0 0, 8 3.5, 0 7" fill="#94a3b8" />',
+              '</marker>',
+              '</defs>',
+            ];
+
+            for (let i = 0; i < boxes.length - 1; i++) {
+              const a = boxes[i];
+              const b = boxes[i + 1];
+              const muted = a.bypassed || b.bypassed;
+              const stroke = muted ? '#94a3b8' : '#475569';
+              const dashAttr = muted ? ' stroke-dasharray="5,4"' : '';
+              const markerId = muted ? 'corede-thread-arrow-muted' : 'corede-thread-arrow';
+              const yStart = a.midY;
+              parts.push(`<circle cx="${a.right.toFixed(1)}" cy="${yStart.toFixed(1)}" r="2.5" fill="${stroke}" />`);
+
+              if (a.rowIndex === b.rowIndex) {
+                const y = Math.round((a.midY + b.midY) / 2);
+                const x1 = a.right;
+                const x2 = b.left - 1;
+                if (x2 > x1 + 2) {
+                  parts.push(
+                    `<line x1="${x1.toFixed(1)}" y1="${y}" x2="${x2.toFixed(1)}" y2="${y}" ` +
+                    `stroke="${stroke}" stroke-width="2" stroke-linecap="round"${dashAttr} marker-end="url(#${markerId})" />`
+                  );
+                }
+              } else {
+                const xStart = a.right;
+                const xEnd = b.left - 1;
+                const yEnd = b.midY;
+                const yChannel = (rows[a.rowIndex].bottom + rows[b.rowIndex].top) / 2;
+                const stub = 14;
+                const xRight = Math.min(xStart + stub, wrapW - 5);
+                const xLeft = Math.max(xEnd - stub, 5);
+                const dy1 = Math.max(0, yChannel - yStart);
+                const dy2 = Math.max(0, yEnd - yChannel);
+                const dxR = Math.max(0, xRight - xStart);
+                const dxL = Math.max(0, xEnd - xLeft);
+                const dxSpan = Math.max(0, xRight - xLeft);
+                const r1 = Math.min(7, dxR, dy1 / 2);
+                const r2 = Math.min(7, dxSpan / 2, dy1 / 2);
+                const r3 = Math.min(7, dxSpan / 2, dy2 / 2);
+                const r4 = Math.min(6, Math.max(0, dxL - 6), dy2 / 2);
+                const d =
+                  `M ${xStart.toFixed(1)} ${yStart.toFixed(1)} ` +
+                  `L ${(xRight - r1).toFixed(1)} ${yStart.toFixed(1)} ` +
+                  `Q ${xRight.toFixed(1)} ${yStart.toFixed(1)} ${xRight.toFixed(1)} ${(yStart + r1).toFixed(1)} ` +
+                  `L ${xRight.toFixed(1)} ${(yChannel - r2).toFixed(1)} ` +
+                  `Q ${xRight.toFixed(1)} ${yChannel.toFixed(1)} ${(xRight - r2).toFixed(1)} ${yChannel.toFixed(1)} ` +
+                  `L ${(xLeft + r3).toFixed(1)} ${yChannel.toFixed(1)} ` +
+                  `Q ${xLeft.toFixed(1)} ${yChannel.toFixed(1)} ${xLeft.toFixed(1)} ${(yChannel + r3).toFixed(1)} ` +
+                  `L ${xLeft.toFixed(1)} ${(yEnd - r4).toFixed(1)} ` +
+                  `Q ${xLeft.toFixed(1)} ${yEnd.toFixed(1)} ${(xLeft + r4).toFixed(1)} ${yEnd.toFixed(1)} ` +
+                  `L ${xEnd.toFixed(1)} ${yEnd.toFixed(1)}`;
+                parts.push(
+                  `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"${dashAttr} marker-end="url(#${markerId})" />`
+                );
+                if (dxSpan > 90) {
+                  const midX = (xRight + xLeft) / 2;
+                  parts.push(
+                    `<polygon points="${(midX + 4).toFixed(1)},${(yChannel - 3.5).toFixed(1)} ${(midX - 4).toFixed(1)},${yChannel.toFixed(1)} ${(midX + 4).toFixed(1)},${(yChannel + 3.5).toFixed(1)}" fill="${stroke}" />`
+                  );
+                }
+              }
+            }
+            svg.innerHTML = parts.join('');
+          }
+
+          function init() {
+            const wrap = document.getElementById('corede-stage-wrap');
+            const cardsHost = document.getElementById('corede-stage-cards');
+            if (!wrap || !cardsHost) return false;
+            if (cardsHost._coredeObserved) {
+              schedule();
+              return true;
+            }
+            cardsHost._coredeObserved = true;
+            const ro = new ResizeObserver(() => schedule());
+            ro.observe(wrap);
+            ro.observe(cardsHost);
+            const observeCards = () => {
+              cardsHost.querySelectorAll('[data-stage-id]').forEach((c) => ro.observe(c));
+            };
+            observeCards();
+            const mo = new MutationObserver((mutations) => {
+              if (mutations.some((m) => m.type === 'childList')) observeCards();
+              schedule();
+            });
+            mo.observe(cardsHost, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+            if (!window.__coredeStageThreadsResizeBound) {
+              window.__coredeStageThreadsResizeBound = true;
+              window.addEventListener('resize', schedule, { passive: true });
+            }
+            if (document.fonts && document.fonts.ready) {
+              document.fonts.ready.then(schedule);
+            }
+            schedule();
+            return true;
+          }
+
+          window.__coredeRedrawStageThreads = schedule;
+          window.__coredeInitStageThreads = init;
+
+          if (!init()) {
+            const bootObserver = new MutationObserver(() => {
+              if (init()) bootObserver.disconnect();
+            });
+            bootObserver.observe(document.documentElement, { childList: true, subtree: true });
+          }
+        })();
+        </script>"""
     )
     mobile_controls_open = False
     secondary_controls_row: ui.row | None = None
@@ -4145,20 +4326,25 @@ def index() -> None:
         with ui.column().classes("corede-design-details w-full gap-1") as details:
             kpi_strip()
 
-            # Persistent Stage Strip with explicit overflow navigation (never destroys scroll container)
+            # Responsive wrapping stage chain with SVG signal-flow threads
             with ui.column().classes("w-full gap-0.5"):
                 with ui.row().classes("w-full items-center justify-between px-0.5"):
                     stage_count_label = ui.label("").classes("text-[11px] font-semibold text-slate-600")
-                    with ui.row().classes("items-center gap-1"):
-                        ui.label("Click or Enter any card to edit").classes("text-[10px] text-slate-400 hidden sm:inline")
-                        ui.button(icon="chevron_left", on_click=lambda: _scroll_stage_strip(-280)).props(
-                            'flat dense round size=xs aria-label="Scroll stages left"'
-                        )
-                        ui.button(icon="chevron_right", on_click=lambda: _scroll_stage_strip(280)).props(
-                            'flat dense round size=xs aria-label="Scroll stages right"'
-                        )
-                with ui.scroll_area().props('id="corede-stage-scroll"').classes("w-full h-[132px] bg-slate-50/50 rounded"):
-                    stage_cards_row = ui.row().classes("flex-nowrap gap-1.5 items-stretch p-0.5")
+                    ui.label("Click or Enter any card to edit").classes("text-[10px] text-slate-400 hidden sm:inline")
+                with (
+                    ui.element("div")
+                    .props('id="corede-stage-wrap"')
+                    .classes("relative w-full bg-slate-50/70 border border-slate-200/80 rounded")
+                ):
+                    ui.html(
+                        '<svg id="corede-stage-threads" class="corede-stage-threads" aria-hidden="true"></svg>',
+                        sanitize=False,
+                    ).classes("corede-stage-threads-host")
+                    stage_cards_row = (
+                        ui.row()
+                        .props('id="corede-stage-cards"')
+                        .classes("w-full items-stretch")
+                    )
             _build_or_update_stage_strip()
 
         with ui.tabs(on_change=lambda e: _on_tab_change(str(e.value))).props(
@@ -4824,6 +5010,7 @@ def index() -> None:
                 svg_export_panel()
 
     ui.timer(0, _restore_local_workspace, once=True)
+    ui.timer(0.05, lambda: ui.run_javascript("window.__coredeInitStageThreads?.()"), once=True)
 
 
 def main(*, host: str = "127.0.0.1", port: int = 8080, show: bool = False) -> None:
