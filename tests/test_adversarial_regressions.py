@@ -17,11 +17,11 @@ import numpy as np
 import pytest
 import skrf as rf
 
-from designs.presets.sub6_baseline import get_presets, sub6_comint_spec
-from engine.budget import BandSpec, compute_budget, compute_supply_rail_rollup
-from engine.cascade import evaluate_cascade
-from engine.compare import diff_chains, sweep, sweep_2d
-from engine.models import (
+from corede.designs.presets.sub6_baseline import get_presets, sub6_comint_spec
+from corede.engine.budget import BandSpec, compute_budget, compute_supply_rail_rollup
+from corede.engine.cascade import evaluate_cascade
+from corede.engine.compare import diff_chains, sweep, sweep_2d
+from corede.engine.models import (
     DSA,
     LNA,
     Antenna,
@@ -38,18 +38,18 @@ from engine.models import (
     RequirementSpec,
     SupplyRail,
 )
-from engine.montecarlo import run_monte_carlo, run_oat_tornado
-from engine.sparam import (
+from corede.engine.montecarlo import run_monte_carlo, run_oat_tornado
+from corede.engine.sparam import (
     PASSIVE_PASSIVITY_EPS,
     enforce_passive_passivity,
     evaluate_linear_segment,
     stage_to_sparams,
 )
-from engine.spurs import analyze_spurs
-from render.plots import _per_stage_level_traces
-from render.report import generate_pdr_cdr_report, resolve_report_spec_limits
-from render.tables import build_stage_table
-from ui.app import WorkbenchState
+from corede.engine.spurs import analyze_spurs
+from corede.render.plots import _per_stage_level_traces
+from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_limits
+from corede.render.tables import build_stage_table
+from corede.ui.app import WorkbenchState
 
 
 # ---------------------------------------------------------------------------

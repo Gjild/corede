@@ -20,7 +20,7 @@ import skrf
 import sympy as sp
 from skrf.network import cascade_list
 
-from engine import (
+from corede.engine import (
     ADC,
     LNA,
     T0_K,

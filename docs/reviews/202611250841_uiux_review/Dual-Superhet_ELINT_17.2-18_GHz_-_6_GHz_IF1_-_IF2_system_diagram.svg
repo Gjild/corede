@@ -1,0 +1,357 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2501" height="438" viewBox="0 0 2501 438" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="sys-rf-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    </marker>
+    <marker id="sys-lo-arrow" markerWidth="7" markerHeight="5" refX="6" refY="2.5" orient="auto">
+      <polygon points="0 0, 7 2.5, 0 5" fill="#7c3aed" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="2501" height="438" fill="#f8fafc" rx="8" />
+  <rect x="12" y="10" width="2477" height="38" fill="#0f172a" rx="6" />
+  <text x="24" y="30" fill="#f8fafc" font-size="13" font-weight="bold">Dual-Superhet ELINT (17.2-18 GHz -&gt; 6 GHz IF1 -&gt; IF2) — System Block Diagram</text>
+  
+  <text x="2477" y="34" fill="#cbd5e1" font-size="11" text-anchor="end">f_RF=17.575 GHz (Solved G_A) | RTBW=400.0 MHz | RBW=30.0 kHz</text>
+  
+
+  
+  <rect x="16" y="60" width="2477" height="363" rx="8"
+        fill="rgba(100, 116, 139, 0.04)" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6,4" />
+  <text x="26" y="78" fill="#475569" font-size="11" font-weight="bold">SYSTEM ARCHITECTURE TOPOLOGY</text>
+  
+
+  
+  <line x1="160" y1="249" x2="191" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="330" y1="249" x2="361" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="500" y1="249" x2="531" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="670" y1="249" x2="702" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="704" y1="249" x2="718" y2="249"
+        stroke="#475569" stroke-width="1.8"
+         />
+  
+  
+  <line x1="718" y1="249" x2="730" y2="129"
+        stroke="#94a3b8" stroke-width="1.8"
+         />
+  
+  
+  <line x1="911" y1="129" x2="923" y2="249"
+        stroke="#94a3b8" stroke-width="1.8"
+         />
+  
+  
+  <line x1="718" y1="249" x2="730" y2="209"
+        stroke="#94a3b8" stroke-width="1.8"
+         />
+  
+  
+  <line x1="911" y1="209" x2="923" y2="249"
+        stroke="#94a3b8" stroke-width="1.8"
+         />
+  
+  
+  <line x1="718" y1="249" x2="730" y2="289"
+        stroke="#94a3b8" stroke-width="1.8"
+         />
+  
+  
+  <line x1="911" y1="289" x2="923" y2="249"
+        stroke="#94a3b8" stroke-width="1.8"
+         />
+  
+  
+  <line x1="718" y1="249" x2="730" y2="369"
+        stroke="#2563eb" stroke-width="1.8"
+         />
+  
+  
+  <line x1="911" y1="369" x2="923" y2="249"
+        stroke="#2563eb" stroke-width="1.8"
+         />
+  
+  
+  <line x1="923" y1="249" x2="968" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1039" y1="330" x2="1039" y2="289"
+        stroke="#7c3aed" stroke-width="1.8"
+        marker-end="url(#sys-lo-arrow)" />
+  
+  
+  <line x1="1107" y1="249" x2="1138" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1277" y1="249" x2="1308" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1447" y1="249" x2="1478" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1549" y1="330" x2="1549" y2="289"
+        stroke="#7c3aed" stroke-width="1.8"
+        marker-end="url(#sys-lo-arrow)" />
+  
+  
+  <line x1="1617" y1="249" x2="1648" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1787" y1="249" x2="1818" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1957" y1="249" x2="1988" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="2127" y1="249" x2="2158" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="2297" y1="249" x2="2328" y2="249"
+        stroke="#475569" stroke-width="1.8"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+
+  
+
+  
+  <g>
+    <rect x="24" y="212" width="136" height="74" rx="6"
+          fill="#ecfeff" stroke="#0891b2" stroke-width="2.0"
+           />
+    <rect x="29" y="217" width="126" height="16" rx="3" fill="#0e7490" />
+    <text x="34" y="228" fill="#ffffff" font-size="10" font-weight="bold">ant1</text>
+    <text x="34" y="246" fill="#334155" font-size="9">ant (ieee)</text>
+    <text x="34" y="260" fill="#0f172a" font-size="9" font-weight="bold">G=+3.0 dBi</text>
+    <text x="34" y="274" fill="#475569" font-size="9">VSWR=2.10</text>
+  </g>
+  
+  <g>
+    <rect x="194" y="212" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="199" y="217" width="126" height="16" rx="3" fill="#334155" />
+    <text x="204" y="228" fill="#ffffff" font-size="10" font-weight="bold">sa1</text>
+    <text x="204" y="246" fill="#334155" font-size="9">surge_arrestor</text>
+    <text x="204" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=-0.3 dB</text>
+    <text x="204" y="274" fill="#475569" font-size="9">VSWR=1.20</text>
+  </g>
+  
+  <g>
+    <rect x="364" y="212" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="369" y="217" width="126" height="16" rx="3" fill="#334155" />
+    <text x="374" y="228" fill="#ffffff" font-size="10" font-weight="bold">lim1</text>
+    <text x="374" y="246" fill="#334155" font-size="9">limiter</text>
+    <text x="374" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=-0.8 dB</text>
+    <text x="374" y="274" fill="#475569" font-size="9">VSWR=1.20</text>
+  </g>
+  
+  <g>
+    <rect x="534" y="212" width="136" height="74" rx="6"
+          fill="#f0fdf4" stroke="#15803d" stroke-width="1.8"
+           />
+    <rect x="539" y="217" width="126" height="16" rx="3" fill="#166534" />
+    <text x="544" y="228" fill="#ffffff" font-size="10" font-weight="bold">lna_wb_2_18g</text>
+    <text x="544" y="246" fill="#334155" font-size="9">lna</text>
+    <text x="544" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=+15.3 dB</text>
+    <text x="544" y="274" fill="#475569" font-size="9">NF=1.4 | IIP3=13</text>
+  </g>
+  
+  <g>
+    <rect x="730" y="95" width="181" height="68" rx="6"
+          fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"
+          stroke-dasharray="5,3" opacity="0.75" />
+    <rect x="735" y="100" width="171" height="16" rx="3" fill="#64748b" />
+    <text x="740" y="111" fill="#ffffff" font-size="10" font-weight="bold">presel_bank:b1_2_3p5</text>
+    <text x="740" y="129" fill="#334155" font-size="9">2.00-3.50 GHz</text>
+    <text x="740" y="143" fill="#0f172a" font-size="9" font-weight="bold">Iso 48 dB</text>
+    <text x="740" y="157" fill="#475569" font-size="9">bpf_b1</text>
+  </g>
+  
+  <g>
+    <rect x="730" y="175" width="181" height="68" rx="6"
+          fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"
+          stroke-dasharray="5,3" opacity="0.75" />
+    <rect x="735" y="180" width="171" height="16" rx="3" fill="#64748b" />
+    <text x="740" y="191" fill="#ffffff" font-size="10" font-weight="bold">presel_bank:b2_3p5_6p2</text>
+    <text x="740" y="209" fill="#334155" font-size="9">3.50-6.20 GHz</text>
+    <text x="740" y="223" fill="#0f172a" font-size="9" font-weight="bold">Iso 48 dB</text>
+    <text x="740" y="237" fill="#475569" font-size="9">bpf_b2</text>
+  </g>
+  
+  <g>
+    <rect x="730" y="255" width="181" height="68" rx="6"
+          fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"
+          stroke-dasharray="5,3" opacity="0.75" />
+    <rect x="735" y="260" width="171" height="16" rx="3" fill="#64748b" />
+    <text x="740" y="271" fill="#ffffff" font-size="10" font-weight="bold">presel_bank:b3_6p2_10p8</text>
+    <text x="740" y="289" fill="#334155" font-size="9">6.20-10.80 GHz</text>
+    <text x="740" y="303" fill="#0f172a" font-size="9" font-weight="bold">Iso 48 dB</text>
+    <text x="740" y="317" fill="#475569" font-size="9">bpf_b3</text>
+  </g>
+  
+  <g>
+    <rect x="730" y="335" width="181" height="68" rx="6"
+          fill="#eff6ff" stroke="#2563eb" stroke-width="2.2"
+           />
+    <rect x="735" y="340" width="171" height="16" rx="3" fill="#1d4ed8" />
+    <text x="740" y="351" fill="#ffffff" font-size="10" font-weight="bold">presel_bank:b4_10p8_18</text>
+    <text x="740" y="369" fill="#334155" font-size="9">10.80-18.00 GHz</text>
+    <text x="740" y="383" fill="#0f172a" font-size="9" font-weight="bold">ACTIVE PATH</text>
+    <text x="740" y="397" fill="#475569" font-size="9">bpf_b4</text>
+  </g>
+  
+  <g>
+    <rect x="975" y="330" width="128" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"
+           />
+    <rect x="980" y="335" width="118" height="16" rx="3" fill="#6d28d9" />
+    <text x="985" y="346" fill="#ffffff" font-size="10" font-weight="bold">mix1_LO</text>
+    <text x="985" y="364" fill="#334155" font-size="9">f_LO=24.00 GHz</text>
+    <text x="985" y="378" fill="#0f172a" font-size="9" font-weight="bold">x2 Mult</text>
+    <text x="985" y="392" fill="#475569" font-size="9">+13 dBm</text>
+  </g>
+  
+  <g>
+    <rect x="971" y="212" width="136" height="74" rx="6"
+          fill="#fff7ed" stroke="#c2410c" stroke-width="1.8"
+           />
+    <rect x="976" y="217" width="126" height="16" rx="3" fill="#9a3412" />
+    <text x="981" y="228" fill="#ffffff" font-size="10" font-weight="bold">mix1</text>
+    <text x="981" y="246" fill="#334155" font-size="9">mixer (high-LO)</text>
+    <text x="981" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=-7.3 dB</text>
+    <text x="981" y="274" fill="#475569" font-size="9">LO=24.00 GHz</text>
+  </g>
+  
+  <g>
+    <rect x="1141" y="212" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="1146" y="217" width="126" height="16" rx="3" fill="#334155" />
+    <text x="1151" y="228" fill="#ffffff" font-size="10" font-weight="bold">bpf_if1_6g</text>
+    <text x="1151" y="246" fill="#334155" font-size="9">filter</text>
+    <text x="1151" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=-2.0 dB</text>
+    <text x="1151" y="274" fill="#475569" font-size="9">VSWR=99.00</text>
+  </g>
+  
+  <g>
+    <rect x="1311" y="212" width="136" height="74" rx="6"
+          fill="#f0fdf4" stroke="#15803d" stroke-width="1.8"
+           />
+    <rect x="1316" y="217" width="126" height="16" rx="3" fill="#166534" />
+    <text x="1321" y="228" fill="#ffffff" font-size="10" font-weight="bold">if1_amp</text>
+    <text x="1321" y="246" fill="#334155" font-size="9">lna</text>
+    <text x="1321" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=+14.1 dB</text>
+    <text x="1321" y="274" fill="#475569" font-size="9">NF=2.2 | IIP3=22</text>
+  </g>
+  
+  <g>
+    <rect x="1485" y="330" width="128" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"
+           />
+    <rect x="1490" y="335" width="118" height="16" rx="3" fill="#6d28d9" />
+    <text x="1495" y="346" fill="#ffffff" font-size="10" font-weight="bold">mix2_LO</text>
+    <text x="1495" y="364" fill="#334155" font-size="9">f_LO=5.65 GHz</text>
+    <text x="1495" y="378" fill="#0f172a" font-size="9" font-weight="bold">Direct LO</text>
+    <text x="1495" y="392" fill="#475569" font-size="9">+13 dBm</text>
+  </g>
+  
+  <g>
+    <rect x="1481" y="212" width="136" height="74" rx="6"
+          fill="#fff7ed" stroke="#c2410c" stroke-width="1.8"
+           />
+    <rect x="1486" y="217" width="126" height="16" rx="3" fill="#9a3412" />
+    <text x="1491" y="228" fill="#ffffff" font-size="10" font-weight="bold">mix2</text>
+    <text x="1491" y="246" fill="#334155" font-size="9">mixer (low-LO)</text>
+    <text x="1491" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=-7.0 dB</text>
+    <text x="1491" y="274" fill="#475569" font-size="9">LO=5.65 GHz</text>
+  </g>
+  
+  <g>
+    <rect x="1651" y="212" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="1656" y="217" width="126" height="16" rx="3" fill="#334155" />
+    <text x="1661" y="228" fill="#ffffff" font-size="10" font-weight="bold">bpf_if2</text>
+    <text x="1661" y="246" fill="#334155" font-size="9">filter</text>
+    <text x="1661" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=-1.3 dB</text>
+    <text x="1661" y="274" fill="#475569" font-size="9">VSWR=1.30</text>
+  </g>
+  
+  <g>
+    <rect x="1821" y="212" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="1826" y="217" width="126" height="16" rx="3" fill="#334155" />
+    <text x="1831" y="228" fill="#ffffff" font-size="10" font-weight="bold">dsa1</text>
+    <text x="1831" y="246" fill="#334155" font-size="9">dsa</text>
+    <text x="1831" y="260" fill="#0f172a" font-size="9" font-weight="bold">Attn=4.0 dB</text>
+    <text x="1831" y="274" fill="#475569" font-size="9">VSWR=1.20</text>
+  </g>
+  
+  <g>
+    <rect x="1991" y="212" width="136" height="74" rx="6"
+          fill="#f0fdf4" stroke="#15803d" stroke-width="1.8"
+           />
+    <rect x="1996" y="217" width="126" height="16" rx="3" fill="#166534" />
+    <text x="2001" y="228" fill="#ffffff" font-size="10" font-weight="bold">lna_if_driver</text>
+    <text x="2001" y="246" fill="#334155" font-size="9">lna</text>
+    <text x="2001" y="260" fill="#0f172a" font-size="9" font-weight="bold">G_A=+18.1 dB</text>
+    <text x="2001" y="274" fill="#475569" font-size="9">NF=2.4 | IIP3=26</text>
+  </g>
+  
+  <g>
+    <rect x="2161" y="212" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="2166" y="217" width="126" height="16" rx="3" fill="#334155" />
+    <text x="2171" y="228" fill="#ffffff" font-size="10" font-weight="bold">bal1</text>
+    <text x="2171" y="246" fill="#334155" font-size="9">balun</text>
+    <text x="2171" y="260" fill="#0f172a" font-size="9" font-weight="bold">Nz=1:2.0</text>
+    <text x="2171" y="274" fill="#475569" font-size="9">IL=0.8 dB</text>
+  </g>
+  
+  <g>
+    <rect x="2331" y="212" width="146" height="74" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="2.0"
+           />
+    <rect x="2336" y="217" width="136" height="16" rx="3" fill="#5b21b6" />
+    <text x="2341" y="228" fill="#ffffff" font-size="10" font-weight="bold">adc1</text>
+    <text x="2341" y="246" fill="#334155" font-size="9">fs=2.50 GHz</text>
+    <text x="2341" y="260" fill="#0f172a" font-size="9" font-weight="bold">NSD=-154 dBFS/Hz</text>
+    <text x="2341" y="274" fill="#475569" font-size="9">Z=100 Ohm | 2x</text>
+  </g>
+  
+</svg>

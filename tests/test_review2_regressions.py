@@ -25,9 +25,9 @@ from pydantic import ValidationError
 import pytest
 import skrf
 
-from designs.presets.elint_dual_superhet import elint_dual_superhet_chain
-from designs.presets.sub6_baseline import direct_rf_shelter_chain, get_presets
-from engine import (
+from corede.designs.presets.elint_dual_superhet import elint_dual_superhet_chain
+from corede.designs.presets.sub6_baseline import direct_rf_shelter_chain, get_presets
+from corede.engine import (
     ADC,
     DSA,
     LNA,
@@ -64,9 +64,9 @@ from engine import (
     synthesize_gain_distribution,
     validate_spec_limits,
 )
-from render.report import generate_pdr_cdr_report, resolve_report_spec_limits
-from tools.import_s2p import build_cots_node_from_s2p, inspect_s2p
-from ui.app import WorkbenchState
+from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_limits
+from corede.tools.import_s2p import build_cots_node_from_s2p, inspect_s2p
+from corede.ui.app import WorkbenchState
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"

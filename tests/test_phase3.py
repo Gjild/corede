@@ -34,14 +34,14 @@ import sympy as sp
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from designs.presets.cosite_coherence import (
+from corede.designs.presets.cosite_coherence import (
     elint_dual_superhet_array,
     get_cosite_profiles,
     single_superhet_with_lo_chain,
     sub6_df_channel_array,
 )
-from engine.models import C_LIGHT
-from engine import (
+from corede.engine.models import C_LIGHT
+from corede.engine import (
     ADC,
     LNA,
     LO,
@@ -87,7 +87,7 @@ from engine import (
     sweep_aoa_vs_snr,
     sweep_pll_loop_bw,
 )
-from render import (
+from corede.render import (
     plot_aoa_tdoa_breakdown,
     plot_cosite_desense_breakdown,
     plot_pll_phase_noise_mask,
@@ -681,7 +681,7 @@ def test_phase3_renders_uirevision_and_zero_nicegui_imports() -> None:
 
     # AST hygiene check: zero nicegui imports in engine/ or render/
     for folder in ("engine", "render"):
-        for py_file in (REPO_ROOT / folder).glob("*.py"):
+        for py_file in (REPO_ROOT / "src" / "corede" / folder).glob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

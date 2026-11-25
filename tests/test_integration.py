@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from designs.presets.sub6_baseline import (
+from corede.designs.presets.sub6_baseline import (
     direct_rf_masthead_chain,
     direct_rf_shelter_chain,
     get_presets,
@@ -30,7 +30,7 @@ from designs.presets.sub6_baseline import (
     sub6_comint_spec,
     sub6_default_bands,
 )
-from engine import (
+from corede.engine import (
     ADC,
     LNA,
     T0_K,
@@ -58,7 +58,7 @@ from engine import (
     resolve_adc_fullscale,
     sweep,
 )
-from render import (
+from corede.render import (
     build_stage_table,
     format_stage_table_html,
     format_stage_table_text,
@@ -383,7 +383,7 @@ def test_render_tables_plots_and_svg_direct_rf_and_superhet() -> None:
 def test_engine_and_render_zero_nicegui_imports_and_ui_import_safe() -> None:
     """Enforce zero nicegui imports inside engine/ & render/, and side-effect-free ui.app import."""
     for pkg in ("engine", "render"):
-        for py_file in (REPO_ROOT / pkg).rglob("*.py"):
+        for py_file in (REPO_ROOT / "src" / "corede" / pkg).rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -399,5 +399,5 @@ def test_engine_and_render_zero_nicegui_imports_and_ui_import_safe() -> None:
     # Importing ui.app and presets must succeed without starting a server
     presets = get_presets()
     assert len(presets) >= 4
-    app_mod = importlib.import_module("ui.app")
+    app_mod = importlib.import_module("corede.ui.app")
     assert hasattr(app_mod, "index") and hasattr(app_mod, "main")

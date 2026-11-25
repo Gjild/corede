@@ -13,7 +13,7 @@ import numpy as np
 import skrf
 from skrf.network import cascade_list
 
-from engine import (
+from corede.engine import (
     ADC,
     LNA,
     T0_K,

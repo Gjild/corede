@@ -5,7 +5,7 @@ description: Runs the full corede RF physics verification gate (scikit-rf cross-
 
 # RF Physics Verification Gate (`/rf-physics-guard`)
 
-Follow these steps in order whenever verifying `engine/` changes or closing a phase gate:
+Follow these steps in order whenever verifying `src/corede/engine/` changes or closing a phase gate:
 
 1. **Check Immutable Benchmark Integrity:**
    - Run `git status --short tests/test_physics_benchmarks.py tests/fixtures/` and `git diff tests/test_physics_benchmarks.py tests/fixtures/`.
@@ -19,8 +19,8 @@ Follow these steps in order whenever verifying `engine/` changes or closing a ph
      - `tests/test_integration.py` (end-to-end chains, native mutations, ID-aligned A/B diffing, `.s2p` override safety)
 
 3. **Audit for Silent Fallbacks & Anti-Patterns:**
-   - Scan `engine/` for forbidden patterns: `cumprod` on stage $G_T$, $T$-matrix inversion (`inv` on transfer matrices), silent active $|\Gamma|$ clamping, bare `python`/`pytest` calls, or `nicegui` imports inside `engine/` or `render/`.
+   - Scan `src/corede/engine/` for forbidden patterns: `cumprod` on stage $G_T$, $T$-matrix inversion (`inv` on transfer matrices), silent active $|\Gamma|$ clamping, bare `python`/`pytest` calls, or `nicegui` imports inside `src/corede/engine/` or `src/corede/render/`.
    - Verify every new solver boundary condition emits a structured `AuditWarning`.
 
 4. **Produce the Human Physics Sign-Off Summary:**
-   - List each modified physics function in `engine/` with its exact file path, line numbers, cited textbook/spec equation, and maximum numerical delta against `scikit-rf` / `sympy` / fixtures so the human RF engineer can perform a fast line-by-line sign-off.
+   - List each modified physics function in `src/corede/engine/` with its exact file path, line numbers, cited textbook/spec equation, and maximum numerical delta against `scikit-rf` / `sympy` / fixtures so the human RF engineer can perform a fast line-by-line sign-off.

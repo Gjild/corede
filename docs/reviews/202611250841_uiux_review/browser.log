@@ -1,0 +1,4 @@
+
+DevTools listening on ws://127.0.0.1:8770/devtools/browser/be04a599-168b-4f68-a2a4-25c7524a5b7e
+[40152:40152:1125/082511.194073:ERROR:services/on_device_model/ml/gpu_blocklist.cc:120] Unable to get gpu adapter
+[40152:40164:1125/082511.195676:ERROR:services/on_device_model/ml/gpu_blocklist.cc:120] Unable to get gpu adapter

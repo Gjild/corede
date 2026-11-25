@@ -15,7 +15,7 @@ import numpy as np
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from engine import (
+from corede.engine import (
     DSA,
     LNA,
     T0_K,

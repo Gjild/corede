@@ -4,23 +4,45 @@ Pure-Python **RF-as-Code** engineering workbench for wideband, multi-channel, co
 
 Authoritative specification: [docs/SPEC_v10.md](docs/SPEC_v10.md).
 
-## Supported Workflow (Source Checkout via `uv`)
+## Project Layout
 
-`corede` is designed to be run directly from a source checkout via `uv` (where the generic `engine/`, `render/`, `ui/`, `designs/`, `parts/`, and `tools/` trees live at the repository root):
+Standard Python `src` layout; everything ships inside the importable `corede` package:
+
+```text
+corede/
+├── pyproject.toml
+├── src/corede/
+│   ├── __init__.py          # package metadata (__version__, lazy main)
+│   ├── __main__.py          # python -m corede
+│   ├── cli.py               # `corede` console entry point
+│   ├── engine/              # corede.engine  — generic RF physics, budget, compare
+│   ├── render/              # corede.render  — Plotly plots, tables, SVG, reports
+│   ├── ui/                  # corede.ui      — NiceGUI workbench
+│   ├── designs/presets/     # corede.designs.presets — domain presets
+│   ├── tools/               # corede.tools   — Touchstone → COTS YAML importer
+│   └── parts/               # bundled COTS/EVB YAML + Touchstone data
+├── tests/                   # pytest suite (+ locked fixtures)
+└── docs/                    # SPEC_v10.md and reviews
+```
+
+## Supported Workflow (via `uv`)
+
+`uv sync` installs `corede` in editable mode, so `import corede.engine` etc. resolve to `src/corede/`:
 
 ```bash
 # 1. Inspect available CLI commands
 uv run corede --help
 
-# 2. Launch the interactive NiceGUI workbench
-uv run corede ui --host 127.0.0.1 --port 8080
-# (or equivalently: uv run python -m ui.app)
+# 2. Launch the interactive NiceGUI workbench (bare `corede` defaults to `ui`)
+uv run corede
+uv run corede ui --host 127.0.0.1 --port 8080   # with explicit options
+# (or equivalently: uv run python -m corede ui)
 
 # 3. Run a headless preset evaluation + compliance check
 uv run corede eval --list-presets
 uv run corede eval --preset "Direct-RF Shelter LNA (L/S-Band)"
 
-# 4. Import a vendor Touchstone .s2p file into parts/cots/
+# 4. Import a vendor Touchstone .s2p file into the bundled src/corede/parts/cots/ library
 uv run corede import-s2p path/to/part.s2p --kind lna --non-interactive
 
 # 5. Run the full verification suite (cross-validation, invariants, locked fixtures, integration & regressions)

@@ -23,12 +23,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from designs.presets.elint_dual_superhet import (
+from corede.designs.presets.elint_dual_superhet import (
     elint_default_bands,
     elint_dual_superhet_chain,
     elint_dual_superhet_spec,
 )
-from engine import (
+from corede.engine import (
     ADC,
     LNA,
     AGCState,
@@ -60,7 +60,7 @@ from engine import (
     sweep_if_plan,
     synthesize_gain_distribution,
 )
-from render import (
+from corede.render import (
     build_stage_table,
     plot_agc_sweep,
     plot_level_ladder,
@@ -71,7 +71,7 @@ from render import (
     render_chain_svg,
     render_system_svg,
 )
-from tools.import_s2p import (
+from corede.tools.import_s2p import (
     build_cots_node_from_s2p,
     extract_touchstone_noise_si,
     inspect_s2p,
@@ -81,7 +81,7 @@ from tools.import_s2p import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
-COTS_DIR = REPO_ROOT / "parts" / "cots"
+COTS_DIR = REPO_ROOT / "src" / "corede" / "parts" / "cots"
 
 
 def test_import_s2p_cli_rn_units_sanity_and_cots_roundtrip(tmp_path: Path) -> None:
@@ -381,7 +381,7 @@ def test_archetype_b_end_to_end_system_svg_plots_and_zero_nicegui() -> None:
 
     # Zero nicegui imports in engine/ and render/, and side-effect-free ui.app import
     for pkg in ("engine", "render"):
-        for py_file in (REPO_ROOT / pkg).rglob("*.py"):
+        for py_file in (REPO_ROOT / "src" / "corede" / pkg).rglob("*.py"):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -390,5 +390,5 @@ def test_archetype_b_end_to_end_system_svg_plots_and_zero_nicegui() -> None:
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     assert not node.module.startswith("nicegui")
 
-    app_mod = importlib.import_module("ui.app")
+    app_mod = importlib.import_module("corede.ui.app")
     assert hasattr(app_mod, "index") and hasattr(app_mod, "main")

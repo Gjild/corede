@@ -14,10 +14,10 @@ import time
 import numpy as np
 import pytest
 
-from designs.presets.cosite_coherence import sub6_df_channel_array
-from designs.presets.elint_dual_superhet import get_elint_presets
-from designs.presets.sub6_baseline import get_presets
-from engine import (
+from corede.designs.presets.cosite_coherence import sub6_df_channel_array
+from corede.designs.presets.elint_dual_superhet import get_elint_presets
+from corede.designs.presets.sub6_baseline import get_presets
+from corede.engine import (
     LNA,
     Chain,
     ComplianceStatus,
@@ -25,9 +25,12 @@ from engine import (
     Fidelity,
     diff_chains,
     eligible_sweep_fields,
+    evaluate_adc_interface,
     evaluate_agc_sweep,
     evaluate_cascade,
+    evaluate_compliance,
     evaluate_cosite,
+    evaluate_lpi_audit,
     export_chain_sidecar_json,
     generate_override_snippet,
     level_chain_gain,
@@ -37,8 +40,8 @@ from engine import (
     sweep,
     sweep_2d,
 )
-from engine.cascade import AGCState
-from render import (
+from corede.engine.cascade import AGCState
+from corede.render import (
     build_stage_table,
     build_supply_rail_table,
     extract_level_ladder_traces,
@@ -47,6 +50,7 @@ from render import (
     plot_aoa_tdoa_breakdown,
     plot_bottleneck_breakdown,
     plot_cosite_desense_breakdown,
+    plot_empty_state,
     plot_frequency_response,
     plot_level_ladder,
     plot_lpi_spectrum,
@@ -61,7 +65,7 @@ from render import (
     render_multichannel_system_svg,
     render_system_svg,
 )
-from ui.app import WorkbenchState, _safe_filename
+from corede.ui.app import WorkbenchState, _safe_filename
 
 
 def test_elint_preset_and_dynamic_channel_counts_never_crash_coherence() -> None:
@@ -485,7 +489,7 @@ def test_workbench_hot_path_latency_cosite_profile_sync_and_boundaries() -> None
     # AST boundary audit: zero nicegui in engine/ and render/, zero np.log10 in ui/app.py
     repo_root = Path(__file__).resolve().parents[1]
     for pkg in ("engine", "render"):
-        for pyf in (repo_root / pkg).glob("*.py"):
+        for pyf in (repo_root / "src" / "corede" / pkg).glob("*.py"):
             tree = ast.parse(pyf.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -493,7 +497,7 @@ def test_workbench_hot_path_latency_cosite_profile_sync_and_boundaries() -> None
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     assert node.module.split(".")[0] != "nicegui", str(pyf)
 
-    ui_src = (repo_root / "ui" / "app.py").read_text(encoding="utf-8")
+    ui_src = (repo_root / "src" / "corede" / "ui" / "app.py").read_text(encoding="utf-8")
     assert "np.log10" not in ui_src
     assert "math.log10" not in ui_src
     assert "K_BOLTZMANN" not in ui_src
@@ -501,3 +505,283 @@ def test_workbench_hot_path_latency_cosite_profile_sync_and_boundaries() -> None
     # Supply rail table must distinguish NO LIMIT from OK
     rail_rows = build_supply_rail_table(state.rail_rollup)
     assert any(r["status"] == "NO LIMIT" for r in rail_rows[:-1])
+
+
+def test_sweep_request_identity_tracks_bounds_steps_and_mode_while_reslicing_freq() -> None:
+    """Finding #2: Editing sweep bounds/steps/axes/mode must mark stored sweep stale; freq/2D metric stays fresh."""
+    presets = get_presets()
+    name = "Direct-RF Mast-Head LNA (L/S-Band)"
+    ch, spec, freqs = presets[name]
+    f_small = freqs[:4]
+
+    state = WorkbenchState(
+        presets=presets,
+        preset_name=name,
+        chain=ch,
+        baseline_chain=ch,
+        spec=spec,
+        freqs_hz=f_small,
+        freq_idx=1,
+    )
+    state.recompute_hot_path()
+    sw = sweep(ch, ("lna1", "gain_db"), np.linspace(10.0, 30.0, 5), f_small, spec=spec)
+    state.sweep_stage_id = "lna1"
+    state.sweep_field = "gain_db"
+    state.sweep_min = 10.0
+    state.sweep_max = 30.0
+    state.sweep_steps = 5
+    state.sweep_2d_enabled = False
+    state.sweep_result = sw
+    state.sweep_source_key = state.current_sweep_request_key()
+
+    assert state.is_sweep_stale() is False
+    # Frequency reslice and 2D display metric do NOT invalidate stored sweep
+    state.freq_idx = 0
+    state.sweep_2d_metric = "iip3_dbm"
+    assert state.is_sweep_stale() is False
+
+    # Editing Max, Points, or toggling 2D mode MUST mark stale immediately
+    state.sweep_max = 35.0
+    assert state.is_sweep_stale() is True
+    state.sweep_max = 30.0
+    assert state.is_sweep_stale() is False
+
+    state.sweep_steps = 11
+    assert state.is_sweep_stale() is True
+    state.sweep_steps = 5
+    assert state.is_sweep_stale() is False
+
+    state.sweep_2d_enabled = True
+    assert state.is_sweep_stale() is True
+
+
+def test_per_preset_drafts_preserved_and_override_decoupled_from_baseline_a() -> None:
+    """Finding #3: Edits persist per preset and Python override remains reproducible after Set Baseline A."""
+    presets = get_presets()
+    name = "Direct-RF Mast-Head LNA (L/S-Band)"
+    ch, spec, freqs = presets[name]
+
+    state = WorkbenchState(
+        presets=presets,
+        preset_name=name,
+        chain=ch.model_copy(deep=True),
+        baseline_chain=ch.model_copy(deep=True),
+        spec=spec,
+        freqs_hz=freqs[:4],
+    )
+    state.recompute_hot_path()
+    assert state.is_preset_dirty() is False
+
+    lna1 = next(s for s in state.chain.stages if s.id == "lna1")
+    state.chain = replace_stage(state.chain, "lna1", lna1.model_copy(update={"gain_db": 27.25}))
+    state.recompute_hot_path()
+    assert state.is_preset_dirty() is True
+    assert name in state.preset_drafts
+    assert getattr(next(s for s in state.preset_drafts[name].stages if s.id == "lna1"), "gain_db") == pytest.approx(27.25)
+
+    # Re-baselining A to the edited chain must NOT erase edits from the source-preset Python export
+    state.baseline_chain = state.chain.model_copy(deep=True)
+    snippet = generate_override_snippet(state.source_preset_chain(), state.chain, source_label=f"Source Preset: {name}")
+    assert "27.25" in snippet
+    assert "No changes relative to baseline" not in snippet
+    ns: dict[str, object] = {"chain": state.source_preset_chain().model_copy(deep=True)}
+    exec(compile(snippet, "<repro_override>", "exec"), ns)
+    replayed = ns["chain"]
+    assert isinstance(replayed, Chain)
+    assert getattr(next(s for s in replayed.stages if s.id == "lna1"), "gain_db") == pytest.approx(27.25)
+
+
+def test_cross_band_oob_baseline_suppresses_improvement_and_reports_common_span() -> None:
+    """Finding #4: Comparing Ku-band ELINT against L/S-band baseline marks OOB and suppresses RF improvement flags."""
+    presets = {**get_presets(), **get_elint_presets()}
+    ls_ch, _, ls_freqs = presets["Direct-RF Shelter LNA (L/S-Band)"]
+    elint_name = next(k for k in presets if "ELINT" in k)
+    el_ch, _, el_freqs = presets[elint_name]
+
+    diff = diff_chains(
+        ls_ch,
+        el_ch,
+        el_freqs[:3],
+        ref_freq_idx=1,
+        baseline_supported_span_hz=(float(np.min(ls_freqs)), float(np.max(ls_freqs))),
+    )
+    assert diff.ref_freq_baseline_in_scope is False
+    assert diff.common_freq_span_hz is None
+    for rf_metric in ("nf_ieee_db", "t_sys_k", "mds_rbw_dbm", "iip3_dbm", "sfdr3_thermal_db"):
+        assert diff.summary_deltas[rf_metric].improved is None
+
+
+def test_aggregated_warnings_gated_by_eval_identity_with_provenance() -> None:
+    """Finding #5: Prior-preset domain warnings must never leak into another preset or stale chain revision."""
+    presets = {**get_presets(), **get_elint_presets()}
+    s6_name = "Direct-RF Mast-Head LNA (L/S-Band)"
+    ch_s6, spec_s6, f_s6 = presets[s6_name]
+    elint_name = next(k for k in presets if "ELINT" in k)
+    ch_el, spec_el, f_el = presets[elint_name]
+
+    state = WorkbenchState(
+        presets=presets,
+        preset_name=s6_name,
+        chain=ch_s6.model_copy(deep=True),
+        baseline_chain=ch_s6,
+        spec=spec_s6,
+        freqs_hz=f_s6[:4],
+    )
+    state.recompute_hot_path()
+    state.ensure_domain("spurs")
+    assert state.spur_result is not None
+
+    # Mutate chain without re-running spurs -> stale spur warnings must be gated out automatically
+    lna1 = next(s for s in state.chain.stages if s.id == "lna1")
+    state.chain = replace_stage(state.chain, "lna1", lna1.model_copy(update={"gain_db": 19.0}))
+    state.recompute_hot_path()
+    assert not any(src == "Spurs" for src, _, _ in state.tagged_warnings)
+
+    # Switching to ELINT and clearing caches must contain zero Direct-RF lna1/lna2 stage warnings
+    state.preset_name = elint_name
+    state.chain = ch_el.model_copy(deep=True)
+    state.baseline_chain = ch_el
+    state.spec = spec_el
+    state.freqs_hz = f_el[:4]
+    state.clear_lazy_domain_caches()
+    state.recompute_hot_path()
+    assert all(w.stage_id not in ("lna1", "lna2") for w in state.warnings)
+
+
+def test_lpi_three_states_unevaluated_adc_kickback_vs_no_emitters_vs_evaluated() -> None:
+    """Finding #6: Direct-RF ADC with unset clock_kickback_dbm reports UNEVALUATED, distinct from N/A & evaluated."""
+    presets = get_presets()
+    ch_vhf, spec_vhf, f_vhf = presets["Direct-RF Shelter LNA (VHF 70-100 MHz)"]
+    f_small = f_vhf[:3]
+
+    # 1. Direct-RF with ADC but unset clock_kickback_dbm -> unevaluated_missing_inputs (NOT INVALID, NOT No Active Emitters)
+    lpi_uneval = evaluate_lpi_audit(ch_vhf)
+    assert lpi_uneval.audit_status == "unevaluated_missing_inputs"
+    assert len(lpi_uneval.unevaluated_emitters) == 1
+    assert any(w.code == "LPI_ADC_KICKBACK_UNEVALUATED" for w in lpi_uneval.warnings)
+
+    comp_uneval = evaluate_compliance(ch_vhf, f_small, spec=spec_vhf, lpi_result=lpi_uneval)
+    lpi_row = comp_uneval.row_by_metric("MAX_LPI")
+    assert lpi_row is not None
+    assert lpi_row.status == ComplianceStatus.UNEVALUATED
+
+    fig_lpi = plot_lpi_spectrum(lpi_uneval)
+    assert fig_lpi.layout.uirevision == "constant"
+    assert "Unevaluated" in (fig_lpi.layout.title.text or "")
+
+    html_rep = generate_pdr_cdr_report(ch_vhf, f_small, spec=spec_vhf, lpi_result=lpi_uneval)
+    assert "Unevaluated (Missing Input)" in html_rep
+    assert "No Active Emitters" not in html_rep
+
+    # 2. Direct-RF with explicit clock_kickback_dbm -> evaluated numerically
+    assert ch_vhf.adc is not None
+    ch_kb = ch_vhf.model_copy(update={"adc": ch_vhf.adc.model_copy(update={"clock_kickback_dbm": -65.0})})
+    lpi_eval = evaluate_lpi_audit(ch_kb)
+    assert lpi_eval.audit_status == "evaluated"
+    assert math.isfinite(lpi_eval.worst_case_emission_dbm)
+    assert len(lpi_eval.emissions) >= 1
+
+    # 3. Truly source-free topology (no mixers and no ADC) -> no_emitters / NOT_APPLICABLE
+    ch_no_src = ch_vhf.model_copy(update={"adc": None})
+    lpi_na = evaluate_lpi_audit(ch_no_src)
+    assert lpi_na.audit_status == "no_emitters"
+    comp_na = evaluate_compliance(ch_no_src, f_small, spec=spec_vhf, lpi_result=lpi_na)
+    lpi_na_row = comp_na.row_by_metric("MAX_LPI")
+    assert lpi_na_row is not None
+    assert lpi_na_row.status == ComplianceStatus.NOT_APPLICABLE
+
+
+def test_level_ladder_scopes_adc_to_load_plane_and_surfaces_composite_margin() -> None:
+    """Finding #7: Ladder scopes ADC references to the ADC/Load plane and displays composite die-pin margin."""
+    presets = get_presets()
+    ch, spec, freqs = presets["Direct-RF Mast-Head LNA (L/S-Band)"]
+    f_small = freqs[:4]
+    nom_cfg = ConservatismConfig.nominal()
+    res = evaluate_cascade(ch, f_small, p_avail_s_dbm=-30.0, conservatism=nom_cfg)
+    adc_if = evaluate_adc_interface(ch, f_small, cw_blockers=[(float(f_small[1]), -30.0)], n_if_grid=48)
+
+    fig = plot_level_ladder(ch, res, freq_idx=1, max_blocker_dbm=-30.0, adc_interface=adc_if)
+    assert fig.layout.uirevision == "constant"
+    # No full-width paper-spanning ADC hlines; shapes must be scoped to the ADC / Load x-index
+    assert all(getattr(s, "xref", None) != "paper" for s in (fig.layout.shapes or []))
+    assert any("Composite Die-Pin Peak" in (t.name or "") for t in fig.data)
+    assert any("Die-Pin Mgn" in (a.text or "") for a in (fig.layout.annotations or []))
+
+    html_rep = generate_pdr_cdr_report(
+        ch, f_small, spec=spec, conservatism=nom_cfg, cascade_result=res, adc_interface=adc_if, ref_freq_idx=1
+    )
+    assert "ADC P_FS Nom" in html_rep
+    assert "Die-Pin Mgn" in html_rep
+
+
+def test_auto_level_tunable_options_and_empty_state_uirevision() -> None:
+    """Findings #9 & #10: Deleting dsa1 removes it from tunable leveler options; plot_empty_state keeps uirevision."""
+    presets = get_presets()
+    name = "Direct-RF Mast-Head LNA (L/S-Band)"
+    ch, spec, freqs = presets[name]
+    state = WorkbenchState(
+        presets=presets,
+        preset_name=name,
+        chain=ch.model_copy(update={"stages": [s for s in ch.stages if s.id != "dsa1"]}),
+        baseline_chain=ch,
+        spec=spec,
+        freqs_hz=freqs[:4],
+    )
+    opts = state.tunable_level_stage_options()
+    assert "dsa1" not in opts
+    assert "lna1" in opts
+    assert "gain_db" in opts["lna1"]
+
+    fig_empty = plot_empty_state("1D / 2D Sweep", "Click Run Sweep")
+    assert fig_empty.layout.uirevision == "constant"
+
+
+def test_print_wrapped_svgs_report_figure_captions_and_multichannel_shared_bus() -> None:
+    """Finding #11: Long print SVGs wrap cleanly, report keeps captions with figures, and multichannel bus taps every lane."""
+    presets = get_elint_presets()
+    elint_name = next(iter(presets.keys()))
+    ch_el, spec_el, f_el = presets[elint_name]
+    f_small = f_el[:3]
+    nom_cfg = ConservatismConfig.nominal()
+    res_el = evaluate_cascade(
+        ch_el,
+        f_small,
+        p_avail_s_dbm=-30.0,
+        conservatism=nom_cfg,
+        pulse_width_s=spec_el.pulse_width_s,
+        pd=spec_el.pd or 0.9,
+        pfa=spec_el.pfa or 1e-6,
+        n_pulses=spec_el.n_pulses or 1,
+    )
+
+    wide_chain = render_chain_svg(ch_el, res_el, freq_idx=1)
+    wrap_chain = render_chain_svg(ch_el, res_el, freq_idx=1, max_cols=7)
+    assert "cont." in wrap_chain
+    # Extract width attribute from wrapped SVG and verify substantial reduction vs unwrapped 14-box strip
+    import re as _re
+
+    w_wide = int(_re.search(r'width="(\d+)"', wide_chain).group(1))  # type: ignore[union-attr]
+    w_wrap = int(_re.search(r'width="(\d+)"', wrap_chain).group(1))  # type: ignore[union-attr]
+    assert w_wrap < w_wide * 0.65
+
+    wide_sys = render_system_svg(ch_el, res_el, freq_idx=1)
+    wrap_sys = render_system_svg(ch_el, res_el, freq_idx=1, max_cols=7)
+    assert "cont." in wrap_sys
+    ws_wide = int(_re.search(r'width="(\d+)"', wide_sys).group(1))  # type: ignore[union-attr]
+    ws_wrap = int(_re.search(r'width="(\d+)"', wrap_sys).group(1))  # type: ignore[union-attr]
+    assert ws_wrap < ws_wide * 0.72
+
+    # Report binds figure captions to SVG containers via <figure class="report-figure">
+    html_rep = generate_pdr_cdr_report(
+        ch_el, f_small, spec=spec_el, conservatism=nom_cfg, cascade_result=res_el, ref_freq_idx=1
+    )
+    assert '<figure class="report-figure">' in html_rep
+    assert '<figcaption class="figure-caption">' in html_rep
+    assert "break-after: avoid" in html_rep
+
+    # Multichannel 5-ch VHF clock distribution bus must tap ALL 5 ADC lanes explicitly
+    arr5 = sub6_df_channel_array()
+    mc_svg = render_multichannel_system_svg(arr5)
+    assert "ADC_CLK -&gt; All 5 Ch" in mc_svg or "ADC_CLK -> All 5 Ch" in mc_svg
+    # 5 tap arrows to ADC lanes + 2 splitter/branch arrows = at least 7 lo-arrow markers
+    assert mc_svg.count('marker-end="url(#mc-lo-arrow)"') >= 7

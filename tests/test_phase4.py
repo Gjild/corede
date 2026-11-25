@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import skrf
 
-from designs.presets.elint_dual_superhet import elint_dual_superhet_chain
-from designs.presets.sub6_baseline import direct_rf_shelter_chain
-from engine import (
+from corede.designs.presets.elint_dual_superhet import elint_dual_superhet_chain
+from corede.designs.presets.sub6_baseline import direct_rf_shelter_chain
+from corede.engine import (
     DSA,
     LNA,
     ButterworthFilter,
@@ -36,7 +36,7 @@ from engine import (
     run_monte_carlo,
     run_oat_tornado,
 )
-from render import (
+from corede.render import (
     build_supply_rail_table,
     format_supply_rail_table_html,
     format_supply_rail_table_text,
@@ -46,6 +46,7 @@ from render import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
+PARTS_DIR = ROOT / "src" / "corede" / "parts"
 
 
 # ---------------------------------------------------------------------------
@@ -53,9 +54,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # ---------------------------------------------------------------------------
 def test_deembed_2x_thru_recovers_unity_and_intrinsic_dut() -> None:
     """Symmetric 2x-thru de-embedding recovers exact unity thru and embedded COTS DUT."""
-    thru_path = ROOT / "parts" / "evb" / "evb_2x_thru.s2p"
-    fixture_dut_path = ROOT / "parts" / "evb" / "lna_wb_2_18g_evb_fixture.s2p"
-    intrinsic_dut_path = ROOT / "parts" / "cots" / "lna_wb_2_18g.s2p"
+    thru_path = PARTS_DIR / "evb" / "evb_2x_thru.s2p"
+    fixture_dut_path = PARTS_DIR / "evb" / "lna_wb_2_18g_evb_fixture.s2p"
+    intrinsic_dut_path = PARTS_DIR / "cots" / "lna_wb_2_18g.s2p"
 
     # 1. Self de-embedding: deembed(thru, thru) == ideal unity I
     unity = deembed_2x_thru(thru_path, thru_path)
@@ -76,9 +77,9 @@ def test_deembed_2x_thru_recovers_unity_and_intrinsic_dut() -> None:
 
 def test_load_part_evb_overlay_monotonic_fidelity_and_csvs() -> None:
     """load_part() upgrades fidelity monotonically, parses 1D/2D CSVs, power_rails, and thru."""
-    base_yaml = ROOT / "parts" / "cots" / "lna_wb_2_18g.yaml"
-    evb_yaml = ROOT / "parts" / "evb" / "lna_wb_2_18g_evb.yaml"
-    thru_s2p = ROOT / "parts" / "evb" / "evb_2x_thru.s2p"
+    base_yaml = PARTS_DIR / "cots" / "lna_wb_2_18g.yaml"
+    evb_yaml = PARTS_DIR / "evb" / "lna_wb_2_18g_evb.yaml"
+    thru_s2p = PARTS_DIR / "evb" / "evb_2x_thru.s2p"
 
     base_part = load_part(base_yaml)
     assert base_part.fidelity == Fidelity.SPARAM
@@ -132,7 +133,7 @@ def test_state_s2p_paths_selection(tmp_path: Path) -> None:
 
 def test_tuning_snapshot_yaml_roundtrip_and_orphan_warning(tmp_path: Path) -> None:
     """YAML snapshots preserve .s2p gain_delta_db contract and warn on orphan stage IDs."""
-    lna_sp = load_part(ROOT / "parts" / "cots" / "lna_wb_2_18g.yaml").model_copy(
+    lna_sp = load_part(PARTS_DIR / "cots" / "lna_wb_2_18g.yaml").model_copy(
         update={"id": "lna1", "gain_delta_db": -1.25}
     )
     dsa = GenericDSA("dsa1", attenuation_db=7.5)
@@ -308,13 +309,13 @@ def test_oat_tornado_sensitivity_and_risk_register() -> None:
 # ---------------------------------------------------------------------------
 def test_diff_before_after_evb_and_renderers(tmp_path: Path) -> None:
     """diff_before_after_evb, Phase 4 plots, and offline PDR/CDR report behave cleanly."""
-    base_lna = load_part(ROOT / "parts" / "cots" / "lna_wb_2_18g.yaml").model_copy(update={"id": "lna1"})
+    base_lna = load_part(PARTS_DIR / "cots" / "lna_wb_2_18g.yaml").model_copy(update={"id": "lna1"})
     flt = ButterworthFilter("f1", f_low_hz=2e9, f_high_hz=12e9, order=5)
     ch_before = Chain(name="before_evb", stages=[base_lna, flt])
     ch_after = apply_evb_overlays(
         ch_before,
-        {"lna1": ROOT / "parts" / "evb" / "lna_wb_2_18g_evb.yaml"},
-        deembed_thru_map={"lna1": ROOT / "parts" / "evb" / "evb_2x_thru.s2p"},
+        {"lna1": PARTS_DIR / "evb" / "lna_wb_2_18g_evb.yaml"},
+        deembed_thru_map={"lna1": PARTS_DIR / "evb" / "evb_2x_thru.s2p"},
     )
     freqs = np.linspace(2e9, 10e9, 5)
 

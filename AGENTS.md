@@ -7,14 +7,16 @@
 ## Python & `uv` Tooling (Windows / Python 3.14)
 - **Always** run Python, scripts, and tests via `uv run` (e.g., `uv run pytest`, `uv run python ...`). Never invoke bare `python` or `pytest`.
 - **Always** manage dependencies via `uv add` / `uv add --dev`. Never edit `uv.lock` manually or invoke `pip`.
-- Keep `engine/` and `render/` 100% UI-independent (zero `nicegui` imports inside `engine/` or `render/`).
+- Keep `corede.engine` and `corede.render` 100% UI-independent (zero `nicegui` imports inside `src/corede/engine/` or `src/corede/render/`).
 
-## Repository Layout
-- `engine/` — 100% generic RF physics, budgeter, and comparison library (zero vendor/program hardcoding).
-- `render/` — Plotly plots, terminal/HTML tables, and pure-Python SVG diagrams.
-- `ui/` — Thin NiceGUI web workbench (`ui/app.py`, zero physics logic).
-- `parts/cots/` — Human-verified COTS component YAML and Touchstone `.s2p`/`.s1p` files.
-- `designs/presets/` — Domain presets (Infozahyst/Unwave/MITS reference archetypes).
+## Repository Layout (src layout — import as `corede.<subpackage>`)
+- `src/corede/engine/` — 100% generic RF physics, budgeter, and comparison library (zero vendor/program hardcoding).
+- `src/corede/render/` — Plotly plots, terminal/HTML tables, and pure-Python SVG diagrams.
+- `src/corede/ui/` — Thin NiceGUI web workbench (`src/corede/ui/app.py`, zero physics logic).
+- `src/corede/parts/cots/` — Human-verified COTS component YAML and Touchstone `.s2p`/`.s1p` files (bundled package data; EVB data in `parts/evb/`).
+- `src/corede/designs/presets/` — Domain presets (Infozahyst/Unwave/MITS reference archetypes).
+- `src/corede/tools/` — COTS onboarding tooling (`import_s2p.py`).
+- `src/corede/cli.py` — `corede` console entry point (`uv run corede ...` / `uv run python -m corede ...`).
 - `tests/` — Automated verification (`test_cross_validation.py`, `test_invariants.py`, `test_physics_benchmarks.py`, `test_integration.py`).
 
 ## Scope & Safety Discipline
