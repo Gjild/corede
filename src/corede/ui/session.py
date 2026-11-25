@@ -10,13 +10,18 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import math
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Mapping, Sequence
 import uuid
+
+import numpy as np
 
 from corede.engine import (
     ADC,
     ADCInterfaceResult,
+    ArtifactMaterializer,
+    BenchNFPreview,
     CascadeResult,
     Chain,
     ChainDiffResult,
@@ -25,30 +30,53 @@ from corede.engine import (
     ComparisonRecord,
     ComplianceResult,
     ConservatismConfig,
+    DecisionNote,
     DesignDocument,
     DesignRequirements,
     EvaluationScenario,
     LegacyWorkspaceConversion,
     ReferenceViewSelection,
+    ReplayVerificationResult,
     RequirementSpec,
     RFNode,
+    S2PAttachmentPreview,
     SharedEvaluationRecord,
+    Sweep1DResult,
+    SweepConstraintFinding,
+    SweepConstraintSpec,
     allocate_stage_id,
+    apply_bench_nf_update,
+    apply_part_replacement,
+    apply_s2p_same_part,
+    apply_scalar_datasheet_update,
     bypass_stage,
     compare_as_evaluated,
     compare_common_scenario_with_details,
     create_generic_stage,
     delete_stage,
+    describe_sweep_constraints,
     evaluate_design_with_details,
+    export_comparison_csv,
+    export_comparison_json,
+    export_evaluation_csv,
+    export_evaluation_json,
     fork_design,
     import_legacy_chain_sidecar,
     import_legacy_workspace,
     insert_stage,
+    load_comparison_json,
     load_design_document,
     load_evaluation_json,
     move_stage,
+    preview_bench_nf_update,
+    preview_evidence_impact,
+    preview_s2p_attachment,
+    relink_stage_artifact,
+    replay_comparison,
     replace_stage_preserving_id,
     serialize_design_document,
+    sweep,
+    sweep_point_findings,
     validate_chain_topology,
 )
 
@@ -86,6 +114,7 @@ class OpenDesignSlot:
     is_evaluating: bool = False
     result_stale: bool = False
     last_record: SharedEvaluationRecord | None = None
+    last_resolved_chain: Chain | None = None
     last_cascade: CascadeResult | None = None
     last_coherence: CoherenceResult | None = None
     last_adc_res: ADCInterfaceResult | None = None
@@ -95,6 +124,11 @@ class OpenDesignSlot:
     legacy_missing_fields: list[str] = field(default_factory=list)
     eval_mode: Literal["guided", "legacy"] = "guided"
     pending_preview: dict[str, Any] | None = None
+    last_sweep_result: Sweep1DResult | None = None
+    last_sweep_constraints: list[SweepConstraintSpec] = field(default_factory=list)
+    last_sweep_ticket: RunTicket | None = None
+    last_sweep_axis: tuple[str, str] | None = None
+    last_sweep_objective: str = "MDS"
     domain_caches: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -131,6 +165,7 @@ class CompareSessionState:
     governing_targets: DesignRequirements | None = None
     governing_source: Literal["a", "b", "custom"] = "a"
     last_comparison: ComparisonRecord | None = None
+    last_replay: ReplayVerificationResult | None = None
     last_details_a: EvalOutcome | None = None
     last_details_b: EvalOutcome | None = None
     last_chain_diff: ChainDiffResult | None = None
@@ -217,6 +252,12 @@ class WorkbenchSession:
 
         rec, casc, coh, adc_res, comp = outcome
         slot.last_record = rec
+        try:
+            slot.last_resolved_chain = ArtifactMaterializer().resolve_chain_artifacts(
+                slot.doc.chain, slot.doc.artifacts, slot.doc.evidence_bindings
+            )
+        except Exception:
+            slot.last_resolved_chain = slot.doc.chain
         slot.last_cascade = casc
         slot.last_coherence = coh
         slot.last_adc_res = adc_res
@@ -447,6 +488,22 @@ class WorkbenchSession:
                 evaluate=True,
             )
             return {"kind": "design", "slot": slot}
+
+        if "record_version" in parsed and "replay_capability" in parsed:
+            cmp_rec = load_comparison_json(raw_text)
+            self.compare.mode = cmp_rec.mode
+            self.compare.last_details_a = None
+            self.compare.last_details_b = None
+            self.compare.last_chain_diff = None
+            self.compare.last_error = None
+            if cmp_rec.replay_capability == "replayable":
+                rep = replay_comparison(cmp_rec)
+                self.compare.last_comparison = rep.replayed_record
+                self.compare.last_replay = rep
+                return {"kind": "comparison_replay", "replay": rep}
+            self.compare.last_comparison = cmp_rec
+            self.compare.last_replay = None
+            return {"kind": "comparison_inspection", "record": cmp_rec}
 
         if "result_version" in parsed and "full_evaluation_id" in parsed:
             rec = load_evaluation_json(raw_text)
@@ -747,15 +804,392 @@ class WorkbenchSession:
             else:
                 self.compare.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
 
-        cmp_rec, det_a, det_b, ch_diff = compare_common_scenario_with_details(
-            slot_a.doc,
-            slot_b.doc,
-            common_scenario=self.compare.common_scenario,
-            governing_targets=self.compare.governing_targets,
-            embed_snapshots=False,
-        )
+        try:
+            cmp_rec, det_a, det_b, ch_diff = compare_common_scenario_with_details(
+                slot_a.doc,
+                slot_b.doc,
+                common_scenario=self.compare.common_scenario,
+                governing_targets=self.compare.governing_targets,
+                embed_snapshots=True,
+            )
+        except FileNotFoundError as exc:
+            cmp_rec, det_a, det_b, ch_diff = compare_common_scenario_with_details(
+                slot_a.doc,
+                slot_b.doc,
+                common_scenario=self.compare.common_scenario,
+                governing_targets=self.compare.governing_targets,
+                embed_snapshots=False,
+            )
+            self.compare.last_error = f"Snapshot embedding skipped (inspection-only): {exc}"
+
         self.compare.last_comparison = cmp_rec
+        self.compare.last_replay = None
         self.compare.last_details_a = det_a
         self.compare.last_details_b = det_b
         self.compare.last_chain_diff = ch_diff
         return cmp_rec
+
+    def set_decision_note(
+        self,
+        decision: Literal["select_a", "select_b", "defer"],
+        rationale: str,
+        *,
+        decisive_metric: str | None = None,
+        coverage_limitations: Sequence[str] = (),
+    ) -> ComparisonRecord:
+        """Attach or update a DecisionNote on the active comparison without altering eval IDs."""
+        if self.compare.last_comparison is None:
+            raise ValueError("Run or open a comparison before recording a decision note.")
+        clean_rat = rationale.strip()
+        if not clean_rat:
+            raise ValueError("Decision rationale cannot be empty.")
+        note = DecisionNote(
+            decision=decision,
+            rationale=clean_rat,
+            decisive_metric=decisive_metric or None,
+            coverage_limitations=[s.strip() for s in coverage_limitations if s.strip()],
+            recorded_at_iso=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        updated = self.compare.last_comparison.model_copy(update={"decision_note": note})
+        self.compare.last_comparison = updated
+        if self.compare.last_replay is not None:
+            self.compare.last_replay = self.compare.last_replay.model_copy(
+                update={"replayed_record": updated, "decision_note": note}
+            )
+        return updated
+
+    def open_comparison_snapshots(self, cmp_rec: ComparisonRecord | None = None) -> tuple[OpenDesignSlot, OpenDesignSlot]:
+        """Open embedded snapshots from a replayable ComparisonRecord as independent editable slots."""
+        rec = cmp_rec or self.compare.last_comparison
+        if rec is None or rec.snapshot_a is None or rec.snapshot_b is None:
+            raise ValueError("Comparison record does not contain portable snapshots.")
+        slot_a = self.open_document(
+            rec.snapshot_a,
+            saved_revision=rec.snapshot_a.content_revision,
+            evaluate=True,
+        )
+        slot_b = self.open_document(
+            rec.snapshot_b,
+            saved_revision=rec.snapshot_b.content_revision,
+            evaluate=True,
+        )
+        self.compare.source_a = f"doc:{slot_a.slot_id}"
+        self.compare.source_b = f"doc:{slot_b.slot_id}"
+        if rec.common_scenario is not None:
+            self.compare.common_scenario = rec.common_scenario.model_copy(deep=True)
+        if rec.governing_targets is not None:
+            self.compare.governing_targets = rec.governing_targets.model_copy(deep=True)
+        return slot_a, slot_b
+
+    def export_active_evaluation(self, slot_id: str) -> tuple[str, str, str]:
+        """Return ``(json_text, csv_text, base_filename)`` for a current guided evaluation."""
+        slot = self.slots[slot_id]
+        if slot.last_record is None or slot.result_stale:
+            raise ValueError("Active design has no current evaluation; wait for evaluation to finish.")
+        rec = slot.last_record
+        base = "".join(c if (c.isalnum() or c in "._-") else "_" for c in rec.design_name).strip("_") or "design"
+        return export_evaluation_json(rec), export_evaluation_csv(rec), f"{base}_{rec.full_short_id}"
+
+    def export_active_comparison(self) -> tuple[str, str, str]:
+        """Return ``(json_text, csv_text, base_filename)`` for the active comparison."""
+        cmp_rec = self.compare.last_comparison
+        if cmp_rec is None:
+            raise ValueError("No comparison result available to export.")
+        base = (
+            f"{cmp_rec.design_a_name}_vs_{cmp_rec.design_b_name}"
+            .replace(" ", "_")
+        )
+        clean = "".join(c if (c.isalnum() or c in "._-") else "_" for c in base).strip("_") or "comparison"
+        return export_comparison_json(cmp_rec), export_comparison_csv(cmp_rec), f"{clean}_{cmp_rec.mode}"
+
+    # ------------------------------------------------------------------
+    # Stage Evidence Revision & Relinking
+    # ------------------------------------------------------------------
+    def preview_stage_s2p(self, slot_id: str, stage_id: str, raw_bytes: bytes, filename: str) -> S2PAttachmentPreview:
+        return preview_s2p_attachment(self.slots[slot_id].doc, stage_id, raw_bytes, filename)
+
+    def apply_stage_s2p_same_part(
+        self,
+        slot_id: str,
+        stage_id: str,
+        raw_bytes: bytes,
+        filename: str,
+        *,
+        gain_delta_db: float | None = None,
+    ) -> tuple[OpenDesignSlot, S2PAttachmentPreview]:
+        preview_box: list[S2PAttachmentPreview] = []
+
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            next_doc, prev = apply_s2p_same_part(doc, stage_id, raw_bytes, filename, gain_delta_db=gain_delta_db)
+            preview_box.append(prev)
+            return next_doc
+
+        slot = self.update_doc(slot_id, _upd)
+        return slot, preview_box[0]
+
+    def replace_stage_part(
+        self,
+        slot_id: str,
+        stage_id: str,
+        *,
+        new_name: str,
+        part_number: str | None = None,
+        raw_s2p_bytes: bytes | None = None,
+        s2p_filename: str | None = None,
+        scalar_ratings: Mapping[str, float | None] | None = None,
+        carry_forward_estimates: Sequence[str] = (),
+    ) -> OpenDesignSlot:
+        return self.update_doc(
+            slot_id,
+            lambda doc: apply_part_replacement(
+                doc,
+                stage_id,
+                new_name=new_name,
+                part_number=part_number,
+                raw_s2p_bytes=raw_s2p_bytes,
+                s2p_filename=s2p_filename,
+                scalar_ratings=scalar_ratings,
+                carry_forward_estimates=carry_forward_estimates,
+            ),
+        )
+
+    def update_stage_scalar_datasheet(
+        self,
+        slot_id: str,
+        stage_id: str,
+        updates: Mapping[str, float],
+        *,
+        clear_fields: Sequence[str] = (),
+        note: str | None = None,
+    ) -> OpenDesignSlot:
+        return self.update_doc(
+            slot_id,
+            lambda doc: apply_scalar_datasheet_update(doc, stage_id, updates, clear_fields=clear_fields, note=note),
+        )
+
+    def preview_stage_bench_nf(
+        self,
+        slot_id: str,
+        stage_id: str,
+        rows: Sequence[tuple[float, float]],
+        *,
+        source_condition: Literal["matched_50ohm", "custom", "unknown"],
+        source_impedance_ohm: float | None = None,
+        raw_csv_bytes: bytes | None = None,
+        csv_filename: str | None = None,
+    ) -> BenchNFPreview:
+        return preview_bench_nf_update(
+            self.slots[slot_id].doc,
+            stage_id,
+            rows,
+            source_condition=source_condition,
+            source_impedance_ohm=source_impedance_ohm,
+            raw_csv_bytes=raw_csv_bytes,
+            csv_filename=csv_filename,
+        )
+
+    def apply_stage_bench_nf(
+        self,
+        slot_id: str,
+        stage_id: str,
+        rows: Sequence[tuple[float, float]],
+        *,
+        source_condition: Literal["matched_50ohm", "custom", "unknown"],
+        source_impedance_ohm: float | None = None,
+        raw_csv_bytes: bytes | None = None,
+        csv_filename: str | None = None,
+        note: str | None = None,
+    ) -> tuple[OpenDesignSlot, BenchNFPreview]:
+        preview_box: list[BenchNFPreview] = []
+
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            next_doc, prev = apply_bench_nf_update(
+                doc,
+                stage_id,
+                rows,
+                source_condition=source_condition,
+                source_impedance_ohm=source_impedance_ohm,
+                raw_csv_bytes=raw_csv_bytes,
+                csv_filename=csv_filename,
+                note=note,
+            )
+            preview_box.append(prev)
+            return next_doc
+
+        slot = self.update_doc(slot_id, _upd)
+        return slot, preview_box[0]
+
+    def relink_stage_artifact(
+        self,
+        slot_id: str,
+        stage_id: str,
+        field_name: str,
+        raw_bytes: bytes,
+        filename: str,
+        *,
+        state_key: str | None = None,
+    ) -> OpenDesignSlot:
+        return self.update_doc(
+            slot_id,
+            lambda doc: relink_stage_artifact(doc, stage_id, field_name, raw_bytes, filename, state_key=state_key),
+        )
+
+    def compare_before_after_revision(
+        self,
+        before_doc: DesignDocument,
+        after_slot_id: str,
+        *,
+        before_label: str = "Before Evidence",
+    ) -> ComparisonRecord:
+        """Compare a pre-revision snapshot against ``after_slot_id`` under identical conditions."""
+        after_slot = self.slots[after_slot_id]
+        b_doc = before_doc.model_copy(update={"name": before_label})
+        cmp_rec, det_a, det_b, ch_diff = compare_common_scenario_with_details(
+            b_doc,
+            after_slot.doc,
+            common_scenario=before_doc.scenario,
+            governing_targets=before_doc.requirements,
+            embed_snapshots=True,
+        )
+        self.compare.mode = "common_scenario"
+        self.compare.common_scenario = before_doc.scenario.model_copy(deep=True)
+        self.compare.governing_targets = before_doc.requirements.model_copy(deep=True)
+        self.compare.last_comparison = cmp_rec
+        self.compare.last_replay = None
+        self.compare.last_details_a = det_a
+        self.compare.last_details_b = det_b
+        self.compare.last_chain_diff = ch_diff
+        return cmp_rec
+
+    # ------------------------------------------------------------------
+    # Guided Narrow 1D Sweep
+    # ------------------------------------------------------------------
+    def run_guided_sweep_1d(
+        self,
+        slot_id: str,
+        stage_id: str,
+        field_name: str,
+        values: Sequence[float] | np.ndarray,
+        *,
+        objective_metric: str = "MDS",
+    ) -> tuple[Sweep1DResult, list[SweepConstraintSpec]]:
+        """Run a narrow 1D sweep under the active slot's fixed resolved scenario and enabled targets."""
+        slot = self.slots[slot_id]
+        if slot.last_record is None or slot.result_stale:
+            self.evaluate_slot_sync(slot_id)
+        if slot.last_record is None:
+            raise ValueError(slot.last_error or "Design evaluation is required before running a guided sweep.")
+
+        scen = slot.doc.scenario
+        reqs = slot.doc.requirements
+        mat_chain = ArtifactMaterializer().resolve_chain_artifacts(
+            slot.doc.chain, slot.doc.artifacts, slot.doc.evidence_bindings
+        )
+        eval_chain = mat_chain.model_copy(
+            update={
+                "rbw_hz": float(scen.rbw_hz),
+                "rtbw_hz": float(scen.rtbw_hz),
+                "snr_min_db": float(scen.snr_min_db),
+            }
+        )
+        freqs = np.asarray(slot.last_record.evaluated_grid_hz, dtype=float)
+        enabled = set(reqs.enabled_targets)
+        eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
+        cfg_eval = scen.conservatism.model_copy(update={"linearity_mode": eff_lin})
+        t_single = (
+            float(scen.temp_corners_c[0])
+            if (scen.temp_corners_c is not None and len(scen.temp_corners_c) > 0)
+            else scen.temp_c
+        )
+        t_span = (float(reqs.spec.f_min_hz), float(reqs.spec.f_max_hz))
+
+        sw = sweep(
+            eval_chain,
+            (stage_id, field_name),
+            values,
+            freqs,
+            max_blocker_dbm=float(scen.max_blocker_dbm),
+            linearity_mode=eff_lin,
+            temp_c=t_single,
+            spec=reqs.spec,
+            budget=None,
+            conservatism=cfg_eval,
+            enabled_targets=enabled,
+            target_freq_span_hz=t_span,
+        )
+        assert isinstance(sw, Sweep1DResult)
+        c_specs = describe_sweep_constraints(
+            reqs.spec,
+            None,
+            enabled_targets=enabled,
+            max_blocker_dbm=float(scen.max_blocker_dbm),
+            freqs_hz=freqs,
+            target_freq_span_hz=t_span,
+        )
+        slot.last_sweep_result = sw
+        slot.last_sweep_constraints = c_specs
+        slot.last_sweep_ticket = RunTicket(
+            slot_id=slot_id,
+            run_token=slot.active_run_token,
+            input_key=self.current_input_key(slot),
+        )
+        slot.last_sweep_axis = (stage_id, field_name)
+        slot.last_sweep_objective = objective_metric
+        return sw, c_specs
+
+    def is_guided_sweep_current(self, slot_id: str) -> bool:
+        slot = self.slots.get(slot_id)
+        if slot is None or slot.last_sweep_result is None or slot.last_sweep_ticket is None:
+            return False
+        t = slot.last_sweep_ticket
+        return t.run_token == slot.active_run_token and t.input_key == self.current_input_key(slot)
+
+    def preview_guided_sweep_point(
+        self,
+        slot_id: str,
+        point_idx: int,
+    ) -> tuple[dict[str, Any], list[SweepConstraintFinding], ComparisonRecord]:
+        """Preview a guided 1D sweep point using ``create_preview`` and return findings + before/after delta."""
+        if not self.is_guided_sweep_current(slot_id):
+            raise ValueError("Guided sweep is stale; rerun the sweep for the current design before previewing.")
+        slot = self.slots[slot_id]
+        assert slot.last_sweep_result is not None and slot.last_sweep_axis is not None
+        sw = slot.last_sweep_result
+        stage_id, field_name = slot.last_sweep_axis
+        if not (0 <= point_idx < sw.values.size):
+            raise IndexError(f"Sweep point index {point_idx} out of range.")
+
+        new_val = float(sw.values[point_idx])
+        stage = next(st for st in slot.doc.chain.stages if st.id == stage_id)
+        updated_stage = stage.model_copy(update={field_name: new_val})
+        cand_chain = replace_stage_preserving_id(slot.doc.chain, stage_id, updated_stage)
+
+        reqs = slot.doc.requirements
+        findings = sweep_point_findings(
+            sw,
+            (point_idx,),
+            spec=reqs.spec,
+            budget=None,
+            enabled_targets=set(reqs.enabled_targets),
+            target_freq_span_hz=(float(reqs.spec.f_min_hz), float(reqs.spec.f_max_hz)),
+        )
+
+        ref_hz = float(sw.freqs_hz[slot.freq_idx])
+        ref_findings = [f for f in findings if math.isclose(f.freq_hz, ref_hz, rel_tol=1e-9, abs_tol=1.0)]
+        ref_ok = all(f.passed for f in ref_findings)
+        band_failed = [f for f in findings if not f.passed]
+        desc = (
+            f"{stage_id}.{field_name} = {new_val:g} | "
+            f"Ref ({ref_hz / 1e6:g} MHz): {'PASS' if ref_ok else 'FAIL'} | "
+            f"Evaluated band: {'PASS' if not band_failed else f'FAIL ({len(band_failed)} check(s) failed)'}"
+        )
+        preview = self.create_preview(slot_id, f"Sweep {stage_id}.{field_name}={new_val:g}", cand_chain, desc)
+        cand_doc = slot.doc.model_copy(update={"chain": cand_chain, "name": f"{slot.doc.name} (Sweep)"})
+        cmp_rec, *_ = compare_common_scenario_with_details(
+            slot.doc,
+            cand_doc,
+            common_scenario=slot.doc.scenario,
+            governing_targets=slot.doc.requirements,
+            embed_snapshots=False,
+        )
+        return preview, findings, cmp_rec

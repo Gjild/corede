@@ -45,9 +45,25 @@ uv run corede eval --preset "Direct-RF Shelter LNA (L/S-Band)"
 # 4. Import a vendor Touchstone .s2p file into the bundled src/corede/parts/cots/ library
 uv run corede import-s2p path/to/part.s2p --kind lna --non-interactive
 
-# 5. Run the full verification suite (cross-validation, invariants, locked fixtures, integration & regressions)
+# 5. Run a headless evaluation on a saved .corede.json design (browser-parity results + JSON/CSV export)
+uv run corede eval --design path/to/design.corede.json --results out.results.json --csv out.results.csv
+
+# 6. Run the full verification suite (cross-validation, invariants, locked fixtures, integration & regressions)
 uv run pytest -v
 ```
+
+## Guided Coherent Trade Workflow
+
+1. **New Design & Independent `.corede.json` Documents:** Start in the browser with **New Design** (4-step wizard: Requirements, Architecture starters, Signal Paths & Coherence, First Evaluation). Save independent `.corede.json` documents, fork revisions with **Save as New** (new `design_id`, preserved `lineage_id` for stage matching), and switch between open designs with isolated dirty state and results.
+2. **Stage Evidence Revision:** In the stage drawer, upgrade scalar datasheet ratings, preview and attach local Touchstone `.s2p` files (either **Refine Same Part** preserving stage ID and nonlinear ratings, or **Replace with Different Part** leaving unverified ratings `unknown`), or attach scoped **Bench / EVB NF Tables** to `LNA` stages with mandatory source-impedance applicability (`matched_50ohm`, `custom`, or `unknown`). Passive filter NF continues to follow modeled loss and physical temperature.
+3. **As-Evaluated & Common-Scenario Comparison:** Compare two open designs or saved results in **As evaluated** (suppresses incompatible deltas) or **Common scenario** (evaluates both on one shared grid under a governing target set). Export a replayable `.comparison.json` (embedding portable snapshots and SHA-256-verified evidence bytes) and `.comparison.csv`, optionally recording a **Decision Note** (`select_a`, `select_b`, or `defer`) outside the numerical evaluation identity.
+4. **Guided 1D Sweep:** Preview a 1D gain or attenuation sweep under the fixed resolved scenario, checking only model validity, operating headroom, and explicitly enabled targets before adopting.
+5. **Portable Evidence & Replay:** `.corede.json` embeds local `.s2p`, `.s1p`, and `.csv` bytes with SHA-256 verification and materializes them to managed scratch storage on load, so moving a design or `.comparison.json` to another directory reproduces identical physics and verdicts. Reopening a `.comparison.json` automatically replays embedded snapshots and reconciles metrics, limiting coordinates, coverage, verdicts, and solver version.
+
+## Legacy Import, Relinking & Coherent Model Scope
+
+- **Legacy Imports:** Open legacy `WorkspaceSidecar` JSONs (restoring Active, Baseline, and Drafts as independent designs without discarding any) or plain chain sidecars (identifying missing scenario/requirement fields before comparison). Use **Relink Missing Artifact** in the stage drawer if a legacy file references an unresolved external path.
+- **Common-Path Coherence Scope:** The guided workflow models **2 antenna elements and 2 simultaneous channels** sharing one common signal path with explicit channel-relative mismatch (`per_channel_clock_skew_ps`, `per_channel_rf_delay_s`), LO/clock assumptions, and temperature-aware evaluation. Separately modeled unequal `channel_chains` are rejected at the coherence boundary; 5-element / 2-channel configurations are identified as `time_multiplexed` and supported through the legacy workflow.
 
 ## Export Formats & Recovery Guarantees
 

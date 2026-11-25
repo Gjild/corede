@@ -80,6 +80,16 @@ def build_compare_panel(
             ui.button("Open Design / Result", icon="folder_open", on_click=on_open_file_dialog).props(
                 "outline dense"
             )
+            ui.button(
+                "Export Comparison JSON",
+                icon="download",
+                on_click=lambda: _export_comparison("json"),
+            ).props("outline dense no-caps")
+            ui.button(
+                "Export Comparison CSV",
+                icon="table_view",
+                on_click=lambda: _export_comparison("csv"),
+            ).props("outline dense no-caps")
 
         if not opts or len(opts) < 1:
             ui.label("Create or open two designs (or saved results) to compare.").classes("text-sm text-slate-600")
@@ -110,6 +120,37 @@ def build_compare_panel(
                 "text-xs text-slate-500"
             )
             return
+
+        # Replay verification banner (when opened from a saved ComparisonRecord JSON)
+        rep = session.compare.last_replay
+        if rep is not None:
+            banner_cls = (
+                "bg-emerald-50 border-emerald-300 text-emerald-950"
+                if rep.reconciled
+                else "bg-red-50 border-red-300 text-red-950"
+            )
+            with ui.card().classes(f"w-full border p-2.5 mb-2 gap-1 {banner_cls}"):
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                    ui.label(
+                        "Snapshot Replay: "
+                        + ("Reconciled & Decision Basis Reproduced" if rep.reconciled else "Discrepancy Detected")
+                    ).classes("text-xs font-bold")
+                    ui.button(
+                        "Open Snapshots as Editable Designs",
+                        icon="open_in_new",
+                        on_click=lambda: (session.open_comparison_snapshots(cmp_rec), refresh_compare()),
+                    ).props("outline dense size=sm no-caps")
+                ui.label(
+                    f"Solver: recorded={rep.original_solver_version}, replay={rep.replay_solver_version} "
+                    f"(changed={rep.solver_version_changed}) | "
+                    f"Snapshot A rev={cmp_rec.content_revision_a[:12]}, Snapshot B rev={cmp_rec.content_revision_b[:12]}"
+                ).classes("text-[11px]")
+                for disc in rep.discrepancies:
+                    ui.label(f"• {disc}").classes("text-[11px] font-medium")
+        elif cmp_rec.replay_capability == "inspection_only":
+            ui.label(
+                "Inspection-only comparison record (portable design snapshots absent; rerun from snapshots unavailable)."
+            ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2 mb-2")
 
         # Identity & Mode Header
         with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mb-2 gap-1"):
@@ -237,6 +278,9 @@ def build_compare_panel(
                 "flat bordered dense hide-bottom"
             ).classes("w-full mb-2")
 
+        # Engineer Decision Note (outside numerical evaluation identity)
+        _render_decision_note_panel(cmp_rec)
+
         # Interactive Comparison Trace Plot
         avail_metrics = list(cmp_rec.metrics.keys())
         if session.compare.selected_metric not in avail_metrics and avail_metrics:
@@ -322,6 +366,78 @@ def build_compare_panel(
                         adc_interface=det_b[3],
                     )
                 ).classes("flex-1 min-w-[420px]")
+
+    def _export_comparison(fmt: Literal["json", "csv"]) -> None:
+        try:
+            j_txt, c_txt, base = session.export_active_comparison()
+            if fmt == "json":
+                ui.download(j_txt.encode("utf-8"), filename=f"{base}.comparison.json")
+            else:
+                ui.download(c_txt.encode("utf-8"), filename=f"{base}.comparison.csv")
+        except Exception as exc:
+            ui.notify(str(exc), type="negative")
+
+    def _render_decision_note_panel(cmp_rec: Any) -> None:
+        dn = cmp_rec.decision_note
+        note_box: dict[str, Any] = {
+            "decision": dn.decision if dn is not None else "defer",
+            "decisive_metric": (dn.decisive_metric if dn is not None else None) or "RF_DELAY_PHASE",
+            "limitations": ", ".join(dn.coverage_limitations) if dn is not None else "",
+            "rationale": dn.rationale if dn is not None else "",
+        }
+        with ui.card().classes("w-full border border-slate-200 bg-slate-50/70 p-2.5 mb-2 gap-1.5"):
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.label("Engineer Decision Note (Annotation Outside Numerical Identity)").classes(
+                    "text-xs font-bold text-slate-800"
+                )
+                if dn is not None and dn.recorded_at_iso:
+                    ui.badge(f"Recorded {dn.recorded_at_iso}", color="positive").props("outline dense")
+            with ui.row().classes("w-full gap-2 flex-wrap"):
+                ui.select(
+                    options={
+                        "select_a": f"Carry Forward A ({cmp_rec.design_a_name})",
+                        "select_b": f"Carry Forward B ({cmp_rec.design_b_name})",
+                        "defer": "Defer Decision",
+                    },
+                    value=note_box["decision"],
+                    label="Decision",
+                    on_change=lambda e: note_box.__setitem__("decision", str(e.value)),
+                ).props("outlined dense").classes("w-64")
+                ui.select(
+                    options=list(cmp_rec.metrics.keys()) or ["MDS", "RF_DELAY_PHASE"],
+                    value=note_box["decisive_metric"] if note_box["decisive_metric"] in cmp_rec.metrics else (next(iter(cmp_rec.metrics), "MDS")),
+                    label="Decisive Metric",
+                    on_change=lambda e: note_box.__setitem__("decisive_metric", str(e.value)),
+                ).props("outlined dense").classes("w-52")
+                ui.input(
+                    "Coverage Limitations (comma-separated)",
+                    value=note_box["limitations"],
+                    on_change=lambda e: note_box.__setitem__("limitations", str(e.value or "")),
+                ).props("outlined dense").classes("flex-1 min-w-[220px]")
+            ui.textarea(
+                "Rationale (citing decisive margin, value, conditions, or coverage limitation)",
+                value=note_box["rationale"],
+                on_change=lambda e: note_box.__setitem__("rationale", str(e.value or "")),
+            ).props("outlined dense rows=2").classes("w-full")
+
+            def _save_note() -> None:
+                try:
+                    lims = [s.strip() for s in str(note_box["limitations"]).split(",") if s.strip()]
+                    session.set_decision_note(
+                        note_box["decision"],
+                        str(note_box["rationale"]),
+                        decisive_metric=str(note_box["decisive_metric"] or ""),
+                        coverage_limitations=lims,
+                    )
+                    ui.notify("Decision note saved to comparison record.", type="positive")
+                    refresh_compare()
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+
+            with ui.row().classes("w-full justify-end"):
+                ui.button("Save Decision Note", icon="save", on_click=_save_note).props(
+                    "unelevated color=primary dense size=sm no-caps"
+                )
 
     def _swap_ab() -> None:
         session.compare.source_a, session.compare.source_b = session.compare.source_b, session.compare.source_a

@@ -899,6 +899,37 @@ def generate_pdr_cdr_report(
         f'Evaluated Temps: <b>{html.escape(temps_label)}</b> | '
         f'Referenced Artifacts: <code>{html.escape(stamps_summary)}</code></div>'
     )
+    if shared_record is not None:
+        arr = shared_record.array_summary
+        skew_m = shared_record.metrics.get("CLOCK_SKEW_PHASE")
+        rfdel_m = shared_record.metrics.get("RF_DELAY_PHASE")
+        skew_vals = [v for v in (skew_m.values if skew_m else []) if v is not None]
+        rfdel_vals = [v for v in (rfdel_m.values if rfdel_m else []) if v is not None]
+        parts.append(
+            f'<div class="callout-info"><b>Shared Guided Record:</b> '
+            f'Design <code>{html.escape(shared_record.design_id)}</code> '
+            f'(rev <code>{html.escape(shared_record.content_revision[:12])}</code>) | '
+            f'Full Eval ID: <code>{html.escape(shared_record.full_short_id)}</code> '
+            f'(<code>{html.escape(shared_record.full_evaluation_id[:20])}...</code>) | '
+            f'Solver: <code>{html.escape(shared_record.solver_version)}</code> | '
+            f'Array: {arr.n_antennas} Ant / {arr.n_channels} Ch ({html.escape(arr.array_mode)}, '
+            f'guided_scope={arr.in_guided_scope})'
+            + (f' | Clock-Skew Phase max: {max(skew_vals):.2f} deg' if skew_vals else '')
+            + (f' | RF-Delay Phase (RTBW/2) max: {max(rfdel_vals):.2f} deg' if rfdel_vals else '')
+            + '</div>'
+        )
+        if shared_record.stage_evidence_summary:
+            ev_rows = "".join(
+                f"<tr><td>{html.escape(se.stage_id)}</td><td>{html.escape(se.kind)}</td>"
+                f"<td>{html.escape(se.fidelity)}</td><td>{html.escape(se.s_params_source)}</td>"
+                f"<td><b>{html.escape(se.nf_source_used)}</b></td><td>{html.escape(se.iip3_source)}</td></tr>"
+                for se in shared_record.stage_evidence_summary
+            )
+            parts.append(
+                "<table><thead><tr><th>Stage</th><th>Kind</th><th>Fidelity</th>"
+                "<th>S-Params Source</th><th>NF Source Consumed</th><th>IIP3 Source</th></tr></thead>"
+                f"<tbody>{ev_rows}</tbody></table>"
+            )
     parts.append(
         "<table><thead><tr><th>Temp Corners</th><th>Linearity Mode</th><th>PCB Iso Floor</th>"
         "<th>Active Mismatch NF Penalty</th><th>Worst VSWR Phase</th><th>Filter Stopband Cap</th>"

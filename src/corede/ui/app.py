@@ -110,7 +110,11 @@ from corede.engine import (
     sweep_pll_loop_bw,
     synthesize_gain_distribution,
 )
-from corede.engine.compare import SweepConstraintFinding, sweep_point_findings
+from corede.engine.compare import (
+    SweepConstraintFinding,
+    describe_sweep_constraints,
+    sweep_point_findings,
+)
 from corede.engine.identity import canonical_digest
 from corede.render import (
     StageTableData,
@@ -146,6 +150,7 @@ from corede.ui.session import OpenDesignSlot, WorkbenchSession
 from corede.ui.stage_editor import (
     open_add_stage_dialog,
     render_adc_drawer_actions,
+    render_stage_evidence_panel,
     render_stage_structural_actions,
 )
 from corede.ui.wizard import open_new_design_wizard
@@ -1343,6 +1348,19 @@ def index() -> None:
         open_docs_bar.refresh()
         _schedule_slot_eval(slot_id)
 
+    def _export_active_slot(fmt: Literal["json", "csv"]) -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        try:
+            j_txt, c_txt, base = session.export_active_evaluation(sl.slot_id)
+            if fmt == "json":
+                ui.download(j_txt.encode("utf-8"), filename=f"{base}.results.json")
+            else:
+                ui.download(c_txt.encode("utf-8"), filename=f"{base}.results.csv")
+        except Exception as exc:
+            ui.notify(str(exc), type="negative")
+
     def _open_new_design() -> None:
         open_new_design_wizard(
             session,
@@ -1451,6 +1469,23 @@ def index() -> None:
                     if compare_refresh_fn is not None:
                         compare_refresh_fn()
                     ui.notify(f"Imported result '{res['entry'].label}' (Inspection only).", type="info")
+                elif kind == "comparison_replay":
+                    rep = res["replay"]
+                    state.active_tab = "ab"
+                    if compare_refresh_fn is not None:
+                        compare_refresh_fn()
+                    _update_active_tab_visuals()
+                    ui.notify(
+                        "Replayed comparison from embedded snapshots: "
+                        + ("Reconciled." if rep.reconciled else f"Discrepancies: {len(rep.discrepancies)}."),
+                        type="positive" if rep.reconciled else "warning",
+                    )
+                elif kind == "comparison_inspection":
+                    state.active_tab = "ab"
+                    if compare_refresh_fn is not None:
+                        compare_refresh_fn()
+                    _update_active_tab_visuals()
+                    ui.notify("Opened inspection-only comparison record (no snapshots).", type="info")
                 elif kind == "legacy_sidecar":
                     _activate_slot(res["slot"].slot_id, evaluate_if_needed=False)
                     missing = res.get("missing_fields") or []
@@ -1818,9 +1853,9 @@ def index() -> None:
 
     drawer.on("keydown.escape", lambda: _close_drawer(restore_focus=True))
 
-    def _commit_stage_number(stage_id: str, field_name: str, widget: ui.number) -> None:
+    def _commit_stage_number(stage_id: str, field_name: str, widget: ui.number, *, allow_none: bool = False) -> None:
         raw_val = widget.value
-        if raw_val is None:
+        if raw_val is None and not allow_none:
             return
         if session.active_slot is not None:
             sl = session.active_slot
@@ -1828,12 +1863,24 @@ def index() -> None:
             if st_g is None:
                 return
             cur_v = getattr(st_g, field_name, None)
+            if raw_val is None:
+                if cur_v is None:
+                    return
+                try:
+                    session.update_stage_scalar_datasheet(sl.slot_id, stage_id, {}, clear_fields=(field_name,))
+                    _on_guided_slot_mutated(sl.slot_id)
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+                return
             new_v = int(round(float(raw_val))) if field_name == "order" else float(raw_val)
             if cur_v is not None and math.isclose(float(cur_v), float(new_v), rel_tol=1e-9, abs_tol=1e-12):
                 return
             try:
-                upd_st = st_g.model_copy(update={field_name: new_v})
-                session.update_doc(sl.slot_id, lambda doc: doc.model_copy(update={"chain": replace_stage(doc.chain, stage_id, upd_st)}))
+                if field_name in ("gain_db", "insertion_loss_db", "conversion_gain_db", "gain_delta_db", "nf_db", "iip3_dbm", "iip2_dbm", "p1db_dbm", "p_max_cw_dbm", "dc_power_w"):
+                    session.update_stage_scalar_datasheet(sl.slot_id, stage_id, {field_name: new_v})
+                else:
+                    upd_st = st_g.model_copy(update={field_name: new_v})
+                    session.update_doc(sl.slot_id, lambda doc: doc.model_copy(update={"chain": replace_stage(doc.chain, stage_id, upd_st)}))
                 _on_guided_slot_mutated(sl.slot_id)
             except Exception as exc:
                 ui.notify(str(exc), type="negative")
@@ -2038,13 +2085,25 @@ def index() -> None:
                 on_click=lambda s=stage: _apply_stage_replace(s.to_parametric()),
             ).props("outline dense color=warning").classes("mb-2")
 
-        # Structural actions
+        # Structural & evidence actions
         if session.active_slot is not None:
             render_stage_structural_actions(
                 session,
                 session.active_slot.slot_id,
                 stage,
                 on_changed=lambda: _on_guided_slot_mutated(session.active_slot.slot_id) if session.active_slot else None,
+            )
+            render_stage_evidence_panel(
+                session,
+                session.active_slot.slot_id,
+                stage,
+                on_changed=lambda: _on_guided_slot_mutated(session.active_slot.slot_id) if session.active_slot else None,
+                on_compare_open=lambda: (
+                    _on_guided_slot_mutated(session.active_slot.slot_id) if session.active_slot else None,
+                    setattr(state, "active_tab", "ab"),
+                    compare_refresh_fn() if compare_refresh_fn is not None else None,
+                    _update_active_tab_visuals(),
+                ),
             )
         else:
             with ui.row().classes("w-full gap-1 mb-3 flex-wrap"):
@@ -2071,6 +2130,7 @@ def index() -> None:
         )
 
         # Dynamic numeric editors (commit on blur / Enter; never tear down drawer mid-keystroke)
+        optional_nullable = {"iip3_dbm", "iip2_dbm", "p1db_dbm", "p_max_cw_dbm"}
         for field_name, label, lo, hi, step in _EDITABLE_STAGE_FIELDS:
             if not hasattr(stage, field_name):
                 continue
@@ -2079,21 +2139,25 @@ def index() -> None:
             if not stage.is_sparam_backed and field_name == "gain_delta_db":
                 continue
             val = getattr(stage, field_name)
-            if val is None and field_name not in ("gain_delta_db",):
+            is_clearable = (session.active_slot is not None) and (field_name in optional_nullable)
+            if val is None and field_name not in ("gain_delta_db",) and not is_clearable:
                 continue
-            num_val = 0.0 if val is None else float(val)
+            num_val = (0.0 if field_name == "gain_delta_db" else None) if val is None else float(val)
             num_inp = ui.number(
                 label=label,
                 value=num_val,
+                placeholder="unknown" if is_clearable else None,
                 min=lo,
                 max=hi,
                 step=step,
-            ).props("outlined dense").classes("w-full mb-1")
-            num_inp.on("blur", lambda _, sid=stage.id, fn=field_name, w=num_inp: _commit_stage_number(sid, fn, w))
+            ).props("outlined dense" + (" clearable" if is_clearable else "")).classes("w-full mb-1")
+            num_inp.on("blur", lambda _, sid=stage.id, fn=field_name, w=num_inp, cl=is_clearable: _commit_stage_number(sid, fn, w, allow_none=cl))
             num_inp.on(
                 "keydown.enter",
-                lambda _, sid=stage.id, fn=field_name, w=num_inp: _commit_stage_number(sid, fn, w),
+                lambda _, sid=stage.id, fn=field_name, w=num_inp, cl=is_clearable: _commit_stage_number(sid, fn, w, allow_none=cl),
             )
+            if is_clearable:
+                num_inp.on("clear", lambda _, sid=stage.id, fn=field_name, w=num_inp: _commit_stage_number(sid, fn, w, allow_none=True))
 
     with drawer:
         drawer_content()
@@ -2196,6 +2260,8 @@ def index() -> None:
                     ui.button("Open", icon="folder_open", on_click=_open_guided_file_dialog).props("outline dense size=sm no-caps")
                     ui.button("Save", icon="save", on_click=_save_active_slot).props("outline dense size=sm no-caps")
                     ui.button("Save as New", icon="call_split", on_click=_fork_active_slot).props("outline dense size=sm no-caps")
+                    ui.button("Export JSON", icon="download", on_click=lambda: _export_active_slot("json")).props("outline dense size=sm no-caps")
+                    ui.button("Export CSV", icon="table_view", on_click=lambda: _export_active_slot("csv")).props("outline dense size=sm no-caps")
                     ui.button(
                         "Legacy Presets",
                         on_click=lambda: (
@@ -2947,6 +3013,32 @@ def index() -> None:
 
     @ui.refreshable
     def sweep_status_banner() -> None:
+        if session.active_slot is not None and not state.sweep_2d_enabled:
+            sl = session.active_slot
+            reqs = sl.doc.requirements
+            scen = sl.doc.scenario
+            c_specs = describe_sweep_constraints(
+                reqs.spec,
+                None,
+                enabled_targets=set(reqs.enabled_targets),
+                max_blocker_dbm=float(scen.max_blocker_dbm),
+                freqs_hz=sl.last_record.evaluated_grid_hz if sl.last_record else None,
+                target_freq_span_hz=(float(reqs.spec.f_min_hz), float(reqs.spec.f_max_hz)),
+            )
+            with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mb-2 gap-1"):
+                ui.label(
+                    f"Guided 1D Sweep (Fixed Scenario: RBW={scen.rbw_hz/1e3:g} kHz, "
+                    f"RTBW={scen.rtbw_hz/1e6:g} MHz, T={scen.temp_c:g} °C, Blk={scen.max_blocker_dbm:g} dBm)"
+                ).classes("text-xs font-bold text-slate-800")
+                if not reqs.enabled_targets:
+                    ui.label("Enabled Targets: None (requirements verdict omitted; checking model validity & operating headroom only).").classes(
+                        "text-[11px] text-amber-900"
+                    )
+                with ui.row().classes("gap-1 flex-wrap"):
+                    for cs in c_specs:
+                        ui.badge(f"{cs.name} [{cs.source} · {cs.scope}]: {cs.limit_text}", color="blue-grey").props(
+                            "outline dense"
+                        )
         corners_s = "/".join(f"{t:+.0f}°C" for t in state.effective_temp_corners())
         if state.sweep_result is None:
             ui.label(
@@ -4059,6 +4151,16 @@ def index() -> None:
         ui.run_javascript("document.getElementById('corede-candidate')?.scrollIntoView({block:'nearest'})")
 
     def _adopt_candidate() -> None:
+        if session.active_slot is not None:
+            sl = session.active_slot
+            if not session.is_preview_current(sl.slot_id):
+                ui.notify("Scenario or design changed since preview; rerun sweep and preview again before adopting.", type="warning")
+                return
+            if session.adopt_preview(sl.slot_id):
+                _discard_candidate()
+                _on_guided_slot_mutated(sl.slot_id)
+                ui.notify("Candidate adopted into guided design. Undo is available.", type="positive")
+                return
         if pending_candidate is None or pending_candidate.source_key != state.scenario_id():
             ui.notify("Preview the candidate for the current scenario before adopting it.", type="warning")
             return
@@ -4072,6 +4174,8 @@ def index() -> None:
 
     def _discard_candidate() -> None:
         nonlocal pending_candidate
+        if session.active_slot is not None:
+            session.active_slot.pending_preview = None
         pending_candidate = None
         candidate_panel.refresh()
 
@@ -4243,6 +4347,19 @@ def index() -> None:
             ).props("outline dense no-caps")
 
     def _preview_sweep_point(indices: tuple[int, ...]) -> None:
+        if session.active_slot is not None and not state.sweep_2d_enabled:
+            sl = session.active_slot
+            if not session.is_guided_sweep_current(sl.slot_id):
+                ui.notify("Guided sweep is stale; rerun sweep first.", type="warning")
+                return
+            try:
+                prev_meta, findings, cmp_rec = session.preview_guided_sweep_point(sl.slot_id, int(indices[0]))
+            except Exception as exc:
+                ui.notify(str(exc), type="negative")
+                return
+            cand_chain = prev_meta["chain"]
+            _preview_candidate(prev_meta["title"], cand_chain, prev_meta["description"])
+            return
         result = state.sweep_result
         if result is None or state.is_sweep_stale():
             return
@@ -4326,6 +4443,17 @@ def index() -> None:
         if sweep_plot is None:
             return
         try:
+            if session.active_slot is not None and not state.sweep_2d_enabled:
+                sl = session.active_slot
+                vals = np.linspace(float(state.sweep_min), float(state.sweep_max), int(state.sweep_steps))
+                sw, _ = session.run_guided_sweep_1d(sl.slot_id, state.sweep_stage_id, state.sweep_field, vals)
+                state.sweep_result = sw
+                state.sweep_evaluated_summary = (
+                    f"Guided 1D: {state.sweep_stage_id}.{state.sweep_field} [{state.sweep_min:g}..{state.sweep_max:g}, {int(state.sweep_steps)} pts]"
+                )
+                state.sweep_source_key = state.current_sweep_request_key()
+                _refresh_sweep()
+                return
             state.ensure_domain("budget")
             if not state.is_domain_fresh("budget"):
                 raise ValueError("A current budget is required for sweep feasibility.")
@@ -4381,6 +4509,34 @@ def index() -> None:
 
     def _download_pdr_cdr_report() -> None:
         try:
+            if session.active_slot is not None:
+                sl = session.active_slot
+                if sl.last_record is None or sl.result_stale:
+                    session.evaluate_slot_sync(sl.slot_id)
+                    _sync_legacy_state_from_slot(sl)
+                if sl.last_record is not None:
+                    rec = sl.last_record
+                    rep_chain = sl.last_resolved_chain or sl.doc.chain
+                    rep_freqs = np.asarray(rec.evaluated_grid_hz, dtype=float)
+                    html_doc = generate_pdr_cdr_report(
+                        rep_chain,
+                        rep_freqs,
+                        spec=sl.doc.requirements.spec,
+                        conservatism=sl.doc.scenario.conservatism,
+                        temp_c=sl.doc.scenario.temp_c,
+                        cascade_result=sl.last_cascade,
+                        coherence_result=sl.last_coherence,
+                        adc_interface=sl.last_adc_res,
+                        ladder_corner_c=sl.doc.reference_view.ladder_corner_c,
+                        max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
+                        ref_freq_idx=sl.freq_idx,
+                        shared_record=rec,
+                    )
+                    ui.download(
+                        html_doc.encode("utf-8"),
+                        filename=_safe_filename(sl.doc.name, f"_{rec.full_short_id}_pdr_cdr_report.html"),
+                    )
+                    return
             # Ensure all diagnostic domains are freshly computed for the active revision
             state.recompute(full=True)
             context = state.report_context()

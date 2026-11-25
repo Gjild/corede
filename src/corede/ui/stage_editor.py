@@ -11,7 +11,12 @@ from typing import Literal
 
 from nicegui import ui
 
-from corede.engine import RFNode, allocate_stage_id
+from corede.engine import LNA, RFNode, allocate_stage_id
+from corede.ui.evidence_dialog import (
+    open_bench_nf_dialog,
+    open_relink_artifact_dialog,
+    open_s2p_or_replace_dialog,
+)
 from corede.ui.session import WorkbenchSession
 
 STAGE_KIND_OPTIONS: dict[str, str] = {
@@ -197,6 +202,89 @@ def render_stage_structural_actions(
             color="negative",
             on_click=lambda: _safe_exec(lambda: session.delete_stage(slot_id, stage.id), on_changed),
         ).props("dense outline")
+
+
+def render_stage_evidence_panel(
+    session: WorkbenchSession,
+    slot_id: str,
+    stage: RFNode,
+    *,
+    on_changed: Callable[[], None],
+    on_compare_open: Callable[[], None],
+) -> None:
+    """Render per-parameter evidence provenance, active NF source, and revision actions."""
+    slot = session.slots[slot_id]
+    nf_src_consumed = (
+        slot.last_record.stage_evidence_summary
+        if slot.last_record is not None
+        else []
+    )
+    stage_ev = next((s for s in nf_src_consumed if s.stage_id == stage.id), None)
+
+    with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mb-2 gap-1"):
+        ui.label("Parameter Evidence & Active Solver Source").classes("text-xs font-bold text-slate-800")
+        if stage_ev is not None:
+            ui.label(f"Active NF source consumed: {stage_ev.nf_source_used}").classes(
+                "text-[11px] font-semibold text-blue-900"
+            )
+        for grp in ("s_params", "nf", "iip3", "p1db", "p_max_cw"):
+            prov = stage.get_param_provenance(grp)
+            span_txt = (
+                f" [{prov.freq_span_hz[0]/1e6:g}–{prov.freq_span_hz[1]/1e6:g} MHz]"
+                if prov.freq_span_hz is not None
+                else ""
+            )
+            synth_txt = " · synthetic" if prov.is_synthetic else ""
+            ui.label(f"{grp}: {prov.source}{span_txt}{synth_txt}").classes("text-[11px] text-slate-700")
+        if isinstance(stage, LNA) and stage.nf_vs_freq_hz:
+            ui.label(
+                f"Bench NF source condition: {stage.nf_table_source_condition or 'matched_50ohm'}"
+                + (f" ({stage.nf_table_source_z0_ohm:g} Ω)" if stage.nf_table_source_z0_ohm else "")
+            ).classes("text-[11px] text-slate-700")
+
+        with ui.row().classes("w-full gap-1 mt-1 flex-wrap"):
+            if hasattr(stage, "s2p_path"):
+                ui.button(
+                    "Attach .s2p / Replace Part",
+                    icon="upload_file",
+                    on_click=lambda: open_s2p_or_replace_dialog(
+                        session,
+                        slot_id,
+                        stage,
+                        on_applied=on_changed,
+                        on_applied_and_compare=on_compare_open,
+                    ),
+                ).props("outline dense size=sm no-caps color=primary")
+            if isinstance(stage, LNA):
+                ui.button(
+                    "Attach Bench NF Table",
+                    icon="table_chart",
+                    on_click=lambda: open_bench_nf_dialog(
+                        session,
+                        slot_id,
+                        stage,
+                        on_applied=on_changed,
+                        on_applied_and_compare=on_compare_open,
+                    ),
+                ).props("outline dense size=sm no-caps color=teal")
+            elif stage.is_passive:
+                ui.label("Passive filter NF follows modeled loss & physical temperature.").classes(
+                    "text-[10px] text-slate-500"
+                )
+            if getattr(stage, "s2p_path", None) is not None:
+                has_embedded = any(
+                    b.stage_id == stage.id and b.field_name == "s2p_path" and b.artifact_id in slot.doc.artifacts
+                    for b in slot.doc.evidence_bindings
+                )
+                if not has_embedded and not stage.s2p_path.exists():  # type: ignore[union-attr]
+                    ui.button(
+                        "Relink Missing .s2p",
+                        icon="link",
+                        color="warning",
+                        on_click=lambda: open_relink_artifact_dialog(
+                            session, slot_id, stage, field_name="s2p_path", on_relinked=on_changed
+                        ),
+                    ).props("unelevated dense size=sm no-caps")
 
 
 def render_adc_drawer_actions(

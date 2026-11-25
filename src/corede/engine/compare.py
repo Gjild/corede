@@ -829,6 +829,98 @@ class SweepConstraintFinding(BaseModel):
     passed: bool
     margin: float | None = None
     unit: str = "dB"
+    source: Literal["model_validity", "operating_constraint", "enabled_target", "budget_envelope"] = "operating_constraint"
+    scope: str = "evaluated_band"
+    evidence_status: str = "IN_COVERAGE"
+
+
+class SweepConstraintSpec(BaseModel):
+    """Summary of a constraint checked by a parametric sweep."""
+
+    name: str
+    source: Literal["model_validity", "operating_constraint", "enabled_target", "budget_envelope"]
+    limit_text: str
+    scope: str
+
+
+def describe_sweep_constraints(
+    spec: RequirementSpec | None,
+    budget: SystemBudget | None = None,
+    *,
+    enabled_targets: set[str] | None = None,
+    max_blocker_dbm: float = -30.0,
+    freqs_hz: np.ndarray | Sequence[float] | None = None,
+    target_freq_span_hz: tuple[float, float] | None = None,
+) -> list[SweepConstraintSpec]:
+    """List the exact constraints, sources, and scopes checked by a sweep."""
+    eval_scope = (
+        f"{float(freqs_hz[0]) / 1e6:g}–{float(freqs_hz[-1]) / 1e6:g} MHz"
+        if freqs_hz is not None and len(freqs_hz) >= 2
+        else "evaluated_band"
+    )
+    out: list[SweepConstraintSpec] = [
+        SweepConstraintSpec(
+            name="Valid cascade noise figure",
+            source="model_validity",
+            limit_text="finite NF_IEEE",
+            scope=eval_scope,
+        ),
+        SweepConstraintSpec(
+            name="Stage P1dB headroom",
+            source="operating_constraint",
+            limit_text=f">= 0 dB @ {max_blocker_dbm:g} dBm blocker",
+            scope=eval_scope,
+        ),
+    ]
+    if spec is not None:
+        t_lo, t_hi = target_freq_span_hz or (float(spec.f_min_hz), float(spec.f_max_hz))
+        t_scope = f"{t_lo / 1e6:g}–{t_hi / 1e6:g} MHz"
+        if enabled_targets is None or "SFDR3" in enabled_targets:
+            out.append(
+                SweepConstraintSpec(
+                    name="Thermal SFDR3",
+                    source="enabled_target",
+                    limit_text=f">= {spec.sfdr3_db:g} dB",
+                    scope=t_scope,
+                )
+            )
+        if enabled_targets is None or "SFDR2" in enabled_targets:
+            out.append(
+                SweepConstraintSpec(
+                    name="Thermal SFDR2",
+                    source="enabled_target",
+                    limit_text=f">= {spec.sfdr2_db:g} dB",
+                    scope=t_scope,
+                )
+            )
+        if spec.target_mds_dbm is not None and (enabled_targets is None or "MDS" in enabled_targets):
+            out.append(
+                SweepConstraintSpec(
+                    name="RBW sensitivity",
+                    source="enabled_target",
+                    limit_text=f"<= {spec.target_mds_dbm:g} dBm",
+                    scope=t_scope,
+                )
+            )
+        if spec.max_dc_power_w is not None and (enabled_targets is None or "MAX_DC_POWER" in enabled_targets):
+            out.append(
+                SweepConstraintSpec(
+                    name="DC power",
+                    source="enabled_target",
+                    limit_text=f"<= {spec.max_dc_power_w:g} W",
+                    scope="chain_total",
+                )
+            )
+    if budget is not None and budget.bands:
+        out.append(
+            SweepConstraintSpec(
+                name="Budget envelope (NF / IIP3 / Gain)",
+                source="budget_envelope",
+                limit_text="band-indexed SystemBudget",
+                scope=eval_scope,
+            )
+        )
+    return out
 
 
 def _compute_feasible_mask(
@@ -847,17 +939,37 @@ def _compute_feasible_mask(
     band_id: str | None = None,
     findings: list[SweepConstraintFinding] | None = None,
     enabled_targets: set[str] | None = None,
+    target_freq_span_hz: tuple[float, float] | None = None,
     iip3_missing_stages: Sequence[str] = (),
+    per_point_iip3_missing: Sequence[Sequence[str]] | None = None,
+    noise_extrapolated_mask: np.ndarray | None = None,
+    noise_source_unverified_stages: Sequence[str] = (),
 ) -> np.ndarray | None:
-    if spec is None and budget is None:
+    if spec is None and budget is None and enabled_targets is None:
         return None
     mask = np.ones_like(nf_ieee_db, dtype=bool)
+    eval_scope_str = (
+        f"{float(freqs[0]) / 1e6:g}–{float(freqs[-1]) / 1e6:g} MHz"
+        if freqs.size >= 2
+        else "evaluated_band"
+    )
 
     def check(
-        name: str, actual: np.ndarray, limit: float, *,
-        upper: bool = False, f_idx: int | None = None, unit: str = "dB",
+        name: str,
+        actual: np.ndarray,
+        limit: float,
+        *,
+        upper: bool = False,
+        f_idx: int | None = None,
+        unit: str = "dB",
+        source: Literal["model_validity", "operating_constraint", "enabled_target", "budget_envelope"] = "operating_constraint",
+        scope: str = eval_scope_str,
+        freq_mask: np.ndarray | None = None,
+        evidence_status: str = "IN_COVERAGE",
     ) -> None:
         passed = actual <= limit if upper else actual >= limit
+        if freq_mask is not None:
+            passed = np.where(freq_mask, passed, True)
         if f_idx is None:
             mask[:] &= passed
         else:
@@ -867,43 +979,116 @@ def _compute_feasible_mask(
         # Findings are requested with the frequency series of one parameter point.
         margins = limit - actual if upper else actual - limit
         for idx in range(freqs.size) if f_idx is None else (f_idx,):
+            if freq_mask is not None and not bool(freq_mask[idx]):
+                continue
             margin = float(margins[idx] if f_idx is None else margins)
-            findings.append(SweepConstraintFinding(
-                name=name, freq_hz=float(freqs[idx]),
-                passed=bool(passed[idx] if f_idx is None else passed),
-                margin=margin if np.isfinite(margin) else None, unit=unit,
-            ))
+            findings.append(
+                SweepConstraintFinding(
+                    name=name,
+                    freq_hz=float(freqs[idx]),
+                    passed=bool(passed[idx] if f_idx is None else passed),
+                    margin=margin if np.isfinite(margin) else None,
+                    unit=unit,
+                    source=source,
+                    scope=scope,
+                    evidence_status=evidence_status,
+                )
+            )
 
     mask &= np.isfinite(nf_ieee_db)
     if findings is not None:
         findings.extend(
-            SweepConstraintFinding(name="Valid cascade noise figure", freq_hz=float(freqs[i]), passed=False)
+            SweepConstraintFinding(
+                name="Valid cascade noise figure",
+                freq_hz=float(freqs[i]),
+                passed=False,
+                source="model_validity",
+                scope=eval_scope_str,
+                evidence_status="INVALID",
+            )
             for i in np.flatnonzero(~np.isfinite(nf_ieee_db))
         )
-    check("Stage P1dB headroom", min_p1db_margin_db, 0.0)
+    check(
+        "Stage P1dB headroom",
+        min_p1db_margin_db,
+        0.0,
+        source="operating_constraint",
+        scope=eval_scope_str,
+    )
     if spec is not None:
+        t_lo, t_hi = target_freq_span_hz or (float(spec.f_min_hz), float(spec.f_max_hz))
+        t_tol = 1e-6 * np.maximum(1.0, np.abs(freqs))
+        in_target_scope = (freqs >= t_lo - t_tol) & (freqs <= t_hi + t_tol)
+        target_scope_str = f"{t_lo / 1e6:g}–{t_hi / 1e6:g} MHz"
+        noise_ev_status = (
+            "EXTRAPOLATED"
+            if (noise_extrapolated_mask is not None and bool(np.any(noise_extrapolated_mask)))
+            else ("SOURCE_UNVERIFIED" if noise_source_unverified_stages else "IN_COVERAGE")
+        )
+
         if enabled_targets is None or "SFDR3" in enabled_targets:
+            if per_point_iip3_missing is not None:
+                for p_idx, m_stages in enumerate(per_point_iip3_missing):
+                    if m_stages:
+                        mask[p_idx, ...] = False
             if iip3_missing_stages:
                 mask[:] = False
                 if findings is not None:
-                    for freq in freqs:
+                    for idx_f, freq in enumerate(freqs):
+                        if not bool(in_target_scope[idx_f]):
+                            continue
                         findings.append(
                             SweepConstraintFinding(
                                 name=f"Thermal SFDR3 (missing IIP3: {', '.join(iip3_missing_stages)})",
                                 freq_hz=float(freq),
                                 passed=False,
                                 unit="dB",
+                                source="enabled_target",
+                                scope=target_scope_str,
+                                evidence_status=f"MISSING_IIP3 ({', '.join(iip3_missing_stages)})",
                             )
                         )
             else:
-                check("Thermal SFDR3", sfdr3_thermal_db, spec.sfdr3_db)
+                check(
+                    "Thermal SFDR3",
+                    sfdr3_thermal_db,
+                    spec.sfdr3_db,
+                    source="enabled_target",
+                    scope=target_scope_str,
+                    freq_mask=in_target_scope if enabled_targets is not None else None,
+                    evidence_status=noise_ev_status,
+                )
         if enabled_targets is None or "SFDR2" in enabled_targets:
-            check("Thermal SFDR2", sfdr2_thermal_db, spec.sfdr2_db)
+            check(
+                "Thermal SFDR2",
+                sfdr2_thermal_db,
+                spec.sfdr2_db,
+                source="enabled_target",
+                scope=target_scope_str,
+                freq_mask=in_target_scope if enabled_targets is not None else None,
+            )
         if spec.target_mds_dbm is not None and (enabled_targets is None or "MDS" in enabled_targets):
-            check("RBW sensitivity", mds_rbw_dbm, spec.target_mds_dbm, upper=True)
+            check(
+                "RBW sensitivity",
+                mds_rbw_dbm,
+                spec.target_mds_dbm,
+                upper=True,
+                source="enabled_target",
+                scope=target_scope_str,
+                freq_mask=in_target_scope if enabled_targets is not None else None,
+                evidence_status=noise_ev_status,
+            )
         if spec.max_dc_power_w is not None and (enabled_targets is None or "MAX_DC_POWER" in enabled_targets):
             dc = np.broadcast_to(np.asarray(dc_power_w)[..., None], nf_ieee_db.shape)
-            check("DC power", dc, spec.max_dc_power_w, upper=True, unit="W")
+            check(
+                "DC power",
+                dc,
+                spec.max_dc_power_w,
+                upper=True,
+                unit="W",
+                source="enabled_target",
+                scope="chain_total",
+            )
     if budget is not None and budget.bands:
         if band_id is not None and band_id not in budget.bands:
             raise KeyError(f"Budget band_id '{band_id}' not found in SystemBudget bands {list(budget.bands.keys())}.")
@@ -914,12 +1099,28 @@ def _compute_feasible_mask(
             if not covering:
                 mask[..., idx] = False
                 if findings is not None:
-                    findings.append(SweepConstraintFinding(name="Budget frequency coverage", freq_hz=float(freq), passed=False))
+                    findings.append(
+                        SweepConstraintFinding(
+                            name="Budget frequency coverage",
+                            freq_hz=float(freq),
+                            passed=False,
+                            source="budget_envelope",
+                            scope=eval_scope_str,
+                        )
+                    )
                 continue
             for band in covering:
                 def band_check(name: str, values: np.ndarray, limits: np.ndarray, *, upper: bool = False) -> None:
                     limit = _interp_strict_nan_at(freq, band.freqs_hz, limits)
-                    check(f"{name} ({band.band_id})", values[..., idx], limit, upper=upper, f_idx=idx)
+                    check(
+                        f"{name} ({band.band_id})",
+                        values[..., idx],
+                        limit,
+                        upper=upper,
+                        f_idx=idx,
+                        source="budget_envelope",
+                        scope=f"{band.freqs_hz[0] / 1e6:g}–{band.freqs_hz[-1] / 1e6:g} MHz",
+                    )
 
                 band_check("Maximum NF", nf_ieee_db, band.max_nf_db, upper=True)
                 band_check("Minimum IIP3", iip3_dbm, band.min_iip3_dbm)
@@ -937,15 +1138,29 @@ def sweep_point_findings(
     budget: SystemBudget | None,
     band_id: str | None = None,
     enabled_targets: set[str] | None = None,
+    target_freq_span_hz: tuple[float, float] | None = None,
     iip3_missing_stages: Sequence[str] = (),
 ) -> list[SweepConstraintFinding]:
     """Explain the same constraint mask used by the plots for one parameter setting."""
+    eff_missing = list(iip3_missing_stages)
+    noise_extrap: np.ndarray | None = None
+    noise_unver: Sequence[str] = ()
+    if isinstance(result, Sweep1DResult) and len(point) == 1 and 0 <= point[0] < len(result.results):
+        pt_res = result.results[point[0]]
+        if not eff_missing:
+            eff_missing = list(pt_res.iip3_missing_stages)
+        noise_extrap = pt_res.noise_extrapolated_mask
+        noise_unver = pt_res.noise_source_unverified_stages
     findings: list[SweepConstraintFinding] = []
     _compute_feasible_mask(
         result.freqs_hz, result.nf_ieee_db[point], result.iip3_dbm[point], result.mds_rbw_dbm[point],
         result.sfdr3_thermal_db[point], result.sfdr2_thermal_db[point], result.min_p1db_margin_db[point],
         result.g_t_tot_db[point], result.dc_power_w[point], spec, budget, band_id=band_id, findings=findings,
-        enabled_targets=enabled_targets, iip3_missing_stages=iip3_missing_stages,
+        enabled_targets=enabled_targets,
+        target_freq_span_hz=target_freq_span_hz,
+        iip3_missing_stages=eff_missing,
+        noise_extrapolated_mask=noise_extrap,
+        noise_source_unverified_stages=noise_unver,
     )
     return findings
 
@@ -996,6 +1211,8 @@ def sweep_2d(
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
     band_id: str | None = None,
+    enabled_targets: set[str] | None = None,
+    target_freq_span_hz: tuple[float, float] | None = None,
     **eval_kwargs: Any,
 ) -> Sweep2DResult:
     """Evaluate a 2D Pareto parametric grid using native Pydantic .model_copy(update=...)."""
@@ -1082,6 +1299,8 @@ def sweep_2d(
         spec,
         budget,
         band_id=band_id,
+        enabled_targets=enabled_targets,
+        target_freq_span_hz=target_freq_span_hz,
     )
     pareto_mask = _compute_pareto_mask(nf_ieee_db, iip3_dbm, feasible_mask)
 
@@ -1121,6 +1340,8 @@ def sweep(
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
     band_id: str | None = None,
+    enabled_targets: set[str] | None = None,
+    target_freq_span_hz: tuple[float, float] | None = None,
     **eval_kwargs: Any,
 ) -> Sweep1DResult | Sweep2DResult:
     """Evaluate a 1D or 2D parametric trade sweep using native Pydantic .model_copy(update=...).
@@ -1145,6 +1366,8 @@ def sweep(
             spec=spec,
             budget=budget,
             band_id=band_id,
+            enabled_targets=enabled_targets,
+            target_freq_span_hz=target_freq_span_hz,
             **eval_kwargs,
         )
 
@@ -1229,6 +1452,9 @@ def sweep(
         spec,
         budget,
         band_id=band_id,
+        enabled_targets=enabled_targets,
+        target_freq_span_hz=target_freq_span_hz,
+        per_point_iip3_missing=[r.iip3_missing_stages for r in results],
     )
 
     return Sweep1DResult(

@@ -122,7 +122,7 @@ def extract_touchstone_noise_si(
     warnings: list[AuditWarning] = []
     if net.rn is not None:
         skrf_rn = np.asarray(np.real(net.rn), dtype=float)
-        if not np.allclose(rn_ohm, skrf_rn, rtol=1e-5, atol=1e-9):
+        if skrf_rn.shape == rn_ohm.shape and not np.allclose(rn_ohm, skrf_rn, rtol=1e-5, atol=1e-9):
             warnings.append(
                 AuditWarning(
                     code="TOUCHSTONE_RN_MISMATCH",

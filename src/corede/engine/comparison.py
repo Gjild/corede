@@ -29,7 +29,7 @@ from corede.engine.evaluation import (
     evaluate_design_with_details,
     resolve_evaluation_grid,
 )
-from corede.engine.evidence import embed_chain_artifacts
+from corede.engine.evidence import ArtifactMaterializer, embed_chain_artifacts
 from corede.engine.identity import get_solver_version
 
 _METRIC_REDUCTION: dict[str, Literal["max", "min", "point"]] = {
@@ -490,9 +490,12 @@ def compare_common_scenario_with_details(
     same_lineage = doc_a.lineage_id == doc_b.lineage_id
     if same_lineage:
         try:
+            mat = ArtifactMaterializer()
+            ch_a_mat = mat.resolve_chain_artifacts(doc_a.chain, doc_a.artifacts, doc_a.evidence_bindings)
+            ch_b_mat = mat.resolve_chain_artifacts(doc_b.chain, doc_b.artifacts, doc_b.evidence_bindings)
             sd = diff_chains(
-                doc_a.chain,
-                doc_b.chain,
+                ch_a_mat,
+                ch_b_mat,
                 shared_grid,
                 max_blocker_dbm=common_scenario.max_blocker_dbm,
                 conservatism=common_scenario.conservatism,
@@ -629,6 +632,10 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
         if m_rep is None:
             discrepancies.append(f"Metric '{m_name}' missing on replay.")
             continue
+        if m_orig.delta_available != m_rep.delta_available:
+            discrepancies.append(
+                f"Metric '{m_name}' delta_available mismatch: {m_orig.delta_available} vs {m_rep.delta_available}."
+            )
         if not _float_match(m_orig.worst_a, m_rep.worst_a):
             discrepancies.append(f"Metric '{m_name}' worst_a mismatch: {m_orig.worst_a} vs {m_rep.worst_a}.")
         if not _float_match(m_orig.worst_b, m_rep.worst_b):
@@ -637,9 +644,30 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
             discrepancies.append(f"Metric '{m_name}' worst_delta mismatch: {m_orig.worst_delta} vs {m_rep.worst_delta}.")
         if not _float_match(m_orig.limiting_freq_a_hz, m_rep.limiting_freq_a_hz):
             discrepancies.append(f"Metric '{m_name}' limiting_freq_a mismatch.")
+        if not _float_match(m_orig.limiting_temp_a_c, m_rep.limiting_temp_a_c):
+            discrepancies.append(f"Metric '{m_name}' limiting_temp_a mismatch.")
         if not _float_match(m_orig.limiting_freq_b_hz, m_rep.limiting_freq_b_hz):
             discrepancies.append(f"Metric '{m_name}' limiting_freq_b mismatch.")
-        if m_orig.evidence_qual_a != m_rep.evidence_qual_a or m_orig.evidence_qual_b != m_rep.evidence_qual_b:
+        if not _float_match(m_orig.limiting_temp_b_c, m_rep.limiting_temp_b_c):
+            discrepancies.append(f"Metric '{m_name}' limiting_temp_b mismatch.")
+        if len(m_orig.common_freqs_hz) != len(m_rep.common_freqs_hz) or any(
+            not _float_match(fa, fb) for fa, fb in zip(m_orig.common_freqs_hz, m_rep.common_freqs_hz)
+        ):
+            discrepancies.append(f"Metric '{m_name}' common_freqs_hz mismatch.")
+        elif (
+            len(m_orig.values_a) != len(m_rep.values_a)
+            or any(not _float_match(va, vb) for va, vb in zip(m_orig.values_a, m_rep.values_a))
+            or len(m_orig.values_b) != len(m_rep.values_b)
+            or any(not _float_match(va, vb) for va, vb in zip(m_orig.values_b, m_rep.values_b))
+            or len(m_orig.pointwise_deltas) != len(m_rep.pointwise_deltas)
+            or any(not _float_match(va, vb) for va, vb in zip(m_orig.pointwise_deltas, m_rep.pointwise_deltas))
+        ):
+            discrepancies.append(f"Metric '{m_name}' pointwise series mismatch.")
+        if (
+            m_orig.evidence_qual_a != m_rep.evidence_qual_a
+            or m_orig.evidence_qual_b != m_rep.evidence_qual_b
+            or m_orig.delta_qualification != m_rep.delta_qualification
+        ):
             discrepancies.append(f"Metric '{m_name}' evidence qualification changed.")
 
     for label, rows_o, rows_r in (
@@ -658,6 +686,14 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
                 discrepancies.append(f"Target {label}.{ro.metric} value mismatch: {ro.nominal_value} vs {rr.nominal_value}.")
             if not _float_match(ro.nominal_margin, rr.nominal_margin):
                 discrepancies.append(f"Target {label}.{ro.metric} margin mismatch: {ro.nominal_margin} vs {rr.nominal_margin}.")
+            if not _float_match(ro.limiting_freq_hz, rr.limiting_freq_hz):
+                discrepancies.append(f"Target {label}.{ro.metric} limiting_freq_hz mismatch.")
+            if not _float_match(ro.limiting_temp_c, rr.limiting_temp_c):
+                discrepancies.append(f"Target {label}.{ro.metric} limiting_temp_c mismatch.")
+            if ro.evidence_qualification != rr.evidence_qualification or ro.evidence_status != rr.evidence_status:
+                discrepancies.append(f"Target {label}.{ro.metric} evidence qualification/status mismatch.")
+            if ro.evaluated_conditions != rr.evaluated_conditions:
+                discrepancies.append(f"Target {label}.{ro.metric} evaluated_conditions mismatch.")
 
     reconciled = len(discrepancies) == 0
     return ReplayVerificationResult(

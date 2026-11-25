@@ -465,7 +465,9 @@ def _stage_noise_temp(
     SPEC_v10 Section 3.3.1 Eq #3 & Pozar Eq. 12.23:
     - Passive (or bypassed active): F = 1 + (1/G_A - 1) * (T_phys / T0),
       i.e. T_e = T_phys * (1/G_A - 1).
-    - EVB measured NF(f) CSV table (`nf_vs_freq_hz`) interpolated in linear F domain.
+    - EVB measured NF(f) CSV table (`nf_vs_freq_hz`) interpolated in linear F domain;
+      checks `nf_table_source_condition` ("matched_50ohm", "custom" against
+      `Gamma_meas = (Z_meas - Z0) / (Z_meas + Z0)`, or "unknown").
     - Active with full noise parameters (F_min, Gamma_opt, R_n in SI Ohms):
       F = F_min + 4*(R_n/Z0)*|Gamma_S - Gamma_opt|^2 / ((1 - |Gamma_S|^2)*|1 + Gamma_opt|^2).
     - Active with scalar 50-Ohm NF: emits ACTIVE_MISMATCH_NF_UNCERTAINTY when |Gamma_S| > 0.05
@@ -513,6 +515,7 @@ def _stage_noise_temp(
                 )
             )
         src_cond = getattr(stage, "nf_table_source_condition", None)
+        src_z0 = getattr(stage, "nf_table_source_z0_ohm", None)
         if src_cond == "unknown":
             warnings.append(
                 AuditWarning(
@@ -526,6 +529,28 @@ def _stage_noise_temp(
                     details={"source_condition": "unknown"},
                 )
             )
+        elif src_cond == "custom" and src_z0 is not None:
+            gamma_meas = (float(src_z0) - z0_k) / (float(src_z0) + z0_k)
+            delta_g = np.abs(gamma_s_k - gamma_meas)
+            if np.any(delta_g > 0.05):
+                worst_idx = int(np.argmax(delta_g)) % freqs_hz.size
+                warnings.append(
+                    AuditWarning(
+                        code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
+                        severity=WarningSeverity.WARNING,
+                        stage_id=stage.id,
+                        freq_hz=float(freqs_hz[worst_idx]),
+                        message=(
+                            f"Active stage '{stage.id}' bench NF table ({float(src_z0):.1f}-Ohm source) evaluated under "
+                            f"mismatched source |Gamma_S - Gamma_meas|={float(np.max(delta_g)):.3f} > 0.05."
+                        ),
+                        details={
+                            "max_abs_gamma_delta": float(np.max(delta_g)),
+                            "source_condition": "custom",
+                            "source_impedance_ohm": float(src_z0),
+                        },
+                    )
+                )
         elif (src_cond is None or src_cond == "matched_50ohm") and np.any(np.abs(gamma_s_k) > 0.05):
             worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
             warnings.append(

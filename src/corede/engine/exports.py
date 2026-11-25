@@ -146,14 +146,21 @@ def export_evaluation_csv(record: SharedEvaluationRecord, path: Path | str | Non
 
 
 def export_comparison_csv(record: ComparisonRecord, path: Path | str | None = None) -> str:
-    """Export unrounded A/B comparison metrics and deltas to CSV (empty numeric cell + status for omitted)."""
+    """Export unrounded A/B comparison metrics, target verdicts, and decision note to CSV."""
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow([
         "mode",
         "replay_capability",
+        "solver_version",
         "design_a_id",
+        "design_a_name",
+        "content_revision_a",
+        "full_evaluation_id_a",
         "design_b_id",
+        "design_b_name",
+        "content_revision_b",
+        "full_evaluation_id_b",
         "metric",
         "row_kind",
         "freq_hz",
@@ -175,13 +182,23 @@ def export_comparison_csv(record: ComparisonRecord, path: Path | str | None = No
         "delta_qualification",
         "reason",
     ])
+    prefix = [
+        record.mode,
+        record.replay_capability,
+        record.solver_version,
+        record.design_a_id,
+        record.design_a_name,
+        record.content_revision_a,
+        record.full_evaluation_id_a,
+        record.design_b_id,
+        record.design_b_name,
+        record.content_revision_b,
+        record.full_evaluation_id_b,
+    ]
     for m_name, mc in record.metrics.items():
         status_str = "AVAILABLE" if mc.delta_available else "OMITTED"
         writer.writerow([
-            record.mode,
-            record.replay_capability,
-            record.design_a_id,
-            record.design_b_id,
+            *prefix,
             m_name,
             "summary",
             "",
@@ -205,10 +222,7 @@ def export_comparison_csv(record: ComparisonRecord, path: Path | str | None = No
         ])
         for f_hz, va, vb, d in zip(mc.common_freqs_hz, mc.values_a, mc.values_b, mc.pointwise_deltas):
             writer.writerow([
-                record.mode,
-                record.replay_capability,
-                record.design_a_id,
-                record.design_b_id,
+                *prefix,
                 m_name,
                 "point",
                 repr(float(f_hz)),
@@ -230,9 +244,68 @@ def export_comparison_csv(record: ComparisonRecord, path: Path | str | None = No
                 mc.delta_qualification,
                 mc.delta_unavailable_reason or "",
             ])
+    map_a = {r.metric: r for r in record.target_rows_a}
+    map_b = {r.metric: r for r in record.target_rows_b}
+    for m_k in list(dict.fromkeys([*map_a.keys(), *map_b.keys()])):
+        ra = map_a.get(m_k)
+        rb = map_b.get(m_k)
+        ref_r = ra or rb
+        assert ref_r is not None
+        writer.writerow([
+            *prefix,
+            m_k,
+            "target",
+            "",
+            "" if (ra is None or ra.nominal_value is None) else repr(float(ra.nominal_value)),
+            "" if (rb is None or rb.nominal_value is None) else repr(float(rb.nominal_value)),
+            "" if (ra is None or rb is None or ra.nominal_value is None or rb.nominal_value is None) else repr(float(rb.nominal_value - ra.nominal_value)),
+            ref_r.unit,
+            _delta_unit_str(ref_r.unit),
+            "target_verdict",
+            "",
+            f"{ref_r.operator} {'' if ref_r.limit is None else repr(float(ref_r.limit))}",
+            "" if (ra is None or ra.limiting_freq_hz is None) else repr(float(ra.limiting_freq_hz)),
+            "" if (ra is None or ra.limiting_temp_c is None) else repr(float(ra.limiting_temp_c)),
+            "" if (rb is None or rb.limiting_freq_hz is None) else repr(float(rb.limiting_freq_hz)),
+            "" if (rb is None or rb.limiting_temp_c is None) else repr(float(rb.limiting_temp_c)),
+            f"A={ra.status.value if ra else 'N/A'}; B={rb.status.value if rb else 'N/A'}",
+            ra.evidence_qualification if ra else "not_applicable",
+            rb.evidence_qualification if rb else "not_applicable",
+            f"margin_a={'' if (ra is None or ra.nominal_margin is None) else repr(float(ra.nominal_margin))}; margin_b={'' if (rb is None or rb.nominal_margin is None) else repr(float(rb.nominal_margin))}",
+            (ra.note if ra and ra.note else "") or (rb.note if rb and rb.note else ""),
+        ])
+    if record.decision_note is not None:
+        dn = record.decision_note
+        writer.writerow([
+            *prefix,
+            dn.decisive_metric or "",
+            "decision_note",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            dn.decision,
+            "",
+            "",
+            "",
+            "",
+            "RECORDED",
+            "",
+            "",
+            "; ".join(dn.coverage_limitations),
+            dn.rationale,
+        ])
     text = buf.getvalue()
     if path is not None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
     return text
+
+
+def _delta_unit_str(unit: str) -> str:
+    return "dB" if unit == "dBm" else unit

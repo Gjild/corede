@@ -279,15 +279,32 @@ def embed_chain_artifacts(
             key = (node.id, attr, None)
             p = Path(val)
             if p.exists() and p.is_file():
-                art = EmbeddedArtifact.from_file(p)
+                raw_bytes = p.read_bytes()
+                sha = hashlib.sha256(raw_bytes).hexdigest()
+                existing_b = bindings_by_key.get(key)
+                if (
+                    existing_b is not None
+                    and existing_b.artifact_id is not None
+                    and existing_b.artifact_id in artifacts
+                    and artifacts[existing_b.artifact_id].sha256 == sha
+                ):
+                    continue
+                art = EmbeddedArtifact.from_bytes(
+                    raw_bytes,
+                    artifact_id=f"art_{sha[:12]}",
+                    original_filename=p.name,
+                    extension=p.suffix,
+                )
                 artifacts[art.artifact_id] = art
                 bindings_by_key[key] = EvidenceBinding(
                     stage_id=node.id,
                     param_group=_param_group_for(attr),
                     field_name=attr,
                     artifact_id=art.artifact_id,
-                    source=str(node.fidelity.value).lower(),
+                    source=existing_b.source if existing_b is not None else str(node.fidelity.value).lower(),
+                    applicability=existing_b.applicability if existing_b is not None else EvidenceApplicability(),
                     is_synthetic=(node.data_origin == "synthetic_demo"),
+                    note=existing_b.note if existing_b is not None else None,
                 )
             else:
                 existing_b = bindings_by_key.get(key)
@@ -300,7 +317,22 @@ def embed_chain_artifacts(
                 key = (node.id, "state_s2p_paths", str(sk))
                 p = Path(sp)
                 if p.exists() and p.is_file():
-                    art = EmbeddedArtifact.from_file(p)
+                    raw_bytes = p.read_bytes()
+                    sha = hashlib.sha256(raw_bytes).hexdigest()
+                    existing_b = bindings_by_key.get(key)
+                    if (
+                        existing_b is not None
+                        and existing_b.artifact_id is not None
+                        and existing_b.artifact_id in artifacts
+                        and artifacts[existing_b.artifact_id].sha256 == sha
+                    ):
+                        continue
+                    art = EmbeddedArtifact.from_bytes(
+                        raw_bytes,
+                        artifact_id=f"art_{sha[:12]}",
+                        original_filename=p.name,
+                        extension=p.suffix,
+                    )
                     artifacts[art.artifact_id] = art
                     bindings_by_key[key] = EvidenceBinding(
                         stage_id=node.id,
@@ -308,8 +340,10 @@ def embed_chain_artifacts(
                         field_name="state_s2p_paths",
                         state_key=str(sk),
                         artifact_id=art.artifact_id,
-                        source=str(node.fidelity.value).lower(),
+                        source=existing_b.source if existing_b is not None else str(node.fidelity.value).lower(),
+                        applicability=existing_b.applicability if existing_b is not None else EvidenceApplicability(),
                         is_synthetic=(node.data_origin == "synthetic_demo"),
+                        note=existing_b.note if existing_b is not None else None,
                     )
                 else:
                     existing_b = bindings_by_key.get(key)
