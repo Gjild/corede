@@ -186,7 +186,7 @@ def render_chain_svg(
             badge_fill = "#d97706"
 
         p1_str = f"P1dB mgn {p1db_m:+.1f} dB" if p1db_m is not None else "Linear/Passive"
-        dc_val = 0.0 if st.bypassed else float(st.dc_power_w)
+        dc_val = 0.0 if st.bypassed else float(st.effective_dc_power_w())
 
         boxes.append(
             {
@@ -235,7 +235,7 @@ def render_chain_svg(
                 "kind_line": f"adc (fs={adc.fs_hz / 1e9:.2f} GHz)",
                 "line1": f"NSD={adc.nsd_dbfs_hz:.1f} dBFS/Hz",
                 "line2": f"SFDR={adc.sfdr_db:.1f} dB",
-                "line3": f"Z_in={adc.z_in_diff_ohm:.0f} Ohm | {adc.dc_power_w:.2f}W",
+                "line3": f"Z_in={adc.z_in_diff_ohm:.0f} Ohm | {adc.effective_dc_power_w():.2f}W",
                 "line4": f"Out Blk={tot_blk_out:+.1f} dBm",
                 "status_color": "#5b21b6",
                 "badge": "",

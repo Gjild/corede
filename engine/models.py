@@ -827,6 +827,7 @@ class Mixer(RFNode):
     vswr_if: float = Field(default=1.0, ge=1.0)
     s11_rf_complex: complex | None = None
     s22_if_complex: complex | None = None
+    z0_if_ohm: float | None = Field(default=None, gt=0.0)
     lo_to_rf_iso_db: float = Field(default=40.0, ge=0.0)
     rf_to_if_iso_db: float = Field(default=30.0, ge=0.0)
     lo_to_if_iso_db: float = Field(default=35.0, ge=0.0)
@@ -850,6 +851,11 @@ class Mixer(RFNode):
         if self.s22_if_complex is not None and abs(self.s22_if_complex) >= 1.0:
             raise ValueError("Mixer s22_if_complex must satisfy |s22_if| < 1.")
         return self
+
+    @property
+    def if_z0_ohm(self) -> float:
+        """IF launch reference impedance (z0_if_ohm if set, else mixer z0_ohm)."""
+        return float(self.z0_if_ohm if self.z0_if_ohm is not None else self.z0_ohm)
 
 
 class Balun(RFNode):

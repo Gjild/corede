@@ -12,6 +12,8 @@ Rules enforced (.agents/rules/ui-nicegui.md & SPEC_v10 §3.8):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -112,6 +114,7 @@ from render import (
     render_chain_svg,
     render_multichannel_system_svg,
     render_system_svg,
+    resolve_report_spec_limits,
 )
 
 # Fields surfaced in the live stage edit drawer (core COTS parameters)
@@ -134,6 +137,33 @@ _EDITABLE_STAGE_FIELDS: list[tuple[str, str, float, float, float]] = [
     ("r_irm_db", "Mixer IRM (dB)", 0.0, 60.0, 1.0),
     ("dc_power_w", "DC Power (W)", 0.0, 20.0, 0.05),
 ]
+
+
+def _canonicalize_for_hash(obj: Any) -> Any:
+    """Convert nested state objects (Pydantic, numpy, Path, complex) into JSON-safe primitives."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, complex):
+        return {"__complex__": [float(obj.real), float(obj.imag)]}
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.ndarray):
+        return [_canonicalize_for_hash(x) for x in obj.tolist()]
+    if isinstance(obj, (np.floating, np.integer)):
+        return obj.item()
+    if hasattr(obj, "model_dump"):
+        return _canonicalize_for_hash(obj.model_dump(mode="python"))
+    if isinstance(obj, dict):
+        return {str(k): _canonicalize_for_hash(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_for_hash(x) for x in obj]
+    return repr(obj)
+
+
+def _state_cache_digest(payload: Any) -> str:
+    """Compute a deterministic SHA-256 digest of normalized workbench inputs."""
+    raw = json.dumps(_canonicalize_for_hash(payload), sort_keys=True, separators=(",", ":"), allow_nan=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -208,11 +238,35 @@ class WorkbenchState:
     evb_diff: EVBDiffResult | None = None
     mc_result: MonteCarloResult | None = None
     tornado_result: TornadoResult | None = None
+    mc_cache_key: str | None = None
+    tornado_cache_key: str | None = None
     warnings: list[AuditWarning] = field(default_factory=list)
+
+    def _mc_cache_key(self) -> str:
+        eff_limits = resolve_report_spec_limits(self.spec, None)
+        return _state_cache_digest(
+            {
+                "chain": self.chain,
+                "freqs_hz": self.freqs_hz,
+                "conservatism": self.conservatism,
+                "spec_limits": eff_limits,
+            }
+        )
+
+    def _tornado_cache_key(self) -> str:
+        return _state_cache_digest(
+            {
+                "chain": self.chain,
+                "freqs_hz": self.freqs_hz,
+                "conservatism": self.conservatism,
+                "target_metric": self.reva_target_metric,
+            }
+        )
 
     def recompute(self) -> None:
         """Re-run engine cascade, ID-aligned A/B diff, stage table, budget, spurs, AGC, and LPI."""
         self.freq_idx = max(0, min(self.freq_idx, self.freqs_hz.size - 1))
+        eff_temp_c = self.temp_c if self.conservatism.temp_corner == "nom" else None
         self.diff_result = diff_chains(
             self.baseline_chain,
             self.chain,
@@ -220,7 +274,8 @@ class WorkbenchState:
             ref_freq_idx=self.freq_idx,
             max_blocker_dbm=self.max_blocker_dbm,
             linearity_mode=self.linearity_mode,
-            temp_c=self.temp_c,
+            temp_c=eff_temp_c,
+            conservatism=self.conservatism,
         )
         self.result = self.diff_result.result_b
         self.table_data = build_stage_table(
@@ -376,22 +431,29 @@ class WorkbenchState:
         else:
             self.evb_diff = None
 
-        if self.tornado_result is None or self.tornado_result.chain_name != self.chain.name:
+        tornado_key = self._tornado_cache_key()
+        if self.tornado_result is None or self.tornado_cache_key != tornado_key:
             self.tornado_result = run_oat_tornado(
                 self.chain,
                 self.freqs_hz,
                 target_metric=self.reva_target_metric,
                 conservatism=self.conservatism,
             )
-        if self.mc_result is None or self.mc_result.chain_name != self.chain.name:
+            self.tornado_cache_key = tornado_key
+
+        eff_limits = resolve_report_spec_limits(self.spec, None)
+        mc_key = self._mc_cache_key()
+        if self.mc_result is None or self.mc_cache_key != mc_key:
             self.mc_result = run_monte_carlo(
                 self.chain,
                 self.freqs_hz,
                 n_trials=200,
                 conservatism=self.conservatism,
+                spec_limits=eff_limits or None,
                 use_fidelity_defaults=True,
                 include_samples=True,
             )
+            self.mc_cache_key = mc_key
         self.warnings = list(self.result.warnings)
 
     def _build_active_lo(self) -> LO:
@@ -644,7 +706,7 @@ def index() -> None:
                         ui.label(f"adc fs={adc.fs_hz / 1e9:.2f} GHz").classes("text-[11px] text-violet-800")
                         ui.label(f"NSD={adc.nsd_dbfs_hz:.1f} dBFS/Hz").classes("text-xs font-semibold")
                         ui.label(f"SFDR={adc.sfdr_db:.1f} dB").classes("text-xs")
-                        ui.label(f"DC={adc.dc_power_w:.2f} W").classes("text-[11px] text-slate-600")
+                        ui.label(f"DC={adc.effective_dc_power_w():.2f} W").classes("text-[11px] text-slate-600")
 
     @ui.refreshable
     def warnings_panel() -> None:
@@ -667,7 +729,11 @@ def index() -> None:
                     "band": bid,
                     "span_mhz": f"{b.freqs_hz[0] / 1e6:.1f} - {b.freqs_hz[-1] / 1e6:.1f}",
                     "ext_limited": "YES" if b.external_noise_limited else "NO",
-                    "max_nf": f"{float(np.nanmin(b.max_nf_db)):.2f} dB" if np.any(np.isfinite(b.max_nf_db)) else "N/A",
+                    "max_nf": (
+                        "INFEASIBLE"
+                        if np.any(~np.isfinite(b.max_nf_db))
+                        else f"{float(np.min(b.max_nf_db)):.2f} dB"
+                    ),
                     "min_iip3": f"{float(np.max(b.min_iip3_dbm)):+.1f} dBm",
                     "min_iip2": f"{float(np.max(b.min_iip2_dbm)):+.1f} dBm",
                     "min_p1db": f"{b.min_p1db_dbm:+.1f} dBm",
@@ -1116,14 +1182,17 @@ def index() -> None:
         refresh_all()
 
     def _run_mc_1000() -> None:
+        eff_limits = resolve_report_spec_limits(state.spec, None)
         state.mc_result = run_monte_carlo(
             state.chain,
             state.freqs_hz,
             n_trials=1000,
             conservatism=state.conservatism,
+            spec_limits=eff_limits or None,
             use_fidelity_defaults=True,
             include_samples=True,
         )
+        state.mc_cache_key = state._mc_cache_key()
         if mc_plot is not None and state.mc_result is not None:
             mc_plot.update_figure(plot_monte_carlo_distributions(state.mc_result, metric=state.reva_target_metric))
         ui.notify("Completed 1000-trial vectorized Monte Carlo.", type="positive")
@@ -1135,6 +1204,7 @@ def index() -> None:
             target_metric=state.reva_target_metric,
             conservatism=state.conservatism,
         )
+        state.tornado_cache_key = state._tornado_cache_key()
         if tornado_plot is not None and state.tornado_result is not None:
             tornado_plot.update_figure(plot_tornado_risk(state.tornado_result))
         ui.notify(f"Updated OAT Tornado for {state.reva_target_metric}.", type="positive")
@@ -1740,7 +1810,7 @@ def index() -> None:
                         options=["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS"],
                         value=state.reva_target_metric,
                         label="Target Metric",
-                        on_change=lambda e: setattr(state, "reva_target_metric", e.value),
+                        on_change=lambda e: (setattr(state, "reva_target_metric", e.value), refresh_all()),
                     ).props("outlined dense").classes("w-36")
                     ui.button("Run Monte Carlo (N=1000)", icon="casino", on_click=_run_mc_1000).props(
                         "unelevated color=primary dense"

@@ -90,6 +90,44 @@ class SegmentEvalResult:
     mu_min: dict[str, float]
     oscillation_hazard_mask: np.ndarray
     warnings: list[AuditWarning] = field(default_factory=list)
+    raw_rollett_k_min: dict[str, float] = field(default_factory=dict)
+    raw_mu_min: dict[str, float] = field(default_factory=dict)
+
+
+PASSIVE_PASSIVITY_EPS: float = 1e-12
+
+
+def _renormalize_2port_sparams(
+    s: np.ndarray,
+    z_from: float,
+    z_to: float,
+) -> np.ndarray:
+    """Renormalize 2-port power-wave S-parameters from real Z_from to real Z_to.
+
+    Kurokawa (1965) / Pozar Ch. 4:
+        r  = (Z_to - Z_from) / (Z_to + Z_from)
+        S' = (I - r*S)^(-1) (S - r*I)
+
+    Broadcast-agnostic over leading dimensions ``(..., n_freq, 2, 2)``.
+    """
+    if abs(float(z_from) - float(z_to)) <= 1e-9:
+        return s
+    r = (float(z_to) - float(z_from)) / (float(z_to) + float(z_from))
+    s11 = s[..., 0, 0]
+    s12 = s[..., 0, 1]
+    s21 = s[..., 1, 0]
+    s22 = s[..., 1, 1]
+
+    det_a = (1.0 - r * s11) * (1.0 - r * s22) - (r * r) * s12 * s21
+    safe_det = np.where(np.abs(det_a) > 1e-15, det_a, 1e-15 + 0.0j)
+    one_minus_r2 = 1.0 - r * r
+
+    s_out = np.empty_like(s, dtype=np.complex128)
+    s_out[..., 0, 0] = ((1.0 - r * s22) * (s11 - r) + r * s12 * s21) / safe_det
+    s_out[..., 0, 1] = (one_minus_r2 * s12) / safe_det
+    s_out[..., 1, 0] = (one_minus_r2 * s21) / safe_det
+    s_out[..., 1, 1] = (r * s21 * s12 + (1.0 - r * s11) * (s22 - r)) / safe_det
+    return s_out
 
 
 @lru_cache(maxsize=64)
@@ -413,23 +451,34 @@ def enforce_passive_passivity(
     s: np.ndarray,
     stage_id: str,
     freqs_hz: np.ndarray,
+    *,
+    strict_boundary: bool = True,
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Clamp passive 2-port S-matrices to sigma_max <= 1 - eps via vectorized SVD.
 
     SPEC_v10 Section 3.3.1 Eq #1:
-    Real VNA-measured passive .s2p files routinely exhibit minor stopband
-    non-passivity (e.g. |S11| = 1.005). Clamp singular values to 1 - 1e-12
-    and emit a non-fatal PASSIVE_SPARAM_PASSIVITY_CLAMPED AuditWarning.
+    Uses a single unified threshold for both clamping and warning emission so no
+    passive passivity repair occurs silently:
+    - Measured / S-parameter passive data (``strict_boundary=True``): clamp and warn
+      whenever ``sigma_max > 1 - PASSIVE_PASSIVITY_EPS`` (including lossless boundary
+      ``sigma_max == 1.0``, tiny overshoots, and VNA stopband overshoots).
+    - Ideal analytical passive primitives (``strict_boundary=False``): permit exact
+      unity lossless stages (``sigma_max == 1.0``), clamping and warning identically
+      whenever ``sigma_max > 1 + PASSIVE_PASSIVITY_EPS``.
     """
     u_mat, sv, vh_mat = np.linalg.svd(s)
     max_sv = np.max(sv, axis=-1)
     warnings: list[AuditWarning] = []
 
-    if np.any(max_sv > 1.0 + 1e-9):
+    target_sv = 1.0 - PASSIVE_PASSIVITY_EPS
+    threshold = target_sv if strict_boundary else (1.0 + PASSIVE_PASSIVITY_EPS)
+    needs_clamp = max_sv > threshold
+    if np.any(needs_clamp):
         peak_sv = float(np.max(max_sv))
-        # Find representative frequency where overshoot is largest
         flat_idx = int(np.argmax(max_sv))
         freq_idx = flat_idx % freqs_hz.size
+        sv_clamped = np.where(needs_clamp[..., None], np.minimum(sv, target_sv), sv)
+        s = (u_mat * sv_clamped[..., None, :]) @ vh_mat
         warnings.append(
             AuditWarning(
                 code="PASSIVE_SPARAM_PASSIVITY_CLAMPED",
@@ -437,19 +486,17 @@ def enforce_passive_passivity(
                 stage_id=stage_id,
                 freq_hz=float(freqs_hz[freq_idx]),
                 message=(
-                    f"Passive stage '{stage_id}' exceeded unitary passivity "
-                    f"(sigma_max={peak_sv:.6f}); clamped to 1 - 1e-12."
+                    f"Passive stage '{stage_id}' exceeded passivity bound "
+                    f"(sigma_max={peak_sv:.12f}, threshold={threshold:.12f}); "
+                    f"clamped to 1 - {PASSIVE_PASSIVITY_EPS:.0e}."
                 ),
-                details={"sigma_max": peak_sv},
+                details={
+                    "sigma_max": peak_sv,
+                    "threshold": threshold,
+                    "target_sv": target_sv,
+                },
             )
         )
-
-    if np.any(max_sv > 1.0 - 1e-12):
-        # Clamp only where > 1 - 1e-12 to preserve lossless or slightly lossy matrices untouched
-        needs_clamp = max_sv > 1.0 + 1e-12
-        if np.any(needs_clamp):
-            sv_clamped = np.where(needs_clamp[..., None], np.minimum(sv, 1.0 - 1e-12), sv)
-            s = (u_mat * sv_clamped[..., None, :]) @ vh_mat
 
     return s, warnings
 
@@ -654,6 +701,10 @@ def _audit_full_span_active_stability(
     stage_id: str,
     raw_freqs: np.ndarray,
     raw_s: np.ndarray,
+    *,
+    raw_k_min: float | None = None,
+    raw_mu_min: float | None = None,
+    post_override: bool = False,
 ) -> tuple[list[AuditWarning], float, float]:
     """Audit Rollett K and Edwards-Sinsky mu across the entire S-parameter file span."""
     k_arr, abs_delta, mu_arr = compute_rollett_k_mu(raw_s)
@@ -664,6 +715,14 @@ def _audit_full_span_active_stability(
     warnings: list[AuditWarning] = []
     if np.any(unstable):
         idx = int(np.argmin(mu_arr)) % raw_freqs.size
+        details: dict[str, float | bool] = {"k_min": k_min, "mu_min": mu_min}
+        if raw_k_min is not None:
+            details["raw_k_min"] = raw_k_min
+        if raw_mu_min is not None:
+            details["raw_mu_min"] = raw_mu_min
+        if post_override:
+            details["post_override"] = True
+        scope = "post-override effective S-parameter span" if post_override else "S-parameter span"
         warnings.append(
             AuditWarning(
                 code="CONDITIONAL_INSTABILITY_OOB",
@@ -672,12 +731,54 @@ def _audit_full_span_active_stability(
                 freq_hz=float(raw_freqs[idx]),
                 message=(
                     f"Active stage '{stage_id}' is conditionally unstable across its "
-                    f"S-parameter span (min K={k_min:.3f}, min mu={mu_min:.3f})."
+                    f"{scope} (min K={k_min:.3f}, min mu={mu_min:.3f})."
                 ),
-                details={"k_min": k_min, "mu_min": mu_min},
+                details=details,
             )
         )
     return warnings, k_min, mu_min
+
+
+def _apply_sparam_modifiers(
+    s_arr: np.ndarray,
+    stage: RFNode,
+    temp_c: float | None,
+    conservatism: ConservatismConfig | None,
+) -> tuple[np.ndarray, bool]:
+    """Apply typed gain_delta_db, active temperature drift, and PCB isolation floor."""
+    s_mod = s_arr
+    modified = False
+
+    if stage.gain_delta_db is not None and stage.gain_delta_db != 0.0:
+        scale = 10.0 ** (stage.gain_delta_db / 20.0)
+        s_mod = s_mod.copy()
+        s_mod[..., 1, 0] = s_mod[..., 1, 0] * scale
+        if stage.is_passive:
+            s_mod[..., 0, 1] = s_mod[..., 0, 1] * scale
+        modified = True
+
+    if not stage.is_passive and temp_c is not None:
+        tempco = getattr(stage, "gain_tempco_db_per_c", 0.0)
+        if tempco != 0.0:
+            delta_db = tempco * (temp_c - T_REF_C)
+            if delta_db != 0.0:
+                if not modified:
+                    s_mod = s_mod.copy()
+                s_mod[..., 1, 0] = s_mod[..., 1, 0] * (10.0 ** (delta_db / 20.0))
+                modified = True
+
+    if conservatism is not None and not stage.is_passive and conservatism.pcb_isolation_floor_db > -200.0:
+        iso_lin = 10.0 ** (conservatism.pcb_isolation_floor_db / 20.0)
+        s12_mag = np.abs(s_mod[..., 0, 1])
+        mask_s12 = s12_mag < iso_lin
+        if np.any(mask_s12):
+            if not modified:
+                s_mod = s_mod.copy()
+            phase_12 = np.where(s12_mag > 1e-18, s_mod[..., 0, 1] / np.maximum(s12_mag, 1e-18), 1.0 + 0.0j)
+            s_mod[..., 0, 1] = np.where(mask_s12, np.maximum(s12_mag, iso_lin) * phase_12, s_mod[..., 0, 1])
+            modified = True
+
+    return s_mod, modified
 
 
 def stage_to_sparams(
@@ -708,7 +809,7 @@ def stage_to_sparams(
         bypass_loss = getattr(stage, "bypass_loss_db", None)
         loss_db = float(bypass_loss) if bypass_loss is not None else 0.0
         s = _scalar_passive_sparams(n_freq, loss_db=loss_db, vswr=1.0)
-        s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
+        s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz, strict_boundary=False)
         return s, [*warnings, *clamp_warns], stability_info
 
     # 1. S-parameter backed stages (state .s2p dict, InlineSParams, or .s2p file)
@@ -718,32 +819,28 @@ def stage_to_sparams(
                 from engine.parts import deembed_2x_thru
 
                 de_sp = deembed_2x_thru(state_s2p, stage.evb_deembedded_thru)
-                if abs(de_sp.z0_ohm - z0_ohm) > 1e-9:
-                    net_tmp = skrf.Network(
-                        frequency=skrf.Frequency.from_f(de_sp.freqs_hz, unit="Hz"),
-                        s=de_sp.s,
-                        z0=de_sp.z0_ohm,
-                    )
-                    net_tmp.renormalize(z0_ohm)
-                    raw_freqs = np.asarray(net_tmp.f, dtype=float)
-                    raw_s = np.asarray(net_tmp.s, dtype=np.complex128)
-                else:
-                    raw_freqs = de_sp.freqs_hz
-                    raw_s = de_sp.s
+                raw_freqs = de_sp.freqs_hz
+                raw_s = _renormalize_2port_sparams(de_sp.s, float(de_sp.z0_ohm), z0_ohm)
             else:
                 net = _load_touchstone(state_s2p)
-                if net.z0[0, 0] != z0_ohm:
+                if not (
+                    np.allclose(np.real(net.z0), z0_ohm, rtol=0.0, atol=1e-9)
+                    and np.allclose(np.imag(net.z0), 0.0, rtol=0.0, atol=1e-9)
+                ):
                     net = net.copy()
                     net.renormalize(z0_ohm)
                 raw_freqs = np.asarray(net.f, dtype=float)
                 raw_s = np.asarray(net.s, dtype=np.complex128)
         elif stage.s_params is not None:
             raw_freqs = stage.s_params.freqs_hz
-            raw_s = stage.s_params.s
+            raw_s = _renormalize_2port_sparams(stage.s_params.s, float(stage.s_params.z0_ohm), z0_ohm)
         else:
             assert stage.s2p_path is not None
             net = _load_touchstone(stage.s2p_path)
-            if net.z0[0, 0] != z0_ohm:
+            if not (
+                np.allclose(np.real(net.z0), z0_ohm, rtol=0.0, atol=1e-9)
+                and np.allclose(np.imag(net.z0), 0.0, rtol=0.0, atol=1e-9)
+            ):
                 net = net.copy()
                 net.renormalize(z0_ohm)
             raw_freqs = np.asarray(net.f, dtype=float)
@@ -776,22 +873,7 @@ def stage_to_sparams(
                 )
             )
 
-        if not stage.is_passive:
-            stab_warns, k_min, mu_min = _audit_full_span_active_stability(
-                stage.id, raw_freqs, raw_s
-            )
-            warnings.extend(stab_warns)
-            stability_info["k_min"] = k_min
-            stability_info["mu_min"] = mu_min
-
-        s = _interp_complex_sparams(raw_freqs, raw_s, freqs_hz)
-
         if stage.gain_delta_db is not None and stage.gain_delta_db != 0.0:
-            scale = 10.0 ** (stage.gain_delta_db / 20.0)
-            s = s.copy()
-            s[..., 1, 0] = s[..., 1, 0] * scale
-            if stage.is_passive:
-                s[..., 0, 1] = s[..., 0, 1] * scale
             warnings.append(
                 AuditWarning(
                     code="SPARAM_OVERRIDE_APPLIED",
@@ -805,13 +887,11 @@ def stage_to_sparams(
                 )
             )
 
-        if not stage.is_passive and temp_c is not None:
-            tempco = getattr(stage, "gain_tempco_db_per_c", 0.0)
-            if tempco != 0.0:
-                delta_db = tempco * (temp_c - T_REF_C)
-                s = s.copy()
-                s[..., 1, 0] = s[..., 1, 0] * (10.0 ** (delta_db / 20.0))
+        # Apply gain_delta_db, temperature gain drift, and PCB isolation floor across full file span
+        eff_raw_s, was_modified = _apply_sparam_modifiers(raw_s, stage, temp_c, conservatism)
+        s = _interp_complex_sparams(raw_freqs, eff_raw_s, freqs_hz)
 
+        # Re-enforce PCB isolation floor on interpolated frequencies (nonlinear magnitude floor)
         if conservatism is not None and not stage.is_passive and conservatism.pcb_isolation_floor_db > -200.0:
             iso_lin = 10.0 ** (conservatism.pcb_isolation_floor_db / 20.0)
             s12_mag = np.abs(s[..., 0, 1])
@@ -820,9 +900,32 @@ def stage_to_sparams(
                 s = s.copy()
                 phase_12 = np.where(s12_mag > 1e-18, s[..., 0, 1] / np.maximum(s12_mag, 1e-18), 1.0 + 0.0j)
                 s[..., 0, 1] = np.where(mask_s12, np.maximum(s12_mag, iso_lin) * phase_12, s[..., 0, 1])
+                was_modified = True
+
+        if not stage.is_passive:
+            # Retain raw .s2p provenance while auditing effective post-override stability across full span + eval grid
+            k_raw_arr, _, mu_raw_arr = compute_rollett_k_mu(raw_s)
+            raw_k_min = float(np.min(k_raw_arr))
+            raw_mu_min = float(np.min(mu_raw_arr))
+
+            combined_freqs = np.concatenate([raw_freqs, freqs_hz])
+            combined_s = np.concatenate([eff_raw_s, s], axis=-3)
+            stab_warns, eff_k_min, eff_mu_min = _audit_full_span_active_stability(
+                stage.id,
+                combined_freqs,
+                combined_s,
+                raw_k_min=raw_k_min,
+                raw_mu_min=raw_mu_min,
+                post_override=was_modified,
+            )
+            warnings.extend(stab_warns)
+            stability_info["k_min"] = eff_k_min
+            stability_info["mu_min"] = eff_mu_min
+            stability_info["raw_k_min"] = raw_k_min
+            stability_info["raw_mu_min"] = raw_mu_min
 
         if stage.is_passive:
-            s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
+            s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz, strict_boundary=True)
             warnings.extend(clamp_warns)
         return s, warnings, stability_info
 
@@ -960,7 +1063,7 @@ def stage_to_sparams(
         raise TypeError(f"Unsupported RFNode type '{type(stage).__name__}' in evaluate_linear_segment.")
 
     if stage.is_passive:
-        s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz)
+        s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz, strict_boundary=False)
         warnings.extend(clamp_warns)
 
     return s, warnings, stability_info
@@ -1062,6 +1165,8 @@ def evaluate_linear_segment(
     all_warnings: list[AuditWarning] = []
     rollett_k_min: dict[str, float] = {}
     mu_min: dict[str, float] = {}
+    raw_rollett_k_min: dict[str, float] = {}
+    raw_mu_min: dict[str, float] = {}
 
     raw_s_list: list[np.ndarray] = []
     z_ref_stage = np.empty((m_stages,), dtype=float)
@@ -1078,6 +1183,9 @@ def evaluate_linear_segment(
         if "k_min" in stab_k:
             rollett_k_min[stage.id] = stab_k["k_min"]
             mu_min[stage.id] = stab_k["mu_min"]
+        if "raw_k_min" in stab_k:
+            raw_rollett_k_min[stage.id] = stab_k["raw_k_min"]
+            raw_mu_min[stage.id] = stab_k["raw_mu_min"]
         if isinstance(stage, Balun) and not stage.bypassed:
             z_curr *= stage.impedance_ratio_nz
 
@@ -1275,6 +1383,8 @@ def evaluate_linear_segment(
         mu_min=mu_min,
         oscillation_hazard_mask=osc_mask,
         warnings=all_warnings,
+        raw_rollett_k_min=raw_rollett_k_min,
+        raw_mu_min=raw_mu_min,
     )
 
 

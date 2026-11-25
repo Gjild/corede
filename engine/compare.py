@@ -165,12 +165,9 @@ class Sweep2DResult(BaseModel):
 # ---------------------------------------------------------------------------
 # Internal Helpers
 # ---------------------------------------------------------------------------
-def _chain_dc_power_w(chain: Chain) -> float:
-    return float(
-        sum(st.dc_power_w for st in chain.stages if not st.bypassed)
-        + (chain.antenna.dc_power_w if chain.antenna else 0.0)
-        + (chain.adc.dc_power_w if chain.adc else 0.0)
-    )
+def _chain_dc_power_w(chain: Chain, *, include_regulator_loss: bool = False) -> float:
+    """Return rail-aware total chain DC power via Chain.total_dc_power_w()."""
+    return chain.total_dc_power_w(include_regulator_loss=include_regulator_loss)
 
 
 def _chain_cost_usd(chain: Chain) -> float:
@@ -289,7 +286,7 @@ def _extract_stage_metrics(
     nf_pct = float(res.nf_contrib_pct[idx, f_idx]) if np.isfinite(res.nf_contrib_pct[idx, f_idx]) else None
     tsys_pct = float(res.t_sys_contrib_pct[idx, f_idx]) if np.isfinite(res.t_sys_contrib_pct[idx, f_idx]) else None
     iip3_pct = float(res.iip3_contrib_pct[idx, f_idx]) if np.isfinite(res.iip3_contrib_pct[idx, f_idx]) else None
-    dc_w = 0.0 if st.bypassed else float(st.dc_power_w)
+    dc_w = 0.0 if st.bypassed else float(st.effective_dc_power_w())
 
     return {
         "g_a_db": g_a_db,
@@ -326,6 +323,7 @@ def diff_chains(
     t_ant_k: float | np.ndarray | None = None,
     gamma_s: complex | np.ndarray | None = None,
     gamma_l: complex | np.ndarray = 0.0,
+    conservatism: ConservatismConfig | None = None,
 ) -> ChainDiffResult:
     """Compare two RF receiver chains strictly by unique ``node.id`` (SPEC_v10 §3.7).
 
@@ -346,6 +344,7 @@ def diff_chains(
         gamma_l=gamma_l,
         linearity_mode=linearity_mode,
         temp_c=temp_c,
+        conservatism=conservatism,
     )
     res_b = evaluate_cascade(
         chain_b,
@@ -356,6 +355,7 @@ def diff_chains(
         gamma_l=gamma_l,
         linearity_mode=linearity_mode,
         temp_c=temp_c,
+        conservatism=conservatism,
     )
 
     map_a = {st.id: (i, st) for i, st in enumerate(chain_a.stages)}
@@ -617,6 +617,27 @@ def _apply_param_override(
     return replace_stage(chain, target, updated_stage), temp_c
 
 
+def _interp_strict_nan_at(f_val: float, xp: np.ndarray, fp: np.ndarray) -> float:
+    """Linearly interpolate fp(xp) at f_val, preserving NaN on any non-finite bracketing knot."""
+    if xp.size == 1:
+        return float(fp[0]) if np.isfinite(fp[0]) else float("nan")
+    if f_val <= float(xp[0]):
+        return float(fp[0]) if np.isfinite(fp[0]) else float("nan")
+    if f_val >= float(xp[-1]):
+        return float(fp[-1]) if np.isfinite(fp[-1]) else float("nan")
+    hi = int(np.searchsorted(xp, f_val, side="right"))
+    hi = min(max(hi, 1), xp.size - 1)
+    lo = hi - 1
+    if abs(f_val - float(xp[lo])) <= 1e-9 * max(1.0, abs(f_val)):
+        return float(fp[lo]) if np.isfinite(fp[lo]) else float("nan")
+    if abs(f_val - float(xp[hi])) <= 1e-9 * max(1.0, abs(f_val)):
+        return float(fp[hi]) if np.isfinite(fp[hi]) else float("nan")
+    if not (np.isfinite(fp[lo]) and np.isfinite(fp[hi])):
+        return float("nan")
+    w = (f_val - float(xp[lo])) / max(float(xp[hi]) - float(xp[lo]), 1e-30)
+    return float(fp[lo] * (1.0 - w) + fp[hi] * w)
+
+
 def _compute_feasible_mask(
     freqs: np.ndarray,
     nf_ieee_db: np.ndarray,
@@ -629,6 +650,8 @@ def _compute_feasible_mask(
     dc_power_w: np.ndarray,
     spec: RequirementSpec | None,
     budget: SystemBudget | None,
+    *,
+    band_id: str | None = None,
 ) -> np.ndarray | None:
     if spec is None and budget is None:
         return None
@@ -641,19 +664,43 @@ def _compute_feasible_mask(
         if spec.max_dc_power_w is not None:
             mask &= (dc_power_w[..., None] <= spec.max_dc_power_w)
     if budget is not None and len(budget.bands) > 0:
-        band = next(iter(budget.bands.values()))
-        b_shape = (1,) * (nf_ieee_db.ndim - 1) + (freqs.size,)
-        if np.any(np.isfinite(band.max_nf_db)):
-            max_nf_interp = np.interp(freqs, band.freqs_hz, np.nan_to_num(band.max_nf_db, nan=100.0))
-            mask &= nf_ieee_db <= max_nf_interp.reshape(b_shape)
-        min_iip3_interp = np.interp(freqs, band.freqs_hz, band.min_iip3_dbm)
-        mask &= iip3_dbm >= min_iip3_interp.reshape(b_shape)
-        if band.g_min_db is not None and band.g_max_db is not None:
-            g_min_interp = np.interp(freqs, band.freqs_hz, band.g_min_db)
-            g_max_interp = np.interp(freqs, band.freqs_hz, band.g_max_db)
-            mask &= (g_t_tot_db >= g_min_interp.reshape(b_shape)) & (
-                g_t_tot_db <= g_max_interp.reshape(b_shape)
-            )
+        if band_id is not None:
+            if band_id not in budget.bands:
+                raise KeyError(
+                    f"Budget band_id '{band_id}' not found in SystemBudget bands {list(budget.bands.keys())}."
+                )
+            selected_bands = [budget.bands[band_id]]
+        else:
+            selected_bands = list(budget.bands.values())
+
+        for f_idx, f_val in enumerate(freqs):
+            f_hz = float(f_val)
+            tol = 1e-6 * max(1.0, abs(f_hz))
+            covering = [
+                b for b in selected_bands
+                if float(b.freqs_hz[0]) - tol <= f_hz <= float(b.freqs_hz[-1]) + tol
+            ]
+            if not covering:
+                mask[..., f_idx] = False
+                continue
+
+            # Order-invariant intersection across all covering bands at f_hz
+            for b in covering:
+                max_nf = _interp_strict_nan_at(f_hz, b.freqs_hz, b.max_nf_db)
+                mask[..., f_idx] &= np.isfinite(max_nf) & (nf_ieee_db[..., f_idx] <= max_nf)
+
+                min_iip3 = _interp_strict_nan_at(f_hz, b.freqs_hz, b.min_iip3_dbm)
+                mask[..., f_idx] &= np.isfinite(min_iip3) & (iip3_dbm[..., f_idx] >= min_iip3)
+
+                if b.g_min_db is not None and b.g_max_db is not None:
+                    g_min = _interp_strict_nan_at(f_hz, b.freqs_hz, b.g_min_db)
+                    g_max = _interp_strict_nan_at(f_hz, b.freqs_hz, b.g_max_db)
+                    mask[..., f_idx] &= (
+                        np.isfinite(g_min)
+                        & np.isfinite(g_max)
+                        & (g_t_tot_db[..., f_idx] >= g_min)
+                        & (g_t_tot_db[..., f_idx] <= g_max)
+                    )
     return mask
 
 
@@ -702,6 +749,7 @@ def sweep_2d(
     temp_c: float | None = None,
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
+    band_id: str | None = None,
     **eval_kwargs: Any,
 ) -> Sweep2DResult:
     """Evaluate a 2D Pareto parametric grid using native Pydantic .model_copy(update=...)."""
@@ -775,6 +823,7 @@ def sweep_2d(
         dc_power_w,
         spec,
         budget,
+        band_id=band_id,
     )
     pareto_mask = _compute_pareto_mask(nf_ieee_db, iip3_dbm, feasible_mask)
 
@@ -813,6 +862,7 @@ def sweep(
     temp_c: float | None = None,
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
+    band_id: str | None = None,
     **eval_kwargs: Any,
 ) -> Sweep1DResult | Sweep2DResult:
     """Evaluate a 1D or 2D parametric trade sweep using native Pydantic .model_copy(update=...).
@@ -836,6 +886,7 @@ def sweep(
             temp_c=temp_c,
             spec=spec,
             budget=budget,
+            band_id=band_id,
             **eval_kwargs,
         )
 
@@ -909,6 +960,7 @@ def sweep(
         dc_power_w,
         spec,
         budget,
+        band_id=band_id,
     )
 
     return Sweep1DResult(

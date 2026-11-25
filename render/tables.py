@@ -251,7 +251,10 @@ def build_stage_table(
     total_nf_pct = 0.0
     total_tsys_pct = ant_tsys_pct
     total_iip3_pct = 0.0
-    total_dc_w = (chain.antenna.dc_power_w if chain.antenna else 0.0) + (chain.adc.dc_power_w if chain.adc else 0.0)
+    total_dc_w = (
+        (chain.antenna.effective_dc_power_w() if chain.antenna else 0.0)
+        + (chain.adc.effective_dc_power_w() if chain.adc else 0.0)
+    )
 
     def _build_stage_row(k: int) -> StageTableRow:
         nonlocal total_nf_pct, total_tsys_pct, total_iip3_pct, total_dc_w
@@ -303,7 +306,7 @@ def build_stage_table(
         if iip3_pct is not None:
             total_iip3_pct += iip3_pct
 
-        dc_w = 0.0 if st.bypassed else float(st.dc_power_w)
+        dc_w = 0.0 if st.bypassed else float(st.effective_dc_power_w())
         total_dc_w += dc_w
 
         cum_gt_val = gt_out_db if math.isfinite(gt_out_db) else None

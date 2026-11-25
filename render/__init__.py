@@ -17,7 +17,7 @@ from render.plots import (
     plot_sweep_2d,
     plot_tornado_risk,
 )
-from render.report import generate_pdr_cdr_report
+from render.report import generate_pdr_cdr_report, resolve_report_spec_limits
 from render.system_diagram import render_multichannel_system_svg, render_system_svg
 from render.tables import (
     StageTableData,
@@ -57,4 +57,5 @@ __all__ = [
     "render_chain_svg",
     "render_multichannel_system_svg",
     "render_system_svg",
+    "resolve_report_spec_limits",
 ]

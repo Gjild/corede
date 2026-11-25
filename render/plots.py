@@ -26,6 +26,7 @@ from engine.cascade import (
     AGCSweepResult,
     CascadeResult,
     LPIAuditResult,
+    _interp_power_table_w,
     dbm_to_w,
     lin_to_db,
     w_to_dbm,
@@ -134,11 +135,25 @@ def _per_stage_level_traces(
             ip1db_del_dbm.append(None)
             iip3_del_dbm.append(None)
             continue
-        mismatch_50 = max(1.0 - abs(result.s11_stage[k, freq_idx]) ** 2, 1e-30)
+        mismatch_50 = 1.0 - abs(result.s11_stage[k, freq_idx]) ** 2
+        if not math.isfinite(mismatch_50) or mismatch_50 <= 0.0:
+            ip1db_del_dbm.append(None)
+            iip3_del_dbm.append(None)
+            continue
+        f_stage_hz = (
+            float(result.stage_freqs_hz[k][freq_idx])
+            if k < len(result.stage_freqs_hz)
+            else float(result.freqs_rf_hz[freq_idx])
+        )
         p1db_50 = getattr(st, "p1db_dbm", None)
-        iip3_50 = getattr(st, "iip3_dbm", None)
+        iip3_tbl = getattr(st, "iip3_vs_freq_hz", None)
+        if iip3_tbl:
+            iip3_50_w = float(_interp_power_table_w(iip3_tbl, np.array([f_stage_hz]))[0])
+            iip3_del_dbm.append(float(w_to_dbm(iip3_50_w * mismatch_50)))
+        else:
+            iip3_50 = getattr(st, "iip3_dbm", None)
+            iip3_del_dbm.append(float(w_to_dbm(dbm_to_w(float(iip3_50)) * mismatch_50)) if iip3_50 is not None else None)
         ip1db_del_dbm.append(float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)) if p1db_50 is not None else None)
-        iip3_del_dbm.append(float(w_to_dbm(dbm_to_w(float(iip3_50)) * mismatch_50)) if iip3_50 is not None else None)
     ip1db_del_dbm.append(None)
     iip3_del_dbm.append(None)
 

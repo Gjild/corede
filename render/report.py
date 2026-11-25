@@ -139,8 +139,14 @@ def _inline_level_ladder_svg(chain: Chain, casc: CascadeResult, *, freq_idx: int
     plot_h = height - pad_t - pad_b
     labels = [st.id for st in chain.stages] + ["Load"]
     gt_nodes = list(casc.g_t_cum_to_stage[:, freq_idx]) + [casc.g_t_tot[freq_idx]]
-    gt_db = [10.0 * math.log10(max(float(g), 1e-30)) for g in gt_nodes]
     mds_ant = float(casc.mds_rbw_dbm[freq_idx])
+    if (
+        bool(casc.oscillation_hazard_mask[freq_idx])
+        or not math.isfinite(mds_ant)
+        or any((not math.isfinite(float(g))) or float(g) <= 0.0 for g in gt_nodes)
+    ):
+        return "<p><em>Level ladder suppressed: oscillation hazard or non-finite cascade result at reference frequency.</em></p>"
+    gt_db = [10.0 * math.log10(max(float(g), 1e-30)) for g in gt_nodes]
     sig_pts = [mds_ant + g for g in gt_db]
     blk_pts = [max_blocker_dbm + g for g in gt_db]
     y_min = min(min(sig_pts), -125.0) - 5.0
@@ -174,6 +180,68 @@ def _inline_level_ladder_svg(chain: Chain, casc: CascadeResult, *, freq_idx: int
     return "\n".join(lines)
 
 
+def resolve_report_spec_limits(
+    spec: RequirementSpec | None,
+    spec_limits: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """Resolve effective report/MC compliance limits from ``RequirementSpec`` plus overrides."""
+    eff: dict[str, float] = {}
+    if spec is not None:
+        if spec.target_mds_dbm is not None:
+            eff["MDS"] = float(spec.target_mds_dbm)
+        eff["SFDR3"] = float(spec.sfdr3_db)
+    if spec_limits:
+        for k, v in spec_limits.items():
+            eff[str(k)] = float(v)
+    return eff
+
+
+def _validate_precomputed_mc_result(
+    chain: Chain,
+    freqs: np.ndarray,
+    casc: CascadeResult,
+    mc: MonteCarloResult,
+    *,
+    strict_linearity: bool,
+) -> None:
+    """Validate that a caller-supplied ``mc_result`` matches ``(chain, freqs, casc)``."""
+    if mc.chain_name != chain.name:
+        raise ValueError(
+            f"Precomputed mc_result chain_name='{mc.chain_name}' does not match chain.name='{chain.name}'."
+        )
+    mc_freqs = np.asarray(mc.freqs_hz, dtype=float)
+    if mc_freqs.shape != freqs.shape or not np.allclose(mc_freqs, freqs, rtol=1e-9, atol=1e-3):
+        raise ValueError("Precomputed mc_result frequency grid does not match report freqs_hz.")
+
+    has_osc = bool(np.any(casc.oscillation_hazard_mask))
+    check_map: list[tuple[str, float]] = [
+        ("NF_IEEE", float("nan") if has_osc else float(np.max(casc.nf_ieee_db))),
+        ("G_T", float("nan") if has_osc else float(np.min(casc.g_t_tot_db))),
+        ("MDS", float("nan") if has_osc else float(np.max(casc.mds_rbw_dbm))),
+    ]
+    if strict_linearity:
+        check_map.extend(
+            [
+                ("IIP3", float("nan") if has_osc else float(np.min(casc.iip3_dbm))),
+                ("SFDR3", float("nan") if has_osc else float(np.min(casc.sfdr3_thermal_db))),
+            ]
+        )
+
+    for metric, casc_val in check_map:
+        dist = mc.distributions.get(metric)
+        if dist is None:
+            continue
+        mc_val = float(dist.nominal)
+        if math.isfinite(casc_val) != math.isfinite(mc_val):
+            raise ValueError(
+                f"Precomputed mc_result is stale for {metric}: nominal={mc_val} vs cascade={casc_val}."
+            )
+        if math.isfinite(casc_val) and abs(mc_val - casc_val) > 1e-2:
+            raise ValueError(
+                f"Precomputed mc_result is stale for {metric}: nominal={mc_val:.4f} vs cascade={casc_val:.4f}."
+            )
+
+
 def generate_pdr_cdr_report(
     chain: Chain,
     freqs_hz: np.ndarray,
@@ -203,9 +271,25 @@ def generate_pdr_cdr_report(
         budget_result = compute_budget(spec, antenna=chain.antenna, adc=chain.adc, max_blocker_dbm=max_blocker_dbm)
     rollup = rail_rollup or compute_supply_rail_rollup(chain)
     tornado = tornado_result or run_oat_tornado(chain, freqs, target_metric="NF_IEEE", conservatism=cfg)
-    mc = mc_result or run_monte_carlo(
-        chain, freqs, n_trials=200, conservatism=cfg, spec_limits=spec_limits, use_fidelity_defaults=False
-    )
+    eff_limits = resolve_report_spec_limits(spec, spec_limits)
+    if mc_result is not None:
+        _validate_precomputed_mc_result(
+            chain,
+            freqs,
+            casc,
+            mc_result,
+            strict_linearity=(conservatism is not None),
+        )
+        mc = mc_result
+    else:
+        mc = run_monte_carlo(
+            chain,
+            freqs,
+            n_trials=200,
+            conservatism=cfg,
+            spec_limits=eff_limits or None,
+            use_fidelity_defaults=False,
+        )
 
     ref_idx = min(freqs.size // 2, freqs.size - 1)
     rep_title = title or f"PDR / CDR RF Receiver Proof Package — {chain.name}"
@@ -250,15 +334,23 @@ def generate_pdr_cdr_report(
     ]
 
     # Conservatism & KPI Overview Section
+    has_osc = bool(np.any(casc.oscillation_hazard_mask))
+
+    def _fmt_kpi(arr: np.ndarray, fn: Any, unit: str) -> str:
+        if has_osc:
+            return "INVALID (OSC)"
+        val = float(fn(arr))
+        return f"{val:.2f} {unit}" if math.isfinite(val) else "INVALID (NaN)"
+
     parts.append('<div class="section">')
     parts.append("<h2>1. Executive KPIs &amp; Active Conservatism Assumptions</h2>")
     parts.append('<div class="kpi-grid">')
     kpis = [
-        ("Worst NF (IEEE)", f"{float(np.nanmax(casc.nf_ieee_db)):.2f} dB"),
-        ("Min Transducer Gain", f"{float(np.nanmin(casc.g_t_tot_db)):.2f} dB"),
-        ("Worst MDS (RBW)", f"{float(np.nanmax(casc.mds_rbw_dbm)):.2f} dBm"),
-        ("Min IIP3", f"{float(np.nanmin(casc.iip3_dbm)):.2f} dBm"),
-        ("Min SFDR3", f"{float(np.nanmin(casc.sfdr3_thermal_db)):.2f} dB"),
+        ("Worst NF (IEEE)", _fmt_kpi(casc.nf_ieee_db, np.max, "dB")),
+        ("Min Transducer Gain", _fmt_kpi(casc.g_t_tot_db, np.min, "dB")),
+        ("Worst MDS (RBW)", _fmt_kpi(casc.mds_rbw_dbm, np.max, "dBm")),
+        ("Min IIP3", _fmt_kpi(casc.iip3_dbm, np.min, "dBm")),
+        ("Min SFDR3", _fmt_kpi(casc.sfdr3_thermal_db, np.min, "dB")),
         ("Total DC Load", f"{rollup.total_load_power_w:.2f} W (In: {rollup.total_input_power_w:.2f} W)"),
     ]
     for lbl, val in kpis:
@@ -282,11 +374,6 @@ def generate_pdr_cdr_report(
     )
 
     # 2. Requirements Compliance Matrix
-    eff_limits = dict(spec_limits or {})
-    if spec is not None and not eff_limits:
-        if spec.target_mds_dbm is not None:
-            eff_limits["MDS"] = spec.target_mds_dbm
-        eff_limits["SFDR3"] = spec.sfdr3_db
     parts.append('<div class="section">')
     parts.append("<h2>2. Requirements Compliance &amp; Monte Carlo Yield Matrix</h2>")
     if eff_limits:
@@ -296,20 +383,51 @@ def generate_pdr_cdr_report(
             if dist is None:
                 continue
             upper = metric in ("NF_IEEE", "T_sys", "MDS")
+            margin_unit = "dB" if dist.unit in ("dB", "dBm") else dist.unit
             worst_3sig = dist.plus_3sigma if upper else dist.minus_3sigma
-            passed = (dist.nominal <= limit) if upper else (dist.nominal >= limit)
-            margin = (limit - dist.nominal) if upper else (dist.nominal - limit)
-            badge = '<span class="badge badge-pass">PASS</span>' if passed else '<span class="badge badge-fail">FAIL</span>'
-            y_txt = f"{dist.yield_pct:.1f}%" if dist.yield_pct is not None else "-"
+            nom_valid = (not has_osc) and math.isfinite(dist.nominal)
+            if not nom_valid:
+                badge = '<span class="badge badge-critical">INVALID</span>'
+                nom_txt = "INVALID"
+                w3_txt = f"{worst_3sig:.2f} {html.escape(dist.unit)}" if math.isfinite(worst_3sig) else "INVALID"
+                mgn_txt = "INVALID"
+            else:
+                passed = (dist.nominal <= limit) if upper else (dist.nominal >= limit)
+                margin = (limit - dist.nominal) if upper else (dist.nominal - limit)
+                badge = (
+                    '<span class="badge badge-pass">PASS</span>'
+                    if passed
+                    else '<span class="badge badge-fail">FAIL</span>'
+                )
+                nom_txt = f"{dist.nominal:.2f} {html.escape(dist.unit)}"
+                w3_txt = f"{worst_3sig:.2f} {html.escape(dist.unit)}" if math.isfinite(worst_3sig) else "INVALID"
+                mgn_txt = f"{margin:+.2f} {html.escape(margin_unit)}"
+
+            eff_yield: float | None
+            if (
+                dist.yield_pct is not None
+                and dist.spec_limit is not None
+                and math.isclose(dist.spec_limit, limit, rel_tol=1e-9, abs_tol=1e-9)
+            ):
+                eff_yield = float(dist.yield_pct)
+            elif dist.samples is not None and dist.samples.size > 0:
+                s = np.asarray(dist.samples, dtype=float)
+                finite = np.isfinite(s)
+                ok = finite & ((s <= limit) if upper else (s >= limit))
+                eff_yield = float(np.mean(ok) * 100.0)
+            else:
+                eff_yield = None
+            y_txt = f"{eff_yield:.1f}%" if eff_yield is not None else "N/A (no samples)"
+
             rows_c.append(
                 f"<tr><td>{html.escape(metric)}</td><td>{'<=' if upper else '>='} {limit:.2f} {html.escape(dist.unit)}</td>"
-                f"<td>{dist.nominal:.2f} {html.escape(dist.unit)}</td>"
-                f"<td>{worst_3sig:.2f} {html.escape(dist.unit)}</td>"
-                f"<td>{margin:+.2f} {html.escape(dist.unit)}</td><td>{y_txt}</td><td>{badge}</td></tr>"
+                f"<td>{nom_txt}</td>"
+                f"<td>{w3_txt}</td>"
+                f"<td>{mgn_txt}</td><td>{y_txt}</td><td>{badge}</td></tr>"
             )
         parts.append(
             "<table><thead><tr><th>Metric</th><th>Spec Limit</th><th>Nominal</th>"
-            "<th>Worst 3-Sigma</th><th>Nominal Margin</th><th>MC Yield</th><th>Status</th></tr></thead>"
+            "<th>Worst 3-Sigma</th><th>Nominal Margin</th><th>MC Yield</th><th>Nominal Status</th></tr></thead>"
             f"<tbody>{''.join(rows_c)}</tbody></table>"
         )
     else:
@@ -322,10 +440,20 @@ def generate_pdr_cdr_report(
         parts.append("<h2>3. Band-Indexed Top-Down System Budget Summary</h2>")
         b_rows = []
         for bid, b in budget_result.bands.items():
+            nf_txt = (
+                "INFEASIBLE (NaN)"
+                if np.any(~np.isfinite(b.max_nf_db))
+                else f"{float(np.min(b.max_nf_db)):.2f} dB"
+            )
+            iip3_txt = (
+                "INFEASIBLE (NaN)"
+                if np.any(~np.isfinite(b.min_iip3_dbm))
+                else f"{float(np.max(b.min_iip3_dbm)):.2f} dBm"
+            )
             b_rows.append(
                 f"<tr><td>{html.escape(bid)}</td><td>{b.freqs_hz[0]/1e6:.1f}–{b.freqs_hz[-1]/1e6:.1f} MHz</td>"
-                f"<td>{float(np.min(b.max_nf_db)):.2f} dB</td>"
-                f"<td>{float(np.max(b.min_iip3_dbm)):.2f} dBm</td>"
+                f"<td>{nf_txt}</td>"
+                f"<td>{iip3_txt}</td>"
                 f"<td>{'YES' if b.external_noise_limited else 'NO'}</td>"
                 f"<td>{f'{b.required_agc_dr_db:.1f} dB' if b.required_agc_dr_db is not None else '-'}</td></tr>"
             )
@@ -388,17 +516,28 @@ def generate_pdr_cdr_report(
     parts.append(
         f"<h2>6. Vectorized Monte Carlo Statistical Verification (N={mc.n_trials}, seed={mc.seed}, Linear-Domain Aggregation)</h2>"
     )
+    overall_y_str = f" | Overall Yield: <b>{mc.overall_yield_pct:.1f}%</b>" if mc.overall_yield_pct is not None else ""
+    parts.append(
+        f"<p>Valid trials: <b>{mc.n_valid_trials}/{mc.n_trials}</b> | "
+        f"Invalid trials: <b>{mc.n_invalid_trials}</b> "
+        f"(Oscillation hazard trials: <b>{mc.n_oscillation_hazard_trials}</b>){overall_y_str}</p>"
+    )
+
+    def _fmt_stat(val: float) -> str:
+        return f"{val:.2f}" if math.isfinite(val) else "NaN"
+
     mc_rows = []
     for mname, d in mc.distributions.items():
         mc_rows.append(
-            f"<tr><td>{html.escape(mname)}</td><td>{html.escape(d.unit)}</td><td>{d.nominal:.2f}</td>"
-            f"<td>{d.mean:.2f}</td><td>{d.std:.2f}</td><td>{d.p05:.2f}</td><td>{d.p50:.2f}</td>"
-            f"<td>{d.p95:.2f}</td><td>{d.minus_3sigma:.2f}</td><td>{d.plus_3sigma:.2f}</td>"
+            f"<tr><td>{html.escape(mname)}</td><td>{html.escape(d.unit)}</td><td>{_fmt_stat(d.nominal)}</td>"
+            f"<td>{_fmt_stat(d.mean)}</td><td>{_fmt_stat(d.std)}</td><td>{_fmt_stat(d.p05)}</td><td>{_fmt_stat(d.p50)}</td>"
+            f"<td>{_fmt_stat(d.p95)}</td><td>{_fmt_stat(d.minus_3sigma)}</td><td>{_fmt_stat(d.plus_3sigma)}</td>"
+            f"<td>{d.n_invalid_trials}</td>"
             f"<td>{f'{d.yield_pct:.1f}%' if d.yield_pct is not None else '-'}</td></tr>"
         )
     parts.append(
         "<table><thead><tr><th>Metric</th><th>Unit</th><th>Nominal</th><th>Mean (Lin)</th><th>Std</th>"
-        "<th>P05</th><th>P50</th><th>P95</th><th>-3 Sigma</th><th>+3 Sigma</th><th>Yield</th></tr></thead>"
+        "<th>P05</th><th>P50</th><th>P95</th><th>-3 Sigma</th><th>+3 Sigma</th><th>Invalid</th><th>Yield</th></tr></thead>"
         f"<tbody>{''.join(mc_rows)}</tbody></table>"
     )
     parts.append("</div>")

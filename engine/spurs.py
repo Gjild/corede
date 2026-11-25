@@ -227,7 +227,7 @@ def analyze_spurs(
             ev_if = evaluate_linear_segment(
                 segments[m_i + 1].stages,
                 f_all_chk,
-                z0_ohm=res.segment_results[m_i].z_ref_load,
+                z0_ohm=mix.if_z0_ohm,
                 temp_c=temp_c,
             )
             max_gamma_if = float(np.max(np.abs(ev_if.gamma_in_stage[0])))
@@ -245,7 +245,7 @@ def analyze_spurs(
                 )
 
         # Enumerate m*f_RF +/- n*f_LO for Mixer 1 (and propagate through IF1 if Dual-Superhet)
-        z0_if1 = res.segment_results[0].z_ref_load
+        z0_if1 = m1.if_z0_ohm
         if1_sig_gain_db = _seg_gain_db(1, f_if1, z0_if1)
         f_if_final_arr = res.freqs_if_hz
 
@@ -285,7 +285,7 @@ def analyze_spurs(
                                 if m2.mixing_mode == "diff"
                                 else f_spur_if1 + m2.lo_freq_hz
                             )
-                            z0_if2 = res.segment_results[1].z_ref_load
+                            z0_if2 = m2.if_z0_ohm
                             if2_sig_db = float(_seg_gain_db(2, np.array([f_if_final_des]), z0_if2)[0])
                             if2_spur_db = float(_seg_gain_db(2, np.array([max(f_spur_if2, 1.0)]), z0_if2)[0])
                             rej_dbc += if2_sig_db - if2_spur_db

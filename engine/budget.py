@@ -1409,6 +1409,11 @@ def compute_supply_rail_rollup(
                 b = _bucket(rail.rail_name, float(rail.voltage_v))
                 if b["voltage_v"] is None:
                     b["voltage_v"] = float(rail.voltage_v)
+                elif abs(float(b["voltage_v"]) - float(rail.voltage_v)) > 1e-6:
+                    raise ValueError(
+                        f"Conflicting voltages on shared supply rail '{rail.rail_name}': "
+                        f"{float(b['voltage_v']):.3f} V vs {float(rail.voltage_v):.3f} V (stage '{nid}')."
+                    )
                 i_ma = float(rail.current_ma) * channel_multiplier
                 p_load = float(rail.voltage_v) * float(rail.current_ma) * 1e-3 * channel_multiplier
                 eff = rail.regulator_efficiency

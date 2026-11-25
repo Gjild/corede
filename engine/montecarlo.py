@@ -14,6 +14,7 @@ Implements SPEC_v10 Section 3.7 (Phase 4):
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
@@ -21,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from engine.cascade import (
     _check_passive_mixer_reactive_image,
+    _dedup_warnings,
+    _eval_masked_image_segment,
     _eval_segment_noise_temps,
     _interp_power_table_w,
     _map_if_to_rf_pair,
@@ -51,6 +54,7 @@ from engine.models import (
     InlineSParams,
     Mixer,
     RFNode,
+    WarningSeverity,
     replace_stage,
 )
 from engine.sparam import (
@@ -141,6 +145,8 @@ class MetricDistribution(BaseModel):
     nominal: float
     spec_limit: float | None = None
     yield_pct: float | None = None
+    n_valid_trials: int = 0
+    n_invalid_trials: int = 0
     samples: np.ndarray | None = None
 
 
@@ -156,6 +162,9 @@ class MonteCarloResult(BaseModel):
     temp_corners_c: tuple[float, ...]
     distributions: dict[str, MetricDistribution]
     overall_yield_pct: float | None = None
+    n_valid_trials: int = 0
+    n_invalid_trials: int = 0
+    n_oscillation_hazard_trials: int = 0
     warnings: list[AuditWarning] = Field(default_factory=list)
 
 
@@ -247,18 +256,22 @@ def _build_perturbed_segment_stages(
     draws: dict[str, dict[str, np.ndarray]],
     n_trials: int,
     *,
+    z0_ohm: float = 50.0,
     temp_c: float | None,
     conservatism: ConservatismConfig | None,
 ) -> list[RFNode]:
     """Attach (n_trials, n_freq, 2, 2) perturbed S-matrices to stages without trial loops."""
-    z_curr = 50.0
+    if freqs.size == 0:
+        return list(stages)
+    z_curr = float(z0_ohm)
     out_stages: list[RFNode] = []
     for st in stages:
         if st.bypassed:
             out_stages.append(st)
             continue
 
-        s_nom, _, _ = stage_to_sparams(st, freqs, z0_ohm=z_curr, temp_c=temp_c, conservatism=conservatism)
+        z_stage = z_curr
+        s_nom, _, _ = stage_to_sparams(st, freqs, z0_ohm=z_stage, temp_c=temp_c, conservatism=conservatism)
         if hasattr(st, "impedance_ratio_nz") and not st.bypassed:
             z_curr *= float(getattr(st, "impedance_ratio_nz"))
 
@@ -310,7 +323,7 @@ def _build_perturbed_segment_stages(
         data["s_params"] = InlineSParams(
             freqs_hz=freqs[uniq_idx],
             s=s_batch[:, uniq_idx, :, :],
-            z0_ohm=float(st.z0_ohm),
+            z0_ohm=z_stage,
         )
         out_stages.append(type(st).model_validate(data))
 
@@ -342,48 +355,63 @@ def _compute_batched_linearity(
     stages: list[RFNode],
     s11_stage: np.ndarray,
     g_t_cum_to_stage: np.ndarray,
-    freqs_rf: np.ndarray,
+    stage_freqs_hz: Sequence[np.ndarray],
     draws: dict[str, dict[str, np.ndarray]],
     linearity_mode: Literal["coherent", "incoherent"],
+    *,
+    invalid_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute vectorized (n_trials, n_freq) IIP3 & IIP2 in Watts."""
+    """Compute vectorized (n_trials, n_freq) IIP3 & IIP2 in Watts using stage-local frequencies."""
+    del chain
     m = len(stages)
     batch_shape = s11_stage.shape[1:]
-    n_trials = batch_shape[0]
     r3 = np.zeros((m, *batch_shape), dtype=float)
     r2 = np.zeros((m, *batch_shape), dtype=float)
+    inv_mask = (
+        np.broadcast_to(np.asarray(invalid_mask, dtype=bool), batch_shape)
+        if invalid_mask is not None
+        else np.zeros(batch_shape, dtype=bool)
+    )
 
     for k, st in enumerate(stages):
         if st.bypassed:
             continue
+        f_stage = stage_freqs_hz[k]
         diip3 = draws[st.id]["iip3_db"][:, None]
-        mismatch_50 = np.maximum(1.0 - np.abs(s11_stage[k]) ** 2, 1e-30)
+        one_minus_s11_sq = 1.0 - np.abs(s11_stage[k]) ** 2
+        mismatch_50 = np.where(one_minus_s11_sq > 0.0, one_minus_s11_sq, np.nan)
+        gt_k = np.where(inv_mask, np.nan, g_t_cum_to_stage[k])
 
         if st.iip3_vs_freq_hz:
-            iip3_50_w = _interp_power_table_w(st.iip3_vs_freq_hz, freqs_rf)[None, :]
+            iip3_50_w = _interp_power_table_w(st.iip3_vs_freq_hz, f_stage)[None, :]
         else:
             iip3_val = getattr(st, "iip3_dbm", None)
-            iip3_50_w = dbm_to_w(float(iip3_val)) * np.ones((1, freqs_rf.size), dtype=float) if iip3_val is not None else None
+            iip3_50_w = dbm_to_w(float(iip3_val)) * np.ones((1, f_stage.size), dtype=float) if iip3_val is not None else None
 
         if iip3_50_w is not None:
             iip3_pert_w = iip3_50_w * (10.0 ** (diip3 / 10.0))
-            r3[k] = g_t_cum_to_stage[k] / (iip3_pert_w * mismatch_50)
+            r3[k] = gt_k / (iip3_pert_w * mismatch_50)
 
         iip2_val = getattr(st, "iip2_dbm", None)
         if iip2_val is not None:
             iip2_50_w = dbm_to_w(float(iip2_val)) * (10.0 ** (diip3 / 10.0))
-            r2[k] = g_t_cum_to_stage[k] / (iip2_50_w * mismatch_50)
+            r2[k] = gt_k / (iip2_50_w * mismatch_50)
+
+    def _safe_inv(den: np.ndarray, *, power: float = 1.0) -> np.ndarray:
+        ok = (~inv_mask) & np.isfinite(den) & (den > 0.0)
+        safe = np.where(ok, den, 1.0)
+        return np.where(ok, 1.0 / (safe**power), np.nan)
 
     if linearity_mode == "coherent":
         sum_r3 = np.sum(r3, axis=0)
-        sum_sqrt_r2 = np.sum(np.sqrt(np.maximum(r2, 0.0)), axis=0)
-        iip3_w = np.where(sum_r3 > 0.0, 1.0 / np.maximum(sum_r3, 1e-300), np.inf)
-        iip2_w = np.where(sum_sqrt_r2 > 0.0, 1.0 / np.maximum(sum_sqrt_r2**2, 1e-300), np.inf)
+        sum_sqrt_r2 = np.sum(np.sqrt(np.where(np.isfinite(r2) & (r2 >= 0.0), r2, np.nan)), axis=0)
+        iip3_w = _safe_inv(sum_r3)
+        iip2_w = _safe_inv(sum_sqrt_r2, power=2.0)
     else:
         rss_r3 = np.sqrt(np.sum(r3**2, axis=0))
         sum_r2 = np.sum(r2, axis=0)
-        iip3_w = np.where(rss_r3 > 0.0, 1.0 / np.maximum(rss_r3, 1e-300), np.inf)
-        iip2_w = np.where(sum_r2 > 0.0, 1.0 / np.maximum(sum_r2, 1e-300), np.inf)
+        iip3_w = _safe_inv(rss_r3)
+        iip2_w = _safe_inv(sum_r2)
     return iip3_w, iip2_w
 
 
@@ -397,8 +425,8 @@ def _eval_mc_single_temp(
     conservatism: ConservatismConfig | None,
     linearity_mode: Literal["coherent", "incoherent"],
     rbw_hz: float,
-) -> tuple[dict[str, np.ndarray], list[AuditWarning]]:
-    """Evaluate vectorized (n_trials, n_freq) linear metrics at one temperature corner."""
+) -> tuple[dict[str, np.ndarray], np.ndarray, list[AuditWarning]]:
+    """Evaluate vectorized (n_trials, n_freq) linear metrics & hazard mask at one temperature corner."""
     segments, mixers, mixer_indices = split_domain_segments(chain)
     n_mix = len(mixers)
     n_freq = freqs_rf.size
@@ -413,7 +441,7 @@ def _eval_mc_single_temp(
     if n_mix == 0:
         rf_stages = list(segments[0].stages)
         rf_pert = _build_perturbed_segment_stages(
-            rf_stages, freqs_rf, draws, n_trials, temp_c=temp_c, conservatism=conservatism
+            rf_stages, freqs_rf, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism
         )
         gl = _resolve_final_load_gamma(chain, rf_stages, freqs_rf, None, 50.0)
         rf_res = evaluate_linear_segment(
@@ -427,7 +455,7 @@ def _eval_mc_single_temp(
         t_out_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_stage_b, t_e_stage)
         t_out_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_stage_b, t_e_stage)
 
-        osc_mask = rf_res.oscillation_hazard_mask
+        osc_mask = np.broadcast_to(rf_res.oscillation_hazard_mask, batch_shape).copy()
         g_a_tot = np.where(~osc_mask & (rf_res.g_a_tot > 0.0), rf_res.g_a_tot, np.nan)
         g_t_tot = np.where(~osc_mask, rf_res.g_t_tot, np.nan)
         t_rx_ieee = t_out_ieee / g_a_tot - T0_K
@@ -435,6 +463,7 @@ def _eval_mc_single_temp(
         t_sys_k = t_out_op / g_a_tot
         s11_stage = rf_res.s_stages[..., 0, 0] if rf_stages else np.empty((0, *batch_shape), dtype=np.complex128)
         g_t_cum = rf_res.g_t_cum_to_stage
+        stage_freqs_hz = [freqs_rf] * len(chain.stages)
 
     elif n_mix == 1:
         mix = mixers[0]
@@ -442,15 +471,16 @@ def _eval_mc_single_temp(
         rf_stages = list(segments[0].stages)
         if_stages = list(segments[1].stages)
         freqs_if, freqs_im = map_single_mixer_freqs(freqs_rf, mix)
+        z0_if = mix.if_z0_ohm
 
         rf_pert = _build_perturbed_segment_stages(
-            rf_stages, freqs_rf, draws, n_trials, temp_c=temp_c, conservatism=conservatism
+            rf_stages, freqs_rf, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism
         )
         rf_im_pert = _build_perturbed_segment_stages(
-            rf_stages, freqs_im, draws, n_trials, temp_c=temp_c, conservatism=conservatism
+            rf_stages, freqs_im, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism
         )
         if_pert = _build_perturbed_segment_stages(
-            if_stages, freqs_if, draws, n_trials, temp_c=temp_c, conservatism=conservatism
+            if_stages, freqs_if, draws, n_trials, z0_ohm=z0_if, temp_c=temp_c, conservatism=conservatism
         )
 
         s11_m, s22_m, s21_m_sq_nom = _mixer_ports_and_gain(mix, temp_c)
@@ -468,6 +498,7 @@ def _eval_mc_single_temp(
             rf_im_pert, freqs_im, gamma_s=gs_im, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         warnings.extend(rf_sig.warnings)
+        warnings.extend(rf_im.warnings)
 
         gs_m_sig = rf_sig.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_sig[None, :], batch_shape)
         g_ca_mix = (
@@ -477,13 +508,17 @@ def _eval_mc_single_temp(
         )
         p_avail_if = p_avail_s_w * rf_sig.g_a_tot * g_ca_mix
         p_avail_if_safe = np.where(np.isfinite(p_avail_if) & (p_avail_if >= 0.0), p_avail_if, 0.0)
-        gl = _resolve_final_load_gamma(chain, if_stages, freqs_if, None, rf_sig.z_ref_load)
+        gl = _resolve_final_load_gamma(chain, if_stages, freqs_if, None, z0_if)
         if_res = evaluate_linear_segment(
-            if_pert, freqs_if, gamma_s=s22_m, gamma_l=gl, p_avail_s_w=p_avail_if_safe, z0_ohm=rf_sig.z_ref_load, temp_c=temp_c, conservatism=conservatism
+            if_pert, freqs_if, gamma_s=s22_m, gamma_l=gl, p_avail_s_w=p_avail_if_safe, z0_ohm=z0_if, temp_c=temp_c, conservatism=conservatism
         )
         warnings.extend(if_res.warnings)
 
-        osc_mask = rf_sig.oscillation_hazard_mask | rf_im.oscillation_hazard_mask | if_res.oscillation_hazard_mask
+        osc_mask = (
+            np.broadcast_to(rf_sig.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(rf_im.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(if_res.oscillation_hazard_mask, batch_shape)
+        )
         t_e_rf, ga_rf_b, _ = _eval_segment_noise_temps(
             rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
@@ -498,10 +533,15 @@ def _eval_mc_single_temp(
         t_out_im_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_im_b, t_e_rf_im)
         t_out_im_op, _ = _propagate_segment_noise(t_ant_im_b, ga_rf_im_b, t_e_rf_im)
 
-        t_mix_nom, w_mix = _mixer_equiv_noise_temp(mix, temp_c)
+        t_mix_nom, w_mix = _mixer_equiv_noise_temp(mix, temp_c, freqs_in_hz=freqs_rf)
         warnings.extend(w_mix)
-        f_mix_nom = 1.0 + t_mix_nom / T0_K
-        t_mix_eq = T0_K * (np.maximum(1.0, f_mix_nom * (10.0 ** (dmix_nf / 10.0))) - 1.0)
+        t_mix_nom_b = np.broadcast_to(np.asarray(t_mix_nom, dtype=float), batch_shape)
+        f_mix_nom = 1.0 + t_mix_nom_b / T0_K
+        t_mix_eq = np.where(
+            np.isfinite(t_mix_nom_b),
+            T0_K * (np.maximum(1.0, f_mix_nom * (10.0 ** (dmix_nf / 10.0))) - 1.0),
+            np.nan,
+        )
         r_irm = 10.0 ** (mix.r_irm_db / 10.0)
         g_ca_b = np.where(osc_mask, np.nan, g_ca_mix)
 
@@ -534,6 +574,7 @@ def _eval_mc_single_temp(
         if n_if > 0:
             s11_stage[m_idx + 1 :] = if_res.s_stages[..., 0, 0]
             g_t_cum[m_idx + 1 :] = if_res.p_del_stage / p_avail_s_w
+        stage_freqs_hz = [*([freqs_rf] * n_rf), freqs_rf, *([freqs_if] * n_if)]
 
     else:
         # Dual-Superheterodyne (M = 2)
@@ -542,6 +583,8 @@ def _eval_mc_single_temp(
         rf_stages = list(segments[0].stages)
         if1_stages = list(segments[1].stages)
         if2_stages = list(segments[2].stages)
+        z0_if1 = mix1.if_z0_ohm
+        z0_if2 = mix2.if_z0_ohm
 
         freqs_if1, freqs_im1 = map_single_mixer_freqs(freqs_rf, mix1)
         freqs_if2, freqs_if1_im2 = map_single_mixer_freqs(freqs_if1, mix2, allow_nonpositive_image=True)
@@ -553,13 +596,13 @@ def _eval_mc_single_temp(
         f_im2_sig_safe = np.where(im2_sig_valid, freqs_im2_sig, 1.0)
         f_im2_im1_safe = np.where(im2_im1_valid, freqs_im2_im1, 1.0)
 
-        rf_pert = _build_perturbed_segment_stages(rf_stages, freqs_rf, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
-        rf_im1_pert = _build_perturbed_segment_stages(rf_stages, freqs_im1, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
-        rf_im2s_pert = _build_perturbed_segment_stages(rf_stages, f_im2_sig_safe, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
-        rf_im2i_pert = _build_perturbed_segment_stages(rf_stages, f_im2_im1_safe, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
-        if1_pert = _build_perturbed_segment_stages(if1_stages, freqs_if1, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
-        if1_im2_pert = _build_perturbed_segment_stages(if1_stages, f_if1_im2_safe, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
-        if2_pert = _build_perturbed_segment_stages(if2_stages, freqs_if2, draws, n_trials, temp_c=temp_c, conservatism=conservatism)
+        rf_pert = _build_perturbed_segment_stages(rf_stages, freqs_rf, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
+        rf_im1_pert = _build_perturbed_segment_stages(rf_stages, freqs_im1, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
+        rf_im2s_pert = _build_perturbed_segment_stages(rf_stages, f_im2_sig_safe[im2_sig_valid], draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
+        rf_im2i_pert = _build_perturbed_segment_stages(rf_stages, f_im2_im1_safe[im2_im1_valid], draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
+        if1_pert = _build_perturbed_segment_stages(if1_stages, freqs_if1, draws, n_trials, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism)
+        if1_im2_pert = _build_perturbed_segment_stages(if1_stages, f_if1_im2_safe[if1_im2_valid], draws, n_trials, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism)
+        if2_pert = _build_perturbed_segment_stages(if2_stages, freqs_if2, draws, n_trials, z0_ohm=z0_if2, temp_c=temp_c, conservatism=conservatism)
 
         s11_m1, s22_m1, s21_m1_sq_nom = _mixer_ports_and_gain(mix1, temp_c)
         s11_m2, s22_m2, s21_m2_sq_nom = _mixer_ports_and_gain(mix2, temp_c)
@@ -580,7 +623,7 @@ def _eval_mc_single_temp(
         p_avail_if1_safe = np.where(np.isfinite(p_avail_if1) & (p_avail_if1 >= 0.0), p_avail_if1, 0.0)
 
         if1_sig = evaluate_linear_segment(
-            if1_pert, freqs_if1, gamma_s=s22_m1, gamma_l=s11_m2, p_avail_s_w=p_avail_if1_safe, z0_ohm=rf_sig.z_ref_load, temp_c=temp_c, conservatism=conservatism
+            if1_pert, freqs_if1, gamma_s=s22_m1, gamma_l=s11_m2, p_avail_s_w=p_avail_if1_safe, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism
         )
         warnings.extend(if1_sig.warnings)
         gs_m2_sig = if1_sig.gamma_out_stage[-1] if if1_stages else np.broadcast_to(s22_m1, batch_shape)
@@ -592,9 +635,9 @@ def _eval_mc_single_temp(
         p_avail_if2 = p_avail_if1_safe * if1_sig.g_a_tot * g_ca_m2
         p_avail_if2_safe = np.where(np.isfinite(p_avail_if2) & (p_avail_if2 >= 0.0), p_avail_if2, 0.0)
 
-        gl = _resolve_final_load_gamma(chain, if2_stages, freqs_if2, None, if1_sig.z_ref_load)
+        gl = _resolve_final_load_gamma(chain, if2_stages, freqs_if2, None, z0_if2)
         if2_res = evaluate_linear_segment(
-            if2_pert, freqs_if2, gamma_s=s22_m2, gamma_l=gl, p_avail_s_w=p_avail_if2_safe, z0_ohm=if1_sig.z_ref_load, temp_c=temp_c, conservatism=conservatism
+            if2_pert, freqs_if2, gamma_s=s22_m2, gamma_l=gl, p_avail_s_w=p_avail_if2_safe, z0_ohm=z0_if2, temp_c=temp_c, conservatism=conservatism
         )
         warnings.extend(if2_res.warnings)
 
@@ -602,15 +645,28 @@ def _eval_mc_single_temp(
         gs_im2s = _resolve_ant_gamma(chain, f_im2_sig_safe, None)
         gs_im2i = _resolve_ant_gamma(chain, f_im2_im1_safe, None)
         rf_im1 = evaluate_linear_segment(rf_im1_pert, freqs_im1, gamma_s=gs_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism)
-        if1_im2 = evaluate_linear_segment(if1_im2_pert, f_if1_im2_safe, gamma_s=s22_m1, gamma_l=s11_m2, p_avail_s_w=p_avail_s_w, z0_ohm=rf_sig.z_ref_load, temp_c=temp_c, conservatism=conservatism)
-        rf_im2s = evaluate_linear_segment(rf_im2s_pert, f_im2_sig_safe, gamma_s=gs_im2s, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism)
-        rf_im2i = evaluate_linear_segment(rf_im2i_pert, f_im2_im1_safe, gamma_s=gs_im2i, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism)
+        if1_im2 = _eval_masked_image_segment(
+            if1_im2_pert, f_if1_im2_safe, if1_im2_valid, gamma_s=s22_m1, gamma_l=s11_m2, p_avail_s_w=p_avail_s_w, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism, leading_batch_shape=(n_trials,)
+        )
+        rf_im2s = _eval_masked_image_segment(
+            rf_im2s_pert, f_im2_sig_safe, im2_sig_valid, gamma_s=gs_im2s, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism, leading_batch_shape=(n_trials,)
+        )
+        rf_im2i = _eval_masked_image_segment(
+            rf_im2i_pert, f_im2_im1_safe, im2_im1_valid, gamma_s=gs_im2i, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism, leading_batch_shape=(n_trials,)
+        )
+        warnings.extend(rf_im1.warnings)
+        warnings.extend(if1_im2.warnings)
+        warnings.extend(rf_im2s.warnings)
+        warnings.extend(rf_im2i.warnings)
 
         osc_mask = (
-            rf_sig.oscillation_hazard_mask
-            | rf_im1.oscillation_hazard_mask
-            | if1_sig.oscillation_hazard_mask
-            | if2_res.oscillation_hazard_mask
+            np.broadcast_to(rf_sig.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(rf_im1.oscillation_hazard_mask, batch_shape)
+            | np.broadcast_to(if1_sig.oscillation_hazard_mask, batch_shape)
+            | (np.broadcast_to(if1_im2.oscillation_hazard_mask, batch_shape) & if1_im2_valid[None, :])
+            | (np.broadcast_to(rf_im2s.oscillation_hazard_mask, batch_shape) & im2_sig_valid[None, :])
+            | (np.broadcast_to(rf_im2i.oscillation_hazard_mask, batch_shape) & im2_im1_valid[None, :])
+            | np.broadcast_to(if2_res.oscillation_hazard_mask, batch_shape)
         )
 
         t_ant_im1_b = np.broadcast_to(_resolve_ant_noise(chain, freqs_im1, None)[None, :], batch_shape)
@@ -642,12 +698,22 @@ def _eval_mc_single_temp(
         t_out_2i_ieee = np.where(im2_im1_valid[None, :], t_out_2i_ieee, t_term_1)
         t_out_2i_op = np.where(im2_im1_valid[None, :], t_out_2i_op, t_term_1)
 
-        tm1_nom, wm1 = _mixer_equiv_noise_temp(mix1, temp_c)
-        tm2_nom, wm2 = _mixer_equiv_noise_temp(mix2, temp_c)
+        tm1_nom, wm1 = _mixer_equiv_noise_temp(mix1, temp_c, freqs_in_hz=freqs_rf)
+        tm2_nom, wm2 = _mixer_equiv_noise_temp(mix2, temp_c, freqs_in_hz=freqs_if1)
         warnings.extend(wm1)
         warnings.extend(wm2)
-        tm1_eq = T0_K * (np.maximum(1.0, (1.0 + tm1_nom / T0_K) * (10.0 ** (draws[mix1.id]["nf_db"][:, None] / 10.0))) - 1.0)
-        tm2_eq = T0_K * (np.maximum(1.0, (1.0 + tm2_nom / T0_K) * (10.0 ** (draws[mix2.id]["nf_db"][:, None] / 10.0))) - 1.0)
+        tm1_nom_b = np.broadcast_to(np.asarray(tm1_nom, dtype=float), batch_shape)
+        tm2_nom_b = np.broadcast_to(np.asarray(tm2_nom, dtype=float), batch_shape)
+        tm1_eq = np.where(
+            np.isfinite(tm1_nom_b),
+            T0_K * (np.maximum(1.0, (1.0 + tm1_nom_b / T0_K) * (10.0 ** (draws[mix1.id]["nf_db"][:, None] / 10.0))) - 1.0),
+            np.nan,
+        )
+        tm2_eq = np.where(
+            np.isfinite(tm2_nom_b),
+            T0_K * (np.maximum(1.0, (1.0 + tm2_nom_b / T0_K) * (10.0 ** (draws[mix2.id]["nf_db"][:, None] / 10.0))) - 1.0),
+            np.nan,
+        )
         r_irm1 = 10.0 ** (mix1.r_irm_db / 10.0)
         r_irm2 = 10.0 ** (mix2.r_irm_db / 10.0)
 
@@ -713,29 +779,46 @@ def _eval_mc_single_temp(
         if n_if2 > 0:
             s11_stage[m2_idx + 1 :] = if2_res.s_stages[..., 0, 0]
             g_t_cum[m2_idx + 1 :] = if2_res.p_del_stage / p_avail_s_w
+        stage_freqs_hz = [
+            *([freqs_rf] * n_rf),
+            freqs_rf,
+            *([freqs_if1] * n_if1),
+            freqs_if1,
+            *([freqs_if2] * n_if2),
+        ]
 
     iip3_w, iip2_w = _compute_batched_linearity(
         chain,
         list(chain.stages),
         s11_stage,
         np.where(~osc_mask[None, ...], g_t_cum, np.nan),
-        freqs_rf,
+        stage_freqs_hz,
         draws,
         linearity_mode,
+        invalid_mask=osc_mask,
     )
     n_floor_rbw_w = K_BOLTZMANN * t_sys_k * rbw_hz
     mds_w = n_floor_rbw_w * (10.0 ** (chain.snr_min_db / 10.0))
-    sfdr3_lin = np.where(np.isfinite(iip3_w), (iip3_w / np.maximum(n_floor_rbw_w, 1e-300)) ** (2.0 / 3.0), np.inf)
+    sfdr3_ok = (~osc_mask) & np.isfinite(iip3_w) & (iip3_w > 0.0) & np.isfinite(n_floor_rbw_w) & (n_floor_rbw_w > 0.0)
+    sfdr3_lin = np.where(
+        sfdr3_ok,
+        (np.where(sfdr3_ok, iip3_w, 1.0) / np.where(sfdr3_ok, n_floor_rbw_w, 1.0)) ** (2.0 / 3.0),
+        np.nan,
+    )
 
-    return {
-        "G_T": g_t_tot,
-        "NF_IEEE": f_rx,
-        "T_sys": t_sys_k,
-        "MDS": mds_w,
-        "IIP3": iip3_w,
-        "IIP2": iip2_w,
-        "SFDR3": sfdr3_lin,
-    }, warnings
+    return (
+        {
+            "G_T": g_t_tot,
+            "NF_IEEE": f_rx,
+            "T_sys": t_sys_k,
+            "MDS": mds_w,
+            "IIP3": iip3_w,
+            "IIP2": iip2_w,
+            "SFDR3": sfdr3_lin,
+        },
+        osc_mask,
+        _dedup_warnings(warnings),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -802,23 +885,31 @@ def run_monte_carlo(
         temp_c=corners[0] if len(corners) == 1 else None,
         conservatism=conservatism,
     )
+    nom_has_osc = bool(np.any(nom_res.oscillation_hazard_mask))
+
+    def _strict_nom(arr: np.ndarray, direction: Literal["min", "max"]) -> float:
+        if nom_has_osc or np.any(~np.isfinite(arr)):
+            return float("nan")
+        return float(np.max(arr)) if direction == "max" else float(np.min(arr))
+
     nom_vals: dict[str, float] = {
-        "G_T": float(np.nanmin(nom_res.g_t_tot_db)),
-        "NF_IEEE": float(np.nanmax(nom_res.nf_ieee_db)),
-        "T_sys": float(np.nanmax(nom_res.t_sys_k)),
-        "MDS": float(np.nanmax(nom_res.mds_rbw_dbm)),
-        "IIP3": float(np.nanmin(nom_res.iip3_dbm)),
-        "IIP2": float(np.nanmin(nom_res.iip2_dbm)),
-        "SFDR3": float(np.nanmin(nom_res.sfdr3_thermal_db)),
+        "G_T": _strict_nom(nom_res.g_t_tot_db, "min"),
+        "NF_IEEE": _strict_nom(nom_res.nf_ieee_db, "max"),
+        "T_sys": _strict_nom(nom_res.t_sys_k, "max"),
+        "MDS": _strict_nom(nom_res.mds_rbw_dbm, "max"),
+        "IIP3": _strict_nom(nom_res.iip3_dbm, "min"),
+        "IIP2": _strict_nom(nom_res.iip2_dbm, "min"),
+        "SFDR3": _strict_nom(nom_res.sfdr3_thermal_db, "min"),
     }
 
     accum_lin: dict[str, np.ndarray] | None = None
+    accum_osc = np.zeros((n_trials, freqs.size), dtype=bool)
     all_warnings: list[AuditWarning] = []
-    seen_w: set[tuple[str, str | None]] = set()
+    seen_w: set[tuple[str, str | None, float | None]] = set()
     corner_cfg = conservatism.model_copy(update={"temp_corner": "nom"}) if conservatism is not None else None
 
     for tc in corners:
-        mc_map, c_warns = _eval_mc_single_temp(
+        mc_map, mc_osc, c_warns = _eval_mc_single_temp(
             eval_chain,
             freqs,
             draws,
@@ -828,8 +919,9 @@ def run_monte_carlo(
             linearity_mode=lin_mode,
             rbw_hz=eff_rbw,
         )
+        accum_osc |= mc_osc
         for w in c_warns:
-            sig = (w.code, w.stage_id)
+            sig = (w.code, w.stage_id, w.freq_hz)
             if sig not in seen_w:
                 seen_w.add(sig)
                 all_warnings.append(w)
@@ -863,18 +955,28 @@ def run_monte_carlo(
         "SFDR3": "dB",
     }
 
+    osc_trial_mask = np.any(accum_osc, axis=1)
+    core_invalid_trials = osc_trial_mask.copy()
     distributions: dict[str, MetricDistribution] = {}
-    joint_pass = np.ones(n_trials, dtype=bool)
+    joint_pass = ~osc_trial_mask
     has_any_spec = False
 
     for metric_name, arr_2d in accum_lin.items():
-        # Per-trial worst across frequency strictly in linear domain
+        # Strict per-trial band reduction across frequency (never drop NaN/hazard points via nanmin/nanmax)
+        trial_invalid = osc_trial_mask | np.any(~np.isfinite(arr_2d), axis=1)
         if _METRIC_SPEC_DIRECTION[metric_name] == "max":
-            trial_lin = np.nanmax(arr_2d, axis=1)
+            trial_raw = np.max(arr_2d, axis=1)
         else:
-            trial_lin = np.nanmin(arr_2d, axis=1)
+            trial_raw = np.min(arr_2d, axis=1)
+        trial_lin = np.where(trial_invalid, np.nan, trial_raw)
 
-        finite_lin = trial_lin[np.isfinite(trial_lin)]
+        if metric_name in ("G_T", "NF_IEEE", "T_sys", "MDS") or metric_name in spec_map:
+            core_invalid_trials |= trial_invalid
+
+        n_invalid_m = int(np.sum(trial_invalid))
+        n_valid_m = int(n_trials - n_invalid_m)
+        finite_lin = trial_lin[~trial_invalid]
+
         if finite_lin.size == 0:
             mean_v = std_v = p05_v = p50_v = p95_v = m3_v = p3_v = float("nan")
         else:
@@ -894,7 +996,7 @@ def run_monte_carlo(
             if metric_name == "T_sys":
                 std_v = std_lin
             else:
-                # Report spread scale in dB/dBm around mean for display compatibility
+                # Report upper 1-sigma displacement in dB/dBm around linear mean
                 std_v = abs(float(_to_display(metric_name, np.array([mean_lin + std_lin]))[0]) - mean_v)
 
         trial_disp = _to_display(metric_name, trial_lin)
@@ -903,9 +1005,9 @@ def run_monte_carlo(
         if lim is not None:
             has_any_spec = True
             if _METRIC_SPEC_DIRECTION[metric_name] == "max":
-                passed = trial_disp <= float(lim)
+                passed = (~trial_invalid) & np.isfinite(trial_disp) & (trial_disp <= float(lim))
             else:
-                passed = trial_disp >= float(lim)
+                passed = (~trial_invalid) & np.isfinite(trial_disp) & (trial_disp >= float(lim))
             joint_pass &= passed
             yield_pct = float(100.0 * np.mean(passed))
 
@@ -922,7 +1024,31 @@ def run_monte_carlo(
             nominal=nom_vals[metric_name],
             spec_limit=float(lim) if lim is not None else None,
             yield_pct=yield_pct,
+            n_valid_trials=n_valid_m,
+            n_invalid_trials=n_invalid_m,
             samples=trial_disp if include_samples else None,
+        )
+
+    n_osc_trials = int(np.sum(osc_trial_mask))
+    n_invalid_chain = int(np.sum(core_invalid_trials))
+    n_valid_chain = int(n_trials - n_invalid_chain)
+
+    if n_invalid_chain > 0:
+        all_warnings.append(
+            AuditWarning(
+                code="MONTE_CARLO_INVALID_TRIALS",
+                severity=WarningSeverity.CRITICAL if n_osc_trials > 0 else WarningSeverity.WARNING,
+                message=(
+                    f"Monte Carlo excluded {n_invalid_chain}/{n_trials} invalid trial(s) "
+                    f"({n_osc_trials} oscillation hazard) from statistical moments and counted them as failed in yield."
+                ),
+                details={
+                    "n_trials": n_trials,
+                    "n_valid_trials": n_valid_chain,
+                    "n_invalid_trials": n_invalid_chain,
+                    "n_oscillation_hazard_trials": n_osc_trials,
+                },
+            )
         )
 
     return MonteCarloResult(
@@ -933,6 +1059,9 @@ def run_monte_carlo(
         temp_corners_c=corners,
         distributions=distributions,
         overall_yield_pct=float(100.0 * np.mean(joint_pass)) if has_any_spec else None,
+        n_valid_trials=n_valid_chain,
+        n_invalid_trials=n_invalid_chain,
+        n_oscillation_hazard_trials=n_osc_trials,
         warnings=all_warnings,
     )
 
@@ -973,22 +1102,23 @@ def run_oat_tornado(
                 warns_by_stage[w.stage_id].append(w.code)
 
     def _extract_target(ch: Chain) -> float:
-        if target_metric == "AOA":
-            res = evaluate_cascade(ch, freqs, linearity_mode=lin_mode, conservatism=conservatism)
-            # Mid-band group delay uncertainty mapped into differential AOA residual proxy (deg)
-            tau_ns = float(np.nanmedian(res.group_delay_tot_s or np.zeros_like(freqs))) * 1e9
-            return tau_ns
         res = evaluate_cascade(ch, freqs, linearity_mode=lin_mode, conservatism=conservatism)
+        if np.any(res.oscillation_hazard_mask):
+            return float("nan")
+        if target_metric == "AOA":
+            gd = res.group_delay_tot_s if res.group_delay_tot_s is not None else np.zeros_like(freqs)
+            tau_ns = float(np.median(gd)) * 1e9
+            return tau_ns
         if target_metric == "NF_IEEE":
-            return float(np.nanmax(res.nf_ieee_db))
+            return float(np.max(res.nf_ieee_db))
         if target_metric == "IIP3":
-            return float(np.nanmin(res.iip3_dbm))
+            return float(np.min(res.iip3_dbm))
         if target_metric == "SFDR3":
-            return float(np.nanmin(res.sfdr3_thermal_db))
+            return float(np.min(res.sfdr3_thermal_db))
         if target_metric == "G_T":
-            return float(np.nanmin(res.g_t_tot_db))
+            return float(np.min(res.g_t_tot_db))
         if target_metric == "MDS":
-            return float(np.nanmax(res.mds_rbw_dbm))
+            return float(np.max(res.mds_rbw_dbm))
         raise ValueError(f"Unsupported Tornado target_metric '{target_metric}'.")
 
     nom_val = _extract_target(eval_chain)
