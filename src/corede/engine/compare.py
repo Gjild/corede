@@ -846,6 +846,8 @@ def _compute_feasible_mask(
     *,
     band_id: str | None = None,
     findings: list[SweepConstraintFinding] | None = None,
+    enabled_targets: set[str] | None = None,
+    iip3_missing_stages: Sequence[str] = (),
 ) -> np.ndarray | None:
     if spec is None and budget is None:
         return None
@@ -880,11 +882,26 @@ def _compute_feasible_mask(
         )
     check("Stage P1dB headroom", min_p1db_margin_db, 0.0)
     if spec is not None:
-        check("Thermal SFDR3", sfdr3_thermal_db, spec.sfdr3_db)
-        check("Thermal SFDR2", sfdr2_thermal_db, spec.sfdr2_db)
-        if spec.target_mds_dbm is not None:
+        if enabled_targets is None or "SFDR3" in enabled_targets:
+            if iip3_missing_stages:
+                mask[:] = False
+                if findings is not None:
+                    for freq in freqs:
+                        findings.append(
+                            SweepConstraintFinding(
+                                name=f"Thermal SFDR3 (missing IIP3: {', '.join(iip3_missing_stages)})",
+                                freq_hz=float(freq),
+                                passed=False,
+                                unit="dB",
+                            )
+                        )
+            else:
+                check("Thermal SFDR3", sfdr3_thermal_db, spec.sfdr3_db)
+        if enabled_targets is None or "SFDR2" in enabled_targets:
+            check("Thermal SFDR2", sfdr2_thermal_db, spec.sfdr2_db)
+        if spec.target_mds_dbm is not None and (enabled_targets is None or "MDS" in enabled_targets):
             check("RBW sensitivity", mds_rbw_dbm, spec.target_mds_dbm, upper=True)
-        if spec.max_dc_power_w is not None:
+        if spec.max_dc_power_w is not None and (enabled_targets is None or "MAX_DC_POWER" in enabled_targets):
             dc = np.broadcast_to(np.asarray(dc_power_w)[..., None], nf_ieee_db.shape)
             check("DC power", dc, spec.max_dc_power_w, upper=True, unit="W")
     if budget is not None and budget.bands:
@@ -919,6 +936,8 @@ def sweep_point_findings(
     spec: RequirementSpec | None,
     budget: SystemBudget | None,
     band_id: str | None = None,
+    enabled_targets: set[str] | None = None,
+    iip3_missing_stages: Sequence[str] = (),
 ) -> list[SweepConstraintFinding]:
     """Explain the same constraint mask used by the plots for one parameter setting."""
     findings: list[SweepConstraintFinding] = []
@@ -926,6 +945,7 @@ def sweep_point_findings(
         result.freqs_hz, result.nf_ieee_db[point], result.iip3_dbm[point], result.mds_rbw_dbm[point],
         result.sfdr3_thermal_db[point], result.sfdr2_thermal_db[point], result.min_p1db_margin_db[point],
         result.g_t_tot_db[point], result.dc_power_w[point], spec, budget, band_id=band_id, findings=findings,
+        enabled_targets=enabled_targets, iip3_missing_stages=iip3_missing_stages,
     )
     return findings
 

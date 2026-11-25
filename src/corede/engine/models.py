@@ -53,7 +53,7 @@ class ParameterProvenance(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    source: Literal["unknown", "estimated", "datasheet", "sparam", "evb_measured", "synthetic_demo"] = "estimated"
+    source: Literal["unknown", "estimated", "datasheet", "sparam", "evb_measured", "synthetic_demo", "analytical"] = "estimated"
     origin: str | None = None
     freq_span_hz: tuple[float, float] | None = None
     is_synthetic: bool = False
@@ -298,6 +298,8 @@ class RFNode(BaseModel):
     part_number: str | None = None
     applicable_states: list[str] | None = None
     data_origin: Literal["measured", "datasheet", "estimated", "synthetic_demo"] | None = None
+    nf_table_source_condition: Literal["matched_50ohm", "custom", "unknown"] | None = None
+    nf_table_source_z0_ohm: float | None = Field(default=None, gt=0.0)
 
     def get_param_provenance(self, param_group: str) -> ParameterProvenance:
         """Return explicit parameter-level provenance or an honest fallback from field presence."""
@@ -337,7 +339,7 @@ class RFNode(BaseModel):
         # not unmeasured nonlinear/power ratings unless explicitly recorded in param_provenance.
         if param_group == "s_params":
             if self.s2p_path is not None or self.s_params is not None or self.state_s2p_paths is not None:
-                src: Literal["unknown", "estimated", "datasheet", "sparam", "evb_measured", "synthetic_demo"] = (
+                src: Literal["unknown", "estimated", "datasheet", "sparam", "evb_measured", "synthetic_demo", "analytical"] = (
                     "evb_measured" if self.fidelity == Fidelity.EVB_MEASURED else "sparam"
                 )
                 return ParameterProvenance(source=src, origin=str(self.s2p_path) if self.s2p_path else None)
@@ -2115,6 +2117,60 @@ def GenericLO(
     )
 
 
+def collect_required_check_points_hz(
+    chain: Chain,
+    f_min_hz: float,
+    f_max_hz: float,
+) -> np.ndarray:
+    """Collect required in-band check points: edges, filter/bank transitions, and consumed table knots."""
+    pts: list[float] = [float(f_min_hz), float(f_max_hz)]
+    mixers_before: list[Mixer] = []
+
+    def _map_stage_freq_to_rf(f_local: float) -> float | None:
+        f_cur = float(f_local)
+        for m in reversed(mixers_before):
+            if m.mixing_mode == "diff":
+                f_cur = m.lo_freq_hz + f_cur if m.lo_side == "low" else m.lo_freq_hz - f_cur
+            else:
+                f_cur = f_cur - m.lo_freq_hz
+            if f_cur <= 0.0:
+                return None
+        return f_cur
+
+    def _add_local(f_local: float) -> None:
+        f_rf = _map_stage_freq_to_rf(f_local)
+        if f_rf is not None and f_min_hz <= f_rf <= f_max_hz:
+            pts.append(f_rf)
+
+    def _visit(st: RFNode) -> None:
+        if isinstance(st, Filter):
+            if st.f_low_hz is not None:
+                _add_local(st.f_low_hz)
+            if st.f_high_hz is not None:
+                _add_local(st.f_high_hz)
+        elif isinstance(st, SwitchedBank):
+            for f_c in st.crossover_frequencies_hz():
+                _add_local(f_c)
+            for br in st.branches:
+                for sub in br.stages:
+                    _visit(sub)
+        if st.nf_vs_freq_hz:
+            for f_k, _ in st.nf_vs_freq_hz:
+                _add_local(f_k)
+        if st.iip3_vs_freq_hz:
+            for f_k, _ in st.iip3_vs_freq_hz:
+                _add_local(f_k)
+
+    for st in chain.stages:
+        if st.bypassed:
+            continue
+        _visit(st)
+        if isinstance(st, Mixer):
+            mixers_before.append(st)
+
+    return np.unique(np.round(np.asarray(pts, dtype=float), decimals=3))
+
+
 def generate_adaptive_freq_grid(
     chain: Chain,
     f_min_hz: float,
@@ -2125,13 +2181,14 @@ def generate_adaptive_freq_grid(
 ) -> np.ndarray:
     """Generate a compact 1D adaptive frequency grid (SPEC_v10 Section 3.2).
 
-    Refines around SwitchedBank crossovers, Filter band edges, and long
-    TransmissionLine standing-wave periods delta_f_sw = v_p / (2 * L).
+    Refines around SwitchedBank crossovers, Filter band edges, consumed table knots,
+    and long TransmissionLine standing-wave periods delta_f_sw = v_p / (2 * L).
     """
     if f_min_hz <= 0.0 or f_min_hz >= f_max_hz:
         raise ValueError("generate_adaptive_freq_grid requires 0 < f_min_hz < f_max_hz.")
 
     pts: list[float] = np.linspace(f_min_hz, f_max_hz, max(base_points, 3)).tolist()
+    pts.extend(collect_required_check_points_hz(chain, f_min_hz, f_max_hz).tolist())
 
     def _add_edge_cluster(fc: float) -> None:
         if fc <= 0.0:
@@ -2166,8 +2223,9 @@ def generate_adaptive_freq_grid(
     arr = np.unique(np.round(np.asarray(pts, dtype=float), decimals=3))
     arr = arr[(arr >= f_min_hz) & (arr <= f_max_hz)]
     if arr.size > max_points:
+        req = collect_required_check_points_hz(chain, f_min_hz, f_max_hz)
         idx = np.linspace(0, arr.size - 1, max_points, dtype=int)
-        arr = arr[np.unique(idx)]
+        arr = np.unique(np.concatenate([arr[np.unique(idx)], req]))
     return arr
 
 

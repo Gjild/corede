@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from enum import Enum
 import hashlib
+from importlib import metadata as importlib_metadata
 import json
 from pathlib import Path
 from typing import Any, Literal
@@ -43,12 +44,30 @@ class FileArtifactStamp(BaseModel):
     sha256: str = ""
 
 
+def get_solver_version() -> str:
+    """Return installed corede package version for result/replay provenance."""
+    try:
+        return importlib_metadata.version("corede")
+    except importlib_metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
 class EvaluationIdentity(BaseModel):
     """Immutable identity attached to solver outputs to guarantee cache/export consistency."""
 
     model_config = ConfigDict(frozen=True)
 
-    kind: Literal["cascade", "monte_carlo", "tornado", "rail_rollup", "cosite", "coherence", "evb_diff"]
+    kind: Literal[
+        "cascade",
+        "monte_carlo",
+        "tornado",
+        "rail_rollup",
+        "cosite",
+        "coherence",
+        "evb_diff",
+        "adc_headroom",
+        "shared_evaluation",
+    ]
     chain_name: str
     chain_digest: str
     freqs_digest: str
@@ -65,12 +84,18 @@ class EvaluationIdentity(BaseModel):
     scenario_label: str | None = None
     scenario_digest: str | None = None
     file_stamps: tuple[FileArtifactStamp, ...] = ()
+    solver_version: str = Field(default_factory=get_solver_version)
     extra: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def short_id(self) -> str:
-        """Compact 12-char hex identifier suitable for UI badges and report headers."""
+        """Compact 12-char hex identifier for core fingerprint."""
         return self.core_fingerprint[:12]
+
+    @property
+    def full_short_id(self) -> str:
+        """Compact 12-char hex identifier for the full evaluation identity."""
+        return self.full_fingerprint[:12]
 
 
 def _canonicalize(obj: Any) -> Any:
@@ -243,10 +268,66 @@ def _normalized_conservatism_payload(
     )
 
 
+def _location_independent_chain_payload(
+    chain: Chain,
+    stamps_by_raw_path: dict[str, FileArtifactStamp],
+) -> dict[str, Any]:
+    """Build a canonical chain payload where artifact paths are replaced by content SHA-256 tokens."""
+    data = chain.model_dump(mode="python")
+
+    def _token_for(raw_val: Any) -> str | None:
+        if raw_val is None:
+            return None
+        key = str(Path(raw_val))
+        st = stamps_by_raw_path.get(key)
+        if st is not None and st.exists and st.sha256:
+            return f"sha256:{st.sha256}"
+        return f"missing:{key}"
+
+    def _scrub_node(node_dict: dict[str, Any] | None) -> None:
+        if not isinstance(node_dict, dict):
+            return
+        for attr in ("s2p_path", "s1p_path", "evb_deembedded_thru", "evb_source_path"):
+            if attr in node_dict and node_dict[attr] is not None:
+                node_dict[attr] = _token_for(node_dict[attr])
+        smap = node_dict.get("state_s2p_paths")
+        if isinstance(smap, dict):
+            node_dict["state_s2p_paths"] = {str(k): _token_for(v) for k, v in sorted(smap.items())}
+        branches = node_dict.get("branches")
+        if isinstance(branches, list):
+            for br in branches:
+                if isinstance(br, dict) and isinstance(br.get("stages"), list):
+                    for sub in br["stages"]:
+                        _scrub_node(sub)
+
+    _scrub_node(data.get("antenna"))
+    for st in data.get("stages", []):
+        _scrub_node(st)
+    _scrub_node(data.get("adc"))
+    return data
+
+
 def build_chain_digest(chain: Chain) -> tuple[str, tuple[FileArtifactStamp, ...]]:
-    """Compute canonical SHA-256 digest of ``chain`` including all referenced file stamps."""
+    """Compute location-independent SHA-256 digest of ``chain`` bound to artifact content hashes."""
     stamps = collect_chain_file_stamps(chain)
-    digest = canonical_digest({"chain": chain, "file_stamps": [s.model_dump() for s in stamps]})
+    stamps_by_raw: dict[str, FileArtifactStamp] = {}
+    for node in _iter_chain_nodes(chain):
+        for attr in ("s2p_path", "s1p_path", "evb_deembedded_thru", "evb_source_path"):
+            val = getattr(node, attr, None)
+            if val is not None:
+                raw_k = str(Path(val))
+                if raw_k not in stamps_by_raw:
+                    stamps_by_raw[raw_k] = compute_file_stamp(raw_k)
+        state_map = getattr(node, "state_s2p_paths", None)
+        if isinstance(state_map, dict):
+            for p_val in state_map.values():
+                if p_val is not None:
+                    raw_k = str(Path(p_val))
+                    if raw_k not in stamps_by_raw:
+                        stamps_by_raw[raw_k] = compute_file_stamp(raw_k)
+
+    payload = _location_independent_chain_payload(chain, stamps_by_raw)
+    digest = canonical_digest({"chain": payload})
     return digest, stamps
 
 
@@ -258,7 +339,17 @@ def build_freqs_digest(freqs_hz: np.ndarray) -> str:
 
 def build_evaluation_identity(
     *,
-    kind: Literal["cascade", "monte_carlo", "tornado", "rail_rollup", "cosite", "coherence", "evb_diff"],
+    kind: Literal[
+        "cascade",
+        "monte_carlo",
+        "tornado",
+        "rail_rollup",
+        "cosite",
+        "coherence",
+        "evb_diff",
+        "adc_headroom",
+        "shared_evaluation",
+    ],
     chain: Chain,
     freqs_hz: np.ndarray | None = None,
     temp_c: float | None = None,
@@ -334,17 +425,39 @@ def build_coherence_scenario_payload(
     *,
     signal_power_dbm: float,
     blocker_power_dbm: float | None,
+    field_strength_uv_m: float | None = None,
 ) -> dict[str, Any]:
-    """Canonical scenario payload for Multi-Channel Coherence evaluations."""
+    """Canonical scenario payload capturing all inputs consumed by Multi-Channel Coherence."""
     return {
         "array_id": array.id,
         "n_antennas": array.n_antennas,
         "n_channels": array.n_channels,
+        "mux_reference_channel": array.mux_reference_channel,
         "baseline_m": array.baseline_m,
+        "baseline_over_lambda": array.baseline_over_lambda,
+        "array_geometry": array.array_geometry,
         "agc_mode": array.agc_mode,
+        "rf_switch_matrix_iso_db": array.rf_switch_matrix_iso_db,
+        "channel_amplitude_disparity_db": array.channel_amplitude_disparity_db,
+        "per_channel_rf_delay_s": array.per_channel_rf_delay_s,
+        "per_channel_if1_delay_s": array.per_channel_if1_delay_s,
+        "per_channel_if2_delay_s": array.per_channel_if2_delay_s,
+        "per_channel_clock_skew_ps": array.per_channel_clock_skew_ps,
+        "clock_skew_tempco_ps_per_c": array.clock_skew_tempco_ps_per_c,
+        "per_channel_dsa_step_delta_db": array.per_channel_dsa_step_delta_db,
+        "dwell_time_s": array.dwell_time_s,
+        "mux_switch_time_s": array.mux_switch_time_s,
+        "target_doppler_hz": array.target_doppler_hz,
+        "emitter_pn_dbc_hz": array.emitter_pn_dbc_hz,
+        "aoa_boresight_deg": array.aoa_boresight_deg,
+        "tdoa_clock_sync_ns": array.tdoa_clock_sync_ns,
+        "tdoa_signal_bw_hz": array.tdoa_signal_bw_hz,
+        "am_pm_deg_at_p1db": array.am_pm_deg_at_p1db,
         "cal_tree": array.cal_tree.model_dump(mode="python") if array.cal_tree is not None else None,
         "lo1_tree": array.lo1_tree.model_dump(mode="python") if array.lo1_tree is not None else None,
         "lo2_tree": array.lo2_tree.model_dump(mode="python") if array.lo2_tree is not None else None,
+        "adc_clk_tree": array.adc_clk_tree.model_dump(mode="python") if array.adc_clk_tree is not None else None,
         "signal_power_dbm": float(signal_power_dbm),
+        "field_strength_uv_m": None if field_strength_uv_m is None else float(field_strength_uv_m),
         "blocker_power_dbm": None if blocker_power_dbm is None else float(blocker_power_dbm),
     }

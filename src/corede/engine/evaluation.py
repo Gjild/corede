@@ -1,0 +1,789 @@
+"""Shared resolved evaluation orchestrator for browser, CLI, reports, and exports.
+
+Zero NiceGUI imports.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
+
+from corede.engine.cascade import (
+    ADCInterfaceResult,
+    CascadeResult,
+    _combine_worst_case_cascade,
+    evaluate_adc_headroom_corners,
+    evaluate_adc_interface,
+    evaluate_cascade,
+)
+from corede.engine.coherence import (
+    CoherenceResult,
+    _combine_worst_case_coherence,
+    evaluate_coherence,
+)
+from corede.engine.compliance import ComplianceResult, ComplianceRow, ComplianceStatus, evaluate_compliance
+from corede.engine.document import DesignDocument, DesignRequirements, EvaluationScenario
+from corede.engine.evidence import ArtifactMaterializer
+from corede.engine.identity import (
+    EvaluationIdentity,
+    build_coherence_scenario_payload,
+    build_evaluation_identity,
+    canonical_digest,
+    get_solver_version,
+    resolve_eval_temp_corners,
+)
+from corede.engine.models import (
+    T_REF_C,
+    AuditWarning,
+    Chain,
+    ConservatismConfig,
+    WarningSeverity,
+    generate_adaptive_freq_grid,
+)
+
+GUIDED_EVALUATED_TARGETS: frozenset[str] = frozenset(
+    {"MDS", "FIELD_SENSITIVITY", "SFDR3", "RF_DELAY_PHASE"}
+)
+
+
+class MetricSeriesRecord(BaseModel):
+    """Machine-readable series or scalar metric with scope, plane, and evidence status."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    metric: str
+    units: str
+    reference_plane: str
+    channel_pair: str | None = None
+    freqs_hz: list[float]
+    values: list[float | None]
+    evaluated_temps_c: list[float]
+    evidence_status: str
+    evidence_qualification: Literal[
+        "supported",
+        "assumption_qualified",
+        "provisional",
+        "incomplete",
+        "invalid",
+        "not_applicable",
+    ]
+    sources_used: dict[str, str] = Field(default_factory=dict)
+    unavailable_reason: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class ArrayEvaluationSummary(BaseModel):
+    """Resolved array configuration and guided-scope check."""
+
+    n_antennas: int
+    n_channels: int
+    array_mode: Literal["simultaneous", "time_multiplexed"]
+    in_guided_scope: bool
+    scope_note: str | None = None
+
+
+class StageEvidenceSummary(BaseModel):
+    """Per-stage evidence and NF/IIP3 provenance summary."""
+
+    stage_id: str
+    name: str
+    kind: str
+    fidelity: str
+    bypassed: bool
+    nf_source_used: str
+    iip3_source: str
+    s_params_source: str
+    is_synthetic: bool = False
+
+
+class SharedEvaluationRecord(BaseModel):
+    """Canonical resolved evaluation record shared across browser, CLI, HTML report, and exports."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    result_version: Literal[1] = 1
+    solver_version: str = Field(default_factory=get_solver_version)
+    mode: Literal["guided", "legacy"] = "guided"
+    design_id: str
+    lineage_id: str
+    design_name: str
+    content_revision: str
+    full_evaluation_id: str
+    full_short_id: str
+    sub_identities: dict[str, EvaluationIdentity] = Field(default_factory=dict)
+    effective_conditions: dict[str, Any] = Field(default_factory=dict)
+    requested_grid_hz: list[float]
+    evaluated_grid_hz: list[float]
+    array_summary: ArrayEvaluationSummary
+    metrics: dict[str, MetricSeriesRecord] = Field(default_factory=dict)
+    target_rows: list[ComplianceRow] = Field(default_factory=list)
+    overall_status: ComplianceStatus = ComplianceStatus.UNEVALUATED
+    warnings: list[AuditWarning] = Field(default_factory=list)
+    stage_evidence_summary: list[StageEvidenceSummary] = Field(default_factory=list)
+
+
+def _sanitized_float_list(arr: np.ndarray | None, length: int | None = None) -> list[float | None]:
+    if arr is None:
+        return [None] * (length or 0)
+    flat = np.asarray(arr, dtype=float).ravel()
+    return [float(v) if math.isfinite(float(v)) else None for v in flat]
+
+
+def resolve_evaluation_grid(
+    chain: Chain,
+    scenario: EvaluationScenario,
+    *,
+    extra_check_points_hz: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve (requested_grid_hz, evaluated_grid_hz) from scenario + chain."""
+    if scenario.freqs_hz is not None:
+        req = np.asarray(scenario.freqs_hz, dtype=float)
+    else:
+        assert scenario.f_min_hz is not None and scenario.f_max_hz is not None
+        req = np.linspace(float(scenario.f_min_hz), float(scenario.f_max_hz), int(scenario.n_points))
+
+    f_lo = float(np.min(req))
+    f_hi = float(np.max(req))
+    if scenario.grid_mode == "adaptive":
+        adap = generate_adaptive_freq_grid(
+            chain,
+            f_lo,
+            f_hi,
+            base_points=max(req.size, int(scenario.n_points)),
+        )
+        parts = [req, adap]
+        if extra_check_points_hz is not None and extra_check_points_hz.size > 0:
+            parts.append(extra_check_points_hz)
+        ev = np.unique(np.round(np.concatenate(parts), decimals=3))
+        ev = ev[(ev >= f_lo - 1e-3) & (ev <= f_hi + 1e-3)]
+    else:
+        if extra_check_points_hz is not None and extra_check_points_hz.size > 0:
+            ev = np.unique(np.round(np.concatenate([req, extra_check_points_hz]), decimals=3))
+        else:
+            ev = req
+    return req, ev
+
+
+def _resolve_stage_evidence_summary(chain: Chain, casc: CascadeResult) -> list[StageEvidenceSummary]:
+    out: list[StageEvidenceSummary] = []
+    for st in chain.stages:
+        sp_prov = st.get_param_provenance("s_params")
+        i3_prov = st.get_param_provenance("iip3")
+        nf_src = casc.nf_source_by_stage.get(st.id, "scalar_nf")
+        out.append(
+            StageEvidenceSummary(
+                stage_id=st.id,
+                name=st.name or st.id,
+                kind=st.kind,
+                fidelity=st.fidelity.value,
+                bypassed=st.bypassed,
+                nf_source_used=nf_src,
+                iip3_source=i3_prov.source,
+                s_params_source=sp_prov.source,
+                is_synthetic=bool(sp_prov.is_synthetic or i3_prov.is_synthetic or st.data_origin == "synthetic_demo"),
+            )
+        )
+    return out
+
+
+def _series_qualification(
+    *,
+    has_invalid: bool,
+    extrapolated: bool,
+    unverified_source: bool,
+    missing_evidence: bool,
+    has_estimated: bool,
+) -> Literal["supported", "assumption_qualified", "provisional", "incomplete", "invalid", "not_applicable"]:
+    if has_invalid:
+        return "invalid"
+    if missing_evidence:
+        return "incomplete"
+    if extrapolated or unverified_source:
+        return "provisional"
+    if has_estimated:
+        return "assumption_qualified"
+    return "supported"
+
+
+def _chain_has_estimated_for(chain: Chain, groups: tuple[str, ...]) -> bool:
+    for st in chain.stages:
+        if st.bypassed:
+            continue
+        for grp in groups:
+            prov = st.get_param_provenance(grp)
+            if prov.source in ("estimated", "synthetic_demo") or prov.is_synthetic:
+                return True
+    if chain.antenna is not None and "nf" in groups:
+        if chain.antenna.get_param_provenance("s_params").source == "estimated":
+            return True
+    return False
+
+
+def evaluate_design_with_details(
+    doc: DesignDocument,
+    *,
+    scenario_override: EvaluationScenario | None = None,
+    targets_override: DesignRequirements | None = None,
+    mode: Literal["guided", "legacy"] = "guided",
+    scratch_root: Path | str | None = None,
+    forced_eval_grid_hz: np.ndarray | None = None,
+) -> tuple[SharedEvaluationRecord, CascadeResult, CoherenceResult, ADCInterfaceResult | None, ComplianceResult]:
+    """Run the canonical resolved evaluation and return both the SharedEvaluationRecord and raw solver results."""
+    eff_scenario = scenario_override or doc.scenario
+    eff_reqs = targets_override or doc.requirements
+
+    materializer = ArtifactMaterializer(scratch_root=scratch_root)
+    resolved_chain = materializer.resolve_chain_artifacts(doc.chain, doc.artifacts, doc.evidence_bindings)
+    eval_chain = resolved_chain.model_copy(
+        update={
+            "rbw_hz": float(eff_scenario.rbw_hz),
+            "rtbw_hz": float(eff_scenario.rtbw_hz),
+            "snr_min_db": float(eff_scenario.snr_min_db),
+        }
+    )
+
+    if forced_eval_grid_hz is not None:
+        req_grid, _ = resolve_evaluation_grid(eval_chain, eff_scenario)
+        ev_grid = np.asarray(forced_eval_grid_hz, dtype=float)
+    else:
+        req_grid, ev_grid = resolve_evaluation_grid(eval_chain, eff_scenario)
+
+    cfg = eff_scenario.conservatism
+    eff_lin = eff_scenario.linearity_mode or cfg.linearity_mode
+    cfg_eval = cfg.model_copy(update={"linearity_mode": eff_lin})
+
+    # Resolve temperature corners
+    if eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 1:
+        corners = tuple(float(t) for t in eff_scenario.temp_corners_c)
+        c_list = [
+            evaluate_cascade(
+                eval_chain,
+                ev_grid,
+                p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+                linearity_mode=eff_lin,
+                temp_c=tc,
+                pulse_width_s=eff_reqs.spec.pulse_width_s if eff_reqs.spec.is_pulsed_elint else None,
+                pd=eff_reqs.spec.pd or 0.9,
+                pfa=eff_reqs.spec.pfa or 1e-6,
+                n_pulses=eff_reqs.spec.n_pulses or 1,
+                conservatism=cfg_eval.model_copy(update={"temp_corner": "nom"}),
+            )
+            for tc in corners
+        ]
+        casc_id = build_evaluation_identity(
+            kind="cascade",
+            chain=eval_chain,
+            freqs_hz=ev_grid,
+            temp_corners=corners,
+            linearity_mode=eff_lin,
+            conservatism=cfg_eval,
+            p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+        )
+        casc = _combine_worst_case_cascade(c_list, corner_temps_c=corners, eval_identity=casc_id)
+    else:
+        t_single = (
+            float(eff_scenario.temp_corners_c[0])
+            if (eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) == 1)
+            else eff_scenario.temp_c
+        )
+        casc = evaluate_cascade(
+            eval_chain,
+            ev_grid,
+            p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+            linearity_mode=eff_lin,
+            temp_c=t_single,
+            pulse_width_s=eff_reqs.spec.pulse_width_s if eff_reqs.spec.is_pulsed_elint else None,
+            pd=eff_reqs.spec.pd or 0.9,
+            pfa=eff_reqs.spec.pfa or 1e-6,
+            n_pulses=eff_reqs.spec.n_pulses or 1,
+            conservatism=cfg_eval,
+        )
+
+    # ADC Clipping Headroom
+    adc_res: ADCInterfaceResult | None = None
+    adc_corners_used: list[float] = []
+    headroom_ref_f = float(
+        eff_scenario.headroom_ref_freq_hz
+        if eff_scenario.headroom_ref_freq_hz is not None
+        else ev_grid[ev_grid.size // 2]
+    )
+    cw_blockers = (
+        list(eff_scenario.headroom_cw_blockers)
+        if eff_scenario.headroom_cw_blockers
+        else [(headroom_ref_f, float(eff_scenario.max_blocker_dbm))]
+    )
+    if eval_chain.adc is not None:
+        if eff_scenario.headroom_temp_c is not None:
+            adc_res = evaluate_adc_interface(
+                eval_chain,
+                ev_grid,
+                cw_blockers=cw_blockers,
+                barrage_psd_dbm_hz=eff_scenario.headroom_barrage_psd_dbm_hz,
+                n_if_grid=eff_scenario.headroom_n_if_grid,
+                temp_c=float(eff_scenario.headroom_temp_c),
+                conservatism=cfg_eval,
+            )
+            adc_corners_used = [float(eff_scenario.headroom_temp_c)]
+        elif len(casc.evaluated_temp_corners_c) > 1:
+            _, adc_res, _ = evaluate_adc_headroom_corners(
+                eval_chain,
+                ev_grid,
+                temp_corners_c=casc.evaluated_temp_corners_c,
+                cw_blockers=cw_blockers,
+                barrage_psd_dbm_hz=eff_scenario.headroom_barrage_psd_dbm_hz,
+                n_if_grid=eff_scenario.headroom_n_if_grid,
+                conservatism=cfg_eval,
+            )
+            adc_corners_used = [float(t) for t in casc.evaluated_temp_corners_c]
+        else:
+            t_hr = float(casc.evaluated_temp_corners_c[0])
+            adc_res = evaluate_adc_interface(
+                eval_chain,
+                ev_grid,
+                cw_blockers=cw_blockers,
+                barrage_psd_dbm_hz=eff_scenario.headroom_barrage_psd_dbm_hz,
+                n_if_grid=eff_scenario.headroom_n_if_grid,
+                temp_c=t_hr,
+                conservatism=cfg_eval,
+            )
+            adc_corners_used = [t_hr]
+
+    # Coherence evaluation
+    arr_mode: Literal["simultaneous", "time_multiplexed"] = (
+        "time_multiplexed" if doc.coherence.n_channels < doc.coherence.n_antennas else "simultaneous"
+    )
+    in_guided_scope = doc.coherence.n_antennas == 2 and doc.coherence.n_channels == 2 and arr_mode == "simultaneous"
+    scope_note = (
+        None
+        if in_guided_scope
+        else (
+            f"Array {doc.coherence.n_antennas}-element / {doc.coherence.n_channels}-channel ({arr_mode}) "
+            "is outside the guided 2-element, 2-channel simultaneous scope."
+        )
+    )
+    array_summary = ArrayEvaluationSummary(
+        n_antennas=doc.coherence.n_antennas,
+        n_channels=doc.coherence.n_channels,
+        array_mode=arr_mode,
+        in_guided_scope=in_guided_scope,
+        scope_note=scope_note,
+    )
+
+    channel_array = doc.coherence.to_channel_array(eval_chain, array_id=f"{doc.design_id}_array")
+    if eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 1:
+        coh_list = [
+            evaluate_coherence(
+                channel_array,
+                ev_grid,
+                signal_power_dbm=doc.coherence.signal_power_dbm,
+                field_strength_uv_m=doc.coherence.field_strength_uv_m,
+                blocker_power_dbm=doc.coherence.blocker_power_dbm,
+                temp_c=tc,
+                conservatism=cfg_eval.model_copy(update={"temp_corner": "nom"}),
+            )
+            for tc in eff_scenario.temp_corners_c
+        ]
+        coh_id = build_evaluation_identity(
+            kind="coherence",
+            chain=eval_chain,
+            freqs_hz=ev_grid,
+            temp_corners=tuple(float(t) for t in eff_scenario.temp_corners_c),
+            conservatism=cfg_eval,
+            scenario_label=f"ChannelArray:{channel_array.id}",
+            scenario_payload=build_coherence_scenario_payload(
+                channel_array,
+                signal_power_dbm=doc.coherence.signal_power_dbm,
+                blocker_power_dbm=doc.coherence.blocker_power_dbm,
+                field_strength_uv_m=doc.coherence.field_strength_uv_m,
+            ),
+        )
+        coh = _combine_worst_case_coherence(coh_list, eff_scenario.temp_corners_c, coh_id)
+    else:
+        t_coh = (
+            float(eff_scenario.temp_corners_c[0])
+            if (eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) == 1)
+            else eff_scenario.temp_c
+        )
+        coh = evaluate_coherence(
+            channel_array,
+            ev_grid,
+            signal_power_dbm=doc.coherence.signal_power_dbm,
+            field_strength_uv_m=doc.coherence.field_strength_uv_m,
+            blocker_power_dbm=doc.coherence.blocker_power_dbm,
+            temp_c=t_coh,
+            conservatism=cfg_eval,
+        )
+
+    # Scoped compliance
+    enabled_list = list(eff_reqs.enabled_targets)
+    if mode == "guided":
+        guided_enabled = [t for t in enabled_list if t in GUIDED_EVALUATED_TARGETS]
+        extra_disabled = [t for t in enabled_list if t not in GUIDED_EVALUATED_TARGETS]
+    else:
+        guided_enabled = enabled_list
+        extra_disabled = []
+
+    comp = evaluate_compliance(
+        eval_chain,
+        ev_grid,
+        spec=eff_reqs.spec,
+        cascade_result=casc,
+        conservatism=cfg_eval,
+        max_blocker_dbm=eff_scenario.max_blocker_dbm,
+        enabled_targets=set(guided_enabled),
+        target_temp_scopes_c=eff_reqs.target_temp_scopes_c or None,
+        coherence_result=coh,
+        rf_delay_phase_limit_deg=eff_reqs.max_rf_delay_phase_deg,
+        rf_delay_rtbw_hz=eff_reqs.rf_delay_rtbw_hz,
+        require_evidenced_for_unqualified_pass=True,
+    )
+
+    all_rows = list(comp.rows)
+    for out_t in extra_disabled:
+        all_rows.append(
+            ComplianceRow(
+                metric=out_t,
+                operator="<=",
+                limit=None,
+                unit="n/a",
+                margin_unit="n/a",
+                status=ComplianceStatus.UNEVALUATED,
+                evaluated_conditions="Not in guided Milestone 1 set",
+                required_conditions="Enabled on DesignRequirements",
+                evidence_status="OUTSIDE_GUIDED_SET",
+                evidence_qualification="incomplete",
+                note=f"Target '{out_t}' is outside the guided Milestone 1 evaluation set.",
+            )
+        )
+
+    # Metric series records
+    freqs_list = [float(f) for f in ev_grid]
+    eval_temps_list = [float(t) for t in casc.evaluated_temp_corners_c]
+    has_osc = bool(np.any(casc.oscillation_hazard_mask))
+    gain_extrap = bool(casc.gain_extrapolated_mask is not None and np.any(casc.gain_extrapolated_mask))
+    noise_extrap = bool(casc.noise_extrapolated_mask is not None and np.any(casc.noise_extrapolated_mask))
+    noise_unver = bool(casc.noise_source_unverified_stages)
+    iip3_missing = bool(casc.iip3_missing_stages)
+    iip3_extrap = bool(casc.iip3_extrapolated_stages)
+
+    est_sp = _chain_has_estimated_for(eval_chain, ("s_params",))
+    est_nf = _chain_has_estimated_for(eval_chain, ("s_params", "nf"))
+    est_sfdr3 = _chain_has_estimated_for(eval_chain, ("s_params", "nf", "iip3"))
+
+    metrics: dict[str, MetricSeriesRecord] = {
+        "G_T": MetricSeriesRecord(
+            metric="G_T",
+            units="dB",
+            reference_plane="antenna_to_load",
+            freqs_hz=freqs_list,
+            values=_sanitized_float_list(casc.g_t_tot_db),
+            evaluated_temps_c=eval_temps_list,
+            evidence_status="EXTRAPOLATED" if gain_extrap else ("ESTIMATED" if est_sp else "IN_COVERAGE"),
+            evidence_qualification=_series_qualification(
+                has_invalid=has_osc or not np.all(np.isfinite(casc.g_t_tot_db)),
+                extrapolated=gain_extrap,
+                unverified_source=False,
+                missing_evidence=False,
+                has_estimated=est_sp,
+            ),
+            sources_used={st.id: st.get_param_provenance("s_params").source for st in eval_chain.stages},
+        ),
+        "NF_IEEE": MetricSeriesRecord(
+            metric="NF_IEEE",
+            units="dB",
+            reference_plane="antenna_to_load_290K",
+            freqs_hz=freqs_list,
+            values=_sanitized_float_list(casc.nf_ieee_db),
+            evaluated_temps_c=eval_temps_list,
+            evidence_status=(
+                "EXTRAPOLATED" if noise_extrap else ("SOURCE_UNVERIFIED" if noise_unver else ("ESTIMATED" if est_nf else "IN_COVERAGE"))
+            ),
+            evidence_qualification=_series_qualification(
+                has_invalid=has_osc or not np.all(np.isfinite(casc.nf_ieee_db)),
+                extrapolated=noise_extrap,
+                unverified_source=noise_unver,
+                missing_evidence=False,
+                has_estimated=est_nf,
+            ),
+            sources_used=dict(casc.nf_source_by_stage),
+        ),
+        "MDS": MetricSeriesRecord(
+            metric="MDS",
+            units="dBm",
+            reference_plane="antenna_available_input",
+            freqs_hz=freqs_list,
+            values=_sanitized_float_list(casc.mds_rbw_dbm),
+            evaluated_temps_c=eval_temps_list,
+            evidence_status=(
+                "EXTRAPOLATED" if noise_extrap else ("SOURCE_UNVERIFIED" if noise_unver else ("ESTIMATED" if est_nf else "IN_COVERAGE"))
+            ),
+            evidence_qualification=_series_qualification(
+                has_invalid=has_osc or not np.all(np.isfinite(casc.mds_rbw_dbm)),
+                extrapolated=noise_extrap,
+                unverified_source=noise_unver,
+                missing_evidence=False,
+                has_estimated=est_nf,
+            ),
+            sources_used=dict(casc.nf_source_by_stage),
+            metadata={"rbw_hz": float(casc.rbw_hz), "snr_min_db": float(casc.snr_min_db)},
+        ),
+        "SFDR3": MetricSeriesRecord(
+            metric="SFDR3",
+            units="dB",
+            reference_plane="antenna_available_input",
+            freqs_hz=freqs_list,
+            values=_sanitized_float_list(casc.sfdr3_thermal_db) if not (iip3_missing and np.all(~np.isfinite(casc.sfdr3_thermal_db))) else _sanitized_float_list(casc.sfdr3_thermal_db),
+            evaluated_temps_c=eval_temps_list,
+            evidence_status=(
+                f"MISSING_IIP3 ({', '.join(casc.iip3_missing_stages)})"
+                if iip3_missing
+                else ("EXTRAPOLATED" if (noise_extrap or iip3_extrap) else ("SOURCE_UNVERIFIED" if noise_unver else ("ESTIMATED" if est_sfdr3 else "IN_COVERAGE")))
+            ),
+            evidence_qualification=_series_qualification(
+                has_invalid=has_osc,
+                extrapolated=(noise_extrap or iip3_extrap),
+                unverified_source=noise_unver,
+                missing_evidence=iip3_missing,
+                has_estimated=est_sfdr3,
+            ),
+            sources_used={st.id: st.get_param_provenance("iip3").source for st in eval_chain.stages},
+            metadata={"rbw_hz": float(casc.rbw_hz), "linearity_mode": eff_lin, "missing_stages": list(casc.iip3_missing_stages)},
+        ),
+    }
+
+    # ADC Clipping Headroom metric
+    if eval_chain.adc is None or adc_res is None:
+        metrics["ADC_CLIPPING_HEADROOM"] = MetricSeriesRecord(
+            metric="ADC_CLIPPING_HEADROOM",
+            units="dB",
+            reference_plane="adc_die_pins",
+            freqs_hz=[headroom_ref_f],
+            values=[None],
+            evaluated_temps_c=[],
+            evidence_status="UNAVAILABLE",
+            evidence_qualification="incomplete",
+            unavailable_reason="No ADC endpoint attached to chain.",
+        )
+    else:
+        hr_avail = adc_res.headroom_available and math.isfinite(adc_res.clipping_margin_hard_db)
+        hr_extrap = (adc_res.stimulus_evidence_status != "IN_COVERAGE") or (adc_res.wideband_noise_evidence_status != "IN_COVERAGE")
+        metrics["ADC_CLIPPING_HEADROOM"] = MetricSeriesRecord(
+            metric="ADC_CLIPPING_HEADROOM",
+            units="dB",
+            reference_plane="adc_die_pins",
+            freqs_hz=[headroom_ref_f],
+            values=[float(adc_res.clipping_margin_hard_db) if hr_avail else None],
+            evaluated_temps_c=[float(adc_res.evaluated_temp_c)] if adc_res.evaluated_temp_c is not None else adc_corners_used,
+            evidence_status=(
+                "UNAVAILABLE"
+                if not hr_avail
+                else (
+                    f"stimulus={adc_res.stimulus_evidence_status}; wideband={adc_res.wideband_noise_evidence_status}"
+                    if hr_extrap
+                    else ("ESTIMATED" if est_nf else "IN_COVERAGE")
+                )
+            ),
+            evidence_qualification=_series_qualification(
+                has_invalid=not hr_avail,
+                extrapolated=hr_extrap,
+                unverified_source=noise_unver,
+                missing_evidence=False,
+                has_estimated=est_nf,
+            ),
+            unavailable_reason=adc_res.headroom_unavailable_reason,
+            metadata={
+                "adc_id": eval_chain.adc.id,
+                "adc_fs_hz": float(eval_chain.adc.fs_hz),
+                "adc_bw_hz": float(eval_chain.adc.f_adc_bw_hz),
+                "cw_blockers": cw_blockers,
+                "barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
+                "v_rms_noise_v": float(adc_res.v_rms_noise_v) if math.isfinite(adc_res.v_rms_noise_v) else None,
+                "v_pk_hard_v": float(adc_res.v_pk_hard_v) if math.isfinite(adc_res.v_pk_hard_v) else None,
+                "v_fs_die_pk_v": float(adc_res.v_fs_die_pk_v),
+                "affected_stages": list(adc_res.affected_stages),
+                "noise_grid_hz": [float(x) for x in adc_res.noise_grid_hz] if adc_res.noise_grid_hz is not None else [],
+                "tuned_freqs_rf_hz": [float(x) for x in ev_grid],
+            },
+        )
+
+    # Coherence metrics
+    ch_pair = f"ch0-ch{doc.coherence.n_channels - 1}" if doc.coherence.n_channels >= 2 else "ch0"
+    coh_temps = [float(t) for t in coh.evaluated_temp_corners_c]
+    metrics["CLOCK_SKEW_PHASE"] = MetricSeriesRecord(
+        metric="CLOCK_SKEW_PHASE",
+        units="deg",
+        reference_plane="adc_input",
+        channel_pair=ch_pair,
+        freqs_hz=freqs_list,
+        values=_sanitized_float_list(coh.clock_skew_phase_deg),
+        evaluated_temps_c=coh_temps,
+        evidence_status="UNAVAILABLE" if not coh.clock_skew_available else "IN_COVERAGE",
+        evidence_qualification="incomplete" if not coh.clock_skew_available else "assumption_qualified",
+        unavailable_reason=coh.clock_skew_unavailable_reason,
+        metadata={"adc_input_freqs_hz": [float(f) for f in casc.freqs_if_hz]},
+    )
+    metrics["RF_DELAY_PHASE"] = MetricSeriesRecord(
+        metric="RF_DELAY_PHASE",
+        units="deg",
+        reference_plane="rf_coax_rtbw_half",
+        channel_pair=ch_pair,
+        freqs_hz=freqs_list,
+        values=_sanitized_float_list(coh.rf_coax_slope_phase_deg),
+        evaluated_temps_c=coh_temps,
+        evidence_status="IN_COVERAGE",
+        evidence_qualification="assumption_qualified",
+        metadata={"rtbw_hz": float(casc.rtbw_hz)},
+    )
+
+    all_warnings = list(casc.warnings)
+    if adc_res is not None:
+        all_warnings.extend(adc_res.warnings)
+    all_warnings.extend(coh.warnings)
+    all_warnings.extend(comp.warnings)
+    if mode == "guided" and not in_guided_scope and scope_note is not None:
+        all_warnings.append(
+            AuditWarning(
+                code="GUIDED_ARRAY_OUT_OF_SCOPE",
+                severity=WarningSeverity.WARNING,
+                message=scope_note,
+            )
+        )
+
+    # Deduplicate warnings
+    seen_w: set[tuple[str, str | None, float | None, str]] = set()
+    dedup_w: list[AuditWarning] = []
+    for w in all_warnings:
+        sig = (w.code, w.stage_id, w.freq_hz, w.message)
+        if sig not in seen_w:
+            seen_w.add(sig)
+            dedup_w.append(w)
+
+    eff_conds: dict[str, Any] = {
+        "rbw_hz": float(eff_scenario.rbw_hz),
+        "rtbw_hz": float(eff_scenario.rtbw_hz),
+        "snr_min_db": float(eff_scenario.snr_min_db),
+        "grid_mode": eff_scenario.grid_mode,
+        "temp_corners_cascade_c": eval_temps_list,
+        "temp_corners_coherence_c": coh_temps,
+        "temp_corners_headroom_c": adc_corners_used,
+        "p_avail_s_dbm": float(eff_scenario.p_avail_s_dbm),
+        "max_blocker_dbm": float(eff_scenario.max_blocker_dbm),
+        "linearity_mode": eff_lin,
+        "conservatism_preset": cfg_eval.preset_name,
+        "headroom_ref_freq_hz": headroom_ref_f,
+        "headroom_cw_blockers": cw_blockers,
+        "headroom_barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
+        "assumption_sources": dict(eff_scenario.assumption_sources),
+    }
+
+    sub_ids: dict[str, EvaluationIdentity] = {}
+    if casc.eval_identity is not None:
+        sub_ids["cascade"] = casc.eval_identity
+    if adc_res is not None and adc_res.eval_identity is not None:
+        sub_ids["adc_headroom"] = adc_res.eval_identity
+    if coh.eval_identity is not None:
+        sub_ids["coherence"] = coh.eval_identity
+
+    shared_id = build_evaluation_identity(
+        kind="shared_evaluation",
+        chain=eval_chain,
+        freqs_hz=ev_grid,
+        temp_corners=casc.evaluated_temp_corners_c,
+        linearity_mode=eff_lin,
+        conservatism=cfg_eval,
+        p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+        scenario_label=doc.name,
+        scenario_payload={
+            "mode": mode,
+            "coherence": build_coherence_scenario_payload(
+                channel_array,
+                signal_power_dbm=doc.coherence.signal_power_dbm,
+                blocker_power_dbm=doc.coherence.blocker_power_dbm,
+                field_strength_uv_m=doc.coherence.field_strength_uv_m,
+            ),
+            "headroom": {
+                "ref_freq_hz": headroom_ref_f,
+                "cw_blockers": cw_blockers,
+                "barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
+                "corners_c": adc_corners_used,
+                "n_if_grid": eff_scenario.headroom_n_if_grid,
+            },
+            "requirements": {
+                "spec": eff_reqs.spec.model_dump(mode="python"),
+                "enabled_targets": sorted(eff_reqs.enabled_targets),
+                "target_temp_scopes_c": eff_reqs.target_temp_scopes_c,
+                "max_rf_delay_phase_deg": eff_reqs.max_rf_delay_phase_deg,
+                "rf_delay_rtbw_hz": eff_reqs.rf_delay_rtbw_hz,
+            },
+        },
+        extra={
+            "solver_version": get_solver_version(),
+            "sub_full_fps": {k: v.full_fingerprint for k, v in sorted(sub_ids.items())},
+        },
+    )
+
+    record = SharedEvaluationRecord(
+        mode=mode,
+        design_id=doc.design_id,
+        lineage_id=doc.lineage_id,
+        design_name=doc.name,
+        content_revision=doc.content_revision,
+        full_evaluation_id=shared_id.full_fingerprint,
+        full_short_id=shared_id.full_short_id,
+        sub_identities=sub_ids,
+        effective_conditions=eff_conds,
+        requested_grid_hz=[float(x) for x in req_grid],
+        evaluated_grid_hz=freqs_list,
+        array_summary=array_summary,
+        metrics=metrics,
+        target_rows=all_rows,
+        overall_status=comp.overall_status,
+        warnings=dedup_w,
+        stage_evidence_summary=_resolve_stage_evidence_summary(eval_chain, casc),
+    )
+    return record, casc, coh, adc_res, comp
+
+
+def evaluate_design(
+    doc: DesignDocument,
+    *,
+    scenario_override: EvaluationScenario | None = None,
+    targets_override: DesignRequirements | None = None,
+    mode: Literal["guided", "legacy"] = "guided",
+    scratch_root: Path | str | None = None,
+) -> SharedEvaluationRecord:
+    """Run the canonical resolved evaluation shared by browser, CLI, reports, and exports."""
+    record, *_ = evaluate_design_with_details(
+        doc,
+        scenario_override=scenario_override,
+        targets_override=targets_override,
+        mode=mode,
+        scratch_root=scratch_root,
+    )
+    return record
+
+
+def verify_precomputed_record(
+    record: SharedEvaluationRecord,
+    doc: DesignDocument,
+    *,
+    scenario_override: EvaluationScenario | None = None,
+    targets_override: DesignRequirements | None = None,
+    mode: Literal["guided", "legacy"] = "guided",
+) -> None:
+    """Verify that a precomputed SharedEvaluationRecord matches the current design & scenario."""
+    expected = evaluate_design(
+        doc,
+        scenario_override=scenario_override,
+        targets_override=targets_override,
+        mode=mode,
+    )
+    if record.full_evaluation_id != expected.full_evaluation_id:
+        raise ValueError(
+            f"Precomputed SharedEvaluationRecord is stale: "
+            f"actual={record.full_short_id} vs expected={expected.full_short_id}."
+        )

@@ -143,6 +143,15 @@ class CoherenceResult(BaseModel):
     ambiguity_margin_deg: np.ndarray
     warnings: list[AuditWarning] = Field(default_factory=list)
     eval_identity: EvaluationIdentity | None = None
+    # Milestone 1: array mode, endpoint availability, and corner coverage
+    n_antennas: int = 2
+    n_channels: int = 2
+    array_mode: Literal["simultaneous", "time_multiplexed"] = "simultaneous"
+    clock_skew_available: bool = True
+    clock_skew_unavailable_reason: str | None = None
+    evaluated_temp_corners_c: tuple[float, ...] = (25.0,)
+    worst_corner_temp_c: dict[str, np.ndarray] = Field(default_factory=dict)
+    corner_results: dict[float, CoherenceResult] | None = None
 
 
 class AOASNRSweepResult(BaseModel):
@@ -538,6 +547,94 @@ def _align_channel_vec(vals: Sequence[float], n_ch: int) -> np.ndarray:
     raise ValueError(f"Expected length {n_ch} or 1 for per-channel delay array, got {arr.size}.")
 
 
+def _combine_worst_case_coherence(
+    results: Sequence[CoherenceResult],
+    corners_c: Sequence[float],
+    eval_identity: EvaluationIdentity,
+) -> CoherenceResult:
+    """Combine multi-corner CoherenceResults by selecting worst-case (max) error per frequency."""
+    base = results[0]
+    c_arr = np.asarray(corners_c, dtype=float)
+
+    def _max_arr(arrays: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        stacked = np.stack(arrays, axis=0)
+        if np.all(np.isnan(stacked)):
+            return stacked[0], np.full(stacked.shape[1:], float("nan"))
+        safe = np.where(np.isfinite(stacked), stacked, -np.inf)
+        idx = np.argmax(safe, axis=0)
+        val = np.take_along_axis(stacked, idx[None, ...], axis=0)[0]
+        return val, c_arr[idx]
+
+    clk_deg, clk_tc = _max_arr([r.clock_skew_phase_deg for r in results])
+    tot_deg, tot_tc = _max_arr([r.total_phase_error_deg for r in results])
+    aoa_tot, aoa_tc = _max_arr([r.aoa_total_rms_deg for r in results])
+    cal_rx, _ = _max_arr([r.cal_residual_rx_phase_deg for r in results])
+    ant_man, _ = _max_arr([r.ant_manifold_phase_deg for r in results])
+    snr_crlb, _ = _max_arr([r.snr_crlb_phase_deg for r in results])
+    flt_deg, _ = _max_arr([r.filter_skirt_phase_deg for r in results])
+    lo1_deg, _ = _max_arr([r.lo1_decorr_phase_deg for r in results])
+    lo2_deg, _ = _max_arr([r.lo2_decorr_phase_deg for r in results])
+    em_deg, _ = _max_arr([r.emitter_decorr_phase_deg for r in results])
+    rf_deg, _ = _max_arr([r.rf_coax_slope_phase_deg for r in results])
+    tm_lo, _ = _max_arr([r.time_mux_lo_phase_deg for r in results])
+    tm_dop, _ = _max_arr([r.time_mux_doppler_phase_deg for r in results])
+    agc_deg, _ = _max_arr([r.agc_state_phase_deg for r in results])
+    xtalk_deg, _ = _max_arr([r.crosstalk_phase_deg for r in results])
+    ampm_deg, _ = _max_arr([r.am_pm_phase_deg for r in results])
+    cal_dir, _ = _max_arr([r.cal_directivity_bias_deg for r in results])
+    aoa_rx, _ = _max_arr([r.aoa_rx_calibrated_deg for r in results])
+    aoa_ant, _ = _max_arr([r.aoa_antenna_manifold_deg for r in results])
+    aoa_snr, _ = _max_arr([r.aoa_snr_crlb_deg for r in results])
+
+    ambig_mgn = np.min(np.stack([r.ambiguity_margin_deg for r in results], axis=0), axis=0)
+    ch_snr = np.min(np.stack([r.channel_snr_db for r in results], axis=0), axis=0)
+
+    seen_w: set[tuple[str, str | None, float | None, str]] = set()
+    merged_w: list[AuditWarning] = []
+    for r in results:
+        for w in r.warnings:
+            sig = (w.code, w.stage_id, w.freq_hz, w.message)
+            if sig not in seen_w:
+                seen_w.add(sig)
+                merged_w.append(w)
+
+    return base.model_copy(
+        update={
+            "filter_skirt_phase_deg": flt_deg,
+            "lo1_decorr_phase_deg": lo1_deg,
+            "lo2_decorr_phase_deg": lo2_deg,
+            "emitter_decorr_phase_deg": em_deg,
+            "rf_coax_slope_phase_deg": rf_deg,
+            "time_mux_lo_phase_deg": tm_lo,
+            "time_mux_doppler_phase_deg": tm_dop,
+            "clock_skew_phase_deg": clk_deg,
+            "agc_state_phase_deg": agc_deg,
+            "crosstalk_phase_deg": xtalk_deg,
+            "am_pm_phase_deg": ampm_deg,
+            "cal_residual_rx_phase_deg": cal_rx,
+            "cal_directivity_bias_deg": cal_dir,
+            "ant_manifold_phase_deg": ant_man,
+            "snr_crlb_phase_deg": snr_crlb,
+            "total_phase_error_deg": tot_deg,
+            "aoa_rx_calibrated_deg": aoa_rx,
+            "aoa_antenna_manifold_deg": aoa_ant,
+            "aoa_snr_crlb_deg": aoa_snr,
+            "aoa_total_rms_deg": aoa_tot,
+            "channel_snr_db": ch_snr,
+            "ambiguity_margin_deg": ambig_mgn,
+            "warnings": merged_w,
+            "eval_identity": eval_identity,
+            "evaluated_temp_corners_c": tuple(float(c) for c in corners_c),
+            "worst_corner_temp_c": {
+                "clock_skew": clk_tc,
+                "total_phase": tot_tc,
+                "aoa_total_rms": aoa_tc,
+            },
+            "corner_results": {float(c): r for c, r in zip(corners_c, results)},
+        }
+    )
+
+
 def evaluate_coherence(
     channel_array: ChannelArray,
     freqs_rf_hz: Sequence[float] | np.ndarray,
@@ -552,11 +649,72 @@ def evaluate_coherence(
 
     SPEC_v10 Section 3.6.
     """
+    # Boundary validation: reject separately modeled unequal channel_chains
+    if channel_array.channel_chains is not None:
+        base_dump = channel_array.base_chain.model_dump(mode="python")
+        for idx_ch, ch_item in enumerate(channel_array.channel_chains):
+            if ch_item.model_dump(mode="python") != base_dump:
+                raise ValueError(
+                    f"ChannelArray '{channel_array.id}' declares unequal physical topology in "
+                    f"channel_chains[{idx_ch}]; the common-path coherence solver cannot model "
+                    "separately diverging per-channel chains."
+                )
+
+    for vec_name in (
+        "per_channel_rf_delay_s",
+        "per_channel_if1_delay_s",
+        "per_channel_if2_delay_s",
+        "per_channel_clock_skew_ps",
+        "per_channel_dsa_step_delta_db",
+    ):
+        vec = getattr(channel_array, vec_name, None)
+        if vec is not None:
+            valid_mux_ant = channel_array.is_time_multiplexed and len(vec) == channel_array.n_antennas
+            if len(vec) != channel_array.n_channels and not valid_mux_ant:
+                raise ValueError(
+                    f"ChannelArray.{vec_name} length ({len(vec)}) must equal n_channels ({channel_array.n_channels})."
+                )
+            if not all(math.isfinite(float(v)) for v in vec):
+                raise ValueError(f"ChannelArray.{vec_name} must contain finite values.")
+
     if conservatism is not None and temp_c is None:
         if conservatism.temp_corner == "min":
             temp_c = conservatism.temp_min_c
-        elif conservatism.temp_corner in ("max", "worst"):
+        elif conservatism.temp_corner == "max":
             temp_c = conservatism.temp_max_c
+        elif conservatism.temp_corner == "worst":
+            corners = (
+                float(conservatism.temp_min_c),
+                float(conservatism.temp_nom_c),
+                float(conservatism.temp_max_c),
+            )
+            corner_res = [
+                evaluate_coherence(
+                    channel_array,
+                    freqs_rf_hz,
+                    signal_power_dbm=signal_power_dbm,
+                    field_strength_uv_m=field_strength_uv_m,
+                    blocker_power_dbm=blocker_power_dbm,
+                    temp_c=tc,
+                    conservatism=conservatism.model_copy(update={"temp_corner": "nom"}),
+                )
+                for tc in corners
+            ]
+            worst_id = build_evaluation_identity(
+                kind="coherence",
+                chain=channel_array.base_chain,
+                freqs_hz=np.asarray(freqs_rf_hz, dtype=float),
+                temp_corners=corners,
+                conservatism=conservatism,
+                scenario_label=f"ChannelArray:{channel_array.id}",
+                scenario_payload=build_coherence_scenario_payload(
+                    channel_array,
+                    signal_power_dbm=float(signal_power_dbm),
+                    blocker_power_dbm=None if blocker_power_dbm is None else float(blocker_power_dbm),
+                    field_strength_uv_m=field_strength_uv_m,
+                ),
+            )
+            return _combine_worst_case_coherence(corner_res, corners, worst_id)
         else:
             temp_c = conservatism.temp_nom_c
     freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
@@ -698,22 +856,35 @@ def evaluate_coherence(
     time_mux_dop_arr = np.full(n_freq, time_mux_dop_val, dtype=float)
 
     # 5. Direct-RF Static & Thermal Inter-Channel ADC Clock / Aperture Skew
-    dt_clk_s = 0.0
-    if channel_array.per_channel_clock_skew_ps is not None:
-        sk = np.asarray(channel_array.per_channel_clock_skew_ps, dtype=float)
-        dt_clk_s = float(np.max(sk) - np.min(sk)) * 1e-12
-    elif chain.adc is not None:
-        dt_clk_s = abs(float(chain.adc.clock_skew_ps)) * 1e-12
-
-    if temp_c is not None:
-        tempco_ps = float(channel_array.clock_skew_tempco_ps_per_c) + (
-            float(chain.adc.clock_skew_tempco_ps_per_c) if chain.adc is not None else 0.0
+    clock_skew_available = chain.adc is not None
+    clock_skew_unavailable_reason = None if clock_skew_available else "No ADC endpoint attached to chain."
+    if not clock_skew_available:
+        clock_skew_deg = np.full(n_freq, np.nan, dtype=float)
+        warnings.append(
+            AuditWarning(
+                code="COHERENCE_ADC_ENDPOINT_MISSING",
+                severity=WarningSeverity.INFO,
+                stage_id=channel_array.id,
+                message="ADC clock-skew phase is unavailable because no ADC endpoint is attached.",
+            )
         )
-        dt_clk_s += abs(tempco_ps * (float(temp_c) - T_REF_C)) * 1e-12
+    else:
+        dt_clk_s = 0.0
+        if channel_array.per_channel_clock_skew_ps is not None:
+            sk = np.asarray(channel_array.per_channel_clock_skew_ps, dtype=float)
+            dt_clk_s = float(np.max(sk) - np.min(sk)) * 1e-12
+        elif chain.adc is not None:
+            dt_clk_s = abs(float(chain.adc.clock_skew_ps)) * 1e-12
 
-    # Clock skew applies at ADC input frequency (RF for Direct-RF, IF for Superhet)
-    f_adc_arr = casc.freqs_if_hz if n_mix >= 1 else freqs_rf
-    clock_skew_deg = 360.0 * f_adc_arr * dt_clk_s
+        if temp_c is not None:
+            tempco_ps = float(channel_array.clock_skew_tempco_ps_per_c) + (
+                float(chain.adc.clock_skew_tempco_ps_per_c) if chain.adc is not None else 0.0
+            )
+            dt_clk_s += abs(tempco_ps * (float(temp_c) - T_REF_C)) * 1e-12
+
+        # Clock skew applies at ADC input frequency (RF for Direct-RF, IF for Superhet)
+        f_adc_arr = casc.freqs_if_hz if n_mix >= 1 else freqs_rf
+        clock_skew_deg = 360.0 * f_adc_arr * dt_clk_s
 
     # 6. DSA / Bypass State-Dependent Phase Tracking & Ganged-AGC Enforcement
     agc_phase_val = 0.0
@@ -832,6 +1003,7 @@ def evaluate_coherence(
         heading_err_deg = float(ct.platform_heading_error_deg)
 
     # Domain 1: Calibrated RX Residual Phase (deg)
+    clk_for_rss = np.where(np.isfinite(clock_skew_deg), clock_skew_deg, 0.0)
     cal_residual_rx_deg = np.sqrt(
         cal_rx_sw_deg**2
         + cal_rx_skew_deg**2
@@ -841,7 +1013,7 @@ def evaluate_coherence(
         + lo2_decorr_arr**2
         + time_mux_lo_arr**2
         + time_mux_dop_arr**2
-        + clock_skew_deg**2
+        + clk_for_rss**2
         + agc_state_deg**2
         + xtalk_phase_deg**2
         + am_pm_deg**2
@@ -916,16 +1088,19 @@ def evaluate_coherence(
             )
         )
 
+    eff_temp_c = float(temp_c) if temp_c is not None else T_REF_C
     coh_id = build_evaluation_identity(
         kind="coherence",
         chain=channel_array.base_chain,
         freqs_hz=freqs_rf,
         temp_c=temp_c,
+        conservatism=conservatism,
         scenario_label=f"ChannelArray:{channel_array.id}",
         scenario_payload=build_coherence_scenario_payload(
             channel_array,
             signal_power_dbm=float(signal_power_dbm),
             blocker_power_dbm=None if blocker_power_dbm is None else float(blocker_power_dbm),
+            field_strength_uv_m=field_strength_uv_m,
         ),
     )
 
@@ -963,6 +1138,12 @@ def evaluate_coherence(
         ambiguity_margin_deg=ambig_margin,
         warnings=warnings,
         eval_identity=coh_id,
+        n_antennas=channel_array.n_antennas,
+        n_channels=channel_array.n_channels,
+        array_mode="time_multiplexed" if channel_array.is_time_multiplexed else "simultaneous",
+        clock_skew_available=clock_skew_available,
+        clock_skew_unavailable_reason=clock_skew_unavailable_reason,
+        evaluated_temp_corners_c=(eff_temp_c,),
     )
 
 

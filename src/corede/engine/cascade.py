@@ -191,6 +191,13 @@ class CascadeResult:
     stage_pmax_worst_corner_c: np.ndarray | None = None
     stage_vi_worst_corner_c: np.ndarray | None = None
     corner_results: dict[float, CascadeResult] | None = None
+    # Milestone 1 per-metric evidence & applicability tracking
+    gain_extrapolated_mask: np.ndarray | None = None
+    noise_extrapolated_mask: np.ndarray | None = None
+    noise_source_unverified_stages: list[str] = field(default_factory=list)
+    iip3_missing_stages: list[str] = field(default_factory=list)
+    iip3_extrapolated_stages: dict[str, tuple[float, float]] = field(default_factory=dict)
+    nf_source_by_stage: dict[str, str] = field(default_factory=dict)
 
 
 def split_domain_segments(
@@ -387,6 +394,35 @@ def _stage_noise_temp(
                     details={"table": "nf_vs_freq_hz", "data_f_min_hz": nf_f_lo, "data_f_max_hz": nf_f_hi},
                 )
             )
+        src_cond = getattr(stage, "nf_table_source_condition", None)
+        if src_cond == "unknown":
+            warnings.append(
+                AuditWarning(
+                    code="BENCH_NF_SOURCE_UNKNOWN",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=stage.id,
+                    message=(
+                        f"Active stage '{stage.id}' bench NF table has unknown measurement source impedance "
+                        "conditions; dependent noise metrics are provisional."
+                    ),
+                    details={"source_condition": "unknown"},
+                )
+            )
+        elif (src_cond is None or src_cond == "matched_50ohm") and np.any(np.abs(gamma_s_k) > 0.05):
+            worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
+            warnings.append(
+                AuditWarning(
+                    code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=stage.id,
+                    freq_hz=float(freqs_hz[worst_idx]),
+                    message=(
+                        f"Active stage '{stage.id}' bench NF table (50-Ohm matched source) evaluated under "
+                        f"mismatched source |Gamma_S|={float(np.max(np.abs(gamma_s_k))):.3f} > 0.05."
+                    ),
+                    details={"max_abs_gamma_s": float(np.max(np.abs(gamma_s_k))), "source_condition": src_cond or "matched_50ohm"},
+                )
+            )
         nf_base_db = _interp_nf_table_db(stage.nf_vs_freq_hz, freqs_hz)
         nf_eff_db = np.maximum(0.0, nf_base_db + delta_nf_db + mismatch_penalty_db)
         f_lin = 10.0 ** (nf_eff_db / 10.0)
@@ -401,6 +437,19 @@ def _stage_noise_temp(
         and stage.s_params.rn_ohm is not None
     ):
         raw_f = stage.s_params.freqs_hz
+        if np.any(freqs_hz < raw_f[0]) or np.any(freqs_hz > raw_f[-1]):
+            warnings.append(
+                AuditWarning(
+                    code="OOB_NOISE_PARAM_EXTRAPOLATED",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=stage.id,
+                    message=(
+                        f"Stage '{stage.id}' Touchstone noise block [{float(raw_f[0]):.3e}, {float(raw_f[-1]):.3e}] Hz "
+                        f"extrapolated for [{float(np.min(freqs_hz)):.3e}, {float(np.max(freqs_hz)):.3e}] Hz."
+                    ),
+                    details={"domain": "noise", "data_f_min_hz": float(raw_f[0]), "data_f_max_hz": float(raw_f[-1])},
+                )
+            )
         fmin_db = np.interp(freqs_hz, raw_f, stage.s_params.f_min_db) + delta_nf_db
         rn_ohm = np.interp(freqs_hz, raw_f, stage.s_params.rn_ohm)
         gopt_re = np.interp(freqs_hz, raw_f, np.real(stage.s_params.gamma_opt))
@@ -419,6 +468,19 @@ def _stage_noise_temp(
         noise_tuple = load_touchstone_noise_si(stage.s2p_path)
         if noise_tuple is not None:
             raw_f, raw_fmin_db, raw_gopt, raw_rn_ohm, _ = noise_tuple
+            if np.any(freqs_hz < raw_f[0]) or np.any(freqs_hz > raw_f[-1]):
+                warnings.append(
+                    AuditWarning(
+                        code="OOB_NOISE_PARAM_EXTRAPOLATED",
+                        severity=WarningSeverity.WARNING,
+                        stage_id=stage.id,
+                        message=(
+                            f"Stage '{stage.id}' Touchstone noise block [{float(raw_f[0]):.3e}, {float(raw_f[-1]):.3e}] Hz "
+                            f"extrapolated for [{float(np.min(freqs_hz)):.3e}, {float(np.max(freqs_hz)):.3e}] Hz."
+                        ),
+                        details={"domain": "noise", "data_f_min_hz": float(raw_f[0]), "data_f_max_hz": float(raw_f[-1])},
+                    )
+                )
             is_synthetic = bool(np.all(raw_rn_ohm == 0.0) and np.all(np.abs(raw_gopt) == 0.0))
             extra_db = mismatch_penalty_db if is_synthetic else 0.0
             fmin_db = np.interp(freqs_hz, raw_f, raw_fmin_db) + delta_nf_db + extra_db
@@ -1489,6 +1551,12 @@ def _combine_worst_case_cascade(
         stage_pmax_worst_corner_c=stage_pmax_worst_corner_c,
         stage_vi_worst_corner_c=stage_vi_worst_corner_c,
         corner_results=corner_results_map,
+        gain_extrapolated_mask=np.logical_or.reduce([r.gain_extrapolated_mask for r in results if r.gain_extrapolated_mask is not None]) if any(r.gain_extrapolated_mask is not None for r in results) else None,
+        noise_extrapolated_mask=np.logical_or.reduce([r.noise_extrapolated_mask for r in results if r.noise_extrapolated_mask is not None]) if any(r.noise_extrapolated_mask is not None for r in results) else None,
+        noise_source_unverified_stages=sorted({s for r in results for s in r.noise_source_unverified_stages}),
+        iip3_missing_stages=sorted({s for r in results for s in r.iip3_missing_stages}),
+        iip3_extrapolated_stages={k: v for r in results for k, v in r.iip3_extrapolated_stages.items()},
+        nf_source_by_stage=dict(base.nf_source_by_stage),
     )
 
 
@@ -1744,10 +1812,11 @@ def evaluate_cascade(
         t_e_rf_sig, g_a_rf_sig_b, w_rf = _eval_segment_noise_temps(
             rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
-        t_e_rf_im, g_a_rf_im_b, _ = _eval_segment_noise_temps(
-            rf_stages, freqs_im, rf_im, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
+        t_e_rf_im, g_a_rf_im_b, w_rf_im = _eval_segment_noise_temps(
+            rf_stages, freqs_im, rf_im, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         warnings.extend(w_rf)
+        warnings.extend(w_rf_im)
 
         t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig)
         t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig)
@@ -2063,16 +2132,19 @@ def evaluate_cascade(
         t_e_rf_sig, g_a_rf_sig_b, w_rf = _eval_segment_noise_temps(
             rf_stages, freqs_rf, rf_sig, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
-        t_e_rf_im1, g_a_rf_im1_b, _ = _eval_segment_noise_temps(
-            rf_stages, freqs_im1, rf_im1, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
+        t_e_rf_im1, g_a_rf_im1_b, w_rf_im1 = _eval_segment_noise_temps(
+            rf_stages, freqs_im1, rf_im1, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
-        t_e_rf_im2_s, g_a_rf_im2_s_b, _ = _eval_segment_noise_temps(
-            rf_stages, f_im2_sig_safe, rf_im2_sig, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
+        t_e_rf_im2_s, g_a_rf_im2_s_b, w_rf_im2s = _eval_segment_noise_temps(
+            rf_stages, f_im2_sig_safe, rf_im2_sig, batch_shape, temp_c, collect_warnings=bool(np.any(im2_sig_valid)), conservatism=conservatism
         )
-        t_e_rf_im2_i, g_a_rf_im2_i_b, _ = _eval_segment_noise_temps(
-            rf_stages, f_im2_im1_safe, rf_im2_im1, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
+        t_e_rf_im2_i, g_a_rf_im2_i_b, w_rf_im2i = _eval_segment_noise_temps(
+            rf_stages, f_im2_im1_safe, rf_im2_im1, batch_shape, temp_c, collect_warnings=bool(np.any(im2_im1_valid)), conservatism=conservatism
         )
         warnings.extend(w_rf)
+        warnings.extend(w_rf_im1)
+        warnings.extend(w_rf_im2s)
+        warnings.extend(w_rf_im2i)
 
         # Propagate RF segment on all 4 leaves (Pass 1 IEEE & Pass 2 Operating)
         t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig)
@@ -2141,10 +2213,11 @@ def evaluate_cascade(
         t_e_if1, g_a_if1_b, w_if1 = _eval_segment_noise_temps(
             if1_stages, freqs_if1, if1_sig, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
-        t_e_if1_im2, g_a_if1_im2_b, _ = _eval_segment_noise_temps(
-            if1_stages, f_if1_im2_safe, if1_im2, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
+        t_e_if1_im2, g_a_if1_im2_b, w_if1_im2 = _eval_segment_noise_temps(
+            if1_stages, f_if1_im2_safe, if1_im2, batch_shape, temp_c, collect_warnings=bool(np.any(if1_im2_valid)), conservatism=conservatism
         )
         warnings.extend(w_if1)
+        warnings.extend(w_if1_im2)
 
         t_out_if1_sig_ieee, g_a_pre_if1 = _propagate_segment_noise(t_out_m1_sig_ieee, g_a_if1_b, t_e_if1)
         t_out_if1_sig_op, _ = _propagate_segment_noise(t_out_m1_sig_op, g_a_if1_b, t_e_if1)
@@ -2405,28 +2478,93 @@ def evaluate_cascade(
         mds_elint_dbm = elint_res.mds_elint_dbm
 
     extrap_mask = np.zeros((freqs_rf.size,), dtype=bool)
+    gain_extrap_mask = np.zeros((freqs_rf.size,), dtype=bool)
+    noise_extrap_mask = np.zeros((freqs_rf.size,), dtype=bool)
     extrap_stages: dict[str, tuple[float, float]] = {}
+    iip3_extrap_stages: dict[str, tuple[float, float]] = {}
     for seg_r in segment_results:
         if seg_r.extrapolated_mask is not None and seg_r.extrapolated_mask.shape == (freqs_rf.size,):
             extrap_mask |= seg_r.extrapolated_mask
+            gain_extrap_mask |= seg_r.extrapolated_mask
         extrap_stages.update(seg_r.extrapolated_stages)
     if rf_im_res is not None:
         if rf_im_res.extrapolated_mask is not None and rf_im_res.extrapolated_mask.shape == (freqs_rf.size,):
             extrap_mask |= rf_im_res.extrapolated_mask
+            noise_extrap_mask |= rf_im_res.extrapolated_mask
         extrap_stages.update(rf_im_res.extrapolated_stages)
     for w in warnings:
-        if w.code in ("OOB_SPARAM_EXTRAPOLATED", "OOB_TABLE_EXTRAPOLATED") and w.details:
+        if w.code in ("OOB_SPARAM_EXTRAPOLATED", "OOB_TABLE_EXTRAPOLATED", "OOB_NOISE_PARAM_EXTRAPOLATED") and w.details:
             f_lo = float(w.details.get("data_f_min_hz", 0.0))
             f_hi = float(w.details.get("data_f_max_hz", float("inf")))
+            tbl = w.details.get("table")
+            dom = w.details.get("domain")
             if w.stage_id:
                 extrap_stages.setdefault(w.stage_id, (f_lo, f_hi))
+                if tbl == "iip3_vs_freq_hz":
+                    iip3_extrap_stages.setdefault(w.stage_id, (f_lo, f_hi))
                 st_idx = next((idx for idx, s in enumerate(chain.stages) if s.id == w.stage_id), None)
                 if st_idx is not None and st_idx < len(stage_freqs_hz):
                     f_local = stage_freqs_hz[st_idx]
                     if f_local.shape == (freqs_rf.size,):
-                        extrap_mask |= (f_local < f_lo) | (f_local > f_hi)
+                        m_loc = (f_local < f_lo) | (f_local > f_hi)
+                        extrap_mask |= m_loc
+                        if w.code == "OOB_SPARAM_EXTRAPOLATED":
+                            gain_extrap_mask |= m_loc
+                        if w.code == "OOB_NOISE_PARAM_EXTRAPOLATED" or tbl == "nf_vs_freq_hz" or dom == "noise":
+                            noise_extrap_mask |= m_loc
+                        if w.code == "OOB_NOISE_PARAM_EXTRAPOLATED" and not np.any(m_loc):
+                            # Image leaf extrapolated noise block even though signal RF is in span
+                            noise_extrap_mask |= True
             else:
-                extrap_mask |= (freqs_rf < f_lo) | (freqs_rf > f_hi)
+                m_rf = (freqs_rf < f_lo) | (freqs_rf > f_hi)
+                extrap_mask |= m_rf
+                if w.code == "OOB_SPARAM_EXTRAPOLATED":
+                    gain_extrap_mask |= m_rf
+                if w.code == "OOB_NOISE_PARAM_EXTRAPOLATED" or tbl == "nf_vs_freq_hz" or dom == "noise":
+                    noise_extrap_mask |= m_rf
+
+    def _stage_requires_iip3(node: RFNode) -> bool:
+        if node.bypassed:
+            return False
+        if isinstance(node, (LNA, Mixer)):
+            return True
+        if isinstance(node, SwitchedBank):
+            return any(_stage_requires_iip3(sub) for br in node.branches for sub in br.stages)
+        return False
+
+    def _stage_has_iip3(node: RFNode) -> bool:
+        if isinstance(node, SwitchedBank):
+            req_subs = [sub for br in node.branches for sub in br.stages if _stage_requires_iip3(sub)]
+            return all(_stage_has_iip3(sub) for sub in req_subs)
+        return getattr(node, "iip3_dbm", None) is not None or bool(getattr(node, "iip3_vs_freq_hz", None))
+
+    def _resolve_nf_source(node: RFNode) -> str:
+        if node.is_passive or node.bypassed:
+            return "passive_thermal"
+        if getattr(node, "nf_vs_freq_hz", None):
+            return "nf_table"
+        if (
+            node.s_params is not None
+            and node.s_params.f_min_db is not None
+            and node.s_params.gamma_opt is not None
+            and node.s_params.rn_ohm is not None
+        ):
+            return "touchstone_noise"
+        if node.s2p_path is not None and load_touchstone_noise_si(node.s2p_path) is not None:
+            return "touchstone_noise"
+        if getattr(node, "f_min_db", None) is not None and getattr(node, "gamma_opt", None) is not None and getattr(node, "rn_ohm", None) is not None:
+            return "scalar_noise_params"
+        return "scalar_nf"
+
+    iip3_missing_stages = [st.id for st in chain.stages if _stage_requires_iip3(st) and not _stage_has_iip3(st)]
+    nf_source_by_stage = {st.id: _resolve_nf_source(st) for st in chain.stages}
+    noise_source_unverified_stages = sorted(
+        {
+            w.stage_id
+            for w in warnings
+            if w.stage_id and w.code in ("BENCH_NF_SOURCE_UNKNOWN", "ACTIVE_MISMATCH_NF_UNCERTAINTY")
+        }
+    )
 
     eff_temp_corners = resolve_eval_temp_corners(temp_c=temp_c, conservatism=conservatism)
     p_scalar_id = float(p_avail_s_dbm) if np.ndim(p_avail_s_dbm) == 0 else None
@@ -2619,6 +2757,12 @@ def evaluate_cascade(
         stage_p1db_worst_corner_c=stage_p1db_tc,
         stage_pmax_worst_corner_c=stage_pmax_tc,
         stage_vi_worst_corner_c=stage_vi_tc,
+        gain_extrapolated_mask=gain_extrap_mask,
+        noise_extrapolated_mask=noise_extrap_mask,
+        noise_source_unverified_stages=noise_source_unverified_stages,
+        iip3_missing_stages=iip3_missing_stages,
+        iip3_extrapolated_stages=iip3_extrap_stages,
+        nf_source_by_stage=nf_source_by_stage,
     )
 
 
@@ -2650,6 +2794,16 @@ class ADCInterfaceResult(BaseModel):
     dither_collision: bool
     nyquist_collisions_hz: list[float] = Field(default_factory=list)
     warnings: list[AuditWarning] = Field(default_factory=list)
+    # Milestone 1: availability, temperature, grid & evidence provenance
+    headroom_available: bool = True
+    headroom_unavailable_reason: str | None = None
+    evaluated_temp_c: float | None = None
+    noise_grid_hz: np.ndarray | None = None
+    tuned_freqs_rf_hz: np.ndarray | None = None
+    stimulus_evidence_status: str = "IN_COVERAGE"
+    wideband_noise_evidence_status: str = "IN_COVERAGE"
+    affected_stages: list[str] = Field(default_factory=list)
+    eval_identity: EvaluationIdentity | None = None
 
 
 def _fold_freq_to_nyquist1(f_hz: float | np.ndarray, fs_hz: float) -> np.ndarray:
@@ -2704,6 +2858,7 @@ def evaluate_adc_interface(
     n_if_grid: int = 128,
     temp_c: float | None = None,
     nyquist_guard_frac: float = 0.05,
+    conservatism: ConservatismConfig | None = None,
 ) -> ADCInterfaceResult:
     """Full RF-to-ADC co-design check across 0 -> f_ADC,BW (SPEC_v10 §3.3.2).
 
@@ -2713,7 +2868,8 @@ def evaluate_adc_interface(
       multi-Nyquist noise aliasing.
     - Direct-RF Nyquist-aliased out-of-band co-channel leakage (k*f_s +/- RTBW).
     - Die-pin voltage-domain composite clipping (deterministic V_pk,hard & statistical
-      V_pk,stat for N_CW >= 4) against V_FS,die,pk = V_FS,pp / 2.
+      V_pk,stat for N_CW >= 4) against V_FS,die,pk = V_FS,pp / 2 using exact load
+      voltage conversion Z_ref * |1 + Gamma_L|^2 / (1 - |Gamma_L|^2).
     - DITHER_BAND_COLLISION, NYQUIST_DEAD_ZONE_COLLISION, SFDR_ADC(f_in, P_in), and
       quadrature clock + internal aperture jitter SNR.
     """
@@ -2722,6 +2878,9 @@ def evaluate_adc_interface(
     adc = chain.adc
     freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
     warnings: list[AuditWarning] = []
+    eff_temp_c = float(temp_c) if temp_c is not None else float(
+        conservatism.temp_nom_c if conservatism is not None else T_REF_C
+    )
 
     if adc.v_fs_pp_v is not None:
         v_fs_die_pk = 0.5 * float(adc.v_fs_pp_v)
@@ -2734,7 +2893,13 @@ def evaluate_adc_interface(
         raise ValueError(f"ADC '{adc.id}' must define v_fs_pp_v or p_fs_dbm.")
     adc_nsd_dbm_hz = p_fs_dbm + float(adc.nsd_dbfs_hz)
 
-    res = evaluate_cascade(chain, freqs_rf, p_avail_s_dbm=-30.0, temp_c=temp_c)
+    res = evaluate_cascade(
+        chain,
+        freqs_rf,
+        p_avail_s_dbm=-30.0,
+        temp_c=eff_temp_c,
+        conservatism=conservatism,
+    )
     warnings.extend(res.warnings)
 
     segments, mixers, _ = split_domain_segments(chain)
@@ -2749,72 +2914,167 @@ def evaluate_adc_interface(
     h_bw_grid = _adc_analog_bw_mag_sq(adc, f_grid)
     gamma_l_grid = adc_load_reflection_coeff(adc, f_grid, z_ref_load=z_load_final)
 
+    wideband_warnings: list[AuditWarning] = []
+    if adc.s1p_params is not None:
+        s1p_f = adc.s1p_params.freqs_hz
+        if np.any(f_grid < s1p_f[0]) or np.any(f_grid > s1p_f[-1]):
+            wideband_warnings.append(
+                AuditWarning(
+                    code="OOB_SPARAM_EXTRAPOLATED",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=adc.id,
+                    message=(
+                        f"ADC '{adc.id}' InlineS1P [{float(s1p_f[0]):.3e}, {float(s1p_f[-1]):.3e}] Hz "
+                        f"extrapolated on wideband grid [{float(f_grid[0]):.3e}, {float(f_grid[-1]):.3e}] Hz."
+                    ),
+                    details={"data_f_min_hz": float(s1p_f[0]), "data_f_max_hz": float(s1p_f[-1])},
+                )
+            )
+    elif adc.s1p_path is not None:
+        from corede.engine.sparam import _load_touchstone
+
+        s1p_net = _load_touchstone(adc.s1p_path)
+        s1p_f = np.asarray(s1p_net.f, dtype=float)
+        if np.any(f_grid < s1p_f[0]) or np.any(f_grid > s1p_f[-1]):
+            wideband_warnings.append(
+                AuditWarning(
+                    code="OOB_SPARAM_EXTRAPOLATED",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=adc.id,
+                    message=(
+                        f"ADC '{adc.id}' .s1p [{float(s1p_f[0]):.3e}, {float(s1p_f[-1]):.3e}] Hz "
+                        f"extrapolated on wideband grid [{float(f_grid[0]):.3e}, {float(f_grid[-1]):.3e}] Hz."
+                    ),
+                    details={"data_f_min_hz": float(s1p_f[0]), "data_f_max_hz": float(s1p_f[-1])},
+                )
+            )
     if n_mix == 0:
         grid_res = evaluate_linear_segment(
             final_seg.stages,
             f_grid,
             gamma_s=_resolve_ant_gamma(chain, f_grid, None),
             gamma_l=gamma_l_grid,
-            temp_c=temp_c,
+            temp_c=eff_temp_c,
+            conservatism=conservatism,
         )
         t_ant_grid = _resolve_ant_noise(chain, f_grid, None)
-        t_e_grid, g_a_grid, _ = _eval_segment_noise_temps(
-            final_seg.stages, f_grid, grid_res, (f_grid.size,), temp_c, collect_warnings=False
+        t_e_grid, g_a_grid, w_grid_noise = _eval_segment_noise_temps(
+            final_seg.stages,
+            f_grid,
+            grid_res,
+            (f_grid.size,),
+            eff_temp_c,
+            collect_warnings=True,
+            conservatism=conservatism,
         )
+        wideband_warnings.extend(grid_res.warnings)
+        wideband_warnings.extend(w_grid_noise)
         t_out_grid, _ = _propagate_segment_noise(t_ant_grid, g_a_grid, t_e_grid)
-        # Convert available noise output to delivered noise PSD at ADC load via G_T / G_A
         gt_over_ga = np.where(
             grid_res.g_a_tot > 0.0, grid_res.g_t_tot / np.maximum(grid_res.g_a_tot, 1e-300), 1.0
         )
         n0_grid_w_hz = K_BOLTZMANN * t_out_grid * gt_over_ga * h_bw_grid
     else:
-        # Superhet: evaluate post-final-mixer IF segment on dedicated IF grid 0 -> f_ADC,BW
         last_mix = mixers[-1]
-        _, s22_last, _ = _mixer_ports_and_gain(last_mix, temp_c)
+        _, s22_last, _ = _mixer_ports_and_gain(last_mix, eff_temp_c)
         grid_res = evaluate_linear_segment(
             final_seg.stages,
             f_grid,
             gamma_s=s22_last,
             gamma_l=gamma_l_grid,
             z0_ohm=z_in_final_seg,
-            temp_c=temp_c,
+            temp_c=eff_temp_c,
+            conservatism=conservatism,
         )
-        # Upstream noise exiting final mixer inside tuned IF passband vs T_phys outside
         f_if_sig = res.freqs_if_hz
         f_if_lo, f_if_hi = float(np.min(f_if_sig)), float(np.max(f_if_sig))
         half_rtbw = 0.5 * chain.rtbw_hz
         in_if_band = (f_grid >= f_if_lo - half_rtbw) & (f_grid <= f_if_hi + half_rtbw)
 
-        # Estimate upstream noise entering final IF segment from Pass 2 cascade
         g_a_if_final_tot = np.maximum(res.segment_results[-1].g_a_tot, 1e-300)
-        t_up_sig_med = float(np.nanmedian(res.t_sys_k * res.g_a_tot / g_a_if_final_tot))
-        t_in_grid = np.where(in_if_band, t_up_sig_med, _resolve_t_phys(last_mix, temp_c))
-
-        t_e_grid, g_a_grid, _ = _eval_segment_noise_temps(
-            final_seg.stages, f_grid, grid_res, (f_grid.size,), temp_c, collect_warnings=False
+        t_up_sig_arr = res.t_sys_k * res.g_a_tot / g_a_if_final_tot
+        t_up_sig_med = (
+            float(np.median(t_up_sig_arr))
+            if (not np.any(res.oscillation_hazard_mask) and np.all(np.isfinite(t_up_sig_arr)))
+            else float("nan")
         )
+        t_in_grid = np.where(in_if_band, t_up_sig_med, _resolve_t_phys(last_mix, eff_temp_c))
+
+        t_e_grid, g_a_grid, w_grid_noise = _eval_segment_noise_temps(
+            final_seg.stages,
+            f_grid,
+            grid_res,
+            (f_grid.size,),
+            eff_temp_c,
+            collect_warnings=True,
+            conservatism=conservatism,
+        )
+        wideband_warnings.extend(grid_res.warnings)
+        wideband_warnings.extend(w_grid_noise)
         t_out_grid, _ = _propagate_segment_noise(t_in_grid, g_a_grid, t_e_grid)
         gt_over_ga = np.where(
             grid_res.g_a_tot > 0.0, grid_res.g_t_tot / np.maximum(grid_res.g_a_tot, 1e-300), 1.0
         )
         n0_grid_w_hz = K_BOLTZMANN * t_out_grid * gt_over_ga * h_bw_grid
 
-    p_noise_wideband_w = float(np.trapezoid(n0_grid_w_hz, f_grid))
-    aliased_noise_w_hz = p_noise_wideband_w / (0.5 * adc.fs_hz)
-    aliased_noise_psd_dbm_hz = float(w_to_dbm(aliased_noise_w_hz))
+    warnings.extend(wideband_warnings)
 
-    # Compare against nominal in-band single-zone delivered noise PSD
-    n0_inband_w_hz = K_BOLTZMANN * float(np.nanmedian(res.t_sys_k * res.g_t_tot))
-    aliasing_penalty_db = max(0.0, aliased_noise_psd_dbm_hz - float(w_to_dbm(n0_inband_w_hz)))
-    adc_loading_db = aliased_noise_psd_dbm_hz - adc_nsd_dbm_hz
+    # Validate passive die-pin load conversion & wideband noise grid finiteness
+    headroom_available = True
+    unavailable_reasons: list[str] = []
 
-    # 2. Die-pin voltage-domain composite clipping across 0 -> f_ADC,BW
-    v_rms_noise_v = math.sqrt(max(0.0, z_load_final * p_noise_wideband_w))
+    if np.any(res.oscillation_hazard_mask) or np.any(~np.isfinite(res.t_sys_k)):
+        headroom_available = False
+        unavailable_reasons.append("Tuned cascade has oscillation hazard or non-finite noise output.")
+
+    if np.any(grid_res.oscillation_hazard_mask):
+        headroom_available = False
+        unavailable_reasons.append("Wideband ADC noise integration grid has oscillation hazard.")
+
+    if not (np.all(np.isfinite(gamma_l_grid)) and np.all(np.abs(gamma_l_grid) < 1.0)):
+        headroom_available = False
+        unavailable_reasons.append("ADC load reflection Gamma_L(f) is non-finite or |Gamma_L| >= 1 (no passive voltage conversion).")
+        k_v2_p = np.full_like(f_grid, np.nan, dtype=float)
+    else:
+        # Exact power-to-mean-square-voltage conversion: |V_rms|^2 / P_del = Z_ref * |1 + Gamma_L|^2 / (1 - |Gamma_L|^2)
+        k_v2_p = z_load_final * (np.abs(1.0 + gamma_l_grid) ** 2) / (1.0 - np.abs(gamma_l_grid) ** 2)
+
+    if not np.all(np.isfinite(n0_grid_w_hz)) or np.any(n0_grid_w_hz < 0.0):
+        headroom_available = False
+        unavailable_reasons.append("Wideband ADC noise grid produced non-finite or negative noise PSD.")
+
+    if headroom_available:
+        p_noise_wideband_w = float(np.trapezoid(n0_grid_w_hz, f_grid))
+        aliased_noise_w_hz = p_noise_wideband_w / (0.5 * adc.fs_hz)
+        aliased_noise_psd_dbm_hz = float(w_to_dbm(aliased_noise_w_hz))
+        n0_inband_w_hz = K_BOLTZMANN * float(np.nanmedian(res.t_sys_k * res.g_t_tot))
+        aliasing_penalty_db = max(0.0, aliased_noise_psd_dbm_hz - float(w_to_dbm(n0_inband_w_hz)))
+        adc_loading_db = aliased_noise_psd_dbm_hz - adc_nsd_dbm_hz
+        v_rms_noise_sq = float(np.trapezoid(k_v2_p * n0_grid_w_hz, f_grid))
+        v_rms_noise_v = math.sqrt(v_rms_noise_sq) if (math.isfinite(v_rms_noise_sq) and v_rms_noise_sq >= 0.0) else float("nan")
+        if not math.isfinite(v_rms_noise_v):
+            headroom_available = False
+            unavailable_reasons.append("Integrated die-pin RMS noise voltage is non-finite.")
+    else:
+        p_noise_wideband_w = float("nan")
+        aliased_noise_psd_dbm_hz = float("nan")
+        aliasing_penalty_db = float("nan")
+        adc_loading_db = float("nan")
+        v_rms_noise_v = float("nan")
+
     v_rms_barrage_v = 0.0
     if barrage_psd_dbm_hz is not None:
-        p_bar_w_hz = float(dbm_to_w(barrage_psd_dbm_hz)) * grid_res.g_t_tot * h_bw_grid
-        p_bar_tot_w = float(np.trapezoid(p_bar_w_hz, f_grid))
-        v_rms_barrage_v = math.sqrt(max(0.0, z_load_final * p_bar_tot_w))
+        if not headroom_available:
+            v_rms_barrage_v = float("nan")
+        else:
+            p_bar_w_hz = float(dbm_to_w(barrage_psd_dbm_hz)) * grid_res.g_t_tot * h_bw_grid
+            v_rms_bar_sq = float(np.trapezoid(k_v2_p * p_bar_w_hz, f_grid))
+            if not (math.isfinite(v_rms_bar_sq) and v_rms_bar_sq >= 0.0):
+                headroom_available = False
+                unavailable_reasons.append("Integrated barrage voltage is non-finite.")
+                v_rms_barrage_v = float("nan")
+            else:
+                v_rms_barrage_v = math.sqrt(v_rms_bar_sq)
 
     v_pk_dither_v = 0.0
     if adc.dither_power_dbfs is not None:
@@ -2823,12 +3083,17 @@ def evaluate_adc_interface(
         v_pk_dither_v = v_rms_dither * dither_crest_lin
 
     cw_v_pk_list: list[float] = []
+    stimulus_warnings: list[AuditWarning] = []
     cochannel_leakage_w = 0.0
     f_tuned_fold = _fold_freq_to_nyquist1(res.freqs_if_hz, adc.fs_hz)
     f_fold_lo = float(np.min(f_tuned_fold)) - 0.5 * chain.rtbw_hz
     f_fold_hi = float(np.max(f_tuned_fold)) + 0.5 * chain.rtbw_hz
 
     for f_b, p_b_dbm in cw_blockers:
+        if not (math.isfinite(f_b) and f_b > 0.0 and math.isfinite(p_b_dbm)):
+            headroom_available = False
+            unavailable_reasons.append(f"Invalid CW stimulus point (f={f_b}, P={p_b_dbm}).")
+            continue
         f_b_arr = np.array([float(f_b)])
         p_b_w = float(dbm_to_w(p_b_dbm))
         if n_mix == 0:
@@ -2839,27 +3104,47 @@ def evaluate_adc_interface(
                 gamma_s=_resolve_ant_gamma(chain, f_b_arr, None),
                 gamma_l=gl_b,
                 p_avail_s_w=p_b_w,
-                temp_c=temp_c,
+                temp_c=eff_temp_c,
+                conservatism=conservatism,
             )
+            stimulus_warnings.extend(seg_b.warnings)
             f_adc_in = float(f_b)
+            if np.any(seg_b.oscillation_hazard_mask) or not np.all(np.isfinite(seg_b.v_port_load)):
+                headroom_available = False
+                unavailable_reasons.append(f"CW stimulus at {f_b/1e6:.2f} MHz encountered oscillation or non-finite port voltage.")
+                continue
             v_die_pk = float(np.abs(seg_b.v_port_load[0])) * math.sqrt(float(_adc_analog_bw_mag_sq(adc, f_b_arr)[0]))
             p_del_b_w = float(seg_b.p_del_load[0]) * float(_adc_analog_bw_mag_sq(adc, f_b_arr)[0])
-            # Direct-RF Nyquist-aliased out-of-band co-channel leakage check
             f_b_fold = float(_fold_freq_to_nyquist1(f_b, adc.fs_hz))
             if f_b <= adc.f_adc_bw_hz * 2.0 and (f_fold_lo <= f_b_fold <= f_fold_hi):
-                # Only count out-of-band Nyquist aliases (outside main tuned RF span)
                 if f_b < float(np.min(freqs_rf)) - 0.5 * chain.rtbw_hz or f_b > float(np.max(freqs_rf)) + 0.5 * chain.rtbw_hz:
                     cochannel_leakage_w += p_del_b_w
         else:
-            # Map blocker RF tone through mixers to IF ADC input
-            res_b = evaluate_cascade(chain, f_b_arr, p_avail_s_dbm=p_b_dbm, temp_c=temp_c)
+            res_b = evaluate_cascade(
+                chain,
+                f_b_arr,
+                p_avail_s_dbm=p_b_dbm,
+                temp_c=eff_temp_c,
+                conservatism=conservatism,
+            )
+            stimulus_warnings.extend(res_b.warnings)
             f_adc_in = float(res_b.freqs_if_hz[0])
             f_in_arr = np.array([f_adc_in])
+            if np.any(res_b.oscillation_hazard_mask) or not np.all(np.isfinite(res_b.segment_results[-1].v_port_load)):
+                headroom_available = False
+                unavailable_reasons.append(f"CW stimulus at {f_b/1e6:.2f} MHz encountered oscillation or non-finite port voltage.")
+                continue
             v_die_pk = float(np.abs(res_b.segment_results[-1].v_port_load[0])) * math.sqrt(
                 float(_adc_analog_bw_mag_sq(adc, f_in_arr)[0])
             )
+        if not math.isfinite(v_die_pk):
+            headroom_available = False
+            unavailable_reasons.append(f"Non-finite CW stimulus die-pin voltage at {f_b/1e6:.2f} MHz.")
+            continue
         if f_adc_in <= adc.f_adc_bw_hz * 1.5:
             cw_v_pk_list.append(v_die_pk)
+
+    warnings.extend(stimulus_warnings)
 
     if cochannel_leakage_w > 0.0:
         warnings.append(
@@ -2874,24 +3159,39 @@ def evaluate_adc_interface(
             )
         )
 
-    v_cw_sum = float(sum(cw_v_pk_list))
-    v_cw_rms_sq = float(sum((v / math.sqrt(2.0)) ** 2 for v in cw_v_pk_list))
-    v_pk_hard = v_cw_sum + v_pk_dither_v + adc.noise_crest_sigma * math.hypot(v_rms_noise_v, v_rms_barrage_v)
-    v_pk_stat = v_pk_dither_v + adc.noise_crest_sigma * math.sqrt(v_cw_rms_sq + v_rms_noise_v**2 + v_rms_barrage_v**2)
-
-    margin_hard_db = 20.0 * math.log10(v_fs_die_pk / max(v_pk_hard, 1e-30))
-    margin_stat_db = 20.0 * math.log10(v_fs_die_pk / max(v_pk_stat, 1e-30))
-    if margin_hard_db < 0.0:
+    if headroom_available:
+        v_cw_sum = float(sum(cw_v_pk_list))
+        v_cw_rms_sq = float(sum((v / math.sqrt(2.0)) ** 2 for v in cw_v_pk_list))
+        v_pk_hard = v_cw_sum + v_pk_dither_v + adc.noise_crest_sigma * math.hypot(v_rms_noise_v, v_rms_barrage_v)
+        v_pk_stat = v_pk_dither_v + adc.noise_crest_sigma * math.sqrt(v_cw_rms_sq + v_rms_noise_v**2 + v_rms_barrage_v**2)
+        margin_hard_db = 20.0 * math.log10(v_fs_die_pk / max(v_pk_hard, 1e-30))
+        margin_stat_db = 20.0 * math.log10(v_fs_die_pk / max(v_pk_stat, 1e-30))
+        if margin_hard_db < 0.0:
+            warnings.append(
+                AuditWarning(
+                    code="ADC_CLIPPING_EXCEEDED",
+                    severity=WarningSeverity.CRITICAL if margin_stat_db < 0.0 else WarningSeverity.WARNING,
+                    stage_id=adc.id,
+                    message=(
+                        f"ADC '{adc.id}' die-pin peak envelope ({v_pk_hard:.3f} Vpk) exceeds "
+                        f"V_FS,die,pk ({v_fs_die_pk:.3f} Vpk) by {-margin_hard_db:.2f} dB."
+                    ),
+                    details={"clipping_margin_hard_db": margin_hard_db, "clipping_margin_stat_db": margin_stat_db},
+                )
+            )
+    else:
+        v_pk_hard = float("nan")
+        v_pk_stat = float("nan")
+        margin_hard_db = float("nan")
+        margin_stat_db = float("nan")
+        reason_str = "; ".join(unavailable_reasons)
         warnings.append(
             AuditWarning(
-                code="ADC_CLIPPING_EXCEEDED",
-                severity=WarningSeverity.CRITICAL if margin_stat_db < 0.0 else WarningSeverity.WARNING,
+                code="ADC_HEADROOM_UNAVAILABLE",
+                severity=WarningSeverity.WARNING,
                 stage_id=adc.id,
-                message=(
-                    f"ADC '{adc.id}' die-pin peak envelope ({v_pk_hard:.3f} Vpk) exceeds "
-                    f"V_FS,die,pk ({v_fs_die_pk:.3f} Vpk) by {-margin_hard_db:.2f} dB."
-                ),
-                details={"clipping_margin_hard_db": margin_hard_db, "clipping_margin_stat_db": margin_stat_db},
+                message=f"ADC clipping headroom unavailable: {reason_str}",
+                details={"reasons": list(unavailable_reasons)},
             )
         )
 
@@ -2963,6 +3263,41 @@ def evaluate_adc_interface(
             )
         )
 
+    warnings = _dedup_warnings(warnings)
+
+    stim_codes = {"OOB_SPARAM_EXTRAPOLATED", "OOB_TABLE_EXTRAPOLATED", "OOB_NOISE_PARAM_EXTRAPOLATED", "BENCH_NF_SOURCE_UNKNOWN", "ACTIVE_MISMATCH_NF_UNCERTAINTY"}
+    stim_flags = sorted({w.code for w in stimulus_warnings if w.code in stim_codes})
+    wb_flags = sorted({w.code for w in wideband_warnings if w.code in stim_codes})
+    if not headroom_available:
+        stim_status = "UNAVAILABLE"
+        wb_status = "UNAVAILABLE"
+    else:
+        stim_status = "; ".join(stim_flags) if stim_flags else "IN_COVERAGE"
+        wb_status = "; ".join(wb_flags) if wb_flags else "IN_COVERAGE"
+
+    affected_stages = sorted(
+        {
+            w.stage_id
+            for w in [*stimulus_warnings, *wideband_warnings]
+            if w.stage_id and w.code in stim_codes
+        }
+    )
+
+    headroom_id = build_evaluation_identity(
+        kind="adc_headroom",
+        chain=chain,
+        freqs_hz=freqs_rf,
+        temp_c=eff_temp_c,
+        conservatism=conservatism,
+        extra={
+            "cw_blockers": [(float(f), float(p)) for f, p in cw_blockers],
+            "barrage_psd_dbm_hz": None if barrage_psd_dbm_hz is None else float(barrage_psd_dbm_hz),
+            "clock_jitter_s": float(clock_jitter_s),
+            "n_if_grid": int(n_if_grid),
+            "nyquist_guard_frac": float(nyquist_guard_frac),
+        },
+    )
+
     coch_dbm = float(w_to_dbm(cochannel_leakage_w)) if cochannel_leakage_w > 0.0 else -np.inf
     return ADCInterfaceResult(
         adc_id=adc.id,
@@ -2985,7 +3320,52 @@ def evaluate_adc_interface(
         dither_collision=dither_collision,
         nyquist_collisions_hz=nyquist_collisions,
         warnings=warnings,
+        headroom_available=headroom_available,
+        headroom_unavailable_reason="; ".join(unavailable_reasons) if unavailable_reasons else None,
+        evaluated_temp_c=eff_temp_c,
+        noise_grid_hz=f_grid,
+        tuned_freqs_rf_hz=freqs_rf,
+        stimulus_evidence_status=stim_status,
+        wideband_noise_evidence_status=wb_status,
+        affected_stages=affected_stages,
+        eval_identity=headroom_id,
     )
+
+
+def evaluate_adc_headroom_corners(
+    chain: Chain,
+    freqs_rf_hz: np.ndarray,
+    *,
+    temp_corners_c: Sequence[float],
+    cw_blockers: Sequence[tuple[float, float]] = (),
+    barrage_psd_dbm_hz: float | None = None,
+    clock_jitter_s: float = 0.0,
+    n_if_grid: int = 128,
+    nyquist_guard_frac: float = 0.05,
+    conservatism: ConservatismConfig | None = None,
+) -> tuple[dict[float, ADCInterfaceResult], ADCInterfaceResult, float]:
+    """Evaluate explicit ADC clipping across temperature corners and return the worst-margin corner."""
+    if not temp_corners_c:
+        raise ValueError("temp_corners_c must contain at least one temperature.")
+    per_corner: dict[float, ADCInterfaceResult] = {}
+    for tc in temp_corners_c:
+        per_corner[float(tc)] = evaluate_adc_interface(
+            chain,
+            freqs_rf_hz,
+            cw_blockers=cw_blockers,
+            barrage_psd_dbm_hz=barrage_psd_dbm_hz,
+            clock_jitter_s=clock_jitter_s,
+            n_if_grid=n_if_grid,
+            temp_c=float(tc),
+            nyquist_guard_frac=nyquist_guard_frac,
+            conservatism=conservatism,
+        )
+    unavailable = [tc for tc, r in per_corner.items() if not r.headroom_available or not math.isfinite(r.clipping_margin_hard_db)]
+    if unavailable:
+        worst_tc = unavailable[0]
+        return per_corner, per_corner[worst_tc], worst_tc
+    worst_tc = min(per_corner.keys(), key=lambda tc: per_corner[tc].clipping_margin_hard_db)
+    return per_corner, per_corner[worst_tc], worst_tc
 
 
 # ---------------------------------------------------------------------------

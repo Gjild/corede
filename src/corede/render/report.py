@@ -32,11 +32,13 @@ from corede.engine.cascade import ADCInterfaceResult, CascadeResult, LPIAuditRes
 from corede.engine.coherence import CoherenceResult
 from corede.engine.compare import EVBDiffResult
 from corede.engine.compliance import (
+    ComplianceResult,
     ComplianceStatus,
     evaluate_compliance,
     resolve_mc_spec_limits,
     validate_spec_limits,
 )
+from corede.engine.evaluation import SharedEvaluationRecord
 from corede.engine.cosite import CoSiteResult
 from corede.engine.identity import (
     EvaluationIdentity,
@@ -515,6 +517,7 @@ def generate_pdr_cdr_report(
     max_blocker_dbm: float = -30.0,
     ref_freq_idx: int | None = None,
     output_path: Path | str | None = None,
+    shared_record: SharedEvaluationRecord | None = None,
 ) -> str:
     """Generate a 100% self-contained, offline print-to-PDF HTML5 PDR/CDR proof package."""
     freqs = np.asarray(freqs_hz, dtype=float)
@@ -544,6 +547,22 @@ def generate_pdr_cdr_report(
             "n_pulses": int(elint_np),
         },
     )
+
+    if shared_record is not None:
+        if "cascade" in shared_record.sub_identities:
+            _check_identity_match(
+                "shared_record.cascade",
+                shared_record.sub_identities["cascade"],
+                expected_id,
+                require_blocker=True,
+                require_elint=(elint_pw is not None),
+            )
+        if cascade_result is not None and "cascade" in shared_record.sub_identities:
+            if cascade_result.eval_identity is None or (
+                cascade_result.eval_identity.full_fingerprint
+                != shared_record.sub_identities["cascade"].full_fingerprint
+            ):
+                raise ValueError("Precomputed cascade_result does not match shared_record identity.")
 
     if cascade_result is not None:
         _check_identity_match(
@@ -677,10 +696,11 @@ def generate_pdr_cdr_report(
         coh_chain_ok = coh_id.chain_digest == expected_id.chain_digest
         coh_freq_ok = coh_id.freqs_digest == expected_id.freqs_digest
         coh_temp_ok = coh_id.temp_corners_c == expected_id.temp_corners_c
-        if not (coh_freq_ok and coh_temp_ok) and not allow_alternate_phase3_scenarios:
+        coh_cons_ok = coh_id.conservatism_digest == expected_id.conservatism_digest
+        if not (coh_freq_ok and coh_temp_ok and coh_cons_ok) and not allow_alternate_phase3_scenarios:
             raise ValueError(
-                f"Precomputed coherence_result grid/temp identity ({coh_id.short_id}, T={coh_id.temp_corners_c}) "
-                f"does not match primary report ({expected_id.short_id}, T={expected_id.temp_corners_c})."
+                f"Precomputed coherence_result grid/temp/conservatism identity ({coh_id.full_short_id}, T={coh_id.temp_corners_c}) "
+                f"does not match primary report ({expected_id.full_short_id}, T={expected_id.temp_corners_c})."
             )
         if not coh_chain_ok and not allow_alternate_phase3_scenarios:
             raise ValueError(
@@ -707,21 +727,30 @@ def generate_pdr_cdr_report(
             )
 
     # Unified compliance evaluation shared with headless API and UI
-    compliance = evaluate_compliance(
-        chain,
-        freqs,
-        spec=spec,
-        spec_limits=validated_overrides or None,
-        cascade_result=casc,
-        mc_result=mc,
-        rail_rollup=rollup,
-        spur_result=spur_result,
-        lpi_result=lpi_result,
-        conservatism=cfg,
-        temp_c=temp_c,
-        max_blocker_dbm=max_blocker_dbm,
-        enforce_spec_conditions=enforce_spec_conditions,
-    )
+    if shared_record is not None:
+        compliance = ComplianceResult(
+            rows=list(shared_record.target_rows),
+            overall_status=shared_record.overall_status,
+            evaluated_freq_span_hz=(float(np.min(freqs)), float(np.max(freqs))),
+            evaluated_temp_corners_c=tuple(float(t) for t in casc.evaluated_temp_corners_c),
+            warnings=list(shared_record.warnings),
+        )
+    else:
+        compliance = evaluate_compliance(
+            chain,
+            freqs,
+            spec=spec,
+            spec_limits=validated_overrides or None,
+            cascade_result=casc,
+            mc_result=mc,
+            rail_rollup=rollup,
+            spur_result=spur_result,
+            lpi_result=lpi_result,
+            conservatism=cfg,
+            temp_c=temp_c,
+            max_blocker_dbm=max_blocker_dbm,
+            enforce_spec_conditions=enforce_spec_conditions,
+        )
 
     ref_idx = (
         max(0, min(int(ref_freq_idx), freqs.size - 1))
@@ -740,6 +769,14 @@ def generate_pdr_cdr_report(
         context=scenario_context,
     )
     eff_adc_if = adc_interface
+    if eff_adc_if is not None and eff_adc_if.eval_identity is not None:
+        _check_identity_match(
+            "adc_interface",
+            eff_adc_if.eval_identity,
+            expected_id,
+            require_temps=False,
+            require_conservatism=(eff_adc_if.eval_identity.conservatism_preset != "default"),
+        )
     adc_evidence = f"Unavailable ({adc_unavailable_reason or 'no ADC full-scale data'})"
     if eff_adc_if is None and adc_unavailable_reason is None:
         try:
@@ -749,10 +786,13 @@ def generate_pdr_cdr_report(
         except Exception as exc:
             adc_evidence = f"Unavailable ({exc})"
     if eff_adc_if is not None:
-        if math.isfinite(eff_adc_if.clipping_margin_hard_db):
-            adc_evidence = f"Evaluated, die-pin margin {eff_adc_if.clipping_margin_hard_db:+.2f} dB"
+        if eff_adc_if.headroom_available and math.isfinite(eff_adc_if.clipping_margin_hard_db):
+            adc_evidence = (
+                f"Evaluated, die-pin margin {eff_adc_if.clipping_margin_hard_db:+.2f} dB "
+                f"(stimulus={eff_adc_if.stimulus_evidence_status}, wideband={eff_adc_if.wideband_noise_evidence_status})"
+            )
         else:
-            adc_evidence = "Unavailable (non-finite clipping margin)"
+            adc_evidence = f"Unavailable ({eff_adc_if.headroom_unavailable_reason or 'non-finite clipping margin'})"
 
     # Fidelity summary counts + synthetic demo detection
     fid_counts = {f.value: 0 for f in Fidelity}
