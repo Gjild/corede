@@ -1,4 +1,5 @@
 fidelity: EVB_MEASURED
+data_origin: synthetic_demo
 s2p_path: lna_wb_2_18g_evb_fixture.s2p
 nf_vs_freq_csv: lna_wb_2_18g_nf.csv
 iip3_vs_freq_csv: lna_wb_2_18g_iip3.csv

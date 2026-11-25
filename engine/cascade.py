@@ -29,6 +29,11 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+from engine.identity import (
+    EvaluationIdentity,
+    build_evaluation_identity,
+    resolve_eval_temp_corners,
+)
 from engine.models import (
     ADC,
     DSA,
@@ -160,6 +165,15 @@ class CascadeResult:
     mds_elint_dbm: np.ndarray | None = None
     stage_freqs_hz: list[np.ndarray] = field(default_factory=list)
     worst_corner_temp_c: dict[str, np.ndarray] = field(default_factory=dict)
+    # Review 2: coverage, evaluated conditions & canonical evaluation identity
+    extrapolated_mask: np.ndarray | None = None
+    extrapolated_stages: dict[str, tuple[float, float]] = field(default_factory=dict)
+    rbw_hz: float = 1e3
+    rtbw_hz: float = 20e6
+    snr_min_db: float = 10.0
+    evaluated_temp_corners_c: tuple[float, ...] = (25.0,)
+    elint_params: tuple[float | None, float, float, int] | None = None
+    eval_identity: EvaluationIdentity | None = None
 
 
 def split_domain_segments(
@@ -341,6 +355,21 @@ def _stage_noise_temp(
 
     # 0. EVB measured NF vs frequency table (takes precedence over synthetic constant NF)
     if stage.nf_vs_freq_hz:
+        sorted_nf = sorted(stage.nf_vs_freq_hz, key=lambda x: x[0])
+        nf_f_lo, nf_f_hi = float(sorted_nf[0][0]), float(sorted_nf[-1][0])
+        if np.any(freqs_hz < nf_f_lo) or np.any(freqs_hz > nf_f_hi):
+            warnings.append(
+                AuditWarning(
+                    code="OOB_TABLE_EXTRAPOLATED",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=stage.id,
+                    message=(
+                        f"Stage '{stage.id}' nf_vs_freq_hz table [{nf_f_lo:.3e}, {nf_f_hi:.3e}] Hz "
+                        f"extrapolated for [{float(np.min(freqs_hz)):.3e}, {float(np.max(freqs_hz)):.3e}] Hz."
+                    ),
+                    details={"table": "nf_vs_freq_hz", "data_f_min_hz": nf_f_lo, "data_f_max_hz": nf_f_hi},
+                )
+            )
         nf_base_db = _interp_nf_table_db(stage.nf_vs_freq_hz, freqs_hz)
         nf_eff_db = np.maximum(0.0, nf_base_db + delta_nf_db + mismatch_penalty_db)
         f_lin = 10.0 ** (nf_eff_db / 10.0)
@@ -477,6 +506,21 @@ def _mixer_equiv_noise_temp(
     delta_nf = 0.0 if (mixer.is_passive or temp_c is None) else mixer.nf_tempco_db_per_c * (temp_c - T_REF_C)
 
     if mixer.nf_vs_freq_hz and freqs_in_hz is not None:
+        sorted_nf = sorted(mixer.nf_vs_freq_hz, key=lambda x: x[0])
+        nf_f_lo, nf_f_hi = float(sorted_nf[0][0]), float(sorted_nf[-1][0])
+        if np.any(freqs_in_hz < nf_f_lo) or np.any(freqs_in_hz > nf_f_hi):
+            warnings.append(
+                AuditWarning(
+                    code="OOB_TABLE_EXTRAPOLATED",
+                    severity=WarningSeverity.WARNING,
+                    stage_id=mixer.id,
+                    message=(
+                        f"Mixer '{mixer.id}' nf_vs_freq_hz table [{nf_f_lo:.3e}, {nf_f_hi:.3e}] Hz "
+                        f"extrapolated for [{float(np.min(freqs_in_hz)):.3e}, {float(np.max(freqs_in_hz)):.3e}] Hz."
+                    ),
+                    details={"table": "nf_vs_freq_hz", "data_f_min_hz": nf_f_lo, "data_f_max_hz": nf_f_hi},
+                )
+            )
         nf_base_db = _interp_nf_table_db(mixer.nf_vs_freq_hz, freqs_in_hz)
         f_mix = 10.0 ** (np.maximum(0.0, nf_base_db + delta_nf) / 10.0)
         if mixer.nf_spec_type == "ssb":
@@ -614,6 +658,8 @@ def _eval_masked_image_segment(
             mu_min={},
             oscillation_hazard_mask=np.zeros(batch_shape, dtype=bool),
             warnings=[],
+            extrapolated_mask=np.zeros((n_freq,), dtype=bool),
+            extrapolated_stages={},
         )
 
     # Partially valid: evaluate strictly on valid_mask entries and scatter back
@@ -681,6 +727,12 @@ def _eval_masked_image_segment(
         warnings=seg_v.warnings,
         raw_rollett_k_min=seg_v.raw_rollett_k_min,
         raw_mu_min=seg_v.raw_mu_min,
+        extrapolated_mask=(
+            _scatter(seg_v.extrapolated_mask, False, bool)
+            if seg_v.extrapolated_mask is not None
+            else np.zeros((n_freq,), dtype=bool)
+        ),
+        extrapolated_stages=dict(seg_v.extrapolated_stages),
     )
 
 
@@ -848,6 +900,21 @@ def _compute_linearity_cascade(
         gt_k = np.where(inv_mask, np.nan, g_t_cum_to_stage[k])
 
         if stage.iip3_vs_freq_hz:
+            sorted_i3 = sorted(stage.iip3_vs_freq_hz, key=lambda x: x[0])
+            i3_lo, i3_hi = float(sorted_i3[0][0]), float(sorted_i3[-1][0])
+            if np.any(f_stage < i3_lo) or np.any(f_stage > i3_hi):
+                warnings.append(
+                    AuditWarning(
+                        code="OOB_TABLE_EXTRAPOLATED",
+                        severity=WarningSeverity.WARNING,
+                        stage_id=stage.id,
+                        message=(
+                            f"Stage '{stage.id}' iip3_vs_freq_hz table [{i3_lo:.3e}, {i3_hi:.3e}] Hz "
+                            f"extrapolated for [{float(np.min(f_stage)):.3e}, {float(np.max(f_stage)):.3e}] Hz."
+                        ),
+                        details={"table": "iip3_vs_freq_hz", "data_f_min_hz": i3_lo, "data_f_max_hz": i3_hi},
+                    )
+                )
             iip3_50_w = _interp_power_table_w(stage.iip3_vs_freq_hz, f_stage)
             iip3_del_w = iip3_50_w * mismatch_50
             r3[k] = gt_k / iip3_del_w
@@ -1063,6 +1130,8 @@ def compute_pulsed_elint_sensitivity(
 def _combine_worst_case_cascade(
     results: Sequence[CascadeResult],
     corner_temps_c: Sequence[float] | None = None,
+    *,
+    eval_identity: EvaluationIdentity | None = None,
 ) -> CascadeResult:
     """Envelope-merge multiple temperature-corner CascadeResults with aligned stage attributions.
 
@@ -1191,6 +1260,17 @@ def _combine_worst_case_cascade(
     )
 
     merged_warns = _dedup_warnings([w for r in results for w in r.warnings])
+    extrap_mask = np.zeros_like(base.freqs_rf_hz, dtype=bool)
+    extrap_stages: dict[str, tuple[float, float]] = {}
+    for r in results:
+        if r.extrapolated_mask is not None:
+            extrap_mask |= np.asarray(r.extrapolated_mask, dtype=bool)
+        extrap_stages.update(r.extrapolated_stages)
+    eval_temps = (
+        tuple(float(t) for t in corner_temps_c)
+        if corner_temps_c is not None
+        else base.evaluated_temp_corners_c
+    )
 
     worst_corner_map: dict[str, np.ndarray] = {}
     if corner_temps_c is not None and len(corner_temps_c) == len(results):
@@ -1275,6 +1355,14 @@ def _combine_worst_case_cascade(
         mds_elint_dbm=mds_elint,
         stage_freqs_hz=base.stage_freqs_hz,
         worst_corner_temp_c=worst_corner_map,
+        extrapolated_mask=extrap_mask,
+        extrapolated_stages=extrap_stages,
+        rbw_hz=base.rbw_hz,
+        rtbw_hz=base.rtbw_hz,
+        snr_min_db=base.snr_min_db,
+        evaluated_temp_corners_c=eval_temps,
+        elint_params=base.elint_params,
+        eval_identity=eval_identity,
     )
 
 
@@ -1338,7 +1426,27 @@ def evaluate_cascade(
                     )
                     for tc in corner_temps
                 ]
-                return _combine_worst_case_cascade(corner_results, corner_temps_c=corner_temps)
+                p_scalar = float(p_avail_s_dbm) if np.ndim(p_avail_s_dbm) == 0 else None
+                worst_id = build_evaluation_identity(
+                    kind="cascade",
+                    chain=chain,
+                    freqs_hz=np.asarray(freqs_hz, dtype=float),
+                    temp_corners=corner_temps,
+                    linearity_mode=linearity_mode,
+                    conservatism=conservatism,
+                    p_avail_s_dbm=p_scalar,
+                    extra={
+                        "pulse_width_s": pulse_width_s,
+                        "pd": float(pd),
+                        "pfa": float(pfa),
+                        "n_pulses": int(n_pulses),
+                    },
+                )
+                return _combine_worst_case_cascade(
+                    corner_results,
+                    corner_temps_c=corner_temps,
+                    eval_identity=worst_id,
+                )
 
     freqs_rf = np.asarray(freqs_hz, dtype=float)
     if freqs_rf.ndim != 1 or freqs_rf.size < 1:
@@ -2170,6 +2278,48 @@ def evaluate_cascade(
         noise_floor_elint_dbm = elint_res.noise_floor_elint_dbm
         mds_elint_dbm = elint_res.mds_elint_dbm
 
+    extrap_mask = np.zeros((freqs_rf.size,), dtype=bool)
+    extrap_stages: dict[str, tuple[float, float]] = {}
+    for seg_r in segment_results:
+        if seg_r.extrapolated_mask is not None and seg_r.extrapolated_mask.shape == (freqs_rf.size,):
+            extrap_mask |= seg_r.extrapolated_mask
+        extrap_stages.update(seg_r.extrapolated_stages)
+    if rf_im_res is not None:
+        if rf_im_res.extrapolated_mask is not None and rf_im_res.extrapolated_mask.shape == (freqs_rf.size,):
+            extrap_mask |= rf_im_res.extrapolated_mask
+        extrap_stages.update(rf_im_res.extrapolated_stages)
+    for w in warnings:
+        if w.code in ("OOB_SPARAM_EXTRAPOLATED", "OOB_TABLE_EXTRAPOLATED") and w.details:
+            f_lo = float(w.details.get("data_f_min_hz", 0.0))
+            f_hi = float(w.details.get("data_f_max_hz", float("inf")))
+            if w.stage_id:
+                extrap_stages.setdefault(w.stage_id, (f_lo, f_hi))
+                st_idx = next((idx for idx, s in enumerate(chain.stages) if s.id == w.stage_id), None)
+                if st_idx is not None and st_idx < len(stage_freqs_hz):
+                    f_local = stage_freqs_hz[st_idx]
+                    if f_local.shape == (freqs_rf.size,):
+                        extrap_mask |= (f_local < f_lo) | (f_local > f_hi)
+            else:
+                extrap_mask |= (freqs_rf < f_lo) | (freqs_rf > f_hi)
+
+    eff_temp_corners = resolve_eval_temp_corners(temp_c=temp_c, conservatism=conservatism)
+    p_scalar_id = float(p_avail_s_dbm) if np.ndim(p_avail_s_dbm) == 0 else None
+    eval_id = build_evaluation_identity(
+        kind="cascade",
+        chain=chain,
+        freqs_hz=freqs_rf,
+        temp_c=temp_c,
+        linearity_mode=linearity_mode,
+        conservatism=conservatism,
+        p_avail_s_dbm=p_scalar_id,
+        extra={
+            "pulse_width_s": pulse_width_s,
+            "pd": float(pd),
+            "pfa": float(pfa),
+            "n_pulses": int(n_pulses),
+        },
+    )
+
     return CascadeResult(
         freqs_rf_hz=freqs_rf,
         freqs_if_hz=freqs_if,
@@ -2238,6 +2388,14 @@ def evaluate_cascade(
         noise_floor_elint_dbm=noise_floor_elint_dbm,
         mds_elint_dbm=mds_elint_dbm,
         stage_freqs_hz=stage_freqs_hz,
+        extrapolated_mask=extrap_mask,
+        extrapolated_stages=extrap_stages,
+        rbw_hz=float(chain.rbw_hz),
+        rtbw_hz=float(chain.rtbw_hz),
+        snr_min_db=float(chain.snr_min_db),
+        evaluated_temp_corners_c=eff_temp_corners,
+        elint_params=(pulse_width_s, float(pd), float(pfa), int(n_pulses)) if pulse_width_s is not None else None,
+        eval_identity=eval_id,
     )
 
 

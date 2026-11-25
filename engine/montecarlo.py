@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from scipy import stats as scipy_stats
 
 from engine.cascade import (
     _check_passive_mixer_reactive_image,
+    _combine_worst_case_cascade,
     _dedup_warnings,
     _eval_masked_image_segment,
     _eval_segment_noise_temps,
@@ -40,6 +42,12 @@ from engine.cascade import (
     map_single_mixer_freqs,
     split_domain_segments,
     w_to_dbm,
+)
+from engine.identity import (
+    EvaluationIdentity,
+    build_evaluation_identity,
+    resolve_eval_linearity_mode,
+    resolve_eval_temp_corners,
 )
 from engine.models import (
     K_BOLTZMANN,
@@ -122,12 +130,43 @@ _METRIC_SPEC_DIRECTION: dict[str, Literal["min", "max"]] = {
     "IIP3": "min",
     "IIP2": "min",
     "SFDR3": "min",
+    "P1dB_margin": "min",
+}
+
+_TOL_TO_PROV_GROUP: dict[str, str] = {
+    "gain_tol_db": "s_params",
+    "nf_tol_db": "nf",
+    "iip3_tol_db": "iip3",
+    "p1db_tol_db": "p1db",
+    "vswr_tol": "s_params",
+    "phase_tol_deg": "s_params",
+    "delay_tol_ps": "s_params",
+}
+
+_PROV_SOURCE_TO_FIDELITY: dict[str, Fidelity] = {
+    "unknown": Fidelity.ESTIMATED,
+    "estimated": Fidelity.ESTIMATED,
+    "synthetic_demo": Fidelity.ESTIMATED,
+    "datasheet": Fidelity.DATASHEET,
+    "sparam": Fidelity.SPARAM,
+    "evb_measured": Fidelity.EVB_MEASURED,
 }
 
 
 # ---------------------------------------------------------------------------
 # Output Schemas
 # ---------------------------------------------------------------------------
+class ToleranceSourceRecord(BaseModel):
+    """Explicit audit record documenting the source of each Monte Carlo input tolerance."""
+
+    stage_id: str
+    parameter: str
+    sigma_3_value: float
+    source: Literal["explicit", "fidelity_default", "none"]
+    stage_fidelity: Fidelity
+    param_provenance_source: str = "estimated"
+
+
 class MetricDistribution(BaseModel):
     """Linear-domain aggregated statistical summary for one chain KPI."""
 
@@ -145,13 +184,14 @@ class MetricDistribution(BaseModel):
     nominal: float
     spec_limit: float | None = None
     yield_pct: float | None = None
+    empirical_failure_upper_95_pct: float | None = None
     n_valid_trials: int = 0
     n_invalid_trials: int = 0
     samples: np.ndarray | None = None
 
 
 class MonteCarloResult(BaseModel):
-    """Complete vectorized Monte Carlo verification result."""
+    """Complete vectorized Monte Carlo verification result with yield & provenance transparency."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -162,10 +202,22 @@ class MonteCarloResult(BaseModel):
     temp_corners_c: tuple[float, ...]
     distributions: dict[str, MetricDistribution]
     overall_yield_pct: float | None = None
+    empirical_failure_upper_95_pct: float | None = None
+    uncertainty_regime: Literal[
+        "nominal_only",
+        "assumed_fidelity_defaults",
+        "mixed_explicit_and_assumed",
+        "explicit_tolerances_only",
+    ] = "nominal_only"
+    nominal_definition: str = "unperturbed_corner_envelope"
+    dependence_assumption: str = "independent_gaussian_per_stage_parameter"
+    checked_criteria: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    tolerance_sources: list[ToleranceSourceRecord] = Field(default_factory=list)
     n_valid_trials: int = 0
     n_invalid_trials: int = 0
     n_oscillation_hazard_trials: int = 0
     warnings: list[AuditWarning] = Field(default_factory=list)
+    eval_identity: EvaluationIdentity | None = None
 
 
 class TornadoEntry(BaseModel):
@@ -194,11 +246,43 @@ class TornadoResult(BaseModel):
     nominal_metric: float
     entries: list[TornadoEntry]
     risk_register: list[TornadoEntry]
+    eval_identity: EvaluationIdentity | None = None
 
 
 # ---------------------------------------------------------------------------
 # Internal Tolerance & Perturbation Helpers
 # ---------------------------------------------------------------------------
+def _clopper_pearson_upper_95_pct(n_fail: int, n_total: int) -> float:
+    """Exact one-sided 95% upper confidence bound on modeled failure rate (%)."""
+    if n_total <= 0:
+        return 100.0
+    if n_fail >= n_total:
+        return 100.0
+    if n_fail <= 0:
+        return float((1.0 - (0.05 ** (1.0 / float(n_total)))) * 100.0)
+    return float(scipy_stats.beta.ppf(0.95, float(n_fail + 1), float(n_total - n_fail)) * 100.0)
+
+
+def _resolve_tol_3sig_with_source(
+    stage: RFNode,
+    tol_field: str,
+    *,
+    use_fidelity_defaults: bool,
+    sigma_mult: float,
+) -> tuple[float, Literal["explicit", "fidelity_default", "none"], str]:
+    prov_group = _TOL_TO_PROV_GROUP.get(tol_field, "s_params")
+    prov = stage.get_param_provenance(prov_group)
+    val = getattr(stage, tol_field, None)
+    if val is not None:
+        return float(val) * sigma_mult, "explicit", prov.source
+    if use_fidelity_defaults:
+        # Use parameter-level provenance tier when recorded (prevents S21-only SPARAM/EVB from
+        # silently granting tight EVB_MEASURED linearity/NF tolerances to unmeasured ratings).
+        eff_fid = _PROV_SOURCE_TO_FIDELITY.get(prov.source, stage.fidelity) if stage.param_provenance else stage.fidelity
+        return float(DEFAULT_FIDELITY_TOLERANCES[eff_fid].get(tol_field, 0.0)) * sigma_mult, "fidelity_default", prov.source
+    return 0.0, "none", prov.source
+
+
 def _resolve_tol_3sig(
     stage: RFNode,
     tol_field: str,
@@ -206,12 +290,10 @@ def _resolve_tol_3sig(
     use_fidelity_defaults: bool,
     sigma_mult: float,
 ) -> float:
-    val = getattr(stage, tol_field, None)
-    if val is not None:
-        return float(val) * sigma_mult
-    if use_fidelity_defaults:
-        return float(DEFAULT_FIDELITY_TOLERANCES[stage.fidelity].get(tol_field, 0.0)) * sigma_mult
-    return 0.0
+    w3, _, _ = _resolve_tol_3sig_with_source(
+        stage, tol_field, use_fidelity_defaults=use_fidelity_defaults, sigma_mult=sigma_mult
+    )
+    return w3
 
 
 def _draw_stage_perturbations(
@@ -221,9 +303,10 @@ def _draw_stage_perturbations(
     *,
     use_fidelity_defaults: bool,
     sigma_mult: float,
-) -> dict[str, dict[str, np.ndarray]]:
-    """Draw independent Gaussian (n_trials,) parameter offsets per stage."""
+) -> tuple[dict[str, dict[str, np.ndarray]], list[ToleranceSourceRecord]]:
+    """Draw independent Gaussian (n_trials,) parameter offsets per stage and record sources."""
     draws: dict[str, dict[str, np.ndarray]] = {}
+    tol_records: list[ToleranceSourceRecord] = []
     for st in chain.stages:
         if st.bypassed:
             draws[st.id] = {
@@ -233,10 +316,22 @@ def _draw_stage_perturbations(
             continue
 
         def _draw(tol_name: str, scale: float = 1.0) -> np.ndarray:
-            w3 = _resolve_tol_3sig(st, tol_name, use_fidelity_defaults=use_fidelity_defaults, sigma_mult=sigma_mult)
-            if w3 <= 0.0:
-                return np.zeros(n_trials, dtype=float)
-            return rng.normal(0.0, (w3 / 3.0) * scale, size=n_trials)
+            w3, src, p_src = _resolve_tol_3sig_with_source(
+                st, tol_name, use_fidelity_defaults=use_fidelity_defaults, sigma_mult=sigma_mult
+            )
+            if w3 > 0.0:
+                tol_records.append(
+                    ToleranceSourceRecord(
+                        stage_id=st.id,
+                        parameter=tol_name,
+                        sigma_3_value=w3,
+                        source=src,
+                        stage_fidelity=st.fidelity,
+                        param_provenance_source=p_src,
+                    )
+                )
+                return rng.normal(0.0, (w3 / 3.0) * scale, size=n_trials)
+            return np.zeros(n_trials, dtype=float)
 
         draws[st.id] = {
             "gain_db": _draw("gain_tol_db"),
@@ -247,7 +342,7 @@ def _draw_stage_perturbations(
             "vswr": _draw("vswr_tol"),
             "delay_s": _draw("delay_tol_ps", 1e-12),
         }
-    return draws
+    return draws, tol_records
 
 
 def _build_perturbed_segment_stages(
@@ -425,6 +520,7 @@ def _eval_mc_single_temp(
     conservatism: ConservatismConfig | None,
     linearity_mode: Literal["coherent", "incoherent"],
     rbw_hz: float,
+    max_blocker_dbm: float = -30.0,
 ) -> tuple[dict[str, np.ndarray], np.ndarray, list[AuditWarning]]:
     """Evaluate vectorized (n_trials, n_freq) linear metrics & hazard mask at one temperature corner."""
     segments, mixers, mixer_indices = split_domain_segments(chain)
@@ -806,16 +902,39 @@ def _eval_mc_single_temp(
         np.nan,
     )
 
+    # Batched worst-stage P1dB linear headroom ratio (P1dB_del / P_in_blk) consuming p1db_tol_db draws
+    p_blk_w = float(dbm_to_w(max_blocker_dbm))
+    p1db_ratios: list[np.ndarray] = []
+    for k, st in enumerate(chain.stages):
+        p1_50 = getattr(st, "p1db_dbm", None)
+        if p1_50 is None or st.bypassed:
+            continue
+        dp1 = draws[st.id]["p1db_db"][:, None]
+        one_minus_s11_sq = 1.0 - np.abs(s11_stage[k]) ** 2
+        mismatch_50 = np.where(one_minus_s11_sq > 0.0, one_minus_s11_sq, np.nan)
+        p1_del_w = float(dbm_to_w(float(p1_50))) * (10.0 ** (dp1 / 10.0)) * mismatch_50
+        p_in_k_w = np.where(~osc_mask, g_t_cum[k] * p_blk_w, np.nan)
+        ratio_k = np.where(
+            (~osc_mask) & np.isfinite(p1_del_w) & np.isfinite(p_in_k_w) & (p_in_k_w > 0.0),
+            p1_del_w / np.maximum(p_in_k_w, 1e-300),
+            np.nan,
+        )
+        p1db_ratios.append(ratio_k)
+
+    out_map: dict[str, np.ndarray] = {
+        "G_T": g_t_tot,
+        "NF_IEEE": f_rx,
+        "T_sys": t_sys_k,
+        "MDS": mds_w,
+        "IIP3": iip3_w,
+        "IIP2": iip2_w,
+        "SFDR3": sfdr3_lin,
+    }
+    if p1db_ratios:
+        out_map["P1dB_margin"] = np.min(np.stack(p1db_ratios, axis=0), axis=0)
+
     return (
-        {
-            "G_T": g_t_tot,
-            "NF_IEEE": f_rx,
-            "T_sys": t_sys_k,
-            "MDS": mds_w,
-            "IIP3": iip3_w,
-            "IIP2": iip2_w,
-            "SFDR3": sfdr3_lin,
-        },
+        out_map,
         osc_mask,
         _dedup_warnings(warnings),
     )
@@ -836,11 +955,15 @@ def run_monte_carlo(
     rbw_hz: float | None = None,
     use_fidelity_defaults: bool = False,
     include_samples: bool = False,
+    max_blocker_dbm: float = -30.0,
 ) -> MonteCarloResult:
     """Run vectorized `(n_trials, n_freq)` Monte Carlo simulation over a receiver chain.
 
     Strictly aggregates statistical moments (`mean`, `std`, `+/-3-sigma`) in LINEAR units
     before converting back to dB/dBm (avoiding Jensen's inequality error from averaging dB).
+    Labels uncertainty regime (`nominal_only` vs `assumed_fidelity_defaults` vs
+    `explicit_tolerances_only`), records per-input tolerance sources, checked criteria,
+    empirical 95% failure-rate upper bound, and canonical ``eval_identity``.
     """
     if n_trials < 1:
         raise ValueError("n_trials must be >= 1.")
@@ -848,28 +971,12 @@ def run_monte_carlo(
     eff_rbw = float(rbw_hz) if rbw_hz is not None else float(chain.rbw_hz)
     eval_chain = chain if eff_rbw == chain.rbw_hz else chain.model_copy(update={"rbw_hz": eff_rbw})
 
-    lin_mode: Literal["coherent", "incoherent"] = (
-        conservatism.linearity_mode if conservatism is not None else "coherent"
-    )
+    lin_mode = resolve_eval_linearity_mode(linearity_mode="coherent", conservatism=conservatism)
     sigma_mult = float(conservatism.sigma_multiplier) if conservatism is not None else 1.0
-
-    if temp_corners is None:
-        if conservatism is not None:
-            if conservatism.temp_corner == "min":
-                corners = (conservatism.temp_min_c,)
-            elif conservatism.temp_corner == "max":
-                corners = (conservatism.temp_max_c,)
-            elif conservatism.temp_corner == "worst":
-                corners = (conservatism.temp_min_c, conservatism.temp_nom_c, conservatism.temp_max_c)
-            else:
-                corners = (conservatism.temp_nom_c,)
-        else:
-            corners = (25.0,)
-    else:
-        corners = tuple(float(t) for t in temp_corners)
+    corners = resolve_eval_temp_corners(temp_c=None, conservatism=conservatism, temp_corners=temp_corners)
 
     rng = np.random.default_rng(seed)
-    draws = _draw_stage_perturbations(
+    draws, tol_records = _draw_stage_perturbations(
         eval_chain,
         n_trials,
         rng,
@@ -877,14 +984,51 @@ def run_monte_carlo(
         sigma_mult=sigma_mult,
     )
 
-    # Evaluate nominal reference cleanly via evaluate_cascade
-    nom_res = evaluate_cascade(
-        eval_chain,
-        freqs,
-        linearity_mode=lin_mode,
-        temp_c=corners[0] if len(corners) == 1 else None,
-        conservatism=conservatism,
-    )
+    # Classify uncertainty regime honestly from active nonzero tolerance sources
+    explicit_count = sum(1 for r in tol_records if r.source == "explicit")
+    default_count = sum(1 for r in tol_records if r.source == "fidelity_default")
+    if explicit_count == 0 and default_count == 0:
+        uncertainty_regime: Literal[
+            "nominal_only",
+            "assumed_fidelity_defaults",
+            "mixed_explicit_and_assumed",
+            "explicit_tolerances_only",
+        ] = "nominal_only"
+    elif explicit_count > 0 and default_count == 0:
+        uncertainty_regime = "explicit_tolerances_only"
+    elif explicit_count == 0 and default_count > 0:
+        uncertainty_regime = "assumed_fidelity_defaults"
+    else:
+        uncertainty_regime = "mixed_explicit_and_assumed"
+
+    corner_cfg = conservatism.model_copy(update={"temp_corner": "nom"}) if conservatism is not None else None
+
+    # Evaluate deterministic unperturbed reference across the EXACT same temp_corners tuple
+    if len(corners) == 1:
+        nom_res = evaluate_cascade(
+            eval_chain,
+            freqs,
+            p_avail_s_dbm=max_blocker_dbm,
+            linearity_mode=lin_mode,
+            temp_c=corners[0],
+            conservatism=corner_cfg,
+        )
+        nom_def = f"unperturbed_single_corner ({corners[0]:+.1f} C)"
+    else:
+        nom_corner_res = [
+            evaluate_cascade(
+                eval_chain,
+                freqs,
+                p_avail_s_dbm=max_blocker_dbm,
+                linearity_mode=lin_mode,
+                temp_c=tc,
+                conservatism=corner_cfg,
+            )
+            for tc in corners
+        ]
+        nom_res = _combine_worst_case_cascade(nom_corner_res, corner_temps_c=corners)
+        nom_def = "unperturbed_worst_corner_envelope (" + ", ".join(f"{t:+.1f} C" for t in corners) + ")"
+
     nom_has_osc = bool(np.any(nom_res.oscillation_hazard_mask))
 
     def _strict_nom(arr: np.ndarray, direction: Literal["min", "max"]) -> float:
@@ -901,12 +1045,26 @@ def run_monte_carlo(
         "IIP2": _strict_nom(nom_res.iip2_dbm, "min"),
         "SFDR3": _strict_nom(nom_res.sfdr3_thermal_db, "min"),
     }
+    # Deterministic unperturbed P1dB margin across exact corners
+    p1_nom_stages: list[float] = []
+    for k, st in enumerate(eval_chain.stages):
+        p1_50 = getattr(st, "p1db_dbm", None)
+        if p1_50 is None or st.bypassed:
+            continue
+        if nom_has_osc:
+            p1_nom_stages.append(float("nan"))
+            continue
+        mismatch_50 = np.maximum(1.0 - np.abs(nom_res.s11_stage[k]) ** 2, 1e-30)
+        p1_del = w_to_dbm(dbm_to_w(float(p1_50)) * mismatch_50)
+        m_arr = p1_del - nom_res.p_del_stage_dbm[k]
+        p1_nom_stages.append(float(np.min(m_arr)) if np.all(np.isfinite(m_arr)) else float("nan"))
+    if p1_nom_stages:
+        nom_vals["P1dB_margin"] = float("nan") if any(not math.isfinite(v) for v in p1_nom_stages) else float(min(p1_nom_stages))
 
     accum_lin: dict[str, np.ndarray] | None = None
     accum_osc = np.zeros((n_trials, freqs.size), dtype=bool)
     all_warnings: list[AuditWarning] = []
     seen_w: set[tuple[str, str | None, float | None]] = set()
-    corner_cfg = conservatism.model_copy(update={"temp_corner": "nom"}) if conservatism is not None else None
 
     for tc in corners:
         mc_map, mc_osc, c_warns = _eval_mc_single_temp(
@@ -918,6 +1076,7 @@ def run_monte_carlo(
             conservatism=corner_cfg,
             linearity_mode=lin_mode,
             rbw_hz=eff_rbw,
+            max_blocker_dbm=max_blocker_dbm,
         )
         accum_osc |= mc_osc
         for w in c_warns:
@@ -936,10 +1095,35 @@ def run_monte_carlo(
                     accum_lin[k] = np.minimum(accum_lin[k], arr)
 
     assert accum_lin is not None
-    spec_map = spec_limits or {}
+    spec_map = dict(spec_limits or {})
+
+    if uncertainty_regime == "nominal_only":
+        all_warnings.append(
+            AuditWarning(
+                code="MONTE_CARLO_NOMINAL_ONLY",
+                severity=WarningSeverity.WARNING,
+                message=(
+                    f"Monte Carlo ran {n_trials} unperturbed nominal-only copies with zero active tolerances "
+                    f"across corners {corners} C; empirical yield does not substantiate manufacturing variation."
+                ),
+                details={"n_trials": n_trials, "temp_corners_c": list(corners)},
+            )
+        )
+    elif uncertainty_regime in ("assumed_fidelity_defaults", "mixed_explicit_and_assumed"):
+        all_warnings.append(
+            AuditWarning(
+                code="MONTE_CARLO_ASSUMED_DEFAULTS",
+                severity=WarningSeverity.INFO,
+                message=(
+                    f"Monte Carlo used generic assumed fidelity-default tolerances for {default_count} "
+                    f"parameter(s) ({explicit_count} explicit); yield is exploratory and conditional on assumed defaults."
+                ),
+                details={"explicit_count": explicit_count, "assumed_default_count": default_count},
+            )
+        )
 
     def _to_display(metric: str, lin_arr: np.ndarray) -> np.ndarray:
-        if metric in ("G_T", "NF_IEEE", "SFDR3"):
+        if metric in ("G_T", "NF_IEEE", "SFDR3", "P1dB_margin"):
             return lin_to_db(lin_arr)
         if metric in ("MDS", "IIP3", "IIP2"):
             return w_to_dbm(lin_arr)
@@ -953,16 +1137,17 @@ def run_monte_carlo(
         "IIP3": "dBm",
         "IIP2": "dBm",
         "SFDR3": "dB",
+        "P1dB_margin": "dB",
     }
 
     osc_trial_mask = np.any(accum_osc, axis=1)
     core_invalid_trials = osc_trial_mask.copy()
     distributions: dict[str, MetricDistribution] = {}
+    checked_criteria: dict[str, dict[str, Any]] = {}
     joint_pass = ~osc_trial_mask
     has_any_spec = False
 
     for metric_name, arr_2d in accum_lin.items():
-        # Strict per-trial band reduction across frequency (never drop NaN/hazard points via nanmin/nanmax)
         trial_invalid = osc_trial_mask | np.any(~np.isfinite(arr_2d), axis=1)
         if _METRIC_SPEC_DIRECTION[metric_name] == "max":
             trial_raw = np.max(arr_2d, axis=1)
@@ -996,20 +1181,28 @@ def run_monte_carlo(
             if metric_name == "T_sys":
                 std_v = std_lin
             else:
-                # Report upper 1-sigma displacement in dB/dBm around linear mean
                 std_v = abs(float(_to_display(metric_name, np.array([mean_lin + std_lin]))[0]) - mean_v)
 
         trial_disp = _to_display(metric_name, trial_lin)
         lim = spec_map.get(metric_name)
         yield_pct: float | None = None
+        fail_upper_95: float | None = None
         if lim is not None:
             has_any_spec = True
-            if _METRIC_SPEC_DIRECTION[metric_name] == "max":
+            direction = _METRIC_SPEC_DIRECTION[metric_name]
+            checked_criteria[metric_name] = {
+                "operator": "<=" if direction == "max" else ">=",
+                "limit": float(lim),
+                "unit": units_map[metric_name],
+            }
+            if direction == "max":
                 passed = (~trial_invalid) & np.isfinite(trial_disp) & (trial_disp <= float(lim))
             else:
                 passed = (~trial_invalid) & np.isfinite(trial_disp) & (trial_disp >= float(lim))
             joint_pass &= passed
+            n_fail_m = int(n_trials - np.sum(passed))
             yield_pct = float(100.0 * np.mean(passed))
+            fail_upper_95 = _clopper_pearson_upper_95_pct(n_fail_m, n_trials)
 
         distributions[metric_name] = MetricDistribution(
             metric=metric_name,
@@ -1024,6 +1217,7 @@ def run_monte_carlo(
             nominal=nom_vals[metric_name],
             spec_limit=float(lim) if lim is not None else None,
             yield_pct=yield_pct,
+            empirical_failure_upper_95_pct=fail_upper_95,
             n_valid_trials=n_valid_m,
             n_invalid_trials=n_invalid_m,
             samples=trial_disp if include_samples else None,
@@ -1051,6 +1245,27 @@ def run_monte_carlo(
             )
         )
 
+    overall_yield_pct = float(100.0 * np.mean(joint_pass)) if has_any_spec else None
+    overall_fail_upper = (
+        _clopper_pearson_upper_95_pct(int(n_trials - np.sum(joint_pass)), n_trials) if has_any_spec else None
+    )
+
+    mc_identity = build_evaluation_identity(
+        kind="monte_carlo",
+        chain=eval_chain,
+        freqs_hz=freqs,
+        temp_corners=corners,
+        linearity_mode=lin_mode,
+        conservatism=conservatism,
+        p_avail_s_dbm=max_blocker_dbm,
+        extra={
+            "n_trials": int(n_trials),
+            "seed": int(seed),
+            "use_fidelity_defaults": bool(use_fidelity_defaults),
+            "spec_limits": {str(k): float(v) for k, v in sorted(spec_map.items())},
+        },
+    )
+
     return MonteCarloResult(
         chain_name=eval_chain.name,
         n_trials=n_trials,
@@ -1058,11 +1273,18 @@ def run_monte_carlo(
         freqs_hz=freqs,
         temp_corners_c=corners,
         distributions=distributions,
-        overall_yield_pct=float(100.0 * np.mean(joint_pass)) if has_any_spec else None,
+        overall_yield_pct=overall_yield_pct,
+        empirical_failure_upper_95_pct=overall_fail_upper,
+        uncertainty_regime=uncertainty_regime,
+        nominal_definition=nom_def,
+        dependence_assumption="independent_gaussian_per_stage_parameter",
+        checked_criteria=checked_criteria,
+        tolerance_sources=tol_records,
         n_valid_trials=n_valid_chain,
         n_invalid_trials=n_invalid_chain,
         n_oscillation_hazard_trials=n_osc_trials,
         warnings=all_warnings,
+        eval_identity=mc_identity,
     )
 
 
@@ -1075,6 +1297,7 @@ def run_oat_tornado(
     *,
     target_metric: Literal["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS", "AOA"] = "NF_IEEE",
     conservatism: ConservatismConfig | None = None,
+    temp_c: float | None = None,
     rbw_hz: float | None = None,
     use_fidelity_defaults: bool = True,
     baseline_m: float = 0.5,
@@ -1088,12 +1311,12 @@ def run_oat_tornado(
     freqs = np.asarray(freqs_hz, dtype=float)
     eff_rbw = float(rbw_hz) if rbw_hz is not None else float(chain.rbw_hz)
     eval_chain = chain if eff_rbw == chain.rbw_hz else chain.model_copy(update={"rbw_hz": eff_rbw})
-    lin_mode: Literal["coherent", "incoherent"] = (
-        conservatism.linearity_mode if conservatism is not None else "coherent"
-    )
+    lin_mode = resolve_eval_linearity_mode(linearity_mode="coherent", conservatism=conservatism)
     sigma_mult = float(conservatism.sigma_multiplier) if conservatism is not None else 1.0
 
-    nom_res = evaluate_cascade(eval_chain, freqs, linearity_mode=lin_mode, conservatism=conservatism)
+    nom_res = evaluate_cascade(
+        eval_chain, freqs, linearity_mode=lin_mode, temp_c=temp_c, conservatism=conservatism
+    )
     warns_by_stage: dict[str, list[str]] = {}
     for w in nom_res.warnings:
         if w.stage_id:
@@ -1102,7 +1325,7 @@ def run_oat_tornado(
                 warns_by_stage[w.stage_id].append(w.code)
 
     def _extract_target(ch: Chain) -> float:
-        res = evaluate_cascade(ch, freqs, linearity_mode=lin_mode, conservatism=conservatism)
+        res = evaluate_cascade(ch, freqs, linearity_mode=lin_mode, temp_c=temp_c, conservatism=conservatism)
         if np.any(res.oscillation_hazard_mask):
             return float("nan")
         if target_metric == "AOA":
@@ -1224,6 +1447,20 @@ def run_oat_tornado(
     by_prio = sorted(entries, key=lambda e: e.evb_priority_score, reverse=True)
     risk_reg = [e.model_copy(update={"rank": idx + 1}) for idx, e in enumerate(by_prio)]
 
+    torn_id = build_evaluation_identity(
+        kind="tornado",
+        chain=eval_chain,
+        freqs_hz=freqs,
+        temp_c=temp_c,
+        linearity_mode=lin_mode,
+        conservatism=conservatism,
+        extra={
+            "target_metric": target_metric,
+            "use_fidelity_defaults": bool(use_fidelity_defaults),
+            "baseline_m": float(baseline_m),
+        },
+    )
+
     return TornadoResult(
         chain_name=eval_chain.name,
         target_metric=target_metric,
@@ -1231,4 +1468,5 @@ def run_oat_tornado(
         nominal_metric=nom_val,
         entries=ranked_entries,
         risk_register=risk_reg,
+        eval_identity=torn_id,
     )

@@ -40,6 +40,11 @@ from engine.cascade import (
     split_domain_segments,
     w_to_dbm,
 )
+from engine.identity import (
+    EvaluationIdentity,
+    build_cosite_scenario_payload,
+    build_evaluation_identity,
+)
 from engine.models import (
     ADC,
     LNA,
@@ -173,6 +178,7 @@ class CoSiteResult(BaseModel):
     poi_loss_frac: float
     reciprocal_mixing: ReciprocalMixingResult
     warnings: list[AuditWarning] = Field(default_factory=list)
+    eval_identity: EvaluationIdentity | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1188,8 +1194,8 @@ def evaluate_cosite(
         m1 = mixers[0]
         p_m1_w = float(np.sum(seg0_tones.p_del_load))
         p_m1_dbm = float(w_to_dbm(max(p_m1_w, 1e-30)))
-        cw_mgn_m1 = float(m1.p_max_cw_dbm) - p_m1_dbm
-        if cw_mgn_m1 < 0.0:
+        cw_mgn_m1 = (float(m1.p_max_cw_dbm) - p_m1_dbm) if m1.p_max_cw_dbm is not None else None
+        if cw_mgn_m1 is not None and cw_mgn_m1 < 0.0:
             survivable = False
             warnings.append(
                 AuditWarning(
@@ -1490,6 +1496,16 @@ def evaluate_cosite(
     )
     warnings.extend(recip_res.warnings)
 
+    cosite_id = build_evaluation_identity(
+        kind="cosite",
+        chain=chain,
+        freqs_hz=freqs_rf,
+        temp_c=temp_c,
+        conservatism=conservatism,
+        scenario_label=f"CoSite:{profile.name}",
+        scenario_payload=build_cosite_scenario_payload(profile),
+    )
+
     return CoSiteResult(
         profile_name=profile.name,
         freqs_rf_hz=freqs_rf,
@@ -1507,4 +1523,5 @@ def evaluate_cosite(
         poi_loss_frac=poi_loss_frac,
         reciprocal_mixing=recip_res,
         warnings=warnings,
+        eval_identity=cosite_id,
     )

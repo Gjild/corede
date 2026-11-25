@@ -14,3 +14,4 @@ topology: scalar
 order: 5
 ripple_db: 0.1
 stopband_floor_db: -55.0
+data_origin: synthetic_demo

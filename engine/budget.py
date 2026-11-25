@@ -29,10 +29,12 @@ from engine.cascade import (
     CascadeResult,
     compute_pulsed_elint_sensitivity,
     dbm_to_w,
+    evaluate_adc_interface,
     evaluate_cascade,
     lin_to_db,
     w_to_dbm,
 )
+from engine.identity import EvaluationIdentity, build_evaluation_identity
 from engine.models import (
     ADC,
     C_LIGHT,
@@ -46,6 +48,7 @@ from engine.models import (
     BiasTee,
     ButterworthFilter,
     Chain,
+    ConservatismConfig,
     FilterBranch,
     GenericBalun,
     GenericDSA,
@@ -59,6 +62,7 @@ from engine.models import (
     RFNode,
     TransmissionLine,
     WarningSeverity,
+    generate_adaptive_freq_grid,
     replace_stage,
 )
 from engine.sparam import evaluate_linear_segment
@@ -1140,7 +1144,11 @@ def suggest_architectures(
 
 
 class GainSynthesisResult(BaseModel):
-    """Multi-band constrained gain-distribution synthesis result."""
+    """Multi-band constrained gain-distribution synthesis result.
+
+    Separates optimizer solver termination (``optimizer_converged``) from actual
+    post-quantization constraint feasibility (``feasible``) and validation grid coverage.
+    """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -1153,6 +1161,15 @@ class GainSynthesisResult(BaseModel):
     band_nf_max_db: dict[str, float]
     band_iip3_min_dbm: dict[str, float]
     converged: bool
+    optimizer_converged: bool = False
+    feasible: bool = False
+    any_oscillation_hazard: bool = False
+    search_grid_points_per_band: dict[str, int] = Field(default_factory=dict)
+    validation_grid_points_per_band: dict[str, int] = Field(default_factory=dict)
+    validation_grid_mode: Literal["full_requested", "adaptive", "reduced"] = "adaptive"
+    temp_corners_evaluated_c: tuple[float, ...] = ()
+    band_adc_interface_clipping_margin_min_db: dict[str, float] = Field(default_factory=dict)
+    constraint_violations: list[str] = Field(default_factory=list)
     warnings: list[AuditWarning] = Field(default_factory=list)
 
 
@@ -1169,12 +1186,16 @@ def synthesize_gain_distribution(
     iip3_weight: float = 1.0,
     temp_corners: Sequence[float] = (-40.0, 25.0, 85.0),
     quantize_dsa_step: bool = True,
+    use_adaptive_validation: bool = True,
+    conservatism: ConservatismConfig | None = None,
 ) -> GainSynthesisResult:
     """Multi-band constrained gain/attenuation distribution solver (SPEC_v10 §3.1).
 
     Optimizes multiple tunable stages simultaneously across bands and temperature corners,
-    balancing ADC noise loading, stage P1dB margins, ADC die-pin clipping margins,
-    cascaded NF, and cascaded IIP3 (preserving .s2p gain_delta_db contract).
+    then validates the final quantized candidate on the full requested (and optionally
+    adaptive) frequency grid using the authoritative forward die-pin ADC clipping interface.
+    ``feasible`` (and ``converged``) is True strictly when every constraint and stability
+    check passes across all bands and temperature corners, independently of ``optimizer_converged``.
     """
     adc_eff = adc or chain.adc
     if adc_eff is None:
@@ -1193,7 +1214,11 @@ def synthesize_gain_distribution(
         pname, curr, lo, hi, _ = _resolve_levelable_param(st)
         param_specs.append((sid, st, pname, curr, lo, hi))
 
-    band_grids = [(b, np.linspace(b.f_low_hz, b.f_high_hz, max(3, min(b.n_points, 7)))) for b in bands]
+    eff_corners = tuple(float(tc) for tc in temp_corners)
+    corner_cfg = conservatism.model_copy(update={"temp_corner": "nom"}) if conservatism is not None else None
+    search_grids = [(b, np.linspace(b.f_low_hz, b.f_high_hz, max(3, min(b.n_points, 7)))) for b in bands]
+    search_pts_map = {b.band_id: int(g.size) for b, g in search_grids}
+
     x0 = np.array([item[3] for item in param_specs], dtype=float)
     bounds = [(item[4], item[5]) for item in param_specs]
 
@@ -1206,18 +1231,19 @@ def synthesize_gain_distribution(
     def _objective(vec: np.ndarray) -> float:
         ch = _build_chain(vec)
         loss = 0.0
-        for b, freqs in band_grids:
-            for tc in temp_corners:
-                res = evaluate_cascade(ch, freqs, p_avail_s_dbm=b.max_blocker_dbm, temp_c=float(tc))
+        for b, freqs in search_grids:
+            for tc in eff_corners:
+                res = evaluate_cascade(
+                    ch, freqs, p_avail_s_dbm=b.max_blocker_dbm, temp_c=tc, conservatism=corner_cfg
+                )
                 if np.any(res.oscillation_hazard_mask):
                     return 1e6
                 n0_adc_dbm_hz = w_to_dbm(K_BOLTZMANN * res.t_sys_k * res.g_t_tot)
                 load_db = n0_adc_dbm_hz - adc_nsd_dbm_hz
-                # Penalize deviation from target ADC loading
                 loss += float(np.mean((load_db - target_adc_loading_db) ** 2))
 
-                # Die-pin composite clipping margin
-                v_pk_blk = np.sqrt(2.0 * adc_eff.z_in_diff_ohm * np.maximum(res.p_del_load_w, 0.0))
+                # Use exact load port voltage (includes balun turns ratio & complex load)
+                v_pk_blk = np.abs(res.segment_results[-1].v_port_load)
                 v_rms_n = np.sqrt(
                     adc_eff.z_in_diff_ohm * K_BOLTZMANN * res.t_sys_k * res.g_t_tot * adc_eff.f_adc_bw_hz
                 )
@@ -1226,7 +1252,6 @@ def synthesize_gain_distribution(
                 if clip_mgn < min_clip_margin_db:
                     loss += 25.0 * ((min_clip_margin_db - clip_mgn) ** 2)
 
-                # Stage P1dB margins
                 for k, st in enumerate(ch.stages):
                     p1_50 = getattr(st, "p1db_dbm", None)
                     if p1_50 is None or st.bypassed:
@@ -1237,7 +1262,7 @@ def synthesize_gain_distribution(
                     if mgn < min_p1db_margin_db:
                         loss += 25.0 * ((min_p1db_margin_db - mgn) ** 2)
 
-                if abs(tc - 25.0) < 1e-6 or len(temp_corners) == 1:
+                if abs(tc - 25.0) < 1e-6 or len(eff_corners) == 1:
                     loss += 0.1 * nf_weight * float(np.nanmax(res.nf_ieee_db))
                     loss -= 0.05 * iip3_weight * float(np.nanmin(res.iip3_dbm))
         return loss
@@ -1249,6 +1274,7 @@ def synthesize_gain_distribution(
         bounds=bounds,
         options={"maxiter": 60, "ftol": 1e-4, "xtol": 1e-2},
     )
+    opt_success = bool(opt.success)
     best_vec = np.clip(opt.x, [b[0] for b in bounds], [b[1] for b in bounds])
 
     # Optional DSA step quantization
@@ -1261,62 +1287,145 @@ def synthesize_gain_distribution(
         final_vals[f"{sid}.{pname}"] = val
 
     synth_chain = _build_chain(best_vec)
+    synth_with_adc = synth_chain if synth_chain.adc is not None else synth_chain.model_copy(update={"adc": adc_eff})
+
+    # Build authoritative post-quantization validation grids (full requested + optional adaptive refinement)
+    val_grids: list[tuple[BandSpec, np.ndarray]] = []
+    val_pts_map: dict[str, int] = {}
+    for b in bands:
+        base_g = np.linspace(b.f_low_hz, b.f_high_hz, max(2, int(b.n_points)))
+        if use_adaptive_validation:
+            adapt_g = generate_adaptive_freq_grid(
+                synth_with_adc, b.f_low_hz, b.f_high_hz, base_points=max(2, int(b.n_points))
+            )
+            full_g = np.unique(np.concatenate([base_g, adapt_g]))
+        else:
+            full_g = base_g
+        val_grids.append((b, full_g))
+        val_pts_map[b.band_id] = int(full_g.size)
 
     band_load: dict[str, float] = {}
     band_clip: dict[str, float] = {}
+    band_adc_if_clip: dict[str, float] = {}
     band_p1db: dict[str, float] = {}
     band_nf: dict[str, float] = {}
     band_iip3: dict[str, float] = {}
+    violations: list[str] = []
 
-    all_ok = True
-    for b, freqs in band_grids:
+    feasible = True
+    any_osc = False
+    for b, freqs in val_grids:
         worst_load = float("inf")
         worst_clip = float("inf")
+        worst_adc_if_clip = float("inf")
         worst_p1 = float("inf")
         max_nf = -float("inf")
         min_iip3 = float("inf")
-        for tc in temp_corners:
-            res = evaluate_cascade(synth_chain, freqs, p_avail_s_dbm=b.max_blocker_dbm, temp_c=float(tc))
-            warnings.extend(res.warnings)
-            load_db = w_to_dbm(K_BOLTZMANN * res.t_sys_k * res.g_t_tot) - adc_nsd_dbm_hz
-            worst_load = min(worst_load, float(np.nanmin(load_db)))
 
-            v_pk_blk = np.sqrt(2.0 * adc_eff.z_in_diff_ohm * np.maximum(res.p_del_load_w, 0.0))
+        for tc in eff_corners:
+            res = evaluate_cascade(
+                synth_with_adc, freqs, p_avail_s_dbm=b.max_blocker_dbm, temp_c=tc, conservatism=corner_cfg
+            )
+            warnings.extend(res.warnings)
+
+            if np.any(res.oscillation_hazard_mask):
+                any_osc = True
+                feasible = False
+                violations.append(
+                    f"Band '{b.band_id}' @ {tc:+.0f}C: oscillation hazard on validation grid."
+                )
+                worst_load = float("nan")
+                worst_clip = float("nan")
+                worst_adc_if_clip = float("nan")
+                worst_p1 = float("nan")
+                max_nf = float("nan")
+                min_iip3 = float("nan")
+                continue
+
+            load_db = w_to_dbm(K_BOLTZMANN * res.t_sys_k * res.g_t_tot) - adc_nsd_dbm_hz
+            tc_load_min = float(np.min(load_db)) if np.all(np.isfinite(load_db)) else float("nan")
+            worst_load = min(worst_load, tc_load_min)
+
+            # Grid-wide die-pin port-voltage clipping envelope (exact v_port_load through balun + Gamma_L,ADC)
+            v_pk_blk = np.abs(res.segment_results[-1].v_port_load)
+            v_pk_dither = 0.0
+            if adc_eff.dither_power_dbfs is not None:
+                v_rms_d = math.sqrt(float(adc_eff.z_in_diff_ohm) * float(dbm_to_w(p_fs_dbm + adc_eff.dither_power_dbfs)))
+                v_pk_dither = v_rms_d * (10.0 ** ((adc_eff.dither_crest_db or 6.0) / 20.0))
             v_rms_n = np.sqrt(
                 adc_eff.z_in_diff_ohm * K_BOLTZMANN * res.t_sys_k * res.g_t_tot * adc_eff.f_adc_bw_hz
             )
-            v_comp = v_pk_blk + adc_eff.noise_crest_sigma * v_rms_n
-            clip_mgn = float(np.nanmin(20.0 * np.log10(v_fs_die_pk / np.maximum(v_comp, 1e-30))))
-            worst_clip = min(worst_clip, clip_mgn)
+            v_comp = v_pk_blk + v_pk_dither + adc_eff.noise_crest_sigma * v_rms_n
+            grid_clip_arr = 20.0 * np.log10(v_fs_die_pk / np.maximum(v_comp, 1e-30))
+            worst_v_idx = int(np.argmax(v_pk_blk))
+            tc_grid_clip = float(np.min(grid_clip_arr)) if np.all(np.isfinite(grid_clip_arr)) else float("nan")
 
-            for k, st in enumerate(synth_chain.stages):
+            # Authoritative forward ADC interface check at the peak-voltage frequency on this corner
+            adc_if_res = evaluate_adc_interface(
+                synth_with_adc,
+                freqs,
+                cw_blockers=[(float(freqs[worst_v_idx]), float(b.max_blocker_dbm))],
+                temp_c=tc,
+            )
+            tc_adc_if_clip = float(adc_if_res.clipping_margin_hard_db)
+            worst_adc_if_clip = min(worst_adc_if_clip, tc_adc_if_clip)
+            tc_clip = min(tc_grid_clip, tc_adc_if_clip)
+            worst_clip = min(worst_clip, tc_clip)
+            if not math.isfinite(tc_clip) or tc_clip < min_clip_margin_db:
+                feasible = False
+                violations.append(
+                    f"Band '{b.band_id}' @ {tc:+.0f}C: ADC die-pin clipping margin {tc_clip:.2f} dB "
+                    f"< required {min_clip_margin_db:.2f} dB (grid={tc_grid_clip:.2f} dB, adc_if={tc_adc_if_clip:.2f} dB)."
+                )
+
+            tc_p1 = float("inf")
+            tc_p1_stage = ""
+            for k, st in enumerate(synth_with_adc.stages):
                 p1_50 = getattr(st, "p1db_dbm", None)
                 if p1_50 is None or st.bypassed:
                     continue
                 mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
                 p1_del = w_to_dbm(dbm_to_w(float(p1_50)) * mismatch_50)
-                worst_p1 = min(worst_p1, float(np.nanmin(p1_del - res.p_del_stage_dbm[k])))
+                mgn_arr = p1_del - res.p_del_stage_dbm[k]
+                st_mgn = float(np.min(mgn_arr)) if np.all(np.isfinite(mgn_arr)) else float("nan")
+                if not math.isfinite(st_mgn) or st_mgn < tc_p1:
+                    tc_p1 = st_mgn
+                    tc_p1_stage = st.id
+            worst_p1 = min(worst_p1, tc_p1)
+            if not math.isfinite(tc_p1) or tc_p1 < min_p1db_margin_db:
+                feasible = False
+                violations.append(
+                    f"Band '{b.band_id}' @ {tc:+.0f}C: stage '{tc_p1_stage}' P1dB margin {tc_p1:.2f} dB "
+                    f"< required {min_p1db_margin_db:.2f} dB."
+                )
 
-            max_nf = max(max_nf, float(np.nanmax(res.nf_ieee_db)))
-            min_iip3 = min(min_iip3, float(np.nanmin(res.iip3_dbm)))
+            tc_nf = float(np.max(res.nf_ieee_db)) if np.all(np.isfinite(res.nf_ieee_db)) else float("nan")
+            tc_iip3 = float(np.min(res.iip3_dbm)) if np.all(np.isfinite(res.iip3_dbm)) else float("nan")
+            max_nf = max(max_nf, tc_nf) if (math.isfinite(max_nf) and math.isfinite(tc_nf)) else float("nan")
+            min_iip3 = min(min_iip3, tc_iip3) if (math.isfinite(min_iip3) and math.isfinite(tc_iip3)) else float("nan")
 
         band_load[b.band_id] = worst_load
         band_clip[b.band_id] = worst_clip
+        band_adc_if_clip[b.band_id] = worst_adc_if_clip
         band_p1db[b.band_id] = worst_p1
         band_nf[b.band_id] = max_nf
         band_iip3[b.band_id] = min_iip3
-        if worst_clip < min_clip_margin_db or worst_p1 < min_p1db_margin_db:
-            all_ok = False
 
-    if not all_ok:
+    if not feasible:
         warnings.append(
             AuditWarning(
                 code="SYNTHESIS_CONSTRAINT_MARGIN_LOW",
-                severity=WarningSeverity.WARNING,
+                severity=WarningSeverity.CRITICAL if any_osc else WarningSeverity.WARNING,
                 message=(
-                    "Multi-band gain synthesis completed with P1dB or ADC clipping margin "
-                    "below target across at least one band/temperature corner."
+                    f"Multi-band gain synthesis candidate is INFEASIBLE ({len(violations)} constraint "
+                    f"violation(s); optimizer_converged={opt_success})."
                 ),
+                details={
+                    "optimizer_converged": opt_success,
+                    "feasible": False,
+                    "n_violations": len(violations),
+                    "violations": violations[:8],
+                },
             )
         )
 
@@ -1326,10 +1435,19 @@ def synthesize_gain_distribution(
         parameter_values=final_vals,
         band_loading_min_db=band_load,
         band_clipping_margin_min_db=band_clip,
+        band_adc_interface_clipping_margin_min_db=band_adc_if_clip,
         band_p1db_margin_min_db=band_p1db,
         band_nf_max_db=band_nf,
         band_iip3_min_dbm=band_iip3,
-        converged=bool(all_ok or opt.success),
+        converged=bool(feasible),
+        optimizer_converged=opt_success,
+        feasible=bool(feasible),
+        any_oscillation_hazard=any_osc,
+        search_grid_points_per_band=search_pts_map,
+        validation_grid_points_per_band=val_pts_map,
+        validation_grid_mode="adaptive" if use_adaptive_validation else "full_requested",
+        temp_corners_evaluated_c=eff_corners,
+        constraint_violations=violations,
         warnings=warnings,
     )
 
@@ -1364,6 +1482,7 @@ class SupplyRailRollup(BaseModel):
     total_input_power_w: float
     any_overcurrent: bool = False
     warnings: list[AuditWarning] = Field(default_factory=list)
+    eval_identity: EvaluationIdentity | None = None
 
 
 def compute_supply_rail_rollup(
@@ -1492,6 +1611,12 @@ def compute_supply_rail_rollup(
             )
         )
 
+    rollup_id = build_evaluation_identity(
+        kind="rail_rollup",
+        chain=chain,
+        freqs_hz=None,
+        extra={"channel_multiplier": int(channel_multiplier), "rail_limits_ma": dict(limits)},
+    )
     return SupplyRailRollup(
         chain_name=chain.name,
         channel_multiplier=channel_multiplier,
@@ -1501,4 +1626,5 @@ def compute_supply_rail_rollup(
         total_input_power_w=tot_in,
         any_overcurrent=any_oc,
         warnings=warnings,
+        eval_identity=rollup_id,
     )

@@ -35,6 +35,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from engine.budget import field_strength_to_available_mds_dbm
 from engine.cascade import dbm_to_w, evaluate_cascade, split_domain_segments, w_to_dbm
 from engine.cosite import evaluate_reciprocal_mixing, integrate_log_offset
+from engine.identity import (
+    EvaluationIdentity,
+    build_coherence_scenario_payload,
+    build_evaluation_identity,
+)
 from engine.models import (
     C_LIGHT,
     DSA,
@@ -137,6 +142,7 @@ class CoherenceResult(BaseModel):
     ambiguity_threshold_deg: np.ndarray
     ambiguity_margin_deg: np.ndarray
     warnings: list[AuditWarning] = Field(default_factory=list)
+    eval_identity: EvaluationIdentity | None = None
 
 
 class AOASNRSweepResult(BaseModel):
@@ -910,6 +916,19 @@ def evaluate_coherence(
             )
         )
 
+    coh_id = build_evaluation_identity(
+        kind="coherence",
+        chain=channel_array.base_chain,
+        freqs_hz=freqs_rf,
+        temp_c=temp_c,
+        scenario_label=f"ChannelArray:{channel_array.id}",
+        scenario_payload=build_coherence_scenario_payload(
+            channel_array,
+            signal_power_dbm=float(signal_power_dbm),
+            blocker_power_dbm=None if blocker_power_dbm is None else float(blocker_power_dbm),
+        ),
+    )
+
     return CoherenceResult(
         array_id=channel_array.id,
         freqs_rf_hz=freqs_rf,
@@ -943,6 +962,7 @@ def evaluate_coherence(
         ambiguity_threshold_deg=ambig_thresh,
         ambiguity_margin_deg=ambig_margin,
         warnings=warnings,
+        eval_identity=coh_id,
     )
 
 

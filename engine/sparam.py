@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -92,6 +93,8 @@ class SegmentEvalResult:
     warnings: list[AuditWarning] = field(default_factory=list)
     raw_rollett_k_min: dict[str, float] = field(default_factory=dict)
     raw_mu_min: dict[str, float] = field(default_factory=dict)
+    extrapolated_mask: np.ndarray | None = None
+    extrapolated_stages: dict[str, tuple[float, float]] = field(default_factory=dict)
 
 
 PASSIVE_PASSIVITY_EPS: float = 1e-12
@@ -131,24 +134,31 @@ def _renormalize_2port_sparams(
 
 
 @lru_cache(maxsize=64)
-def _load_touchstone_cached(resolved_path: str, mtime_ns: int) -> skrf.Network:
-    """Load and cache a Touchstone .s2p/.s1p file keyed by path and mtime."""
-    del mtime_ns  # Used strictly as cache key invalidation token
+def _load_touchstone_cached(
+    resolved_path: str, size_bytes: int, mtime_ns: int, content_sha256: str
+) -> skrf.Network:
+    """Load and cache a Touchstone .s2p/.s1p file keyed by path, size, mtime, and SHA-256."""
+    del size_bytes, mtime_ns, content_sha256  # Used strictly as deterministic cache invalidation tokens
     return skrf.Network(resolved_path)
 
 
-def _load_touchstone(path: Path) -> skrf.Network:
+def _file_cache_key(path: Path) -> tuple[str, int, int, str]:
     resolved = path.resolve()
-    mtime_ns = resolved.stat().st_mtime_ns
-    return _load_touchstone_cached(str(resolved), mtime_ns)
+    st = resolved.stat()
+    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return str(resolved), int(st.st_size), int(st.st_mtime_ns), digest
+
+
+def _load_touchstone(path: Path) -> skrf.Network:
+    return _load_touchstone_cached(*_file_cache_key(path))
 
 
 @lru_cache(maxsize=64)
 def _load_touchstone_noise_cached(
-    resolved_path: str, mtime_ns: int
+    resolved_path: str, size_bytes: int, mtime_ns: int, content_sha256: str
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
     """Load Touchstone noise parameters strictly in SI Ohms (v1.0 r_n*Z0 vs v2.0 R_n)."""
-    del mtime_ns
+    del size_bytes, mtime_ns, content_sha256
     from skrf.io import touchstone as skrf_touchstone
 
     ts = skrf_touchstone.Touchstone(resolved_path)
@@ -170,9 +180,7 @@ def load_touchstone_noise_si(
     path: Path,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
     """Return cached (freqs_hz, f_min_db, gamma_opt, rn_ohm, version) or None."""
-    resolved = path.resolve()
-    mtime_ns = resolved.stat().st_mtime_ns
-    return _load_touchstone_noise_cached(str(resolved), mtime_ns)
+    return _load_touchstone_noise_cached(*_file_cache_key(path))
 
 
 def _shunt_capacitance_sparams(
@@ -870,6 +878,12 @@ def stage_to_sparams(
                         f"Requested frequencies [{freqs_hz[0]:.3e}, {freqs_hz[-1]:.3e}] Hz "
                         f"extend outside .s2p span [{raw_freqs[0]:.3e}, {raw_freqs[-1]:.3e}] Hz."
                     ),
+                    details={
+                        "data_f_min_hz": float(raw_freqs[0]),
+                        "data_f_max_hz": float(raw_freqs[-1]),
+                        "eval_f_min_hz": float(np.min(freqs_hz)),
+                        "eval_f_max_hz": float(np.max(freqs_hz)),
+                    },
                 )
             )
 
@@ -1159,6 +1173,8 @@ def evaluate_linear_segment(
             mu_min={},
             oscillation_hazard_mask=np.zeros(batch_shape, dtype=bool),
             warnings=[],
+            extrapolated_mask=np.zeros((freqs.size,), dtype=bool),
+            extrapolated_stages={},
         )
 
     m_stages = len(stages)
@@ -1167,6 +1183,8 @@ def evaluate_linear_segment(
     mu_min: dict[str, float] = {}
     raw_rollett_k_min: dict[str, float] = {}
     raw_mu_min: dict[str, float] = {}
+    extrapolated_mask = np.zeros((freqs.size,), dtype=bool)
+    extrapolated_stages: dict[str, tuple[float, float]] = {}
 
     raw_s_list: list[np.ndarray] = []
     z_ref_stage = np.empty((m_stages,), dtype=float)
@@ -1180,6 +1198,12 @@ def evaluate_linear_segment(
         )
         raw_s_list.append(s_k)
         all_warnings.extend(w_k)
+        for wk in w_k:
+            if wk.code == "OOB_SPARAM_EXTRAPOLATED" and wk.details:
+                f_lo = float(wk.details.get("data_f_min_hz", 0.0))
+                f_hi = float(wk.details.get("data_f_max_hz", float("inf")))
+                extrapolated_mask |= (freqs < f_lo) | (freqs > f_hi)
+                extrapolated_stages[wk.stage_id or stage.id] = (f_lo, f_hi)
         if "k_min" in stab_k:
             rollett_k_min[stage.id] = stab_k["k_min"]
             mu_min[stage.id] = stab_k["mu_min"]
@@ -1385,6 +1409,8 @@ def evaluate_linear_segment(
         warnings=all_warnings,
         raw_rollett_k_min=raw_rollett_k_min,
         raw_mu_min=raw_mu_min,
+        extrapolated_mask=extrapolated_mask,
+        extrapolated_stages=extrapolated_stages,
     )
 
 

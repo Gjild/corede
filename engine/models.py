@@ -48,6 +48,18 @@ class WarningSeverity(str, Enum):
     CRITICAL = "critical"
 
 
+class ParameterProvenance(BaseModel):
+    """Per-parameter evidence provenance tracked independently of whole-stage fidelity."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source: Literal["unknown", "estimated", "datasheet", "sparam", "evb_measured", "synthetic_demo"] = "estimated"
+    origin: str | None = None
+    freq_span_hz: tuple[float, float] | None = None
+    is_synthetic: bool = False
+    note: str | None = None
+
+
 class AuditWarning(BaseModel):
     """Structured diagnostic warning emitted by physics solvers."""
 
@@ -281,6 +293,75 @@ class RFNode(BaseModel):
     sfdr_vs_freq_power: list[tuple[float, float, float]] | None = None
     evb_deembedded_thru: Path | None = None
     evb_source_path: Path | None = None
+    # Parameter-level provenance & part binding (optional, keeps numeric fields pure floats/arrays)
+    param_provenance: dict[str, ParameterProvenance] = Field(default_factory=dict)
+    part_number: str | None = None
+    applicable_states: list[str] | None = None
+    data_origin: Literal["measured", "datasheet", "estimated", "synthetic_demo"] | None = None
+
+    def get_param_provenance(self, param_group: str) -> ParameterProvenance:
+        """Return explicit parameter-level provenance or an honest fallback from field presence."""
+        if param_group in self.param_provenance:
+            return self.param_provenance[param_group]
+
+        # Check whether the underlying parameter is absent -> unknown (never overstated by stage fidelity)
+        group_fields: dict[str, tuple[str, ...]] = {
+            "s_params": ("s2p_path", "s_params", "state_s2p_paths"),
+            "nf": ("nf_vs_freq_hz", "nf_db", "f_min_db"),
+            "iip3": ("iip3_vs_freq_hz", "iip3_dbm"),
+            "iip2": ("iip2_dbm",),
+            "p1db": ("p1db_dbm",),
+            "p_max_cw": ("p_max_cw_dbm",),
+            "dc_power": ("power_rails", "dc_power_w"),
+            "tolerances": (
+                "gain_tol_db",
+                "nf_tol_db",
+                "iip3_tol_db",
+                "p1db_tol_db",
+                "phase_tol_deg",
+                "vswr_tol",
+                "delay_tol_ps",
+            ),
+            "am_pm": ("am_pm_deg_at_p1db",),
+        }
+        fields = group_fields.get(param_group, ())
+        if fields:
+            present = any(getattr(self, fn, None) is not None for fn in fields if hasattr(self, fn))
+            if not present:
+                return ParameterProvenance(source="unknown", note=f"No '{param_group}' data populated.")
+
+        if self.data_origin == "synthetic_demo":
+            return ParameterProvenance(source="synthetic_demo", is_synthetic=True, note="Bundled synthetic demo data.")
+
+        # Map stage fidelity conservatively: S-param backing proves s_params (and noise block if present),
+        # not unmeasured nonlinear/power ratings unless explicitly recorded in param_provenance.
+        if param_group == "s_params":
+            if self.s2p_path is not None or self.s_params is not None or self.state_s2p_paths is not None:
+                src: Literal["unknown", "estimated", "datasheet", "sparam", "evb_measured", "synthetic_demo"] = (
+                    "evb_measured" if self.fidelity == Fidelity.EVB_MEASURED else "sparam"
+                )
+                return ParameterProvenance(source=src, origin=str(self.s2p_path) if self.s2p_path else None)
+            return ParameterProvenance(
+                source="datasheet" if self.fidelity == Fidelity.DATASHEET else "estimated"
+            )
+
+        if self.fidelity == Fidelity.EVB_MEASURED:
+            # Without explicit param_provenance, only treat CSV-backed curves/rails as EVB-measured
+            if (
+                (param_group == "nf" and self.nf_vs_freq_hz is not None)
+                or (param_group == "iip3" and self.iip3_vs_freq_hz is not None)
+                or (param_group == "dc_power" and self.power_rails is not None)
+            ):
+                return ParameterProvenance(
+                    source="evb_measured",
+                    origin=str(self.evb_source_path) if self.evb_source_path else None,
+                )
+            return ParameterProvenance(source="datasheet")
+        if self.fidelity == Fidelity.SPARAM:
+            return ParameterProvenance(source="datasheet")
+        if self.fidelity == Fidelity.DATASHEET:
+            return ParameterProvenance(source="datasheet")
+        return ParameterProvenance(source="estimated")
 
     @property
     def is_sparam_backed(self) -> bool:
@@ -457,7 +538,7 @@ class Limiter(RFNode):
     iip3_dbm: float | None = None
     iip2_dbm: float | None = None
     p1db_dbm: float | None = None
-    p_max_cw_dbm: float = 40.0
+    p_max_cw_dbm: float | None = 40.0
     p_max_peak_dbm: float = 50.0
     i_rms_max_a: float = Field(default=1.0, gt=0.0)
     v_peak_max_v: float = Field(default=50.0, gt=0.0)
@@ -480,7 +561,7 @@ class Switch(RFNode):
     iip3_dbm: float | None = 55.0
     iip2_dbm: float | None = 90.0
     p1db_dbm: float | None = 30.0
-    p_max_cw_dbm: float = 30.0
+    p_max_cw_dbm: float | None = 30.0
     state_phase_tracking_deg: float = 0.0
     hd2_dbc_ref: float | None = None
     hd3_dbc_ref: float | None = None
@@ -537,7 +618,7 @@ class LNA(RFNode):
     iip3_dbm: float | None = 10.0
     iip2_dbm: float | None = 40.0
     p1db_dbm: float | None = 0.0
-    p_max_cw_dbm: float = 15.0
+    p_max_cw_dbm: float | None = 15.0
     vswr_in: float = Field(default=1.0, ge=1.0)
     vswr_out: float = Field(default=1.0, ge=1.0)
     s11_complex: complex | None = None
@@ -585,7 +666,7 @@ class DSA(RFNode):
     iip3_dbm: float | None = None
     iip2_dbm: float | None = None
     p1db_dbm: float | None = None
-    p_max_cw_dbm: float = 24.0
+    p_max_cw_dbm: float | None = 24.0
     phase_shift_per_db_deg: float = 0.0
     state_phase_deg: dict[float, float] | None = None
 
@@ -822,7 +903,7 @@ class Mixer(RFNode):
     iip3_dbm: float | None = 20.0
     iip2_dbm: float | None = 50.0
     p1db_dbm: float | None = 10.0
-    p_max_cw_dbm: float = 20.0
+    p_max_cw_dbm: float | None = 20.0
     vswr_rf: float = Field(default=1.0, ge=1.0)
     vswr_if: float = Field(default=1.0, ge=1.0)
     s11_rf_complex: complex | None = None
@@ -952,20 +1033,61 @@ class ADC(RFNode):
     interleave_cal_poison_risk: bool | None = None
 
 
+LinearBranchNode = Annotated[
+    Union[
+        SurgeArrestor,
+        TransmissionLine,
+        BiasTee,
+        Limiter,
+        Switch,
+        Filter,
+        LNA,
+        DSA,
+        Splitter,
+        Coupler,
+        LOBuffer,
+        Balun,
+    ],
+    Field(discriminator="kind"),
+]
+
+_ALLOWED_BRANCH_NODE_TYPES = (
+    SurgeArrestor,
+    TransmissionLine,
+    BiasTee,
+    Limiter,
+    Switch,
+    Filter,
+    LNA,
+    DSA,
+    Splitter,
+    Coupler,
+    LOBuffer,
+    Balun,
+)
+
+
 class FilterBranch(BaseModel):
-    """Single frequency-band branch inside a SwitchedBank."""
+    """Single frequency-band branch inside a SwitchedBank (single linear frequency domain only)."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     branch_id: str = Field(min_length=1)
     f_low_hz: float = Field(gt=0.0)
     f_high_hz: float = Field(gt=0.0)
-    stages: list[AnyRFNode] = Field(default_factory=list)
+    stages: list[LinearBranchNode] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_band(self) -> Self:
         if self.f_low_hz >= self.f_high_hz:
             raise ValueError(f"FilterBranch '{self.branch_id}' requires f_low_hz < f_high_hz.")
+        for st in self.stages:
+            if not isinstance(st, _ALLOWED_BRANCH_NODE_TYPES):
+                raise ValueError(
+                    f"FilterBranch '{self.branch_id}' cannot contain '{st.kind}' node '{st.id}'. "
+                    "SwitchedBank branches operate strictly within a single linear frequency domain "
+                    "(mixers, ADCs, antennas, nested switched banks, multipliers, and dividers are unsupported)."
+                )
         return self
 
 

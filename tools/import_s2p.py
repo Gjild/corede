@@ -33,6 +33,7 @@ from engine.models import (
     Fidelity,
     Filter,
     Limiter,
+    ParameterProvenance,
     RFNode,
     Switch,
     WarningSeverity,
@@ -269,15 +270,61 @@ def build_cots_node_from_s2p(
     dc_power_w: float = 0.0,
     s2p_ref_path: Path | None = None,
 ) -> RFNode:
-    """Construct and Pydantic-validate an RFNode backed by an inspected .s2p file."""
+    """Construct and Pydantic-validate an RFNode backed by an inspected .s2p file.
+
+    Preserves honest parameter-level provenance: small-signal S-parameters are tagged
+    ``sparam`` with exact frequency span; explicitly supplied scalars are tagged
+    ``datasheet``; unprovided nonlinear/power ratings remain ``None`` with provenance
+    ``unknown`` rather than fabricating synthetic numbers under ``SPARAM``.
+    """
     sid = node_id or report.path.stem
     sname = name or sid
     s2p_field = s2p_ref_path if s2p_ref_path is not None else report.path
+    span = (float(report.f_min_hz), float(report.f_max_hz))
+
+    prov: dict[str, ParameterProvenance] = {
+        "s_params": ParameterProvenance(
+            source="sparam",
+            origin=report.path.name,
+            freq_span_hz=span,
+        )
+    }
+
+    def _opt_prov(group: str, val: float | None) -> None:
+        if val is not None:
+            prov[group] = ParameterProvenance(source="datasheet", origin="cli_or_datasheet")
+        else:
+            prov[group] = ParameterProvenance(
+                source="unknown",
+                note=f"Not present in small-signal {report.path.name} and not provided during import.",
+            )
 
     if kind == "lna":
-        eff_nf = nf_db
-        if eff_nf is None:
-            eff_nf = float(np.median(report.noise.f_min_db)) if report.noise is not None else 2.0
+        if nf_db is not None:
+            eff_nf = float(nf_db)
+            prov["nf"] = ParameterProvenance(source="datasheet", origin="cli_or_datasheet")
+        elif report.noise is not None:
+            eff_nf = float(np.median(report.noise.f_min_db))
+            prov["nf"] = ParameterProvenance(
+                source="sparam",
+                origin=report.path.name,
+                freq_span_hz=(float(report.noise.freqs_hz[0]), float(report.noise.freqs_hz[-1])),
+            )
+        else:
+            eff_nf = 2.0
+            prov["nf"] = ParameterProvenance(
+                source="estimated",
+                origin="importer_fallback",
+                note="No Touchstone noise block or datasheet NF supplied; 2.0 dB placeholder used.",
+            )
+        _opt_prov("iip3", iip3_dbm)
+        _opt_prov("iip2", iip2_dbm)
+        _opt_prov("p1db", p1db_dbm)
+        _opt_prov("p_max_cw", p_max_cw_dbm)
+        prov["dc_power"] = ParameterProvenance(
+            source="datasheet" if dc_power_w > 0.0 else "unknown",
+            origin="cli_or_datasheet" if dc_power_w > 0.0 else None,
+        )
         return LNA(
             id=sid,
             name=sname,
@@ -287,14 +334,15 @@ def build_cots_node_from_s2p(
             s2p_path=s2p_field,
             gain_db=report.s21_mid_db,
             nf_db=eff_nf,
-            iip3_dbm=15.0 if iip3_dbm is None else iip3_dbm,
-            iip2_dbm=45.0 if iip2_dbm is None else iip2_dbm,
-            p1db_dbm=5.0 if p1db_dbm is None else p1db_dbm,
-            p_max_cw_dbm=20.0 if p_max_cw_dbm is None else p_max_cw_dbm,
+            iip3_dbm=iip3_dbm,
+            iip2_dbm=iip2_dbm,
+            p1db_dbm=p1db_dbm,
+            p_max_cw_dbm=p_max_cw_dbm,
             vswr_in=report.vswr_in_max,
             vswr_out=report.vswr_out_max,
             s12_db=report.s12_worst_db,
             dc_power_w=dc_power_w,
+            param_provenance=prov,
         )
 
     if kind == "filter":
@@ -309,9 +357,14 @@ def build_cots_node_from_s2p(
             insertion_loss_db=max(0.0, -report.s21_max_db),
             vswr=max(report.vswr_in_max, report.vswr_out_max),
             dc_power_w=0.0,
+            param_provenance=prov,
         )
 
     if kind == "switch":
+        _opt_prov("iip3", iip3_dbm)
+        _opt_prov("iip2", iip2_dbm)
+        _opt_prov("p1db", p1db_dbm)
+        _opt_prov("p_max_cw", p_max_cw_dbm)
         return Switch(
             id=sid,
             name=sname,
@@ -321,14 +374,19 @@ def build_cots_node_from_s2p(
             s2p_path=s2p_field,
             insertion_loss_db=max(0.0, -report.s21_mid_db),
             vswr=max(report.vswr_in_max, report.vswr_out_max),
-            iip3_dbm=55.0 if iip3_dbm is None else iip3_dbm,
-            iip2_dbm=90.0 if iip2_dbm is None else iip2_dbm,
-            p1db_dbm=30.0 if p1db_dbm is None else p1db_dbm,
-            p_max_cw_dbm=30.0 if p_max_cw_dbm is None else p_max_cw_dbm,
+            iip3_dbm=iip3_dbm,
+            iip2_dbm=iip2_dbm,
+            p1db_dbm=p1db_dbm,
+            p_max_cw_dbm=p_max_cw_dbm,
             dc_power_w=dc_power_w,
+            param_provenance=prov,
         )
 
     if kind == "dsa":
+        _opt_prov("iip3", iip3_dbm)
+        _opt_prov("iip2", iip2_dbm)
+        _opt_prov("p1db", p1db_dbm)
+        _opt_prov("p_max_cw", p_max_cw_dbm)
         return DSA(
             id=sid,
             name=sname,
@@ -338,9 +396,12 @@ def build_cots_node_from_s2p(
             s2p_path=s2p_field,
             min_loss_db=max(0.0, -report.s21_max_db),
             vswr=max(report.vswr_in_max, report.vswr_out_max),
-            iip3_dbm=50.0 if iip3_dbm is None else iip3_dbm,
-            p_max_cw_dbm=24.0 if p_max_cw_dbm is None else p_max_cw_dbm,
+            iip3_dbm=iip3_dbm,
+            iip2_dbm=iip2_dbm,
+            p1db_dbm=p1db_dbm,
+            p_max_cw_dbm=p_max_cw_dbm,
             dc_power_w=dc_power_w,
+            param_provenance=prov,
         )
 
     if kind == "balun":
@@ -353,9 +414,12 @@ def build_cots_node_from_s2p(
             s2p_path=s2p_field,
             insertion_loss_db=max(0.0, -report.s21_mid_db),
             vswr=max(report.vswr_in_max, report.vswr_out_max),
+            param_provenance=prov,
         )
 
     if kind == "limiter":
+        _opt_prov("iip3", iip3_dbm)
+        _opt_prov("p_max_cw", p_max_cw_dbm)
         return Limiter(
             id=sid,
             name=sname,
@@ -365,7 +429,9 @@ def build_cots_node_from_s2p(
             s2p_path=s2p_field,
             insertion_loss_db=max(0.0, -report.s21_mid_db),
             vswr=max(report.vswr_in_max, report.vswr_out_max),
-            p_max_cw_dbm=40.0 if p_max_cw_dbm is None else p_max_cw_dbm,
+            iip3_dbm=iip3_dbm,
+            p_max_cw_dbm=p_max_cw_dbm,
+            param_provenance=prov,
         )
 
     raise ValueError(f"Unsupported COTS kind '{kind}'.")
@@ -390,6 +456,11 @@ def write_cots_yaml(
         payload.update(extra_metadata)
     output_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     return output_path
+
+
+def _prompt_optional_float(prompt_text: str) -> float | None:
+    raw = input(f"{prompt_text} [unknown/blank]: ").strip()
+    return None if not raw else float(raw)
 
 
 def _prompt_float(prompt_text: str, default: float) -> float:
@@ -468,17 +539,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.non_interactive:
         if args.kind == "lna":
-            if nf_db is None:
-                default_nf = float(np.median(primary.noise.f_min_db)) if primary.noise is not None else 2.0
-                nf_db = _prompt_float("Datasheet NF (dB)", round(default_nf, 2))
+            if nf_db is None and primary.noise is None:
+                nf_db = _prompt_optional_float("Datasheet NF (dB)")
             if iip3_dbm is None:
-                iip3_dbm = _prompt_float("Datasheet IIP3 (dBm)", 15.0)
+                iip3_dbm = _prompt_optional_float("Datasheet IIP3 (dBm)")
             if p1db_dbm is None:
-                p1db_dbm = _prompt_float("Datasheet IP1dB (dBm)", 5.0)
+                p1db_dbm = _prompt_optional_float("Datasheet IP1dB (dBm)")
             if dc_power_w == 0.0:
-                dc_power_w = _prompt_float("DC Power (W)", 0.45)
+                dc_prompt = _prompt_optional_float("DC Power (W)")
+                if dc_prompt is not None:
+                    dc_power_w = dc_prompt
         if p_max_cw_dbm is None:
-            p_max_cw_dbm = _prompt_float("P_max,CW (dBm)", 20.0 if args.kind == "lna" else 30.0)
+            p_max_cw_dbm = _prompt_optional_float("P_max,CW (dBm)")
 
     node = build_cots_node_from_s2p(
         primary,

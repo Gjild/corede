@@ -18,3 +18,4 @@ vswr_out: 1.380952380952381
 s12_db: -38.416375079047505
 gain_tempco_db_per_c: 0.0
 nf_tempco_db_per_c: 0.0
+data_origin: synthetic_demo

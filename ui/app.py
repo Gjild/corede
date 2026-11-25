@@ -12,8 +12,6 @@ Rules enforced (.agents/rules/ui-nicegui.md & SPEC_v10 §3.8):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import hashlib
-import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -43,9 +41,12 @@ from engine import (
     ChainDiffResult,
     ChannelArray,
     CoherenceResult,
+    ComplianceResult,
+    ComplianceStatus,
     ConservatismConfig,
     CoSiteResult,
     EVBDiffResult,
+    GainSynthesisResult,
     GenericCoupler,
     GenericDSA,
     GenericLO,
@@ -65,6 +66,7 @@ from engine import (
     TornadoResult,
     analyze_spurs,
     apply_evb_overlays,
+    build_evaluation_identity,
     bypass_stage,
     compute_budget,
     compute_supply_rail_rollup,
@@ -73,6 +75,7 @@ from engine import (
     evaluate_agc_sweep,
     evaluate_cascade,
     evaluate_coherence,
+    evaluate_compliance,
     evaluate_cosite,
     evaluate_lpi_audit,
     evaluate_scan_budget,
@@ -83,6 +86,7 @@ from engine import (
     insert_stage,
     level_chain_gain,
     replace_stage,
+    resolve_eval_temp_corners,
     run_monte_carlo,
     run_oat_tornado,
     suggest_architectures,
@@ -139,33 +143,6 @@ _EDITABLE_STAGE_FIELDS: list[tuple[str, str, float, float, float]] = [
 ]
 
 
-def _canonicalize_for_hash(obj: Any) -> Any:
-    """Convert nested state objects (Pydantic, numpy, Path, complex) into JSON-safe primitives."""
-    if obj is None or isinstance(obj, (bool, int, float, str)):
-        return obj
-    if isinstance(obj, complex):
-        return {"__complex__": [float(obj.real), float(obj.imag)]}
-    if isinstance(obj, Path):
-        return str(obj)
-    if isinstance(obj, np.ndarray):
-        return [_canonicalize_for_hash(x) for x in obj.tolist()]
-    if isinstance(obj, (np.floating, np.integer)):
-        return obj.item()
-    if hasattr(obj, "model_dump"):
-        return _canonicalize_for_hash(obj.model_dump(mode="python"))
-    if isinstance(obj, dict):
-        return {str(k): _canonicalize_for_hash(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
-    if isinstance(obj, (list, tuple)):
-        return [_canonicalize_for_hash(x) for x in obj]
-    return repr(obj)
-
-
-def _state_cache_digest(payload: Any) -> str:
-    """Compute a deterministic SHA-256 digest of normalized workbench inputs."""
-    raw = json.dumps(_canonicalize_for_hash(payload), sort_keys=True, separators=(",", ":"), allow_nan=True)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
 @dataclass
 class WorkbenchState:
     """Per-session reactive state for the RF-as-Code workbench."""
@@ -179,7 +156,7 @@ class WorkbenchState:
     freq_idx: int = 0
     max_blocker_dbm: float = -30.0
     temp_c: float = 25.0
-    linearity_mode: Literal["coherent", "incoherent"] = "coherent"
+    linearity_mode: Literal["coherent", "incoherent"] = "incoherent"
     selected_stage_id: str | None = None
     level_target_stage_id: str = "dsa1"
     target_adc_loading_db: float = 8.0
@@ -229,51 +206,74 @@ class WorkbenchState:
     aoa_snr_sweep: AOASNRSweepResult | None = None
     scan_budget: ScanBudgetResult | None = None
     tdoa_budget: TDOABudgetResult | None = None
-    # Phase 4 Rev A Readiness, Conservatism, EVB Overlay, MC/Tornado & Report state
+    # Phase 4 Rev A Readiness, Conservatism, EVB Overlay, MC/Tornado, Synthesis & Compliance state
     conservatism: ConservatismConfig = field(default_factory=ConservatismConfig.nominal)
     evb_overlay_enabled: bool = False
     evb_deembed_enabled: bool = True
+    evb_overlay_target_stage_id: str | None = None
     reva_target_metric: Literal["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS"] = "NF_IEEE"
     rail_rollup: SupplyRailRollup | None = None
     evb_diff: EVBDiffResult | None = None
     mc_result: MonteCarloResult | None = None
     tornado_result: TornadoResult | None = None
+    compliance_result: ComplianceResult | None = None
+    last_synthesis_result: GainSynthesisResult | None = None
+    pending_synthesis_result: GainSynthesisResult | None = None
     mc_cache_key: str | None = None
     tornado_cache_key: str | None = None
     warnings: list[AuditWarning] = field(default_factory=list)
 
+    def effective_temp_c(self) -> float | None:
+        """Single owner for single-corner session temperature (None when multi-corner/preset corner active)."""
+        return float(self.temp_c) if self.conservatism.temp_corner == "nom" else None
+
+    def effective_temp_corners(self) -> tuple[float, ...]:
+        """Single owner for resolved evaluation temperature corner(s) across cascade, MC, Tornado & report."""
+        return resolve_eval_temp_corners(temp_c=self.effective_temp_c(), conservatism=self.conservatism)
+
     def _mc_cache_key(self) -> str:
         eff_limits = resolve_report_spec_limits(self.spec, None)
-        return _state_cache_digest(
-            {
-                "chain": self.chain,
-                "freqs_hz": self.freqs_hz,
-                "conservatism": self.conservatism,
-                "spec_limits": eff_limits,
-            }
+        mc_id = build_evaluation_identity(
+            kind="monte_carlo",
+            chain=self.chain,
+            freqs_hz=self.freqs_hz,
+            temp_corners=self.effective_temp_corners(),
+            linearity_mode=self.conservatism.linearity_mode,
+            conservatism=self.conservatism,
+            p_avail_s_dbm=self.max_blocker_dbm,
+            extra={
+                "use_fidelity_defaults": True,
+                "spec_limits": {str(k): float(v) for k, v in sorted(eff_limits.items())},
+            },
         )
+        return mc_id.full_fingerprint
 
     def _tornado_cache_key(self) -> str:
-        return _state_cache_digest(
-            {
-                "chain": self.chain,
-                "freqs_hz": self.freqs_hz,
-                "conservatism": self.conservatism,
-                "target_metric": self.reva_target_metric,
-            }
+        torn_id = build_evaluation_identity(
+            kind="tornado",
+            chain=self.chain,
+            freqs_hz=self.freqs_hz,
+            temp_c=self.effective_temp_c(),
+            linearity_mode=self.conservatism.linearity_mode,
+            conservatism=self.conservatism,
+            extra={"target_metric": self.reva_target_metric, "use_fidelity_defaults": True},
         )
+        return torn_id.full_fingerprint
 
     def recompute(self) -> None:
-        """Re-run engine cascade, ID-aligned A/B diff, stage table, budget, spurs, AGC, and LPI."""
+        """Re-run engine cascade, ID-aligned A/B diff, stage table, budget, spurs, AGC, LPI, MC & compliance."""
         self.freq_idx = max(0, min(self.freq_idx, self.freqs_hz.size - 1))
-        eff_temp_c = self.temp_c if self.conservatism.temp_corner == "nom" else None
+        self.linearity_mode = self.conservatism.linearity_mode
+        eff_temp_c = self.effective_temp_c()
+        eff_corners = self.effective_temp_corners()
+
         self.diff_result = diff_chains(
             self.baseline_chain,
             self.chain,
             self.freqs_hz,
             ref_freq_idx=self.freq_idx,
             max_blocker_dbm=self.max_blocker_dbm,
-            linearity_mode=self.linearity_mode,
+            linearity_mode=self.conservatism.linearity_mode,
             temp_c=eff_temp_c,
             conservatism=self.conservatism,
         )
@@ -304,7 +304,7 @@ class WorkbenchState:
             self.chain,
             self.freqs_hz,
             p_rf_dbm=self.max_blocker_dbm,
-            temp_c=self.temp_c,
+            temp_c=eff_temp_c,
         )
         dsa_ids = [s.id for s in self.chain.stages if isinstance(s, DSA) and not s.bypassed]
         agc_states = [
@@ -315,17 +315,17 @@ class WorkbenchState:
         p_grid = np.linspace(-100.0, 10.0, 23)
         f_ref = float(self.freqs_hz[self.freq_idx])
         self.agc_tracking = evaluate_agc_sweep(
-            self.chain, f_ref, p_grid, agc_states, agc_dynamics="tracking", temp_c=self.temp_c
+            self.chain, f_ref, p_grid, agc_states, agc_dynamics="tracking", temp_c=eff_temp_c
         )
         self.agc_frozen = evaluate_agc_sweep(
-            self.chain, f_ref, p_grid, agc_states, agc_dynamics="dwell_frozen", temp_c=self.temp_c
+            self.chain, f_ref, p_grid, agc_states, agc_dynamics="dwell_frozen", temp_c=eff_temp_c
         )
         self.lpi_result = evaluate_lpi_audit(
             self.chain,
             agc_states=agc_states,
             pcb_isolation_floor_db=self.spec.lpi_pcb_isolation_floor_db,
             max_lpi_dbm=self.spec.max_lpi_dbm,
-            temp_c=self.temp_c,
+            temp_c=eff_temp_c,
             conservatism=self.conservatism,
         )
 
@@ -348,7 +348,7 @@ class WorkbenchState:
             chain_with_lo,
             prof,
             self.freqs_hz,
-            temp_c=self.temp_c,
+            temp_c=eff_temp_c,
             conservatism=self.conservatism,
         )
         self.pll_trade_result = sweep_pll_loop_bw(
@@ -397,12 +397,12 @@ class WorkbenchState:
             self.freqs_hz,
             signal_power_dbm=float(self.df_signal_power_dbm),
             blocker_power_dbm=float(self.max_blocker_dbm),
-            temp_c=float(self.temp_c),
+            temp_c=float(eff_temp_c) if eff_temp_c is not None else float(self.temp_c),
         )
         self.aoa_snr_sweep = sweep_aoa_vs_snr(
             self.channel_array,
             float(self.freqs_hz[self.freq_idx]),
-            temp_c=float(self.temp_c),
+            temp_c=float(eff_temp_c) if eff_temp_c is not None else float(self.temp_c),
         )
         self.scan_budget = evaluate_scan_budget(chain_with_lo, lo_source=lo_curr, target_scan_rate_thz_s=1.0)
         self.tdoa_budget = evaluate_tdoa_budget(
@@ -410,12 +410,13 @@ class WorkbenchState:
             self.freqs_hz,
             signal_power_dbm=float(self.df_signal_power_dbm),
         )
-        # Phase 4 supply-rail rollup & baseline Rev A OAT/MC
+        # Phase 4 supply-rail rollup, synthetic demo EVB diff, OAT/MC & unified compliance
         self.rail_rollup = compute_supply_rail_rollup(self.chain)
         evb_yaml = Path("parts/evb/lna_wb_2_18g_evb.yaml")
         thru_s2p = Path("parts/evb/evb_2x_thru.s2p")
         if self.evb_overlay_enabled and evb_yaml.exists():
             first_lna = next((s.id for s in self.chain.stages if isinstance(s, LNA) and not s.bypassed), None)
+            self.evb_overlay_target_stage_id = first_lna
             if first_lna is not None:
                 thru_map = {first_lna: thru_s2p} if (self.evb_deembed_enabled and thru_s2p.exists()) else None
                 ov_chain = apply_evb_overlays(self.chain, {first_lna: evb_yaml}, deembed_thru_map=thru_map)
@@ -423,12 +424,16 @@ class WorkbenchState:
                     self.chain,
                     ov_chain,
                     self.freqs_hz,
+                    before_label="Active Chain (Unmodified)",
+                    after_label=f"Synthetic Demo EVB Overlay on '{first_lna}'",
                     conservatism=self.conservatism,
+                    temp_c=eff_temp_c,
                     max_blocker_dbm=self.max_blocker_dbm,
                 )
             else:
                 self.evb_diff = None
         else:
+            self.evb_overlay_target_stage_id = None
             self.evb_diff = None
 
         tornado_key = self._tornado_cache_key()
@@ -438,6 +443,7 @@ class WorkbenchState:
                 self.freqs_hz,
                 target_metric=self.reva_target_metric,
                 conservatism=self.conservatism,
+                temp_c=eff_temp_c,
             )
             self.tornado_cache_key = tornado_key
 
@@ -449,12 +455,28 @@ class WorkbenchState:
                 self.freqs_hz,
                 n_trials=200,
                 conservatism=self.conservatism,
+                temp_corners=eff_corners,
                 spec_limits=eff_limits or None,
                 use_fidelity_defaults=True,
                 include_samples=True,
+                max_blocker_dbm=self.max_blocker_dbm,
             )
             self.mc_cache_key = mc_key
-        self.warnings = list(self.result.warnings)
+
+        self.compliance_result = evaluate_compliance(
+            self.chain,
+            self.freqs_hz,
+            spec=self.spec,
+            cascade_result=self.result,
+            mc_result=self.mc_result,
+            rail_rollup=self.rail_rollup,
+            spur_result=self.spur_result,
+            lpi_result=self.lpi_result,
+            conservatism=self.conservatism,
+            temp_c=eff_temp_c,
+            max_blocker_dbm=self.max_blocker_dbm,
+        )
+        self.warnings = [*self.result.warnings, *self.compliance_result.warnings]
 
     def _build_active_lo(self) -> LO:
         f_lo = next(
@@ -759,6 +781,28 @@ def index() -> None:
             {"name": "nyquist_hits", "label": "Nyq Hits", "field": "nyquist_hits", "align": "center"},
         ]
         ui.table(columns=cols, rows=rows, row_key="band").props("flat bordered dense").classes("w-full")
+        if state.last_synthesis_result is not None:
+            sr = state.last_synthesis_result
+            badge_col = "green" if sr.feasible else "red"
+            with ui.card().classes("w-full mt-2 p-3 border border-slate-300 bg-slate-50"):
+                with ui.row().classes("items-center justify-between w-full flex-wrap gap-2"):
+                    with ui.row().classes("items-center gap-2"):
+                        ui.badge("FEASIBLE" if sr.feasible else "INFEASIBLE", color=badge_col)
+                        ui.label(
+                            f"Optimizer terminated={sr.optimizer_converged} | "
+                            f"Validation ({sr.validation_grid_mode}): {sr.validation_grid_points_per_band} | "
+                            f"Corners: {sr.temp_corners_evaluated_c} C | Params: {sr.parameter_values}"
+                        ).classes("text-xs text-slate-700")
+                    if state.pending_synthesis_result is not None:
+                        with ui.row().classes("gap-2"):
+                            ui.button(
+                                "Adopt Infeasible Candidate Anyway",
+                                color="warning",
+                                on_click=_adopt_pending_synthesis,
+                            ).props("dense unelevated")
+                            ui.button("Discard", on_click=_discard_pending_synthesis).props("dense outline")
+                for viol in sr.constraint_violations[:6]:
+                    ui.label(f"• {viol}").classes("text-xs text-red-700")
 
     @ui.refreshable
     def svg_export_panel() -> None:
@@ -1103,16 +1147,49 @@ def index() -> None:
                     f_low_hz=float(b.freqs_hz[0]),
                     f_high_hz=float(b.freqs_hz[-1]),
                     max_blocker_dbm=b.max_blocker_dbm,
-                    n_points=5,
+                    n_points=max(7, int(b.freqs_hz.size)),
                 )
-                for b in bands[:2]
+                for b in bands
             ]
-            synth = synthesize_gain_distribution(state.chain, tunable, band_specs)
-            state.chain = synth.synthesized_chain
-            refresh_all()
-            ui.notify(f"Synthesized multi-band gain: {synth.parameter_values}", type="positive")
+            synth = synthesize_gain_distribution(
+                state.chain,
+                tunable,
+                band_specs,
+                temp_corners=state.effective_temp_corners(),
+                conservatism=state.conservatism,
+            )
+            state.last_synthesis_result = synth
+            if synth.feasible:
+                state.pending_synthesis_result = None
+                state.chain = synth.synthesized_chain
+                refresh_all()
+                ui.notify(
+                    f"Synthesized FEASIBLE multi-band gain across {len(band_specs)} band(s): {synth.parameter_values}",
+                    type="positive",
+                )
+            else:
+                state.pending_synthesis_result = synth
+                budget_summary_panel.refresh()
+                ui.notify(
+                    f"Synthesis candidate is INFEASIBLE ({len(synth.constraint_violations)} violation(s); "
+                    f"optimizer_converged={synth.optimizer_converged}). Inspect diagnostics before adopting.",
+                    type="negative",
+                )
         except Exception as exc:
             ui.notify(f"Synthesis error: {exc}", type="negative")
+
+    def _adopt_pending_synthesis() -> None:
+        if state.pending_synthesis_result is None:
+            return
+        state.chain = state.pending_synthesis_result.synthesized_chain
+        state.pending_synthesis_result = None
+        refresh_all()
+        ui.notify("Adopted INFEASIBLE synthesis candidate into active chain.", type="warning")
+
+    def _discard_pending_synthesis() -> None:
+        state.pending_synthesis_result = None
+        budget_summary_panel.refresh()
+        ui.notify("Discarded infeasible synthesis candidate.", type="info")
 
     def _apply_suggested(arch_kind: str) -> None:
         for sug in suggest_architectures(state.spec, antenna=state.chain.antenna, adc=state.chain.adc):
@@ -1149,6 +1226,46 @@ def index() -> None:
 
     @ui.refreshable
     def reva_summary_panel() -> None:
+        if state.compliance_result is not None:
+            cr = state.compliance_result
+            c_col = "green" if cr.overall_status == ComplianceStatus.PASS else (
+                "red" if cr.overall_status in (ComplianceStatus.FAIL, ComplianceStatus.INVALID, ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH) else "amber"
+            )
+            with ui.row().classes("items-center gap-2 mt-1 mb-1"):
+                ui.label("Unified Requirements Compliance:").classes("text-sm font-bold text-slate-800")
+                ui.badge(cr.overall_status.value, color=c_col)
+            comp_cols = [
+                {"name": "metric", "label": "Metric", "field": "metric", "align": "left"},
+                {"name": "limit", "label": "Limit", "field": "limit", "align": "right"},
+                {"name": "nominal", "label": "Nominal", "field": "nominal", "align": "right"},
+                {"name": "margin", "label": "Margin", "field": "margin", "align": "right"},
+                {"name": "yield", "label": "MC Yield", "field": "yield", "align": "right"},
+                {"name": "evidence", "label": "Coverage / Evidence", "field": "evidence", "align": "left"},
+                {"name": "status", "label": "Status", "field": "status", "align": "center"},
+            ]
+            comp_rows = [
+                {
+                    "metric": r.metric,
+                    "limit": f"{r.operator} {r.limit:.2f} {r.unit}" if r.limit is not None else "-",
+                    "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
+                    "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
+                    "yield": f"{r.yield_pct:.1f}%" if r.yield_pct is not None else "-",
+                    "evidence": r.evidence_status,
+                    "status": r.status.value,
+                }
+                for r in cr.rows
+            ]
+            ui.table(columns=comp_cols, rows=comp_rows, row_key="metric").props("flat bordered dense").classes("w-full mb-2")
+
+        if state.mc_result is not None:
+            mc = state.mc_result
+            crit = ", ".join(f"{k}{v['operator']}{v['limit']:.1f}" for k, v in mc.checked_criteria.items()) or "none"
+            ub_txt = f" | 95% fail UB <= {mc.empirical_failure_upper_95_pct:.2f}%" if mc.empirical_failure_upper_95_pct is not None else ""
+            ui.label(
+                f"Monte Carlo Yield Provenance: [{mc.uncertainty_regime}] N={mc.n_trials} | "
+                f"Corners={mc.temp_corners_c} C | Criteria=[{crit}]{ub_txt} | {mc.dependence_assumption}"
+            ).classes("text-xs text-slate-700 bg-blue-50 border border-blue-200 rounded p-2 mb-2")
+
         if state.rail_rollup is not None:
             ui.label(
                 f"Supply-Rail Power Tree (Load={state.rail_rollup.total_load_power_w:.2f} W | "
@@ -1157,7 +1274,8 @@ def index() -> None:
             ui.html(format_supply_rail_table_html(state.rail_rollup), sanitize=False).classes("w-full overflow-x-auto")
         if state.evb_diff is not None:
             ui.label(
-                f"Before vs. After EVB Characterization Diff ({state.evb_diff.before_label} -> {state.evb_diff.after_label})"
+                f"Before vs. After EVB Characterization Diff ({state.evb_diff.before_label} -> {state.evb_diff.after_label}) "
+                "— Synthetic Demo Variant Only (Primary KPIs use unmodified active chain)"
             ).classes("text-sm font-bold text-slate-800 mt-3")
             evb_cols = [
                 {"name": "metric", "label": "Metric", "field": "metric", "align": "left"},
@@ -1188,11 +1306,27 @@ def index() -> None:
             state.freqs_hz,
             n_trials=1000,
             conservatism=state.conservatism,
+            temp_corners=state.effective_temp_corners(),
             spec_limits=eff_limits or None,
             use_fidelity_defaults=True,
             include_samples=True,
+            max_blocker_dbm=state.max_blocker_dbm,
         )
         state.mc_cache_key = state._mc_cache_key()
+        state.compliance_result = evaluate_compliance(
+            state.chain,
+            state.freqs_hz,
+            spec=state.spec,
+            cascade_result=state.result,
+            mc_result=state.mc_result,
+            rail_rollup=state.rail_rollup,
+            spur_result=state.spur_result,
+            lpi_result=state.lpi_result,
+            conservatism=state.conservatism,
+            temp_c=state.effective_temp_c(),
+            max_blocker_dbm=state.max_blocker_dbm,
+        )
+        reva_summary_panel.refresh()
         if mc_plot is not None and state.mc_result is not None:
             mc_plot.update_figure(plot_monte_carlo_distributions(state.mc_result, metric=state.reva_target_metric))
         ui.notify("Completed 1000-trial vectorized Monte Carlo.", type="positive")
@@ -1203,6 +1337,7 @@ def index() -> None:
             state.freqs_hz,
             target_metric=state.reva_target_metric,
             conservatism=state.conservatism,
+            temp_c=state.effective_temp_c(),
         )
         state.tornado_cache_key = state._tornado_cache_key()
         if tornado_plot is not None and state.tornado_result is not None:
@@ -1286,9 +1421,13 @@ def index() -> None:
             ).props("dark outlined dense").classes("w-32")
             ui.select(
                 options={"coherent": "Coherent IIP3", "incoherent": "Incoherent IIP3"},
-                value=state.linearity_mode,
+                value=state.conservatism.linearity_mode,
                 label="Linearity",
-                on_change=lambda e: (setattr(state, "linearity_mode", e.value), refresh_all()),
+                on_change=lambda e: (
+                    setattr(state, "linearity_mode", e.value),
+                    setattr(state, "conservatism", state.conservatism.model_copy(update={"linearity_mode": e.value})),
+                    refresh_all(),
+                ),
             ).props("dark outlined dense").classes("w-36")
 
         with ui.row().classes("items-center gap-2"):
@@ -1311,7 +1450,16 @@ def index() -> None:
                 "Export JSON",
                 icon="download",
                 on_click=lambda: ui.download(
-                    export_chain_sidecar_json(state.chain, diff=state.diff_result).encode("utf-8"),
+                    export_chain_sidecar_json(
+                        state.chain,
+                        diff=state.diff_result,
+                        eval_conditions={
+                            "freqs_hz": state.freqs_hz,
+                            "temp_corners_c": list(state.effective_temp_corners()),
+                            "conservatism": state.conservatism,
+                            "max_blocker_dbm": state.max_blocker_dbm,
+                        },
+                    ).encode("utf-8"),
                     filename="chain_sidecar.json",
                 ),
             ).props("outline color=white dense")
@@ -1835,14 +1983,18 @@ def index() -> None:
                                 state.freqs_hz,
                                 spec=state.spec,
                                 conservatism=state.conservatism,
+                                temp_c=state.effective_temp_c(),
                                 cascade_result=state.result,
                                 budget_result=state.budget,
                                 mc_result=state.mc_result,
                                 tornado_result=state.tornado_result,
                                 rail_rollup=state.rail_rollup,
                                 evb_diff=state.evb_diff,
+                                spur_result=state.spur_result,
+                                lpi_result=state.lpi_result,
                                 cosite_result=state.cosite_result,
                                 coherence_result=state.coherence_result,
+                                allow_alternate_phase3_scenarios=True,
                                 max_blocker_dbm=state.max_blocker_dbm,
                             ).encode("utf-8"),
                             filename=f"{state.chain.name}_pdr_cdr_report.html",

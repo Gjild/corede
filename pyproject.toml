@@ -1,7 +1,7 @@
 [project]
 name = "corede"
 version = "0.1.0"
-description = "Add your description here"
+description = "Coherent RF Receiver Chain Designer (RF-as-Code workbench and physics engine)"
 readme = "README.md"
 authors = [
     { name = "Gjild", email = "61602234+Gjild@users.noreply.github.com" }

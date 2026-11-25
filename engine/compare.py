@@ -13,7 +13,9 @@ Implements SPEC_v10 Section 3.7 (Phase 1):
 
 from __future__ import annotations
 
+from enum import Enum
 import json
+import math
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -23,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from engine.budget import SystemBudget
 from engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, w_to_dbm
+from engine.identity import EvaluationIdentity, build_evaluation_identity
 from engine.models import AuditWarning, Chain, ConservatismConfig, RequirementSpec, RFNode, replace_stage
 
 
@@ -1022,6 +1025,7 @@ class EVBDiffResult(BaseModel):
     new_warnings: list[AuditWarning]
     persistent_warnings: list[AuditWarning]
     spec_margin_deltas: dict[str, float] = Field(default_factory=dict)
+    eval_identity: EvaluationIdentity | None = None
 
 
 def diff_before_after_evb(
@@ -1032,6 +1036,7 @@ def diff_before_after_evb(
     before_label: str = "Datasheet Baseline",
     after_label: str = "EVB-Measured",
     conservatism: ConservatismConfig | None = None,
+    temp_c: float | None = None,
     spec_limits: dict[str, float] | None = None,
     max_blocker_dbm: float = -30.0,
 ) -> EVBDiffResult:
@@ -1043,6 +1048,7 @@ def diff_before_after_evb(
         freqs,
         p_avail_s_dbm=max_blocker_dbm,
         linearity_mode=mode,
+        temp_c=temp_c,
         conservatism=conservatism,
     )
     res_after = evaluate_cascade(
@@ -1050,6 +1056,7 @@ def diff_before_after_evb(
         freqs,
         p_avail_s_dbm=max_blocker_dbm,
         linearity_mode=mode,
+        temp_c=temp_c,
         conservatism=conservatism,
     )
     chain_diff = diff_chains(
@@ -1059,6 +1066,8 @@ def diff_before_after_evb(
         ref_freq_idx=min(freqs.size // 2, freqs.size - 1),
         max_blocker_dbm=max_blocker_dbm,
         linearity_mode=mode,
+        temp_c=temp_c,
+        conservatism=conservatism,
     )
 
     specs: list[tuple[str, str, float, float, bool]] = [
@@ -1148,6 +1157,18 @@ def diff_before_after_evb(
                 m_a = metric_map_after[key] - float(limit)
             margin_deltas[key] = m_a - m_b
 
+    evb_id = build_evaluation_identity(
+        kind="evb_diff",
+        chain=before_chain,
+        freqs_hz=freqs,
+        temp_c=temp_c,
+        linearity_mode=mode,
+        conservatism=conservatism,
+        p_avail_s_dbm=max_blocker_dbm,
+        scenario_label=f"{before_label} -> {after_label}",
+        scenario_payload={"after_chain": after_chain.model_dump(mode="python")},
+    )
+
     return EVBDiffResult(
         before_label=before_label,
         after_label=after_label,
@@ -1161,22 +1182,89 @@ def diff_before_after_evb(
         new_warnings=new_warnings,
         persistent_warnings=persistent_warnings,
         spec_margin_deltas=margin_deltas,
+        eval_identity=evb_id,
     )
 
 
 # ---------------------------------------------------------------------------
 # Zero-Loss Session Export Helpers (SPEC_v10 §2 / §3.8)
 # ---------------------------------------------------------------------------
+def _safe_py_ident(raw: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in raw)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"n_{cleaned}"
+    return cleaned
+
+
+def _format_py_expr(obj: Any, *, engine_imports: set[str], extra_imports: set[str]) -> str:
+    """Format a Python/Pydantic/NumPy/Enum/Path object as valid executable Python source."""
+    if isinstance(obj, Enum):
+        cls_name = type(obj).__name__
+        engine_imports.add(cls_name)
+        return f"{cls_name}.{obj.name}"
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return repr(obj)
+    if isinstance(obj, float):
+        if math.isnan(obj):
+            return "float('nan')"
+        if math.isinf(obj):
+            return "float('inf')" if obj > 0 else "float('-inf')"
+        return repr(obj)
+    if isinstance(obj, complex):
+        return repr(obj)
+    if isinstance(obj, Path):
+        extra_imports.add("from pathlib import Path")
+        return f"Path({str(obj)!r})"
+    if isinstance(obj, np.ndarray):
+        extra_imports.add("import numpy as np")
+        dtype_name = "np.complex128" if np.iscomplexobj(obj) else "float"
+        return f"np.array({obj.tolist()!r}, dtype={dtype_name})"
+    if isinstance(obj, (np.floating, np.integer, np.bool_)):
+        return _format_py_expr(obj.item(), engine_imports=engine_imports, extra_imports=extra_imports)
+    if isinstance(obj, np.complexfloating):
+        return repr(complex(obj))
+    if isinstance(obj, BaseModel):
+        cls_name = type(obj).__name__
+        engine_imports.add(cls_name)
+        defaults = type(obj).model_fields
+        args: list[str] = []
+        for fname, finfo in defaults.items():
+            if fname == "kind":
+                continue
+            val = getattr(obj, fname)
+            if val is None and finfo.default is None:
+                continue
+            if fname == "param_provenance" and not val:
+                continue
+            args.append(f"{fname}={_format_py_expr(val, engine_imports=engine_imports, extra_imports=extra_imports)}")
+        return f"{cls_name}({', '.join(args)})"
+    if isinstance(obj, dict):
+        items = [
+            f"{_format_py_expr(k, engine_imports=engine_imports, extra_imports=extra_imports)}: "
+            f"{_format_py_expr(v, engine_imports=engine_imports, extra_imports=extra_imports)}"
+            for k, v in obj.items()
+        ]
+        return "{" + ", ".join(items) + "}"
+    if isinstance(obj, list):
+        items = [_format_py_expr(v, engine_imports=engine_imports, extra_imports=extra_imports) for v in obj]
+        return "[" + ", ".join(items) + "]"
+    if isinstance(obj, tuple):
+        items = [_format_py_expr(v, engine_imports=engine_imports, extra_imports=extra_imports) for v in obj]
+        suffix = "," if len(items) == 1 else ""
+        return "(" + ", ".join(items) + suffix + ")"
+    return repr(obj)
+
+
 def generate_override_snippet(
     baseline: Chain,
     current: Chain,
     *,
     chain_var: str = "chain",
 ) -> str:
-    """Emit executable Python using native list helpers and Pydantic .model_copy(update=...)."""
-    lines: list[str] = [
-        "from engine import bypass_stage, insert_stage, replace_stage",
-        "",
+    """Emit valid, compilable, executable Python reproducing ``current`` from ``baseline``."""
+    engine_imports: set[str] = {"bypass_stage", "insert_stage", "replace_stage"}
+    extra_imports: set[str] = set()
+    body_lines: list[str] = [
         f"# Native Python/Pydantic overrides relative to '{baseline.name}'",
     ]
     base_map = {st.id: st for st in baseline.stages}
@@ -1186,7 +1274,7 @@ def generate_override_snippet(
     # Removals
     removed = [sid for sid in base_ids if sid not in curr_ids]
     if removed:
-        lines.append(
+        body_lines.append(
             f"{chain_var} = {chain_var}.model_copy(update={{\"stages\": "
             f"[s for s in {chain_var}.stages if s.id not in {removed!r}]}})"
         )
@@ -1195,20 +1283,15 @@ def generate_override_snippet(
     for idx, st in enumerate(current.stages):
         if st.id in base_map:
             continue
-        cls_name = type(st).__name__
-        kwargs = st.model_dump(exclude={"s_params", "kind"})
-        if kwargs.get("s2p_path") is not None:
-            kwargs["s2p_path"] = str(kwargs["s2p_path"])
-        arg_str = ", ".join(f"{k}={v!r}" for k, v in kwargs.items() if v is not None)
-        ctor = f"{cls_name}({arg_str})"
+        ctor = _format_py_expr(st, engine_imports=engine_imports, extra_imports=extra_imports)
         if idx + 1 < len(current.stages) and current.stages[idx + 1].id in base_map:
             anchor = current.stages[idx + 1].id
-            lines.append(f"{chain_var} = insert_stage({chain_var}, {anchor!r}, {ctor})")
+            body_lines.append(f"{chain_var} = insert_stage({chain_var}, {anchor!r}, {ctor})")
         elif idx > 0:
             anchor = current.stages[idx - 1].id
-            lines.append(f"{chain_var} = insert_stage({chain_var}, {anchor!r}, {ctor}, after=True)")
+            body_lines.append(f"{chain_var} = insert_stage({chain_var}, {anchor!r}, {ctor}, after=True)")
         else:
-            lines.append(
+            body_lines.append(
                 f"{chain_var} = {chain_var}.model_copy(update={{\"stages\": [{ctor}, *{chain_var}.stages]}})"
             )
 
@@ -1216,45 +1299,92 @@ def generate_override_snippet(
     shared_base = [sid for sid in base_ids if sid in curr_ids]
     shared_curr = [sid for sid in curr_ids if sid in base_map]
     if shared_base != shared_curr:
-        lines.append(f"_order = {curr_ids!r}")
-        lines.append("_by_id = {s.id: s for s in " + chain_var + ".stages}")
-        lines.append(f"{chain_var} = {chain_var}.model_copy(update={{\"stages\": [_by_id[i] for i in _order]}})")
+        body_lines.append(f"_order = {curr_ids!r}")
+        body_lines.append("_by_id = {s.id: s for s in " + chain_var + ".stages}")
+        body_lines.append(
+            f"{chain_var} = {chain_var}.model_copy(update={{\"stages\": [_by_id[i] for i in _order]}})"
+        )
 
     # Parameter edits & bypass toggles on surviving stages
     for st in current.stages:
         if st.id not in base_map:
             continue
-        diffs = _node_changed_params(base_map[st.id], st)
-        if "bypassed" in diffs:
-            lines.append(f"{chain_var} = bypass_stage({chain_var}, {st.id!r}, bypassed={st.bypassed!r})")
-        param_updates = {k: v[1] for k, v in diffs.items() if k != "bypassed"}
+        base_st = base_map[st.id]
+        if type(base_st) is not type(st):
+            ctor = _format_py_expr(st, engine_imports=engine_imports, extra_imports=extra_imports)
+            body_lines.append(f"{chain_var} = replace_stage({chain_var}, {st.id!r}, {ctor})")
+            continue
+        raw_updates: dict[str, Any] = {}
+        for fname in type(st).model_fields:
+            if fname == "kind":
+                continue
+            va = getattr(base_st, fname)
+            vb = getattr(st, fname)
+            if fname == "s_params":
+                if (va is None) != (vb is None):
+                    raw_updates[fname] = vb
+                elif va is not None and vb is not None:
+                    if not (
+                        np.array_equal(va.freqs_hz, vb.freqs_hz)
+                        and np.array_equal(va.s, vb.s)
+                        and va.z0_ohm == vb.z0_ohm
+                    ):
+                        raw_updates[fname] = vb
+                continue
+            if va != vb:
+                raw_updates[fname] = vb
+
+        if "bypassed" in raw_updates:
+            body_lines.append(f"{chain_var} = bypass_stage({chain_var}, {st.id!r}, bypassed={st.bypassed!r})")
+        param_updates = {k: v for k, v in raw_updates.items() if k != "bypassed"}
         if param_updates:
-            lines.append(
-                f"_s_{st.id} = next(s for s in {chain_var}.stages if s.id == {st.id!r})"
-                f".model_copy(update={param_updates!r})"
+            var_name = f"_s_{_safe_py_ident(st.id)}"
+            upd_expr = _format_py_expr(param_updates, engine_imports=engine_imports, extra_imports=extra_imports)
+            body_lines.append(
+                f"{var_name} = next(s for s in {chain_var}.stages if s.id == {st.id!r})"
+                f".model_copy(update={upd_expr})"
             )
-            lines.append(f"{chain_var} = replace_stage({chain_var}, {st.id!r}, _s_{st.id})")
+            body_lines.append(f"{chain_var} = replace_stage({chain_var}, {st.id!r}, {var_name})")
 
     # Chain-level / Antenna / ADC updates
     chain_updates: dict[str, Any] = {}
-    for f_name in ("rbw_hz", "rtbw_hz", "snr_min_db"):
+    for f_name in ("name", "rbw_hz", "rtbw_hz", "snr_min_db"):
         if getattr(baseline, f_name) != getattr(current, f_name):
             chain_updates[f_name] = getattr(current, f_name)
+    if baseline.antenna != current.antenna:
+        chain_updates["antenna"] = current.antenna
+    if baseline.adc != current.adc:
+        chain_updates["adc"] = current.adc
     if chain_updates:
-        lines.append(f"{chain_var} = {chain_var}.model_copy(update={chain_updates!r})")
+        upd_expr = _format_py_expr(chain_updates, engine_imports=engine_imports, extra_imports=extra_imports)
+        body_lines.append(f"{chain_var} = {chain_var}.model_copy(update={upd_expr})")
 
-    if len(lines) == 3:
-        lines.append("# No changes relative to baseline.")
-    return "\n".join(lines)
+    if len(body_lines) == 1:
+        body_lines.append("# No changes relative to baseline.")
+
+    header_lines: list[str] = []
+    for imp in sorted(extra_imports):
+        header_lines.append(imp)
+    header_lines.append(f"from engine import {', '.join(sorted(engine_imports))}")
+    header_lines.append("")
+    return "\n".join([*header_lines, *body_lines])
 
 
 def _json_safe(obj: Any) -> Any:
+    if isinstance(obj, Enum):
+        return obj.value
     if isinstance(obj, np.ndarray):
-        return obj.tolist()
+        return _json_safe(obj.tolist())
+    if isinstance(obj, (np.floating, np.integer, np.bool_)):
+        return obj.item()
+    if isinstance(obj, np.complexfloating):
+        return {"real": float(obj.real), "imag": float(obj.imag)}
     if isinstance(obj, Path):
         return str(obj)
     if isinstance(obj, complex):
-        return {"real": obj.real, "imag": obj.imag}
+        return {"real": float(obj.real), "imag": float(obj.imag)}
+    if isinstance(obj, BaseModel):
+        return _json_safe(obj.model_dump(mode="python"))
     if isinstance(obj, dict):
         return {str(k): _json_safe(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -1262,16 +1392,43 @@ def _json_safe(obj: Any) -> Any:
     return obj
 
 
+def _json_restore(obj: Any) -> Any:
+    """Inverse of ``_json_safe`` restoring complex scalars and inline S-parameter arrays."""
+    if isinstance(obj, dict):
+        if set(obj.keys()) == {"real", "imag"} and isinstance(obj["real"], (int, float)) and isinstance(obj["imag"], (int, float)):
+            return complex(float(obj["real"]), float(obj["imag"]))
+        restored = {k: _json_restore(v) for k, v in obj.items()}
+        # Restore InlineSParams / InlineS1P numpy array fields cleanly
+        if "freqs_hz" in restored and "s" in restored and isinstance(restored["freqs_hz"], list):
+            restored["freqs_hz"] = np.asarray(restored["freqs_hz"], dtype=float)
+            restored["s"] = np.asarray(restored["s"], dtype=np.complex128)
+        elif "freqs_hz" in restored and "s11" in restored and isinstance(restored["freqs_hz"], list):
+            restored["freqs_hz"] = np.asarray(restored["freqs_hz"], dtype=float)
+            restored["s11"] = np.asarray(restored["s11"], dtype=np.complex128)
+        return restored
+    if isinstance(obj, list):
+        return [_json_restore(v) for v in obj]
+    return obj
+
+
 def export_chain_sidecar_json(
     chain: Chain,
     *,
     diff: ChainDiffResult | None = None,
+    eval_conditions: dict[str, Any] | None = None,
 ) -> str:
-    """Serialize a Chain (and optional A/B summary deltas) to deterministic JSON."""
+    """Serialize a Chain (including inline complex S-params) and optional diff/conditions to JSON.
+
+    This is the canonical lossless round-trip export format (paired with
+    ``load_chain_sidecar_json``), preserving topology edits, inline complex S-parameters,
+    tolerances, provenance, and chain-level RBW/RTBW/SNR settings.
+    """
     payload: dict[str, Any] = {
         "schema_version": "1.0",
         "chain": _json_safe(chain.model_dump(mode="python")),
     }
+    if eval_conditions is not None:
+        payload["eval_conditions"] = _json_safe(eval_conditions)
     if diff is not None:
         payload["diff_summary"] = {
             "ref_freq_hz": float(diff.freqs_hz[diff.ref_freq_idx]),
@@ -1280,6 +1437,29 @@ def export_chain_sidecar_json(
             "bypassed_ids": diff.bypassed_ids,
             "reordered_ids": diff.reordered_ids,
             "modified_ids": diff.modified_ids,
-            "summary_deltas": {k: v.model_dump() for k, v in diff.summary_deltas.items()},
+            "summary_deltas": _json_safe({k: v.model_dump() for k, v in diff.summary_deltas.items()}),
         }
     return json.dumps(payload, indent=2, sort_keys=True)
+
+
+def load_chain_sidecar_json(json_text: str | Path) -> tuple[Chain, dict[str, Any]]:
+    """Deserialize a JSON sidecar created by ``export_chain_sidecar_json`` back into a ``Chain``.
+
+    Restores inline complex S-parameters (``InlineSParams`` / ``InlineS1P``), nested
+    ``SwitchedBank`` branches, tolerances, provenance, and chain-level settings losslessly.
+    Returns ``(chain, metadata)`` where ``metadata`` holds ``schema_version``,
+    ``eval_conditions``, and ``diff_summary`` when present.
+    """
+    raw_str = (
+        json_text.read_text(encoding="utf-8")
+        if isinstance(json_text, Path)
+        else str(json_text)
+    )
+    parsed = json.loads(raw_str)
+    if not isinstance(parsed, dict) or "chain" not in parsed:
+        raise ValueError("Sidecar JSON must be an object containing a 'chain' key.")
+
+    restored_chain_data = _json_restore(parsed["chain"])
+    chain = Chain.model_validate(restored_chain_data)
+    meta = {k: v for k, v in parsed.items() if k != "chain"}
+    return chain, meta
