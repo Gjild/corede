@@ -865,6 +865,42 @@ class SuggestedArchitecture(BaseModel):
     suboctave_breaks_hz: list[tuple[float, float]]
     candidate_if1_hz: float | None = None
     candidate_if2_hz: float | None = None
+    conversion_path: str = ""
+    adc_assumption_summary: str = ""
+    clock_assumption_summary: str = ""
+    nyquist_collisions_hz: list[float] = Field(default_factory=list)
+    applicability_notes: list[str] = Field(default_factory=list)
+    applicable_checks: list[str] = Field(default_factory=list)
+
+
+def _check_starter_nyquist_collisions(
+    f_adc_min_hz: float,
+    f_adc_max_hz: float,
+    fs_hz: float,
+    *,
+    guard_frac: float = 0.02,
+) -> list[float]:
+    """Return Nyquist boundary frequencies k*fs/2 whose guard zone overlaps [f_adc_min_hz, f_adc_max_hz]."""
+    if fs_hz <= 0 or f_adc_max_hz < f_adc_min_hz:
+        return []
+    guard = guard_frac * fs_hz
+    half_fs = 0.5 * fs_hz
+    k_max = int(math.ceil((f_adc_max_hz + guard) / half_fs)) + 1
+    hits: list[float] = []
+    for k in range(1, max(2, k_max)):
+        nyq = k * half_fs
+        if (nyq + guard) >= f_adc_min_hz and (nyq - guard) <= f_adc_max_hz:
+            hits.append(float(nyq))
+    return hits
+
+
+def _format_adc_assumption_summary(adc_node: ADC) -> str:
+    pfs_str = f"P_FS={adc_node.p_fs_dbm:g} dBm" if adc_node.p_fs_dbm is not None else f"V_FS={adc_node.v_fs_pp_v:g} Vpp"
+    return (
+        f"{adc_node.name or adc_node.id}: fs={adc_node.fs_hz / 1e9:.3g} GSPS, "
+        f"BW={adc_node.f_adc_bw_hz / 1e9:.3g} GHz, NSD={adc_node.nsd_dbfs_hz:g} dBFS/Hz, "
+        f"{pfs_str}, Z_diff={adc_node.z_in_diff_ohm:g} Ω"
+    )
 
 
 def _build_suboctave_bank(
@@ -977,6 +1013,18 @@ def suggest_architectures(
                 GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
             ],
         )
+        drf_nyq = _check_starter_nyquist_collisions(spec.f_min_hz, spec.f_max_hz, adc_drf.fs_hz)
+        drf_notes = (
+            [
+                f"Nyquist boundary collision(s) near {', '.join(f'{h / 1e9:.3g} GHz' for h in drf_nyq)} "
+                f"for fs={adc_drf.fs_hz / 1e9:.3g} GHz."
+            ]
+            if drf_nyq
+            else [
+                f"No Nyquist boundary collisions across {spec.f_min_hz / 1e9:.3g}–{spec.f_max_hz / 1e9:.3g} GHz "
+                f"(fs={adc_drf.fs_hz / 1e9:.3g} GHz)."
+            ]
+        )
         suggestions.append(
             SuggestedArchitecture(
                 architecture_kind="direct_rf",
@@ -987,6 +1035,17 @@ def suggest_architectures(
                 ),
                 chain=drf_chain,
                 suboctave_breaks_hz=breaks,
+                conversion_path="Direct-RF (M=0 mixers; RF -> ADC)",
+                adc_assumption_summary=_format_adc_assumption_summary(adc_drf),
+                clock_assumption_summary="Shared 2-channel ADC sample clock assumed (static/thermal skew editable).",
+                nyquist_collisions_hz=drf_nyq,
+                applicability_notes=drf_notes,
+                applicable_checks=[
+                    "nyquist_digital_folding",
+                    "adc_clipping_headroom",
+                    "adc_clock_skew_phase",
+                    "rf_delay_phase",
+                ],
             )
         )
 
@@ -1039,6 +1098,20 @@ def suggest_architectures(
             GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
         ],
     )
+    if_lo_sh = min(abs(lo1_sh - spec.f_max_hz), abs(lo1_sh - spec.f_min_hz))
+    if_hi_sh = max(abs(lo1_sh - spec.f_max_hz), abs(lo1_sh - spec.f_min_hz))
+    sh_nyq = _check_starter_nyquist_collisions(if_lo_sh, if_hi_sh, adc_sh.fs_hz)
+    sh_notes = (
+        [
+            f"Mapped IF ({if_lo_sh / 1e6:.1f}–{if_hi_sh / 1e6:.1f} MHz) hits Nyquist boundary near "
+            f"{', '.join(f'{h / 1e6:.1f} MHz' for h in sh_nyq)} for fs={adc_sh.fs_hz / 1e9:.3g} GHz."
+        ]
+        if sh_nyq
+        else [
+            f"Mapped IF ({if_lo_sh / 1e6:.1f}–{if_hi_sh / 1e6:.1f} MHz) avoids Nyquist boundaries "
+            f"(fs={adc_sh.fs_hz / 1e9:.3g} GHz)."
+        ]
+    )
     suggestions.append(
         SuggestedArchitecture(
             architecture_kind="single_superhet",
@@ -1050,6 +1123,22 @@ def suggest_architectures(
             chain=sh_chain,
             suboctave_breaks_hz=breaks,
             candidate_if1_hz=if_center_sh,
+            conversion_path=(
+                f"Single-Superheterodyne (High-Side LO={lo1_sh / 1e9:.3f} GHz -> "
+                f"IF {if_lo_sh / 1e6:.1f}–{if_hi_sh / 1e6:.1f} MHz -> ADC)"
+            ),
+            adc_assumption_summary=_format_adc_assumption_summary(adc_sh),
+            clock_assumption_summary="Shared 2-channel LO1 & ADC clock assumed (skew/delay editable).",
+            nyquist_collisions_hz=sh_nyq,
+            applicability_notes=sh_notes,
+            applicable_checks=[
+                "mixer_image_rejection",
+                "lo_if_folding",
+                "nyquist_digital_folding",
+                "adc_clipping_headroom",
+                "adc_clock_skew_phase",
+                "rf_delay_phase",
+            ],
         )
     )
 
@@ -1127,6 +1216,9 @@ def suggest_architectures(
                 GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
             ],
         )
+        if2_lo = max(1e6, abs(abs(lo1_dual - spec.f_max_hz) - lo2_dual))
+        if2_hi = max(if2_lo + 1e6, abs(abs(lo1_dual - spec.f_min_hz) - lo2_dual))
+        dual_nyq = _check_starter_nyquist_collisions(if2_lo, if2_hi, adc_dual.fs_hz)
         suggestions.append(
             SuggestedArchitecture(
                 architecture_kind="dual_superhet",
@@ -1139,6 +1231,26 @@ def suggest_architectures(
                 suboctave_breaks_hz=breaks,
                 candidate_if1_hz=if1_nom,
                 candidate_if2_hz=if2_nom,
+                conversion_path=(
+                    f"Dual-Superheterodyne (LO1={lo1_dual / 1e9:.2f} GHz -> IF1 -> "
+                    f"LO2={lo2_dual / 1e9:.2f} GHz -> IF2 -> ADC)"
+                ),
+                adc_assumption_summary=_format_adc_assumption_summary(adc_dual),
+                clock_assumption_summary="Shared 2-channel LO1/LO2 & ADC clock assumed.",
+                nyquist_collisions_hz=dual_nyq,
+                applicability_notes=(
+                    [f"IF2 hits Nyquist near {', '.join(f'{h / 1e6:.1f} MHz' for h in dual_nyq)}."]
+                    if dual_nyq
+                    else [f"IF2 avoids Nyquist boundaries (fs={adc_dual.fs_hz / 1e9:.3g} GHz)."]
+                ),
+                applicable_checks=[
+                    "mixer_image_rejection",
+                    "dual_if_folding",
+                    "nyquist_digital_folding",
+                    "adc_clipping_headroom",
+                    "adc_clock_skew_phase",
+                    "rf_delay_phase",
+                ],
             )
         )
 

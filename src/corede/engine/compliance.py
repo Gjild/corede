@@ -1016,12 +1016,34 @@ def evaluate_compliance(
                 eval_rtbw = float(casc.rtbw_hz)
                 rtbw_mm = not math.isclose(eval_rtbw, req_rtbw, rel_tol=1e-9, abs_tol=1e-9)
                 rf_ph = _in_band_slice(np.asarray(coherence_result.rf_coax_slope_phase_deg, dtype=float))
-                val_rf = float(np.max(rf_ph)) if (rf_ph is not None and rf_ph.size > 0 and np.all(np.isfinite(rf_ph))) else None
+                coh_temps = tuple(float(t) for t in (coherence_result.evaluated_temp_corners_c or ()))
+                t_scope_rf = (
+                    target_temp_scopes_c[metric]
+                    if (target_temp_scopes_c is not None and metric in target_temp_scopes_c)
+                    else req_t_span
+                )
+                coh_t_full = True if t_scope_rf is None else (
+                    bool(coh_temps) and min(coh_temps) <= t_scope_rf[0] + 1e-6 and max(coh_temps) >= t_scope_rf[1] - 1e-6
+                )
+                if rf_ph is not None and rf_ph.size > 0 and np.all(np.isfinite(rf_ph)):
+                    idx_rf_max = int(np.argmax(rf_ph))
+                    val_rf: float | None = float(rf_ph[idx_rf_max])
+                    f_sub_rf = freqs[in_band_mask]
+                    f_rf_lim: float | None = float(f_sub_rf[idx_rf_max]) if f_sub_rf.size > idx_rf_max else None
+                    t_rf_lim: float | None = float(coh_temps[0]) if len(coh_temps) == 1 else None
+                else:
+                    val_rf = None
+                    f_rf_lim = None
+                    t_rf_lim = None
                 rows.append(
                     _make_row(
                         metric,
                         limit,
                         val_rf,
+                        limiting_freq_hz=f_rf_lim,
+                        limiting_temp_c=t_rf_lim,
+                        row_eval_temps=coh_temps,
+                        row_temp_full=coh_t_full,
                         row_cond_mismatch_override=rtbw_mm,
                         row_eval_rtbw_hz=eval_rtbw,
                         row_req_rtbw_hz=req_rtbw,

@@ -1,0 +1,224 @@
+"""Guided stage-editing dialogs and structural controls for DesignDocument chains.
+
+Zero RF physics math: delegates all stage creation, ID allocation, replacement,
+movement, bypass, deletion, and ADC endpoint handling to ``WorkbenchSession`` / ``corede.engine``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Literal
+
+from nicegui import ui
+
+from corede.engine import RFNode, allocate_stage_id
+from corede.ui.session import WorkbenchSession
+
+STAGE_KIND_OPTIONS: dict[str, str] = {
+    "lna": "LNA / Gain Block",
+    "filter": "Bandpass Filter",
+    "mixer": "Frequency Mixer",
+    "dsa": "Attenuator / DSA",
+    "balun": "Balun / Transformer",
+    "limiter": "PIN Limiter",
+    "switch": "RF Switch",
+    "cable": "Coax Cable",
+}
+
+FILTER_TOPOLOGY_OPTIONS: dict[str, str] = {
+    "butterworth": "Butterworth",
+    "chebyshev": "Chebyshev Type-I",
+    "bessel": "Bessel",
+}
+
+
+def open_add_stage_dialog(
+    session: WorkbenchSession,
+    slot_id: str,
+    *,
+    before_id: str | None = None,
+    on_changed: Callable[[], None],
+) -> None:
+    """Open a dialog to insert a generic LNA, Filter, Mixer, DSA, Balun, Limiter, Switch, or Cable."""
+    slot = session.slots[slot_id]
+    chain = slot.doc.chain
+    state_box: dict[str, str] = {
+        "kind": "lna",
+        "filter_topology": "butterworth",
+        "position": f"before:{before_id}" if before_id else "end",
+    }
+    pos_options: dict[str, str] = {"end": "End of analog chain (before ADC)"}
+    for st in chain.stages:
+        pos_options[f"before:{st.id}"] = f"Before {st.id} ({st.kind})"
+
+    with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
+        ui.label("Add Generic Stage").classes("text-base font-bold text-slate-900 mb-2")
+
+        @ui.refreshable
+        def _preview_id() -> None:
+            next_id = allocate_stage_id(chain, state_box["kind"])
+            ui.label(f"New stage ID: {next_id}").classes("text-xs text-slate-500")
+
+        ui.select(
+            options=STAGE_KIND_OPTIONS,
+            value=state_box["kind"],
+            label="Stage Type",
+            on_change=lambda e: (
+                state_box.__setitem__("kind", str(e.value)),
+                flt_row.set_visibility(state_box["kind"] == "filter"),
+                _preview_id.refresh(),
+            ),
+        ).props("outlined dense").classes("w-full mb-2")
+
+        flt_row = ui.row().classes("w-full mb-2")
+        flt_row.set_visibility(False)
+        with flt_row:
+            ui.select(
+                options=FILTER_TOPOLOGY_OPTIONS,
+                value=state_box["filter_topology"],
+                label="Filter Topology",
+                on_change=lambda e: state_box.__setitem__("filter_topology", str(e.value)),
+            ).props("outlined dense").classes("w-full")
+
+        ui.select(
+            options=pos_options,
+            value=state_box["position"],
+            label="Insert Position (ADC remains terminal)",
+            on_change=lambda e: state_box.__setitem__("position", str(e.value)),
+        ).props("outlined dense").classes("w-full mb-2")
+
+        _preview_id()
+
+        def _commit() -> None:
+            pos = state_box["position"]
+            b_id = pos.split(":", 1)[1] if pos.startswith("before:") else None
+            topo: Literal["butterworth", "chebyshev", "bessel"] = state_box["filter_topology"]  # type: ignore[assignment]
+            try:
+                session.add_stage(slot_id, state_box["kind"], before_id=b_id, filter_topology=topo)
+            except Exception as exc:
+                ui.notify(f"Rejected stage addition: {exc}", type="negative")
+                return
+            dlg.close()
+            on_changed()
+
+        with ui.row().classes("w-full justify-end gap-2 mt-3"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense")
+            ui.button("Insert Stage", icon="add", on_click=_commit).props("unelevated color=primary dense")
+    dlg.open()
+
+
+def open_replace_stage_dialog(
+    session: WorkbenchSession,
+    slot_id: str,
+    stage: RFNode,
+    *,
+    on_changed: Callable[[], None],
+) -> None:
+    """Replace stage at its logical position while preserving ``stage.id``."""
+    state_box: dict[str, str] = {
+        "kind": stage.kind if stage.kind in STAGE_KIND_OPTIONS else "lna",
+        "filter_topology": "butterworth",
+    }
+
+    with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
+        ui.label(f"Replace Stage '{stage.id}' (Preserves ID)").classes("text-base font-bold text-slate-900 mb-2")
+        ui.select(
+            options=STAGE_KIND_OPTIONS,
+            value=state_box["kind"],
+            label="Replacement Type",
+            on_change=lambda e: (
+                state_box.__setitem__("kind", str(e.value)),
+                flt_row.set_visibility(state_box["kind"] == "filter"),
+            ),
+        ).props("outlined dense").classes("w-full mb-2")
+
+        flt_row = ui.row().classes("w-full mb-2")
+        flt_row.set_visibility(state_box["kind"] == "filter")
+        with flt_row:
+            ui.select(
+                options=FILTER_TOPOLOGY_OPTIONS,
+                value=state_box["filter_topology"],
+                label="Filter Topology",
+                on_change=lambda e: state_box.__setitem__("filter_topology", str(e.value)),
+            ).props("outlined dense").classes("w-full")
+
+        def _commit() -> None:
+            topo: Literal["butterworth", "chebyshev", "bessel"] = state_box["filter_topology"]  # type: ignore[assignment]
+            try:
+                session.replace_stage_kind(slot_id, stage.id, state_box["kind"], filter_topology=topo)
+            except Exception as exc:
+                ui.notify(f"Rejected stage replacement: {exc}", type="negative")
+                return
+            dlg.close()
+            on_changed()
+
+        with ui.row().classes("w-full justify-end gap-2 mt-3"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense")
+            ui.button("Replace Stage", icon="swap_horiz", on_click=_commit).props("unelevated color=primary dense")
+    dlg.open()
+
+
+def render_stage_structural_actions(
+    session: WorkbenchSession,
+    slot_id: str,
+    stage: RFNode,
+    *,
+    on_changed: Callable[[], None],
+) -> None:
+    """Render routine structural controls for a guided DesignDocument stage."""
+    with ui.row().classes("w-full gap-1 mb-3 flex-wrap"):
+        ui.button(
+            "Un-bypass" if stage.bypassed else "Bypass",
+            on_click=lambda: _safe_exec(lambda: session.bypass_stage(slot_id, stage.id, not stage.bypassed), on_changed),
+        ).props("dense outline")
+        ui.button(
+            "Left",
+            icon="arrow_back",
+            on_click=lambda: _safe_exec(lambda: session.move_stage(slot_id, stage.id, -1), on_changed),
+        ).props("dense outline")
+        ui.button(
+            "Right",
+            icon="arrow_forward",
+            on_click=lambda: _safe_exec(lambda: session.move_stage(slot_id, stage.id, +1), on_changed),
+        ).props("dense outline")
+        ui.button(
+            "Add Before",
+            icon="add",
+            on_click=lambda: open_add_stage_dialog(session, slot_id, before_id=stage.id, on_changed=on_changed),
+        ).props("dense outline")
+        ui.button(
+            "Replace Type",
+            icon="swap_horiz",
+            on_click=lambda: open_replace_stage_dialog(session, slot_id, stage, on_changed=on_changed),
+        ).props("dense outline")
+        ui.button(
+            "Delete",
+            icon="delete",
+            color="negative",
+            on_click=lambda: _safe_exec(lambda: session.delete_stage(slot_id, stage.id), on_changed),
+        ).props("dense outline")
+
+
+def render_adc_drawer_actions(
+    session: WorkbenchSession,
+    slot_id: str,
+    *,
+    on_changed: Callable[[], None],
+) -> None:
+    """Render terminal ADC removal action (preserving analog results)."""
+    with ui.row().classes("w-full gap-2 mb-2"):
+        ui.button(
+            "Remove ADC Endpoint",
+            icon="delete_outline",
+            color="negative",
+            on_click=lambda: _safe_exec(lambda: session.delete_adc(slot_id), on_changed),
+        ).props("dense outline")
+
+
+def _safe_exec(fn: Callable[[], object], on_changed: Callable[[], None]) -> None:
+    try:
+        fn()
+    except Exception as exc:
+        ui.notify(str(exc), type="negative")
+        return
+    on_changed()

@@ -28,6 +28,8 @@ from corede.engine.cascade import (
     LPIAuditResult,
     LPIStateEmission,
     PulsedElintResult,
+    TopologyClassification,
+    classify_chain_topology,
     compute_pulsed_elint_sensitivity,
     evaluate_adc_headroom_corners,
     evaluate_adc_interface,
@@ -37,6 +39,7 @@ from corede.engine.cascade import (
     evaluate_lpi_audit,
     map_single_mixer_freqs,
     split_domain_segments,
+    validate_chain_topology,
 )
 from corede.engine.comparison import (
     ComparisonRecord,
@@ -45,6 +48,7 @@ from corede.engine.comparison import (
     ReplayVerificationResult,
     compare_as_evaluated,
     compare_common_scenario,
+    compare_common_scenario_with_details,
     replay_comparison,
 )
 from corede.engine.document import (
@@ -227,10 +231,15 @@ from corede.engine.models import (
     WarningSeverity,
     WidebandBarrageBlocker,
     bypass_stage,
+    create_generic_adc,
+    create_generic_stage,
+    delete_stage,
     generate_adaptive_freq_grid,
     insert_stage,
     load_cots_yaml,
+    move_stage,
     replace_stage,
+    replace_stage_preserving_id,
 )
 from corede.engine.montecarlo import (
     DEFAULT_FIDELITY_TOLERANCES,
@@ -297,6 +306,15 @@ __all__ = [
     "allocate_stage_id",
     "compare_as_evaluated",
     "compare_common_scenario",
+    "compare_common_scenario_with_details",
+    "classify_chain_topology",
+    "create_generic_adc",
+    "create_generic_stage",
+    "delete_stage",
+    "move_stage",
+    "replace_stage_preserving_id",
+    "TopologyClassification",
+    "validate_chain_topology",
     "embed_chain_artifacts",
     "evaluate_adc_headroom_corners",
     "evaluate_design",

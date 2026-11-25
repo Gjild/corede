@@ -200,6 +200,124 @@ class CascadeResult:
     nf_source_by_stage: dict[str, str] = field(default_factory=dict)
 
 
+class TopologyClassification(BaseModel):
+    """Architecture classification and applicable check list derived from active conversion stages."""
+
+    kind: Literal["direct_rf", "single_superhet", "dual_superhet", "unclassified", "unsupported"]
+    label: str
+    active_mixer_count: int
+    has_adc: bool
+    supported: bool
+    applicable_checks: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+def classify_chain_topology(chain: Chain) -> TopologyClassification:
+    """Classify a Chain from its active (non-bypassed) Mixer stages and ADC endpoint."""
+    active_mixers = [st for st in chain.stages if isinstance(st, Mixer) and not st.bypassed]
+    m_count = len(active_mixers)
+    has_adc = chain.adc is not None
+    adc_checks = ["nyquist_digital_folding", "adc_clipping_headroom", "adc_clock_skew_phase"] if has_adc else []
+
+    if m_count > 2:
+        return TopologyClassification(
+            kind="unsupported",
+            label=f"Unsupported ({m_count} active mixers)",
+            active_mixer_count=m_count,
+            has_adc=has_adc,
+            supported=False,
+            applicable_checks=[],
+            notes=[f"Topology has {m_count} active mixers; solver supports at most 2 (Dual-Superheterodyne)."],
+        )
+    if m_count == 0:
+        if not has_adc:
+            return TopologyClassification(
+                kind="unclassified",
+                label="Unclassified (Analog Path — No ADC)",
+                active_mixer_count=0,
+                has_adc=False,
+                supported=True,
+                applicable_checks=["rf_delay_phase"],
+                notes=["No ADC endpoint attached; ADC clock-skew phase and clipping headroom are unavailable."],
+            )
+        return TopologyClassification(
+            kind="direct_rf",
+            label="Direct-RF Sampling",
+            active_mixer_count=0,
+            has_adc=True,
+            supported=True,
+            applicable_checks=[*adc_checks, "rf_delay_phase"],
+            notes=["Zero active frequency translations; RF digitizes directly at ADC."],
+        )
+    if m_count == 1:
+        notes = ["Single active frequency translation; mixer image and LO/IF folding checks apply."]
+        if not has_adc:
+            notes.append("No ADC endpoint attached; ADC clock-skew phase and clipping headroom are unavailable.")
+        return TopologyClassification(
+            kind="single_superhet",
+            label="Single-Superheterodyne",
+            active_mixer_count=1,
+            has_adc=has_adc,
+            supported=True,
+            applicable_checks=["mixer_image_rejection", "lo_if_folding", *adc_checks, "rf_delay_phase"],
+            notes=notes,
+        )
+    notes = ["Two active frequency translations (Dual-Superheterodyne); supported legacy/ELINT path."]
+    if not has_adc:
+        notes.append("No ADC endpoint attached; ADC clock-skew phase and clipping headroom are unavailable.")
+    return TopologyClassification(
+        kind="dual_superhet",
+        label="Dual-Superheterodyne",
+        active_mixer_count=2,
+        has_adc=has_adc,
+        supported=True,
+        applicable_checks=["mixer_image_rejection", "dual_if_folding", *adc_checks, "rf_delay_phase"],
+        notes=notes,
+    )
+
+
+def validate_chain_topology(chain: Chain) -> list[str]:
+    """Return actionable pre-evaluation errors for unsupported or incomplete Chain topologies."""
+    errors: list[str] = []
+    seen_ids: set[str] = set()
+
+    def _check_id(node_id: str, label: str) -> None:
+        if not node_id or not node_id.strip():
+            errors.append(f"{label} has an empty stage ID.")
+        elif node_id in seen_ids:
+            errors.append(f"Duplicate stage ID '{node_id}' found in chain.")
+        else:
+            seen_ids.add(node_id)
+
+    if chain.antenna is not None:
+        _check_id(chain.antenna.id, "Antenna")
+    for st in chain.stages:
+        _check_id(st.id, f"Stage '{st.id}'")
+        if isinstance(st, SwitchedBank):
+            for br in st.branches:
+                for sub in br.stages:
+                    _check_id(sub.id, f"Bank '{st.id}' stage '{sub.id}'")
+        if isinstance(st, Filter):
+            if st.filter_response == "bandpass" and st.f_low_hz is not None and st.f_high_hz is not None:
+                if st.f_low_hz >= st.f_high_hz:
+                    errors.append(
+                        f"Filter '{st.id}' has invalid passband f_low_hz ({st.f_low_hz:g}) >= f_high_hz ({st.f_high_hz:g})."
+                    )
+        if isinstance(st, Mixer) and not st.bypassed:
+            if st.lo_freq_hz <= 0.0:
+                errors.append(f"Mixer '{st.id}' must have positive lo_freq_hz.")
+    if chain.adc is not None:
+        _check_id(chain.adc.id, "ADC")
+
+    if not chain.stages and chain.antenna is None and chain.adc is None:
+        errors.append("Chain has no stages, antenna, or ADC to evaluate.")
+
+    topo = classify_chain_topology(chain)
+    if not topo.supported:
+        errors.extend(topo.notes)
+    return errors
+
+
 def split_domain_segments(
     chain: Chain,
 ) -> tuple[list[DomainSegment], list[Mixer], list[int]]:

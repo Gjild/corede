@@ -1,0 +1,422 @@
+"""Dedicated As-Evaluated and Common-Scenario Compare view for Milestone 2.
+
+Zero RF physics math: delegates all comparison, delta computation, and plot rendering
+strictly to ``WorkbenchSession``, ``corede.engine``, and ``corede.render``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import math
+from typing import Any, Literal
+
+from nicegui import ui
+
+from corede.engine import (
+    ConservatismConfig,
+    EvaluationScenario,
+    RequirementSpec,
+)
+from corede.render import plot_comparison_traces, plot_empty_state, plot_level_ladder
+from corede.ui.session import WorkbenchSession
+
+
+def build_compare_panel(
+    session: WorkbenchSession,
+    *,
+    on_open_file_dialog: Callable[[], None],
+) -> Callable[[], None]:
+    """Build the Compare tab UI and return a ``refresh()`` callback."""
+    cmp_plot: ui.plotly | None = None
+
+    def _source_options() -> dict[str, str]:
+        opts: dict[str, str] = {}
+        for sid, sl in session.slots.items():
+            opts[f"doc:{sid}"] = f"Design: {session.slot_display_label(sl)}"
+        for eid, ent in session.imported_results.items():
+            opts[f"res:{eid}"] = f"Result: {ent.label} [Result Only · Inspection]"
+        return opts
+
+    def _run_and_refresh() -> None:
+        try:
+            session.run_comparison()
+        except Exception as exc:
+            session.compare.last_error = str(exc)
+            ui.notify(str(exc), type="negative")
+        refresh_compare()
+
+    @ui.refreshable
+    def compare_body() -> None:
+        opts = _source_options()
+        if session.compare.source_a not in opts:
+            session.compare.source_a = next(iter(opts), None)
+        if session.compare.source_b not in opts:
+            keys = list(opts.keys())
+            session.compare.source_b = keys[1] if len(keys) >= 2 else (keys[0] if keys else None)
+
+        with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
+            ui.select(
+                options=opts,
+                value=session.compare.source_a,
+                label="Candidate A",
+                on_change=lambda e: (setattr(session.compare, "source_a", e.value), refresh_compare()),
+            ).props("outlined dense").classes("w-72")
+            ui.select(
+                options=opts,
+                value=session.compare.source_b,
+                label="Candidate B",
+                on_change=lambda e: (setattr(session.compare, "source_b", e.value), refresh_compare()),
+            ).props("outlined dense").classes("w-72")
+            ui.button("Swap A/B", icon="swap_horiz", on_click=_swap_ab).props("outline dense")
+            ui.select(
+                options={"as_evaluated": "As evaluated", "common_scenario": "Common scenario"},
+                value=session.compare.mode,
+                label="Comparison Mode",
+                on_change=lambda e: (setattr(session.compare, "mode", e.value), _run_and_refresh()),
+            ).props("outlined dense").classes("w-44")
+            ui.button("Evaluate Comparison", icon="compare_arrows", on_click=_run_and_refresh).props(
+                "unelevated color=primary dense"
+            )
+            ui.button("Open Design / Result", icon="folder_open", on_click=on_open_file_dialog).props(
+                "outline dense"
+            )
+
+        if not opts or len(opts) < 1:
+            ui.label("Create or open two designs (or saved results) to compare.").classes("text-sm text-slate-600")
+            return
+
+        src_a = session.compare.source_a or ""
+        src_b = session.compare.source_b or ""
+        any_result_only = src_a.startswith("res:") or src_b.startswith("res:")
+
+        if session.compare.mode == "common_scenario":
+            if any_result_only:
+                ui.label(
+                    "Common-scenario rerun requires design documents for both candidates. "
+                    "At least one selected entry is a result-only export (inspection only) — "
+                    "switch to 'As evaluated' to inspect it or open its .corede.json design file."
+                ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 mb-2")
+            else:
+                _render_common_scenario_controls()
+
+        if session.compare.last_error:
+            ui.label(session.compare.last_error).classes(
+                "text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2 mb-2"
+            )
+
+        cmp_rec = session.compare.last_comparison
+        if cmp_rec is None:
+            ui.label("Click 'Evaluate Comparison' to compute comparison metrics and target verdicts.").classes(
+                "text-xs text-slate-500"
+            )
+            return
+
+        # Identity & Mode Header
+        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mb-2 gap-1"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                ui.label(
+                    f"A: {cmp_rec.design_a_name} ({cmp_rec.design_a_id[:10]} · rev {cmp_rec.content_revision_a[:8]} · "
+                    f"eval {cmp_rec.full_evaluation_id_a[:10]})  vs.  "
+                    f"B: {cmp_rec.design_b_name} ({cmp_rec.design_b_id[:10]} · rev {cmp_rec.content_revision_b[:8]} · "
+                    f"eval {cmp_rec.full_evaluation_id_b[:10]})"
+                ).classes("text-xs font-semibold text-slate-800")
+                with ui.row().classes("gap-1"):
+                    ui.badge(cmp_rec.mode.replace("_", " ").title(), color="primary").props("dense")
+                    if cmp_rec.replay_capability == "inspection_only":
+                        ui.badge("Inspection only", color="blue-grey").props("outline dense")
+
+            if cmp_rec.condition_differences:
+                with ui.row().classes("gap-1 flex-wrap mt-1"):
+                    ui.label("Condition differences:").classes("text-[11px] font-semibold text-amber-900")
+                    for diff_s in cmp_rec.condition_differences:
+                        ui.badge(diff_s, color="warning").props("outline dense")
+
+        # As-evaluated side-by-side conditions
+        if cmp_rec.mode == "as_evaluated":
+            with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
+                for lbl, conds in (
+                    (f"Candidate A Conditions ({cmp_rec.design_a_name})", cmp_rec.effective_conditions_a),
+                    (f"Candidate B Conditions ({cmp_rec.design_b_name})", cmp_rec.effective_conditions_b),
+                ):
+                    with ui.card().classes("flex-1 min-w-[280px] p-2 border border-slate-200"):
+                        ui.label(lbl).classes("text-xs font-bold text-slate-700")
+                        ui.label(
+                            f"RBW={float(conds.get('rbw_hz', 0))/1e3:g} kHz | RTBW={float(conds.get('rtbw_hz', 0))/1e6:g} MHz | "
+                            f"SNR={conds.get('snr_min_db', '-')} dB | T_casc={conds.get('temp_corners_cascade_c')} °C | "
+                            f"T_coh={conds.get('temp_corners_coherence_c')} °C | Blk={conds.get('max_blocker_dbm')} dBm"
+                        ).classes("text-[11px] text-slate-600")
+
+        # System Metric Comparison Table
+        metric_rows: list[dict[str, Any]] = []
+        for m_name, mc in cmp_rec.metrics.items():
+            a_str = f"{mc.worst_a:.3g} {mc.units_value}" if mc.worst_a is not None else "Unavailable"
+            b_str = f"{mc.worst_b:.3g} {mc.units_value}" if mc.worst_b is not None else "Unavailable"
+            if mc.limiting_freq_a_hz is not None:
+                t_a = f"@{mc.limiting_temp_a_c:+.0f}°C" if mc.limiting_temp_a_c is not None else ""
+                a_str += f" ({mc.limiting_freq_a_hz/1e6:.1f} MHz{t_a})"
+            if mc.limiting_freq_b_hz is not None:
+                t_b = f"@{mc.limiting_temp_b_c:+.0f}°C" if mc.limiting_temp_b_c is not None else ""
+                b_str += f" ({mc.limiting_freq_b_hz/1e6:.1f} MHz{t_b})"
+
+            if mc.delta_available and mc.worst_delta is not None:
+                d_str = f"{mc.worst_delta:+.3g} {mc.units_delta}"
+                note_str = mc.delta_qualification
+            else:
+                d_str = "Unavailable"
+                note_str = mc.delta_unavailable_reason or "Unavailable"
+
+            if m_name == "ADC_CLIPPING_HEADROOM" and mc.metadata:
+                aa = mc.metadata.get("adc_a") or {}
+                ab = mc.metadata.get("adc_b") or {}
+                if aa or ab:
+                    note_str += (
+                        f" | ADC A={aa.get('adc_id', '-')} (fs={float(aa.get('adc_fs_hz', 0))/1e9:.2g}G), "
+                        f"B={ab.get('adc_id', '-')} (fs={float(ab.get('adc_fs_hz', 0))/1e9:.2g}G)"
+                    )
+
+            metric_rows.append(
+                {
+                    "metric": m_name,
+                    "plane": mc.reference_plane,
+                    "reduction": mc.reduction_kind,
+                    "a": f"{a_str} [{mc.evidence_qual_a}]",
+                    "b": f"{b_str} [{mc.evidence_qual_b}]",
+                    "delta": d_str,
+                    "note": note_str,
+                }
+            )
+        metric_cols = [
+            {"name": "metric", "label": "Metric", "field": "metric", "align": "left"},
+            {"name": "plane", "label": "Plane", "field": "plane", "align": "left"},
+            {"name": "reduction", "label": "Red.", "field": "reduction", "align": "center"},
+            {"name": "a", "label": f"A ({cmp_rec.design_a_name})", "field": "a", "align": "right"},
+            {"name": "b", "label": f"B ({cmp_rec.design_b_name})", "field": "b", "align": "right"},
+            {"name": "delta", "label": "Delta (B − A)", "field": "delta", "align": "right"},
+            {"name": "note", "label": "Qualification / Availability", "field": "note", "align": "left"},
+        ]
+        ui.label("System Metric Comparison").classes("text-sm font-bold text-slate-800 mt-1")
+        ui.table(columns=metric_cols, rows=metric_rows, row_key="metric", pagination={"rowsPerPage": 0}).props(
+            "flat bordered dense hide-bottom"
+        ).classes("w-full mb-2")
+
+        # Governing Target Verdicts
+        if cmp_rec.target_rows_a or cmp_rec.target_rows_b:
+            ui.label("Target Verdicts").classes("text-sm font-bold text-slate-800 mt-1")
+            map_a = {r.metric: r for r in cmp_rec.target_rows_a}
+            map_b = {r.metric: r for r in cmp_rec.target_rows_b}
+            all_t_metrics = list(dict.fromkeys([*map_a.keys(), *map_b.keys()]))
+            t_rows: list[dict[str, Any]] = []
+            for m_k in all_t_metrics:
+                ra = map_a.get(m_k)
+                rb = map_b.get(m_k)
+                ref_r = ra or rb
+                lim_s = f"{ref_r.operator} {ref_r.limit:g} {ref_r.unit}" if (ref_r and ref_r.limit is not None) else "-"
+                t_rows.append(
+                    {
+                        "metric": m_k,
+                        "limit": lim_s,
+                        "a_val": (
+                            f"{ra.nominal_value:.2f} {ra.unit} ({ra.nominal_margin:+.2f}) [{ra.status.value} / {ra.evidence_qualification}]"
+                            if (ra and ra.nominal_value is not None and ra.nominal_margin is not None)
+                            else (f"{ra.status.value} [{ra.evidence_qualification}]" if ra else "—")
+                        ),
+                        "b_val": (
+                            f"{rb.nominal_value:.2f} {rb.unit} ({rb.nominal_margin:+.2f}) [{rb.status.value} / {rb.evidence_qualification}]"
+                            if (rb and rb.nominal_value is not None and rb.nominal_margin is not None)
+                            else (f"{rb.status.value} [{rb.evidence_qualification}]" if rb else "—")
+                        ),
+                    }
+                )
+            t_cols = [
+                {"name": "metric", "label": "Target", "field": "metric", "align": "left"},
+                {"name": "limit", "label": "Limit", "field": "limit", "align": "right"},
+                {"name": "a_val", "label": f"A ({cmp_rec.design_a_name})", "field": "a_val", "align": "left"},
+                {"name": "b_val", "label": f"B ({cmp_rec.design_b_name})", "field": "b_val", "align": "left"},
+            ]
+            ui.table(columns=t_cols, rows=t_rows, row_key="metric", pagination={"rowsPerPage": 0}).props(
+                "flat bordered dense hide-bottom"
+            ).classes("w-full mb-2")
+
+        # Interactive Comparison Trace Plot
+        avail_metrics = list(cmp_rec.metrics.keys())
+        if session.compare.selected_metric not in avail_metrics and avail_metrics:
+            session.compare.selected_metric = avail_metrics[0]
+        with ui.row().classes("items-center gap-2 mt-1 mb-1"):
+            ui.select(
+                options=avail_metrics,
+                value=session.compare.selected_metric,
+                label="Trace Metric",
+                on_change=lambda e: (setattr(session.compare, "selected_metric", str(e.value)), _update_cmp_plot()),
+            ).props("outlined dense").classes("w-56")
+        cmp_plot_local = ui.plotly(plot_comparison_traces(cmp_rec, session.compare.selected_metric)).classes("w-full")
+        nonlocal cmp_plot
+        cmp_plot = cmp_plot_local
+
+        # Stage & Topology Comparison
+        if cmp_rec.stage_diff_available and session.compare.last_chain_diff is not None and session.compare.last_details_b is not None:
+            sd = session.compare.last_chain_diff
+            det_b = session.compare.last_details_b
+            ui.label("Same-Lineage ID-Aligned Stage Diff & Overlaid Level Ladder").classes(
+                "text-sm font-bold text-slate-800 mt-2"
+            )
+            diff_rows = [
+                {
+                    "stage_id": s.stage_id,
+                    "kind": s.kind,
+                    "status": "+".join(s.flags).upper(),
+                    "ga_delta": f"{s.g_a_db_delta:+.2f}" if s.g_a_db_delta is not None else "—",
+                    "nf_delta": f"{s.cum_nf_db_delta:+.2f}" if s.cum_nf_db_delta is not None else "—",
+                    "iip3_delta": f"{s.cum_iip3_dbm_delta:+.2f}" if s.cum_iip3_dbm_delta is not None else "—",
+                    "changes": ", ".join(f"{k}: {v[0]}->{v[1]}" for k, v in s.changed_params.items()) or "-",
+                }
+                for s in sd.stage_diffs
+            ]
+            diff_cols = [
+                {"name": "stage_id", "label": "Node ID", "field": "stage_id", "align": "left"},
+                {"name": "kind", "label": "Kind", "field": "kind", "align": "left"},
+                {"name": "status", "label": "Status", "field": "status", "align": "center"},
+                {"name": "ga_delta", "label": "Δ G_A (dB)", "field": "ga_delta", "align": "right"},
+                {"name": "nf_delta", "label": "Δ Cum NF", "field": "nf_delta", "align": "right"},
+                {"name": "iip3_delta", "label": "Δ Cum IIP3", "field": "iip3_delta", "align": "right"},
+                {"name": "changes", "label": "Param Diffs", "field": "changes", "align": "left"},
+            ]
+            ui.table(columns=diff_cols, rows=diff_rows, row_key="stage_id", pagination={"rowsPerPage": 0}).props(
+                "flat bordered dense hide-bottom"
+            ).classes("w-full mb-2")
+            ui.plotly(
+                plot_level_ladder(
+                    sd.chain_b,
+                    det_b[1],
+                    freq_idx=sd.ref_freq_idx,
+                    max_blocker_dbm=float(cmp_rec.common_scenario.max_blocker_dbm if cmp_rec.common_scenario else -30.0),
+                    diff_result=sd,
+                    show_baseline_overlay=True,
+                    adc_interface=det_b[3],
+                )
+            ).classes("w-full")
+        elif session.compare.last_details_a is not None and session.compare.last_details_b is not None:
+            det_a = session.compare.last_details_a
+            det_b = session.compare.last_details_b
+            ui.label(
+                "Independent topologies (distinct lineages) — comparing system metrics above and individual Level Ladders below."
+            ).classes("text-xs text-slate-600 bg-slate-100 rounded px-2 py-1 mt-2")
+            slot_a = session.slots[src_a[4:]]
+            slot_b = session.slots[src_b[4:]]
+            blk = float(cmp_rec.common_scenario.max_blocker_dbm if cmp_rec.common_scenario else -30.0)
+            with ui.row().classes("w-full gap-2 flex-wrap mt-1"):
+                ui.plotly(
+                    plot_level_ladder(
+                        slot_a.doc.chain,
+                        det_a[1],
+                        freq_idx=det_a[1].freqs_rf_hz.size // 2,
+                        max_blocker_dbm=blk,
+                        adc_interface=det_a[3],
+                    )
+                ).classes("flex-1 min-w-[420px]")
+                ui.plotly(
+                    plot_level_ladder(
+                        slot_b.doc.chain,
+                        det_b[1],
+                        freq_idx=det_b[1].freqs_rf_hz.size // 2,
+                        max_blocker_dbm=blk,
+                        adc_interface=det_b[3],
+                    )
+                ).classes("flex-1 min-w-[420px]")
+
+    def _swap_ab() -> None:
+        session.compare.source_a, session.compare.source_b = session.compare.source_b, session.compare.source_a
+        _run_and_refresh()
+
+    def _update_cmp_plot() -> None:
+        if cmp_plot is not None and session.compare.last_comparison is not None:
+            cmp_plot.update_figure(plot_comparison_traces(session.compare.last_comparison, session.compare.selected_metric))
+
+    def _render_common_scenario_controls() -> None:
+        src_a = session.compare.source_a or ""
+        src_b = session.compare.source_b or ""
+        slot_a = session.slots.get(src_a[4:]) if src_a.startswith("doc:") else None
+        slot_b = session.slots.get(src_b[4:]) if src_b.startswith("doc:") else None
+        if slot_a is None or slot_b is None:
+            return
+        if session.compare.common_scenario is None:
+            session.compare.common_scenario = slot_a.doc.scenario.model_copy(deep=True)
+        if session.compare.governing_targets is None:
+            session.compare.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
+
+        scen = session.compare.common_scenario
+        gov = session.compare.governing_targets
+        f_lo_mhz = float((scen.f_min_hz or (scen.freqs_hz or [2.1e9])[0]) / 1e6)
+        f_hi_mhz = float((scen.f_max_hz or (scen.freqs_hz or [2.3e9])[-1]) / 1e6)
+
+        def _upd_scen(**kw: Any) -> None:
+            assert session.compare.common_scenario is not None
+            session.compare.common_scenario = session.compare.common_scenario.model_copy(update=kw)
+
+        with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
+            with ui.card().classes("flex-1 min-w-[340px] p-2.5 border border-slate-200"):
+                with ui.row().classes("w-full items-center justify-between mb-1"):
+                    ui.label("Common Operating Scenario (Comparison Only)").classes("text-xs font-bold text-slate-800")
+                    with ui.row().classes("gap-1"):
+                        ui.button("Seed from A", on_click=lambda: (session.seed_common_scenario_from("a"), _run_and_refresh())).props("flat dense size=sm no-caps")
+                        ui.button("Seed from B", on_click=lambda: (session.seed_common_scenario_from("b"), _run_and_refresh())).props("flat dense size=sm no-caps")
+                with ui.row().classes("w-full gap-1.5 flex-wrap"):
+                    ui.number("f_min (MHz)", value=f_lo_mhz, min=0.1, on_change=lambda e: _upd_scen(f_min_hz=float(e.value or f_lo_mhz) * 1e6, freqs_hz=None)).props("outlined dense").classes("w-28")
+                    ui.number("f_max (MHz)", value=f_hi_mhz, min=0.2, on_change=lambda e: _upd_scen(f_max_hz=float(e.value or f_hi_mhz) * 1e6, freqs_hz=None)).props("outlined dense").classes("w-28")
+                    ui.number("RBW (kHz)", value=float(scen.rbw_hz) / 1e3, min=0.001, on_change=lambda e: _upd_scen(rbw_hz=float(e.value or 1.0) * 1e3)).props("outlined dense").classes("w-24")
+                    ui.number("RTBW (MHz)", value=float(scen.rtbw_hz) / 1e6, min=0.001, on_change=lambda e: _upd_scen(rtbw_hz=float(e.value or 10.0) * 1e6)).props("outlined dense").classes("w-24")
+                    ui.number("Temp (°C)", value=float(scen.temp_c or 25.0), on_change=lambda e: _upd_scen(temp_c=float(e.value or 25.0), headroom_temp_c=float(e.value or 25.0))).props("outlined dense").classes("w-24")
+                    ui.number("Blk (dBm)", value=float(scen.max_blocker_dbm), on_change=lambda e: _upd_scen(max_blocker_dbm=float(e.value or -30.0), p_avail_s_dbm=float(e.value or -30.0))).props("outlined dense").classes("w-24")
+                    ui.select({"incoherent": "Incoherent", "coherent": "Coherent"}, value=scen.linearity_mode or scen.conservatism.linearity_mode, label="IIP3", on_change=lambda e: _upd_scen(linearity_mode=e.value, conservatism=scen.conservatism.model_copy(update={"linearity_mode": e.value}))).props("outlined dense").classes("w-28")
+
+            with ui.card().classes("flex-1 min-w-[340px] p-2.5 border border-slate-200"):
+                with ui.row().classes("w-full items-center justify-between mb-1"):
+                    ui.label("Governing Target Set (Distinct from Scenario)").classes("text-xs font-bold text-slate-800")
+                    ui.select(
+                        options={"a": "Use A's Targets", "b": "Use B's Targets", "custom": "Custom"},
+                        value=session.compare.governing_source,
+                        on_change=lambda e: _set_gov_source(str(e.value), slot_a, slot_b),
+                    ).props("outlined dense").classes("w-40")
+                enabled_txt = ", ".join(gov.enabled_targets) if gov.enabled_targets else "None"
+                ui.label(f"Enabled: {enabled_txt}").classes("text-[11px] text-slate-600")
+                if "MDS" in gov.enabled_targets and gov.spec.target_mds_dbm is not None:
+                    ui.number(
+                        "Governing MDS Limit (dBm)",
+                        value=float(gov.spec.target_mds_dbm),
+                        on_change=lambda e: _upd_gov_mds(float(e.value)) if e.value is not None else None,
+                    ).props("outlined dense").classes("w-44 mt-1")
+                if "RF_DELAY_PHASE" in gov.enabled_targets and gov.max_rf_delay_phase_deg is not None:
+                    ui.number(
+                        "Governing RF Delay Limit (deg)",
+                        value=float(gov.max_rf_delay_phase_deg),
+                        on_change=lambda e: _upd_gov_rf_delay(float(e.value)) if e.value is not None else None,
+                    ).props("outlined dense").classes("w-48 mt-1")
+
+    def _set_gov_source(src: str, slot_a: Any, slot_b: Any) -> None:
+        session.compare.governing_source = src  # type: ignore[assignment]
+        if src == "a":
+            session.compare.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
+        elif src == "b":
+            session.compare.governing_targets = slot_b.doc.requirements.model_copy(deep=True)
+        _run_and_refresh()
+
+    def _upd_gov_mds(val: float) -> None:
+        if session.compare.governing_targets is None:
+            return
+        session.compare.governing_source = "custom"
+        g = session.compare.governing_targets
+        session.compare.governing_targets = g.model_copy(
+            update={"spec": g.spec.model_copy(update={"target_mds_dbm": float(val)})}
+        )
+
+    def _upd_gov_rf_delay(val: float) -> None:
+        if session.compare.governing_targets is None:
+            return
+        session.compare.governing_source = "custom"
+        g = session.compare.governing_targets
+        session.compare.governing_targets = g.model_copy(update={"max_rf_delay_phase_deg": float(val)})
+
+    def refresh_compare() -> None:
+        compare_body.refresh()
+
+    compare_body()
+    return refresh_compare

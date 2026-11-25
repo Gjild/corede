@@ -1590,6 +1590,104 @@ def bypass_stage(chain: Chain, node_id: str, bypassed: bool = True) -> Chain:
     return chain.model_copy(update={"stages": new_stages})
 
 
+def replace_stage_preserving_id(chain: Chain, node_id: str, new_stage: RFNode) -> Chain:
+    """Return a new Chain replacing stage ``node_id`` while preserving its logical stage ID."""
+    preserved = new_stage if new_stage.id == node_id else new_stage.model_copy(update={"id": node_id})
+    return replace_stage(chain, node_id, preserved)
+
+
+def move_stage(chain: Chain, node_id: str, delta: int) -> Chain:
+    """Return a new Chain with stage ``node_id`` shifted by ``delta`` positions."""
+    stages = list(chain.stages)
+    idx = next((i for i, s in enumerate(stages) if s.id == node_id), None)
+    if idx is None:
+        raise KeyError(f"Stage id '{node_id}' not found in Chain '{chain.name}'.")
+    new_idx = idx + delta
+    if not (0 <= new_idx < len(stages)):
+        return chain
+    stages[idx], stages[new_idx] = stages[new_idx], stages[idx]
+    return chain.model_copy(update={"stages": stages})
+
+
+def delete_stage(chain: Chain, node_id: str) -> Chain:
+    """Return a new Chain with stage ``node_id`` removed."""
+    if not any(s.id == node_id for s in chain.stages):
+        raise KeyError(f"Stage id '{node_id}' not found in Chain '{chain.name}'.")
+    return chain.model_copy(update={"stages": [s for s in chain.stages if s.id != node_id]})
+
+
+def create_generic_stage(
+    kind: str,
+    stage_id: str,
+    *,
+    f_min_hz: float = 2.1e9,
+    f_max_hz: float = 2.3e9,
+    filter_topology: Literal["butterworth", "chebyshev", "bessel"] = "butterworth",
+) -> RFNode:
+    """Construct a generic estimated stage of ``kind`` for routine stage insertion/replacement."""
+    norm = kind.strip().lower()
+    if norm == "adc":
+        raise ValueError("ADC is a terminal chain endpoint; use Chain.adc / create_generic_adc instead.")
+    if norm == "lna":
+        return GenericLNA(stage_id, gain_db=16.0, nf_db=1.8, iip3_dbm=14.0, p1db_dbm=2.0, dc_power_w=0.45)
+    if norm == "filter":
+        f_lo = max(1e5, 0.92 * float(f_min_hz))
+        f_hi = max(f_lo + 1e6, 1.08 * float(f_max_hz))
+        if filter_topology == "chebyshev":
+            return ChebyshevFilter(stage_id, f_low_hz=f_lo, f_high_hz=f_hi, order=5, insertion_loss_db=1.5)
+        if filter_topology == "bessel":
+            return BesselFilter(stage_id, f_low_hz=f_lo, f_high_hz=f_hi, order=5, insertion_loss_db=1.5)
+        return ButterworthFilter(stage_id, f_low_hz=f_lo, f_high_hz=f_hi, order=5, insertion_loss_db=1.5)
+    if norm == "mixer":
+        lo_hz = float(f_max_hz) + (0.7e9 if f_max_hz <= 6.0e9 else 6.0e9)
+        return GenericMixer(
+            stage_id,
+            lo_freq_hz=lo_hz,
+            lo_side="high",
+            conversion_gain_db=-7.5,
+            nf_db=8.0,
+            nf_spec_type="ssb",
+            r_irm_db=20.0,
+            iip3_dbm=22.0,
+            p1db_dbm=12.0,
+        )
+    if norm in ("dsa", "attenuator"):
+        return GenericDSA(stage_id, attenuation_db=3.0, min_loss_db=0.5, step_db=0.5, iip3_dbm=52.0)
+    if norm == "balun":
+        return GenericBalun(stage_id, impedance_ratio_nz=2.0, insertion_loss_db=0.8)
+    if norm == "limiter":
+        return GenericLimiter(stage_id, insertion_loss_db=0.5, clamping_threshold_dbm=10.0)
+    if norm == "switch":
+        return GenericSwitch(stage_id, insertion_loss_db=0.6, isolation_db=50.0)
+    if norm == "cable":
+        return CoaxCable(stage_id, length_m=1.0)
+    raise ValueError(f"Unsupported generic stage kind: {kind!r}.")
+
+
+def create_generic_adc(
+    adc_id: str = "adc1",
+    *,
+    fs_hz: float = 3.0e9,
+    f_adc_bw_hz: float | None = None,
+    name: str = "Generic RF/IF ADC",
+) -> ADC:
+    """Construct a standard estimated terminal ADC endpoint."""
+    bw = float(f_adc_bw_hz) if f_adc_bw_hz is not None else max(2.5e9, 1.5 * float(fs_hz))
+    return ADC(
+        id=adc_id,
+        name=name,
+        fidelity=Fidelity.ESTIMATED,
+        fs_hz=float(fs_hz),
+        p_fs_dbm=10.0,
+        z_in_diff_ohm=100.0,
+        nsd_dbfs_hz=-153.0,
+        enob=10.5,
+        f_adc_bw_hz=bw,
+        sfdr_db=76.0,
+        dc_power_w=2.5,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Parametric Component Factory (Fidelity.ESTIMATED)
 # ---------------------------------------------------------------------------

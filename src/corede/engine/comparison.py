@@ -12,8 +12,10 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from corede.engine.compare import diff_chains
-from corede.engine.compliance import ComplianceRow
+from corede.engine.cascade import ADCInterfaceResult, CascadeResult
+from corede.engine.coherence import CoherenceResult
+from corede.engine.compare import ChainDiffResult, diff_chains
+from corede.engine.compliance import ComplianceResult, ComplianceRow
 from corede.engine.document import (
     DesignDocument,
     DesignRequirements,
@@ -137,6 +139,8 @@ def _worst_from_series(
     vals: list[float | None],
     temps: list[float],
     reduction: Literal["max", "min", "point"],
+    *,
+    limiting_temp_override: float | None = None,
 ) -> tuple[float | None, float | None, float | None]:
     valid = [(f, v) for f, v in zip(freqs, vals) if v is not None and math.isfinite(float(v))]
     if not valid:
@@ -147,7 +151,10 @@ def _worst_from_series(
         f_w, v_w = max(valid, key=lambda item: float(item[1]))
     else:
         f_w, v_w = min(valid, key=lambda item: float(item[1]))
-    t_w = float(temps[0]) if len(temps) == 1 else (float(max(temps)) if temps else None)
+    if limiting_temp_override is not None:
+        t_w: float | None = float(limiting_temp_override)
+    else:
+        t_w = float(temps[0]) if len(temps) == 1 else (float(max(temps)) if temps else None)
     return float(v_w), float(f_w), t_w
 
 
@@ -202,8 +209,20 @@ def _compare_metric_pair(
     mb = rec_b.metrics[metric]
     red = _METRIC_REDUCTION[metric]
 
-    wa, fa, ta = _worst_from_series(ma.freqs_hz, ma.values, ma.evaluated_temps_c, red)
-    wb, fb, tb = _worst_from_series(mb.freqs_hz, mb.values, mb.evaluated_temps_c, red)
+    wa, fa, ta = _worst_from_series(
+        ma.freqs_hz,
+        ma.values,
+        ma.evaluated_temps_c,
+        red,
+        limiting_temp_override=ma.metadata.get("limiting_temp_c"),
+    )
+    wb, fb, tb = _worst_from_series(
+        mb.freqs_hz,
+        mb.values,
+        mb.evaluated_temps_c,
+        red,
+        limiting_temp_override=mb.metadata.get("limiting_temp_c"),
+    )
 
     cond_err = _condition_mismatch_reason(metric, rec_a, rec_b, ma, mb) if strict_conditions else None
     if cond_err is not None:
@@ -336,8 +355,20 @@ def _compare_metric_pair(
             delta_qualification="incomplete",
         )
 
-    c_wa, c_fa, c_ta = _worst_from_series(common_f, vals_a, ma.evaluated_temps_c, red)
-    c_wb, c_fb, c_tb = _worst_from_series(common_f, vals_b, mb.evaluated_temps_c, red)
+    c_wa, c_fa, c_ta = _worst_from_series(
+        common_f,
+        vals_a,
+        ma.evaluated_temps_c,
+        red,
+        limiting_temp_override=ma.metadata.get("limiting_temp_c"),
+    )
+    c_wb, c_fb, c_tb = _worst_from_series(
+        common_f,
+        vals_b,
+        mb.evaluated_temps_c,
+        red,
+        limiting_temp_override=mb.metadata.get("limiting_temp_c"),
+    )
     w_delta = float(c_wb - c_wa) if (c_wa is not None and c_wb is not None) else None
 
     return MetricComparison(
@@ -411,7 +442,7 @@ def compare_as_evaluated(
     )
 
 
-def compare_common_scenario(
+def compare_common_scenario_with_details(
     doc_a: DesignDocument,
     doc_b: DesignDocument,
     *,
@@ -420,26 +451,33 @@ def compare_common_scenario(
     decision_note: DecisionNote | None = None,
     embed_snapshots: bool = True,
     mode: Literal["guided", "legacy"] = "guided",
-) -> ComparisonRecord:
-    """Evaluate both designs on one shared resolved grid under common_scenario & governing_targets."""
+) -> tuple[
+    ComparisonRecord,
+    tuple[SharedEvaluationRecord, CascadeResult, CoherenceResult, ADCInterfaceResult | None, ComplianceResult],
+    tuple[SharedEvaluationRecord, CascadeResult, CoherenceResult, ADCInterfaceResult | None, ComplianceResult],
+    ChainDiffResult | None,
+]:
+    """Evaluate both designs on one shared grid and return (ComparisonRecord, details_a, details_b, chain_diff)."""
     _, grid_a = resolve_evaluation_grid(doc_a.chain, common_scenario)
     _, grid_b = resolve_evaluation_grid(doc_b.chain, common_scenario)
     shared_grid = np.unique(np.round(np.concatenate([grid_a, grid_b]), decimals=3))
 
-    rec_a, *_ = evaluate_design_with_details(
+    det_a = evaluate_design_with_details(
         doc_a,
         scenario_override=common_scenario,
         targets_override=governing_targets,
         mode=mode,
         forced_eval_grid_hz=shared_grid,
     )
-    rec_b, *_ = evaluate_design_with_details(
+    det_b = evaluate_design_with_details(
         doc_b,
         scenario_override=common_scenario,
         targets_override=governing_targets,
         mode=mode,
         forced_eval_grid_hz=shared_grid,
     )
+    rec_a = det_a[0]
+    rec_b = det_b[0]
 
     metrics = {
         m: _compare_metric_pair(m, rec_a, rec_b, strict_conditions=True)
@@ -448,6 +486,7 @@ def compare_common_scenario(
     }
 
     stage_diff_payload: dict[str, Any] | None = None
+    chain_diff_obj: ChainDiffResult | None = None
     same_lineage = doc_a.lineage_id == doc_b.lineage_id
     if same_lineage:
         try:
@@ -458,6 +497,7 @@ def compare_common_scenario(
                 max_blocker_dbm=common_scenario.max_blocker_dbm,
                 conservatism=common_scenario.conservatism,
             )
+            chain_diff_obj = sd
             stage_diff_payload = {
                 "added_ids": sd.added_ids,
                 "removed_ids": sd.removed_ids,
@@ -467,6 +507,7 @@ def compare_common_scenario(
             }
         except Exception:
             stage_diff_payload = None
+            chain_diff_obj = None
 
     snap_a: DesignDocument | None = None
     snap_b: DesignDocument | None = None
@@ -484,7 +525,7 @@ def compare_common_scenario(
         snap_a = doc_a.model_copy(update={"artifacts": arts_a, "evidence_bindings": binds_a}, deep=True)
         snap_b = doc_b.model_copy(update={"artifacts": arts_b, "evidence_bindings": binds_b}, deep=True)
 
-    return ComparisonRecord(
+    cmp_rec = ComparisonRecord(
         mode="common_scenario",
         replay_capability="replayable" if (snap_a is not None and snap_b is not None) else "inspection_only",
         design_a_id=rec_a.design_id,
@@ -508,6 +549,29 @@ def compare_common_scenario(
         snapshot_b=snap_b,
         decision_note=decision_note,
     )
+    return cmp_rec, det_a, det_b, chain_diff_obj
+
+
+def compare_common_scenario(
+    doc_a: DesignDocument,
+    doc_b: DesignDocument,
+    *,
+    common_scenario: EvaluationScenario,
+    governing_targets: DesignRequirements,
+    decision_note: DecisionNote | None = None,
+    embed_snapshots: bool = True,
+    mode: Literal["guided", "legacy"] = "guided",
+) -> ComparisonRecord:
+    """Evaluate both designs on one shared resolved grid under common_scenario & governing_targets."""
+    return compare_common_scenario_with_details(
+        doc_a,
+        doc_b,
+        common_scenario=common_scenario,
+        governing_targets=governing_targets,
+        decision_note=decision_note,
+        embed_snapshots=embed_snapshots,
+        mode=mode,
+    )[0]
 
 
 def _float_match(a: float | None, b: float | None, *, tol: float = 1e-9) -> bool:

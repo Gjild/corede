@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from nicegui import ui
+from nicegui import background_tasks, run, ui
 
 from corede.designs.presets.cosite_coherence import (
     elint_dual_superhet_array,
@@ -77,8 +77,10 @@ from corede.engine import (
     build_chain_digest,
     build_evaluation_identity,
     bypass_stage,
+    classify_chain_topology,
     compute_budget,
     compute_supply_rail_rollup,
+    create_generic_adc,
     diff_before_after_evb,
     diff_chains,
     eligible_sweep_fields,
@@ -86,6 +88,7 @@ from corede.engine import (
     evaluate_coherence,
     evaluate_compliance,
     evaluate_cosite,
+    evaluate_design_with_details,
     evaluate_lpi_audit,
     evaluate_scan_budget,
     evaluate_tdoa_budget,
@@ -118,6 +121,7 @@ from corede.render import (
     plot_agc_sweep,
     plot_aoa_tdoa_breakdown,
     plot_bottleneck_breakdown,
+    plot_coherence_phase_mechanisms,
     plot_cosite_desense_breakdown,
     plot_empty_state,
     plot_frequency_response,
@@ -137,6 +141,14 @@ from corede.render import (
 )
 from corede.render.plots import evaluate_reference_adc
 from corede.render.report import report_scenario_id
+from corede.ui.compare_view import build_compare_panel
+from corede.ui.session import OpenDesignSlot, WorkbenchSession
+from corede.ui.stage_editor import (
+    open_add_stage_dialog,
+    render_adc_drawer_actions,
+    render_stage_structural_actions,
+)
+from corede.ui.wizard import open_new_design_wizard
 from corede.ui.workspace import EvaluationView, WorkspaceSettings, WorkspaceSidecar, chain_from_payload, chain_payload
 
 _PKG_ROOT = Path(__file__).resolve().parents[1]  # src/corede (bundled parts/ data lives here)
@@ -446,6 +458,7 @@ class WorkbenchState:
         state.active_tab = snapshot.active_tab if snapshot.active_tab in _WORKBENCH_TABS else "ladder"
         state.show_baseline_overlay_tab1 = snapshot.show_baseline_overlay
         state.recompute_hot_path()
+
         return state
 
     def clear_lazy_domain_caches(self) -> None:
@@ -1201,6 +1214,277 @@ def index() -> None:
     )
     state.recompute_hot_path()
 
+    # Milestone 2 multi-document session (alongside legacy WorkbenchState)
+    session = WorkbenchSession()
+    page_client = ui.context.client
+    compare_refresh_fn: Any = None
+    coherence_mechanisms_plot: ui.plotly | None = None
+
+    def _sync_legacy_state_from_slot(slot: OpenDesignSlot) -> None:
+        """Mirror an evaluated OpenDesignSlot into WorkbenchState for existing plot/table renderers."""
+        doc = slot.doc
+        state.chain = doc.chain
+        state.spec = doc.requirements.spec
+        state.requirement_source = doc.name
+        state.max_blocker_dbm = float(doc.scenario.max_blocker_dbm)
+        state.temp_c = float(doc.scenario.temp_c if doc.scenario.temp_c is not None else 25.0)
+        state.conservatism = doc.scenario.conservatism
+        state.linearity_mode = doc.scenario.linearity_mode or doc.scenario.conservatism.linearity_mode
+        state.selected_stage_id = slot.selected_stage_id
+        state.last_selected_stage_id = slot.last_selected_stage_id
+        state.df_n_antennas = int(doc.coherence.n_antennas)
+        state.df_n_channels = int(doc.coherence.n_channels)
+        state.df_baseline_m = float(doc.coherence.baseline_m)
+        state.df_agc_mode = doc.coherence.agc_mode
+        state.df_clock_skew_ps = float(
+            max(doc.coherence.per_channel_clock_skew_ps) if doc.coherence.per_channel_clock_skew_ps else 0.0
+        )
+        state.df_tdoa_sync_ns = float(doc.coherence.tdoa_clock_sync_ns)
+        state.df_signal_power_dbm = float(doc.coherence.signal_power_dbm)
+        if slot.last_record is not None and slot.last_record.evaluated_grid_hz:
+            state.freqs_hz = np.asarray(slot.last_record.evaluated_grid_hz, dtype=float)
+        elif doc.scenario.freqs_hz is not None:
+            state.freqs_hz = np.asarray(doc.scenario.freqs_hz, dtype=float)
+        else:
+            state.freqs_hz = np.linspace(
+                float(doc.scenario.f_min_hz or 2.1e9),
+                float(doc.scenario.f_max_hz or 2.3e9),
+                int(doc.scenario.n_points),
+            )
+        state.freq_idx = max(0, min(doc.reference_view.freq_idx, state.freqs_hz.size - 1))
+        state.ladder_corner_c = doc.reference_view.ladder_corner_c
+        if slot.last_cascade is not None:
+            state.result = slot.last_cascade
+            state.adc_interface = slot.last_adc_res
+            state.adc_interface_unavailable = (
+                slot.last_record.metrics["ADC_CLIPPING_HEADROOM"].unavailable_reason
+                if (slot.last_record and "ADC_CLIPPING_HEADROOM" in slot.last_record.metrics)
+                else None
+            )
+            state.coherence_result = slot.last_coherence
+            state.compliance_result = slot.last_compliance
+            state.rail_rollup = compute_supply_rail_rollup(doc.chain)
+            # Keep a self-diff for table/ladder renderers without cross-lineage matching
+            state.diff_result = diff_chains(
+                doc.chain,
+                doc.chain,
+                state.freqs_hz,
+                ref_freq_idx=state.freq_idx,
+                max_blocker_dbm=state.max_blocker_dbm,
+                linearity_mode=state.linearity_mode,
+                temp_c=state.temp_c,
+                conservatism=state.conservatism,
+            )
+            state.table_data = build_stage_table(
+                doc.chain,
+                slot.last_cascade,
+                freq_idx=state.freq_idx,
+                max_blocker_dbm=state.max_blocker_dbm,
+                diff_result=None,
+            )
+            if slot.last_record is not None:
+                state.warnings = list(slot.last_record.warnings)
+                state.tagged_warnings = [("Guided", doc.name, w) for w in slot.last_record.warnings]
+
+    def _schedule_slot_eval(slot_id: str) -> None:
+        slot = session.slots.get(slot_id)
+        if slot is None:
+            return
+        ticket = session.begin_evaluation(slot_id)
+        doc_snap = slot.doc
+        mode_snap = slot.eval_mode
+
+        async def _worker() -> None:
+            outcome = None
+            err: str | None = None
+            try:
+                outcome = await run.io_bound(evaluate_design_with_details, doc_snap, mode=mode_snap)
+            except Exception as exc:
+                err = str(exc)
+            if getattr(page_client, "is_deleted", False):
+                return
+            with page_client:
+                committed = session.commit_evaluation(ticket, outcome, error=err)
+                if not committed:
+                    return
+                if session.active_slot_id == slot_id:
+                    active_sl = session.slots[slot_id]
+                    _sync_legacy_state_from_slot(active_sl)
+                    _sync_dependent_controls()
+                    _build_or_update_stage_strip()
+                    drawer_content.refresh()
+                    _update_active_tab_visuals()
+                open_docs_bar.refresh()
+
+        background_tasks.create(_worker(), name=f"eval-{slot_id}")
+
+    def _activate_slot(slot_id: str, *, evaluate_if_needed: bool = False) -> None:
+        slot = session.switch_slot(slot_id)
+        if evaluate_if_needed and (slot.last_record is None or slot.result_stale):
+            session.evaluate_slot_sync(slot_id)
+        _sync_legacy_state_from_slot(slot)
+        _sync_dependent_controls()
+        _build_or_update_stage_strip()
+        drawer_content.refresh()
+        open_docs_bar.refresh()
+        _update_active_tab_visuals()
+        _reset_plotly_autorange()
+
+    def _on_guided_slot_mutated(slot_id: str) -> None:
+        slot = session.slots.get(slot_id)
+        if slot is None:
+            return
+        if session.active_slot_id == slot_id:
+            _sync_legacy_state_from_slot(slot)
+            _build_or_update_stage_strip()
+            drawer_content.refresh()
+            diagnosis_strip.refresh()
+            kpi_strip.refresh()
+        open_docs_bar.refresh()
+        _schedule_slot_eval(slot_id)
+
+    def _open_new_design() -> None:
+        open_new_design_wizard(
+            session,
+            on_created=lambda sl: _activate_slot(sl.slot_id, evaluate_if_needed=False),
+        )
+
+    def _save_active_slot() -> None:
+        sl = session.active_slot
+        if sl is None:
+            _download_workspace()
+            return
+        try:
+            raw_json, fname, unresolved = session.save_slot_json(sl.slot_id)
+            ui.download(raw_json.encode("utf-8"), filename=fname)
+            open_docs_bar.refresh()
+            if unresolved:
+                ui.notify(f"Saved with unresolved legacy assets: {', '.join(unresolved)}", type="warning")
+            else:
+                ui.notify(f"Saved '{sl.doc.name}' as {fname}.", type="positive")
+        except Exception as exc:
+            ui.notify(f"Save error: {exc}", type="negative")
+
+    def _fork_active_slot() -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
+            ui.label("Save as New Design (Fork)").classes("text-base font-bold text-slate-900 mb-2")
+            name_in = ui.input("New Design Name", value=f"{sl.doc.name} (Fork)").props("outlined dense").classes("w-full mb-3")
+
+            def _do_fork() -> None:
+                forked = session.fork_slot(sl.slot_id, new_name=str(name_in.value or "").strip() or None)
+                dlg.close()
+                _activate_slot(forked.slot_id, evaluate_if_needed=False)
+                ui.notify(f"Forked '{forked.doc.name}' (lineage preserved).", type="positive")
+
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                ui.button("Create Fork", icon="call_split", on_click=_do_fork).props("unelevated color=primary dense")
+        dlg.open()
+
+    def _confirm_close_slot(slot_id: str) -> None:
+        sl = session.slots.get(slot_id)
+        if sl is None:
+            return
+        if not sl.is_dirty:
+            session.close_slot(slot_id)
+            if session.active_slot is not None:
+                _sync_legacy_state_from_slot(session.active_slot)
+                _build_or_update_stage_strip()
+            open_docs_bar.refresh()
+            _update_active_tab_visuals()
+            return
+        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
+            ui.label("Unsaved Changes").classes("text-base font-bold text-slate-900")
+            ui.label(f"Design '{sl.doc.name}' has unsaved edits. Close anyway or save first?").classes(
+                "text-xs text-slate-600 mt-1 mb-3"
+            )
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                ui.button(
+                    "Save & Close",
+                    on_click=lambda: (
+                        ui.download(session.save_slot_json(slot_id)[0].encode("utf-8"), filename=session.save_slot_json(slot_id)[1]),
+                        session.close_slot(slot_id),
+                        dlg.close(),
+                        open_docs_bar.refresh(),
+                        _update_active_tab_visuals(),
+                    ),
+                ).props("outline color=primary dense")
+                ui.button(
+                    "Discard & Close",
+                    color="negative",
+                    on_click=lambda: (
+                        session.close_slot(slot_id),
+                        dlg.close(),
+                        _sync_legacy_state_from_slot(session.active_slot) if session.active_slot else None,
+                        _build_or_update_stage_strip(),
+                        open_docs_bar.refresh(),
+                        _update_active_tab_visuals(),
+                    ),
+                ).props("unelevated dense")
+        dlg.open()
+
+    def _open_guided_file_dialog() -> None:
+        with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
+            ui.label("Open Design, Saved Result, or Legacy File").classes("text-base font-bold text-slate-900 mb-1")
+            ui.label("Supports .corede.json designs, SharedEvaluationRecord JSONs, legacy workspaces, and chain sidecars.").classes(
+                "text-xs text-slate-600 mb-2"
+            )
+
+            async def _on_upload(event: Any) -> None:
+                try:
+                    raw = await event.file.text()
+                    res = session.open_json_text(raw, filename=event.file.name)
+                except Exception as exc:
+                    ui.notify(f"Could not open file: {exc}", type="negative")
+                    return
+                dlg.close()
+                kind = res["kind"]
+                if kind == "design":
+                    _activate_slot(res["slot"].slot_id, evaluate_if_needed=False)
+                    ui.notify(f"Opened design '{res['slot'].doc.name}'.", type="positive")
+                elif kind == "evaluation_result":
+                    open_docs_bar.refresh()
+                    if compare_refresh_fn is not None:
+                        compare_refresh_fn()
+                    ui.notify(f"Imported result '{res['entry'].label}' (Inspection only).", type="info")
+                elif kind == "legacy_sidecar":
+                    _activate_slot(res["slot"].slot_id, evaluate_if_needed=False)
+                    missing = res.get("missing_fields") or []
+                    ui.notify(
+                        f"Imported legacy chain; review missing settings: {', '.join(missing)}" if missing else "Imported legacy chain.",
+                        type="warning" if missing else "info",
+                    )
+                elif kind == "legacy_workspace":
+                    conv = res["conversion"]
+                    with ui.dialog() as ws_dlg, ui.card().classes("w-full max-w-md p-4"):
+                        ui.label("Import Legacy Workspace").classes("text-base font-bold text-slate-900 mb-1")
+                        ui.label(
+                            f"Found Active ('{conv.active.name}'), Baseline ('{conv.baseline.name}'), "
+                            f"and {len(conv.drafts)} draft(s). Open as independent designs:"
+                        ).classes("text-xs text-slate-600 mb-2")
+
+                        def _open_all_ws() -> None:
+                            s_act = session.open_document(conv.active, evaluate=True)
+                            session.open_document(conv.baseline, evaluate=True)
+                            for d_doc in conv.drafts.values():
+                                session.open_document(d_doc, evaluate=True)
+                            ws_dlg.close()
+                            _activate_slot(s_act.slot_id, evaluate_if_needed=False)
+
+                        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                            ui.button("Open Active Only", on_click=lambda: (ws_dlg.close(), _activate_slot(session.open_document(conv.active, evaluate=True).slot_id))).props("outline dense")
+                            ui.button("Open All Independently", on_click=_open_all_ws).props("unelevated color=primary dense")
+                    ws_dlg.open()
+
+            ui.upload(label="Select .corede.json or .json file", auto_upload=True, on_upload=_on_upload).props('accept=".json"').classes("w-full")
+            with ui.row().classes("w-full justify-end mt-2"):
+                ui.button("Close", on_click=dlg.close).props("flat dense")
+        dlg.open()
+
     # Re-entrancy guard when programmatically syncing dependent controls
     syncing_controls = False
     workspace_loaded = False
@@ -1538,6 +1822,22 @@ def index() -> None:
         raw_val = widget.value
         if raw_val is None:
             return
+        if session.active_slot is not None:
+            sl = session.active_slot
+            st_g = next((s for s in sl.doc.chain.stages if s.id == stage_id), None)
+            if st_g is None:
+                return
+            cur_v = getattr(st_g, field_name, None)
+            new_v = int(round(float(raw_val))) if field_name == "order" else float(raw_val)
+            if cur_v is not None and math.isclose(float(cur_v), float(new_v), rel_tol=1e-9, abs_tol=1e-12):
+                return
+            try:
+                upd_st = st_g.model_copy(update={field_name: new_v})
+                session.update_doc(sl.slot_id, lambda doc: doc.model_copy(update={"chain": replace_stage(doc.chain, stage_id, upd_st)}))
+                _on_guided_slot_mutated(sl.slot_id)
+            except Exception as exc:
+                ui.notify(str(exc), type="negative")
+            return
         stage = next((s for s in state.chain.stages if s.id == stage_id), None)
         if stage is None:
             return
@@ -1552,6 +1852,20 @@ def index() -> None:
             ui.notify(str(exc), type="negative")
 
     def _commit_antenna_field(field_name: str, raw_val: Any) -> None:
+        if session.active_slot is not None:
+            sl = session.active_slot
+            if sl.doc.chain.antenna is None or raw_val is None:
+                return
+            try:
+                upd_dict_g: dict[str, Any] = {field_name: raw_val}
+                if field_name == "t_ant_mode" and raw_val == "custom" and sl.doc.chain.antenna.t_ant_k is None:
+                    upd_dict_g["t_ant_k"] = 290.0
+                ant_upd_g = sl.doc.chain.antenna.model_copy(update=upd_dict_g)
+                session.update_doc(sl.slot_id, lambda doc: doc.model_copy(update={"chain": doc.chain.model_copy(update={"antenna": ant_upd_g})}))
+                _on_guided_slot_mutated(sl.slot_id)
+            except Exception as exc:
+                ui.notify(str(exc), type="negative")
+            return
         if state.chain.antenna is None or raw_val is None:
             return
         try:
@@ -1564,6 +1878,20 @@ def index() -> None:
             ui.notify(str(exc), type="negative")
 
     def _commit_adc_field(field_name: str, raw_val: Any, *, allow_none: bool = False) -> None:
+        if session.active_slot is not None:
+            sl = session.active_slot
+            if sl.doc.chain.adc is None:
+                return
+            nv_g: float | None = None if (raw_val is None or raw_val == "") else float(raw_val)
+            if nv_g is None and not allow_none:
+                return
+            try:
+                adc_upd_g = sl.doc.chain.adc.model_copy(update={field_name: nv_g})
+                session.update_doc(sl.slot_id, lambda doc: doc.model_copy(update={"chain": doc.chain.model_copy(update={"adc": adc_upd_g})}))
+                _on_guided_slot_mutated(sl.slot_id)
+            except Exception as exc:
+                ui.notify(str(exc), type="negative")
+            return
         if state.chain.adc is None:
             return
         if raw_val is None or raw_val == "":
@@ -1681,6 +2009,12 @@ def index() -> None:
                 "Leave Clock Kickback empty when datasheet/EVB value is unknown (LPI reports it as unevaluated)."
             ).classes("text-[11px] text-slate-500 mb-1")
             ui.label("Press Enter or click outside a field to commit.").classes("text-[11px] text-slate-500 mt-1")
+            if session.active_slot is not None:
+                render_adc_drawer_actions(
+                    session,
+                    session.active_slot.slot_id,
+                    on_changed=lambda: _on_guided_slot_mutated(session.active_slot.slot_id) if session.active_slot else None,
+                )
             return
 
         stage = next((s for s in state.chain.stages if s.id == state.selected_stage_id), None)
@@ -1705,23 +2039,31 @@ def index() -> None:
             ).props("outline dense color=warning").classes("mb-2")
 
         # Structural actions
-        with ui.row().classes("w-full gap-1 mb-3 flex-wrap"):
-            ui.button(
-                "Un-bypass" if stage.bypassed else "Bypass",
-                on_click=lambda sid=stage.id, b=not stage.bypassed: _do_bypass(sid, b),
-            ).props("dense outline")
-            ui.button("Left", icon="arrow_back", on_click=lambda sid=stage.id: _move_stage(sid, -1)).props(
-                "dense outline"
+        if session.active_slot is not None:
+            render_stage_structural_actions(
+                session,
+                session.active_slot.slot_id,
+                stage,
+                on_changed=lambda: _on_guided_slot_mutated(session.active_slot.slot_id) if session.active_slot else None,
             )
-            ui.button("Right", icon="arrow_forward", on_click=lambda sid=stage.id: _move_stage(sid, +1)).props(
-                "dense outline"
-            )
-            ui.button("Insert Pad", icon="add", on_click=lambda sid=stage.id: _insert_pad_before(sid)).props(
-                "dense outline"
-            )
-            ui.button("Delete", icon="delete", color="negative", on_click=lambda sid=stage.id: _delete_stage(sid)).props(
-                "dense outline"
-            )
+        else:
+            with ui.row().classes("w-full gap-1 mb-3 flex-wrap"):
+                ui.button(
+                    "Un-bypass" if stage.bypassed else "Bypass",
+                    on_click=lambda sid=stage.id, b=not stage.bypassed: _do_bypass(sid, b),
+                ).props("dense outline")
+                ui.button("Left", icon="arrow_back", on_click=lambda sid=stage.id: _move_stage(sid, -1)).props(
+                    "dense outline"
+                )
+                ui.button("Right", icon="arrow_forward", on_click=lambda sid=stage.id: _move_stage(sid, +1)).props(
+                    "dense outline"
+                )
+                ui.button("Insert Pad", icon="add", on_click=lambda sid=stage.id: _insert_pad_before(sid)).props(
+                    "dense outline"
+                )
+                ui.button("Delete", icon="delete", color="negative", on_click=lambda sid=stage.id: _delete_stage(sid)).props(
+                    "dense outline"
+                )
 
         ui.separator().classes("mb-2")
         ui.label("Edit values and press Enter or blur to commit (preserves typing focus).").classes(
@@ -1771,11 +2113,16 @@ def index() -> None:
         return txt
 
     def _diagnose_stage(
-        stage_id: str, freq_hz: float | None = None, corner_temp_c: float | None = None,
+        stage_id: str, freq_hz: float | None = None, corner_temp_c: float | None = None, *, target_tab: str = "ladder",
     ) -> None:
         reslice = False
         if freq_hz is not None and state.freqs_hz[0] <= freq_hz <= state.freqs_hz[-1]:
             state.freq_idx = int(np.argmin(np.abs(state.freqs_hz - freq_hz)))
+            if session.active_slot is not None:
+                sl = session.active_slot
+                sl.doc = sl.doc.model_copy(
+                    update={"reference_view": sl.doc.reference_view.model_copy(update={"freq_idx": state.freq_idx})}
+                )
             _sync_dependent_controls()
             reslice = True
         if state.result is not None and corner_temp_c in (state.result.corner_results or {}):
@@ -1783,9 +2130,10 @@ def index() -> None:
             reslice = True
         if reslice:
             state.recompute_display_slice()
-        if tabs.value != "ladder":
-            tabs.set_value("ladder")
-        _select_stage(stage_id, reveal=True)
+        if tabs.value != target_tab:
+            tabs.set_value(target_tab)
+        if stage_id:
+            _select_stage(stage_id, reveal=True)
         ui.run_javascript(
             "setTimeout(() => document.getElementById('corede-ladder')?.scrollIntoView({block:'nearest'}), 80)"
         )
@@ -1804,7 +2152,149 @@ def index() -> None:
                 _select_stage(stage_id, reveal=True)
 
     @ui.refreshable
+    def open_docs_bar() -> None:
+        if not session.slots:
+            with ui.card().classes("w-full px-3 py-2 bg-blue-50/70 border border-blue-200 shadow-sm"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.column().classes("gap-0"):
+                        ui.label("Guided Coherent Receiver Workbench").classes("text-sm font-bold text-slate-900")
+                        ui.label(
+                            "Start a fresh two-channel trade study with New Design, open a saved .corede.json / result / legacy file, "
+                            "or explore the reference preset loaded below."
+                        ).classes("text-xs text-slate-600")
+                    with ui.row().classes("items-center gap-2"):
+                        ui.button("New Design", icon="add_circle", on_click=_open_new_design).props(
+                            "unelevated color=primary dense no-caps"
+                        )
+                        ui.button("Open File", icon="folder_open", on_click=_open_guided_file_dialog).props(
+                            "outline color=primary dense no-caps"
+                        )
+            return
+
+        with ui.card().classes("w-full px-2.5 py-1.5 bg-white border border-slate-200 shadow-sm"):
+            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                    ui.label("Designs:").classes("text-xs font-bold text-slate-600")
+                    for sid, sl in list(session.slots.items()):
+                        is_active = sid == session.active_slot_id
+                        topo = classify_chain_topology(sl.doc.chain)
+                        with ui.row().classes(
+                            f"items-center gap-1 px-2 py-0.5 rounded border cursor-pointer "
+                            + ("bg-blue-50 border-blue-500" if is_active else "bg-slate-50 border-slate-200")
+                        ):
+                            ui.button(
+                                session.slot_display_label(sl),
+                                on_click=lambda s_id=sid: _activate_slot(s_id, evaluate_if_needed=True),
+                            ).props(f"flat dense size=sm no-caps color={'primary' if is_active else 'dark'}")
+                            ui.badge(topo.kind, color="blue-grey").props("outline dense")
+                            ui.button(
+                                icon="close",
+                                on_click=lambda s_id=sid: _confirm_close_slot(s_id),
+                            ).props("flat dense size=xs color=grey-7")
+                with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                    ui.button("New Design", icon="add", on_click=_open_new_design).props("unelevated color=primary dense size=sm no-caps")
+                    ui.button("Open", icon="folder_open", on_click=_open_guided_file_dialog).props("outline dense size=sm no-caps")
+                    ui.button("Save", icon="save", on_click=_save_active_slot).props("outline dense size=sm no-caps")
+                    ui.button("Save as New", icon="call_split", on_click=_fork_active_slot).props("outline dense size=sm no-caps")
+                    ui.button(
+                        "Legacy Presets",
+                        on_click=lambda: (
+                            setattr(session, "active_slot_id", None),
+                            open_docs_bar.refresh(),
+                            _update_active_tab_visuals(),
+                        ),
+                    ).props("flat dense size=sm no-caps")
+
+    @ui.refreshable
     def diagnosis_strip() -> None:
+        active_sl = session.active_slot
+        if active_sl is not None:
+            doc = active_sl.doc
+            rec = active_sl.last_record
+            topo = classify_chain_topology(doc.chain)
+            with ui.card().classes("w-full px-3 py-2 gap-1 border border-slate-200 shadow-sm"):
+                if active_sl.result_stale or active_sl.is_evaluating:
+                    with ui.row().classes("w-full items-center gap-2 bg-amber-50 border border-amber-300 rounded px-2 py-1"):
+                        ui.badge("EVALUATING..." if active_sl.is_evaluating else "STALE RESULT", color="warning").props("dense")
+                        ui.label("Inputs changed; displayed metrics reflect the previous run until evaluation completes.").classes("text-xs text-amber-900")
+                if active_sl.incomplete_edit_errors:
+                    ui.label("Topology error: " + "; ".join(active_sl.incomplete_edit_errors)).classes("text-xs text-red-700 bg-red-50 rounded px-2 py-1")
+                if active_sl.legacy_missing_fields:
+                    ui.label("Legacy chain missing scenario inputs: " + ", ".join(active_sl.legacy_missing_fields)).classes("text-xs text-amber-900 bg-amber-50 rounded px-2 py-1")
+
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-2 flex-wrap"):
+                        ui.label(doc.name).classes("text-base font-bold text-slate-900")
+                        ui.badge(topo.label, color="primary" if topo.supported else "negative").props("outline dense")
+                        if rec is not None:
+                            arr = rec.array_summary
+                            ui.badge(
+                                f"{arr.n_antennas} Ant / {arr.n_channels} Ch · {arr.array_mode}",
+                                color="positive" if arr.in_guided_scope else "warning",
+                            ).props("outline dense")
+                            ui.label(f"Eval ID: {rec.full_short_id}").tooltip(rec.full_evaluation_id).classes("text-[11px] font-mono text-slate-600")
+                    ui.button("Requirements & grid", on_click=_open_requirements).props("flat dense size=sm no-caps")
+
+                if rec is not None:
+                    ec = rec.effective_conditions
+                    ui.label(
+                        f"Scenario: {rec.evaluated_grid_hz[0]/1e6:g}–{rec.evaluated_grid_hz[-1]/1e6:g} MHz | "
+                        f"RBW={float(ec.get('rbw_hz', 0))/1e3:g} kHz | RTBW={float(ec.get('rtbw_hz', 0))/1e6:g} MHz | "
+                        f"T_casc={ec.get('temp_corners_cascade_c')} °C | T_coh={ec.get('temp_corners_coherence_c')} °C | "
+                        f"T_hr={ec.get('temp_corners_headroom_c')} °C"
+                    ).classes("text-xs text-slate-700")
+
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                        hr_m = rec.metrics.get("ADC_CLIPPING_HEADROOM")
+                        if hr_m is not None and hr_m.values and hr_m.values[0] is not None:
+                            hr_v = float(hr_m.values[0])
+                            hr_f = float(hr_m.freqs_hz[0])
+                            hr_t = hr_m.evaluated_temps_c[0] if hr_m.evaluated_temps_c else None
+                            ui.button(
+                                f"ADC clipping {hr_v:+.1f} dB @ {hr_f/1e6:.1f} MHz",
+                                icon="warning" if hr_v < 0 else "show_chart",
+                                color="negative" if hr_v < 0 else ("warning" if hr_v < 3 else "positive"),
+                                on_click=lambda f_h=hr_f, t_h=hr_t: _diagnose_stage("__adc__", f_h, t_h),
+                            ).props("outline dense size=sm no-caps")
+                        else:
+                            reason = hr_m.unavailable_reason if hr_m else "No ADC endpoint"
+                            ui.badge(f"ADC clipping unavailable: {reason}", color="warning").props("outline dense")
+
+                        if state.table_data is not None:
+                            stage_margins = [
+                                (value, label, row.stage_id, corner)
+                                for row in state.table_data.rows if row.row_kind == "stage"
+                                for value, label, corner in (
+                                    (row.p1db_margin_db, "P1dB", row.p1db_corner_c),
+                                    (row.p_max_cw_margin_db, "CW limit", row.pmax_corner_c),
+                                ) if value is not None and math.isfinite(value)
+                            ]
+                            if stage_margins:
+                                margin, label, stage_id, corner = min(stage_margins)
+                                ui.button(
+                                    f"{stage_id} {label} {margin:+.1f} dB",
+                                    color="negative" if margin < 0 else "primary",
+                                    on_click=lambda sid=stage_id, temp=corner: _diagnose_stage(sid, corner_temp_c=temp),
+                                ).props("flat dense size=sm no-caps")
+
+                        for tr in rec.target_rows:
+                            t_col = "positive" if tr.status == ComplianceStatus.PASS else ("negative" if tr.status == ComplianceStatus.FAIL else "warning")
+                            mgn_s = f" ({tr.nominal_margin:+.2f} {tr.margin_unit})" if tr.nominal_margin is not None else ""
+                            dest_tab = "coherence" if tr.metric == "RF_DELAY_PHASE" else "ladder"
+                            impl_stage = tr.affected_stages[0] if tr.affected_stages else (
+                                next((s.id for s in doc.chain.stages if not s.bypassed), "")
+                            )
+                            ui.button(
+                                f"{tr.metric}: {tr.status.value}{mgn_s}",
+                                color=t_col,
+                                on_click=lambda r=tr, sid=impl_stage, tb=dest_tab: _diagnose_stage(
+                                    sid, r.limiting_freq_hz, r.limiting_temp_c, target_tab=tb
+                                ),
+                            ).props("outline dense size=sm no-caps").tooltip(
+                                f"Eval: {tr.evaluated_conditions} | Req: {tr.required_conditions} | Qual: {tr.evidence_qualification}"
+                            )
+            return
+
         assert state.table_data is not None
         corners = state.effective_temp_corners()
         required = state.spec
@@ -1894,6 +2384,35 @@ def index() -> None:
 
     @ui.refreshable
     def kpi_strip() -> None:
+        if session.active_slot is not None and session.active_slot.last_record is not None:
+            rec = session.active_slot.last_record
+            f = max(0, min(state.freq_idx, len(rec.evaluated_grid_hz) - 1)) if rec.evaluated_grid_hz else 0
+            lead_keys = [
+                ("G_T", "Gain (G_T)"),
+                ("NF_IEEE", "IEEE NF"),
+                ("MDS", "MDS (RBW)"),
+                ("SFDR3", "Thermal SFDR3"),
+                ("ADC_CLIPPING_HEADROOM", "ADC Headroom"),
+                ("CLOCK_SKEW_PHASE", "ADC Skew Phase"),
+                ("RF_DELAY_PHASE", "RF Delay (±RTBW/2)"),
+            ]
+            with ui.row().classes("corede-metrics w-full gap-1.5 flex-wrap items-stretch"):
+                for mk, title_lbl in lead_keys:
+                    ms = rec.metrics.get(mk)
+                    if ms is None:
+                        continue
+                    idx = 0 if mk == "ADC_CLIPPING_HEADROOM" else min(f, len(ms.values) - 1)
+                    val = ms.values[idx] if ms.values else None
+                    val_str = f"{val:.2f} {ms.units}" if val is not None else "Unavailable"
+                    with ui.card().classes("px-2.5 py-1 shadow-sm border border-slate-200 min-w-[122px]"):
+                        ui.label(title_lbl).classes("text-[10px] text-slate-500 font-medium leading-tight")
+                        ui.label(val_str).classes("text-sm font-bold text-slate-900 leading-snug")
+                        ui.label(ms.evidence_qualification.replace("_", " ")).classes(
+                            "text-[10px] font-semibold leading-tight "
+                            + ("text-emerald-700" if ms.evidence_qualification == "supported" else "text-amber-700")
+                        )
+            return
+
         assert state.result is not None and state.diff_result is not None
         res = state.result
         diff = state.diff_result
@@ -2973,40 +3492,43 @@ def index() -> None:
                 )
 
         elif tab == "ab":
-            state.ensure_domain("budget")
-            ab_summary.refresh()
-            if ab_ladder_plot is not None:
-                ab_ladder_plot.update_figure(
-                    plot_level_ladder(
-                        state.chain,
-                        state.result,
-                        freq_idx=state.freq_idx,
-                        max_blocker_dbm=state.max_blocker_dbm,
-                        diff_result=state.diff_result,
-                        show_baseline_overlay=True,
-                        corner_temp_c=state.ladder_corner_c,
-                        adc_interface=state.adc_interface,
-                        selected_stage_id="ADC / Load" if state.selected_stage_id == "__adc__" else state.selected_stage_id,
+            if (session.slots or session.imported_results) and compare_refresh_fn is not None:
+                compare_refresh_fn()
+            else:
+                state.ensure_domain("budget")
+                ab_summary.refresh()
+                if ab_ladder_plot is not None:
+                    ab_ladder_plot.update_figure(
+                        plot_level_ladder(
+                            state.chain,
+                            state.result,
+                            freq_idx=state.freq_idx,
+                            max_blocker_dbm=state.max_blocker_dbm,
+                            diff_result=state.diff_result,
+                            show_baseline_overlay=True,
+                            corner_temp_c=state.ladder_corner_c,
+                            adc_interface=state.adc_interface,
+                            selected_stage_id="ADC / Load" if state.selected_stage_id == "__adc__" else state.selected_stage_id,
+                        )
                     )
-                )
-            if bottleneck_plot is not None:
-                bottleneck_plot.update_figure(plot_bottleneck_breakdown(state.table_data))
-            if ab_table_el is not None:
-                comparable = state.diff_result.ref_freq_baseline_in_scope
-                ab_table_el.rows = [
-                    {
-                        "stage_id": sd.stage_id,
-                        "kind": sd.kind,
-                        "status": "+".join(sd.flags).upper(),
-                        "ga_delta": f"{sd.g_a_db_delta:+.2f}" if comparable and sd.g_a_db_delta is not None else "—",
-                        "cum_nf_delta": f"{sd.cum_nf_db_delta:+.2f}" if comparable and sd.cum_nf_db_delta is not None else "—",
-                        "cum_iip3_delta": f"{sd.cum_iip3_dbm_delta:+.2f}" if comparable and sd.cum_iip3_dbm_delta is not None else "—",
-                        "p1db_delta": f"{sd.p1db_margin_db_delta:+.2f}" if comparable and sd.p1db_margin_db_delta is not None else "—",
-                        "changes": ", ".join(f"{k}: {v[0]}->{v[1]}" for k, v in sd.changed_params.items()) or "-",
-                    }
-                    for sd in state.diff_result.stage_diffs
-                ]
-                ab_table_el.update()
+                if bottleneck_plot is not None:
+                    bottleneck_plot.update_figure(plot_bottleneck_breakdown(state.table_data))
+                if ab_table_el is not None:
+                    comparable = state.diff_result.ref_freq_baseline_in_scope
+                    ab_table_el.rows = [
+                        {
+                            "stage_id": sd.stage_id,
+                            "kind": sd.kind,
+                            "status": "+".join(sd.flags).upper(),
+                            "ga_delta": f"{sd.g_a_db_delta:+.2f}" if comparable and sd.g_a_db_delta is not None else "—",
+                            "cum_nf_delta": f"{sd.cum_nf_db_delta:+.2f}" if comparable and sd.cum_nf_db_delta is not None else "—",
+                            "cum_iip3_delta": f"{sd.cum_iip3_dbm_delta:+.2f}" if comparable and sd.cum_iip3_dbm_delta is not None else "—",
+                            "p1db_delta": f"{sd.p1db_margin_db_delta:+.2f}" if comparable and sd.p1db_margin_db_delta is not None else "—",
+                            "changes": ", ".join(f"{k}: {v[0]}->{v[1]}" for k, v in sd.changed_params.items()) or "-",
+                        }
+                        for sd in state.diff_result.stage_diffs
+                    ]
+                    ab_table_el.update()
 
         elif tab == "sweep":
             _refresh_sweep()
@@ -3108,17 +3630,37 @@ def index() -> None:
                 cosite_harm_table_el.update()
 
         elif tab == "coherence":
-            state.ensure_domain("coherence")
-            coherence_kpi_panel.refresh()
-            if coherence_plot is not None and state.coherence_result is not None:
-                coherence_plot.update_figure(
-                    plot_aoa_tdoa_breakdown(
-                        state.coherence_result,
-                        snr_sweep=state.aoa_snr_sweep,
-                        tdoa_budget=state.tdoa_budget,
+            if session.active_slot is not None and session.active_slot.last_coherence is not None:
+                sl_c = session.active_slot
+                coh_c = sl_c.last_coherence
+                assert coh_c is not None
+                guided_coherence_panel.refresh()
+                if coherence_mechanisms_plot is not None:
+                    coherence_mechanisms_plot.update_figure(
+                        plot_coherence_phase_mechanisms(
+                            coh_c,
+                            rtbw_hz=float(sl_c.doc.scenario.rtbw_hz),
+                            rf_delay_limit_deg=sl_c.doc.requirements.max_rf_delay_phase_deg,
+                            mapped_adc_freqs_hz=sl_c.last_cascade.freqs_if_hz if sl_c.last_cascade else None,
+                        )
                     )
-                )
-            multich_svg_panel.refresh()
+                if coherence_plot is not None:
+                    coherence_plot.update_figure(plot_aoa_tdoa_breakdown(coh_c))
+                ch_arr_c = sl_c.doc.coherence.to_channel_array(sl_c.doc.chain, array_id=f"{sl_c.doc.design_id}_array")
+                state.channel_array = ch_arr_c
+                multich_svg_panel.refresh()
+            else:
+                state.ensure_domain("coherence")
+                coherence_kpi_panel.refresh()
+                if coherence_plot is not None and state.coherence_result is not None:
+                    coherence_plot.update_figure(
+                        plot_aoa_tdoa_breakdown(
+                            state.coherence_result,
+                            snr_sweep=state.aoa_snr_sweep,
+                            tdoa_budget=state.tdoa_budget,
+                        )
+                    )
+                multich_svg_panel.refresh()
 
         elif tab == "reva":
             state.ensure_domain("reva")
@@ -3145,6 +3687,7 @@ def index() -> None:
     def refresh_hot(*, rebuild_drawer: bool = True, sync_controls: bool = False) -> None:
         """Hot-path refresh (<100 ms): primary cascade + active tab only."""
         state.recompute_hot_path()
+
         _sync_dirty_indicators()
         if sync_controls:
             _sync_dependent_controls()
@@ -3188,9 +3731,11 @@ def index() -> None:
         state.chain = chain
         try:
             state.recompute_hot_path()
+
         except Exception:
             state.chain = previous
             state.recompute_hot_path()
+
             raise
         undo_chain = previous if remember else None
         pending_candidate = None
@@ -3447,6 +3992,7 @@ def index() -> None:
             state.clear_lazy_domain_caches()
             state.sync_array_defaults_for_spec()
             state.recompute_hot_path()
+
         except Exception as exc:
             state.__dict__.update(previous)
             _sync_dependent_controls()
@@ -4149,7 +4695,14 @@ def index() -> None:
                 on_change=lambda e: (
                     None
                     if syncing_controls
-                    else (setattr(state, "temp_c", float(e.value)), refresh_hot(rebuild_drawer=False))
+                    else (
+                        (
+                            session.update_operating_temp(session.active_slot.slot_id, float(e.value)),
+                            _on_guided_slot_mutated(session.active_slot.slot_id),
+                        )
+                        if session.active_slot is not None
+                        else (setattr(state, "temp_c", float(e.value)), refresh_hot(rebuild_drawer=False))
+                    )
                 ),
             ).props("dark outlined dense options-dense").classes("w-[96px] text-xs")
             temp_override_badge = ui.badge("", color="amber-8").props("dense")
@@ -4161,20 +4714,30 @@ def index() -> None:
                 max=20.0,
                 step=2.0,
             ).props("dark outlined dense").classes("w-[74px] text-xs")
-            blocker_input.on(
-                "blur",
-                lambda _, w=blocker_input: (
-                    setattr(state, "max_blocker_dbm", float(w.value)) if w.value is not None else None,
-                    refresh_hot(rebuild_drawer=False),
-                ),
-            )
-            blocker_input.on(
-                "keydown.enter",
-                lambda _, w=blocker_input: (
-                    setattr(state, "max_blocker_dbm", float(w.value)) if w.value is not None else None,
-                    refresh_hot(rebuild_drawer=False),
-                ),
-            )
+
+            def _apply_blocker_input(raw_v: Any) -> None:
+                if raw_v is None:
+                    return
+                val_f = float(raw_v)
+                if session.active_slot is not None:
+                    sl = session.active_slot
+                    session.update_doc(
+                        sl.slot_id,
+                        lambda doc: doc.model_copy(
+                            update={
+                                "scenario": doc.scenario.model_copy(
+                                    update={"max_blocker_dbm": val_f, "p_avail_s_dbm": val_f}
+                                )
+                            }
+                        ),
+                    )
+                    _on_guided_slot_mutated(sl.slot_id)
+                else:
+                    state.max_blocker_dbm = val_f
+                    refresh_hot(rebuild_drawer=False)
+
+            blocker_input.on("blur", lambda _, w=blocker_input: _apply_blocker_input(w.value))
+            blocker_input.on("keydown.enter", lambda _, w=blocker_input: _apply_blocker_input(w.value))
             linearity_select = ui.select(
                 options={"coherent": "Coherent", "incoherent": "Incoherent"},
                 value=state.conservatism.linearity_mode,
@@ -4183,13 +4746,34 @@ def index() -> None:
                     None
                     if syncing_controls
                     else (
-                        setattr(state, "linearity_mode", e.value),
-                        setattr(
-                            state,
-                            "conservatism",
-                            state.conservatism.model_copy(update={"linearity_mode": e.value}),
-                        ),
-                        refresh_hot(rebuild_drawer=False, sync_controls=True),
+                        (
+                            session.update_doc(
+                                session.active_slot.slot_id,
+                                lambda doc: doc.model_copy(
+                                    update={
+                                        "scenario": doc.scenario.model_copy(
+                                            update={
+                                                "linearity_mode": e.value,
+                                                "conservatism": doc.scenario.conservatism.model_copy(
+                                                    update={"linearity_mode": e.value}
+                                                ),
+                                            }
+                                        )
+                                    }
+                                ),
+                            ),
+                            _on_guided_slot_mutated(session.active_slot.slot_id),
+                        )
+                        if session.active_slot is not None
+                        else (
+                            setattr(state, "linearity_mode", e.value),
+                            setattr(
+                                state,
+                                "conservatism",
+                                state.conservatism.model_copy(update={"linearity_mode": e.value}),
+                            ),
+                            refresh_hot(rebuild_drawer=False, sync_controls=True),
+                        )
                     )
                 ),
             ).props("dark outlined dense options-dense").classes("w-[120px] text-xs")
@@ -4316,6 +4900,7 @@ def index() -> None:
     # Main Workspace (Condensed above-the-fold hierarchy for 1280x720 & 390x844)
     # -----------------------------------------------------------------------
     with ui.column().classes("w-full max-w-[1600px] mx-auto px-2 py-1.5 gap-1"):
+        open_docs_bar()
         diagnosis_strip()
         with ui.element("div").classes("w-full").props('id="corede-candidate"'):
             candidate_panel()
@@ -4329,7 +4914,33 @@ def index() -> None:
             # Responsive wrapping stage chain with SVG signal-flow threads
             with ui.column().classes("w-full gap-0.5"):
                 with ui.row().classes("w-full items-center justify-between px-0.5"):
-                    stage_count_label = ui.label("").classes("text-[11px] font-semibold text-slate-600")
+                    with ui.row().classes("items-center gap-2"):
+                        stage_count_label = ui.label("").classes("text-[11px] font-semibold text-slate-600")
+                        ui.button(
+                            "+ Add Stage",
+                            icon="add",
+                            on_click=lambda: (
+                                open_add_stage_dialog(
+                                    session,
+                                    session.active_slot.slot_id,
+                                    on_changed=lambda: _on_guided_slot_mutated(session.active_slot.slot_id) if session.active_slot else None,
+                                )
+                                if session.active_slot is not None
+                                else ui.notify("Create or open a DesignDocument via New Design to add generic stages.", type="info")
+                            ),
+                        ).props("flat dense size=sm no-caps color=primary")
+                        ui.button(
+                            "+ Restore / Add ADC",
+                            icon="memory",
+                            on_click=lambda: (
+                                (
+                                    session.restore_adc(session.active_slot.slot_id),
+                                    _on_guided_slot_mutated(session.active_slot.slot_id),
+                                )
+                                if (session.active_slot is not None and session.active_slot.doc.chain.adc is None)
+                                else ui.notify("ADC endpoint is already present.", type="info")
+                            ),
+                        ).props("flat dense size=sm no-caps color=deep-purple")
                     ui.label("Click or Enter any card to edit").classes("text-[10px] text-slate-400 hidden sm:inline")
                 with (
                     ui.element("div")
@@ -4442,54 +5053,73 @@ def index() -> None:
                 ).classes("w-full mt-3")
 
             with ui.tab_panel(tab_ab).classes("p-1"):
-                with ui.row().classes("items-center gap-3 mb-2 flex-wrap"):
-                    def _on_ab_baseline_change(val: str) -> None:
-                        if syncing_controls or val not in state.presets:
-                            return
-                        b_ch, _, b_f = state.presets[val]
-                        state.baseline_chain = b_ch
-                        state.baseline_preset_label = str(val)
-                        state.baseline_freq_span_hz = (float(np.min(b_f)), float(np.max(b_f)))
-                        refresh_hot(rebuild_drawer=False)
+                legacy_ab_box: ui.column | None = None
 
-                    ab_baseline_select = ui.select(
-                        options=list(presets.keys()),
-                        value=state.baseline_preset_label,
-                        label="Load Baseline A Preset",
-                        on_change=lambda e: _on_ab_baseline_change(str(e.value)),
-                    ).props("outlined dense").classes("w-80")
-                ab_summary()
-                ab_ladder_plot = ui.plotly(
-                    plot_level_ladder(
-                        state.chain,
-                        state.result,
-                        freq_idx=state.freq_idx,
-                        max_blocker_dbm=state.max_blocker_dbm,
-                        diff_result=state.diff_result,
-                        show_baseline_overlay=True,
-                        corner_temp_c=state.ladder_corner_c,
-                        adc_interface=state.adc_interface,
+                @ui.refreshable
+                def compare_mode_host() -> None:
+                    has_guided = bool(session.slots or session.imported_results)
+                    if legacy_ab_box is not None:
+                        legacy_ab_box.set_visibility(not has_guided)
+                    if has_guided:
+                        nonlocal compare_refresh_fn
+                        compare_refresh_fn = build_compare_panel(session, on_open_file_dialog=_open_guided_file_dialog)
+                    else:
+                        ui.label(
+                            "Showing legacy Preset/Snapshot A/B Diff. Use New Design or Open File to compare independent .corede.json documents."
+                        ).classes("text-xs text-slate-600 mb-2")
+
+                compare_mode_host()
+                with ui.column().classes("w-full") as legacy_ab_box:
+                    with ui.row().classes("items-center gap-3 mb-2 flex-wrap"):
+                        def _on_ab_baseline_change(val: str) -> None:
+                            if syncing_controls or val not in state.presets:
+                                return
+                            b_ch, _, b_f = state.presets[val]
+                            state.baseline_chain = b_ch
+                            state.baseline_preset_label = str(val)
+                            state.baseline_freq_span_hz = (float(np.min(b_f)), float(np.max(b_f)))
+                            refresh_hot(rebuild_drawer=False)
+
+                        ab_baseline_select = ui.select(
+                            options=list(presets.keys()),
+                            value=state.baseline_preset_label,
+                            label="Load Baseline A Preset",
+                            on_change=lambda e: _on_ab_baseline_change(str(e.value)),
+                        ).props("outlined dense").classes("w-80")
+                    ab_summary()
+                    ab_ladder_plot = ui.plotly(
+                        plot_level_ladder(
+                            state.chain,
+                            state.result,
+                            freq_idx=state.freq_idx,
+                            max_blocker_dbm=state.max_blocker_dbm,
+                            diff_result=state.diff_result,
+                            show_baseline_overlay=True,
+                            corner_temp_c=state.ladder_corner_c,
+                            adc_interface=state.adc_interface,
+                        )
+                    ).classes("w-full")
+                    ab_ladder_plot.on(
+                        "plotly_click", _on_ladder_click,
+                        js_handler="(event) => { const pt = event.points?.[0]; if (pt) emit(pt.x); }",
                     )
-                ).classes("w-full")
-                ab_ladder_plot.on(
-                    "plotly_click", _on_ladder_click,
-                    js_handler="(event) => { const pt = event.points?.[0]; if (pt) emit(pt.x); }",
-                )
-                bottleneck_plot = ui.plotly(plot_bottleneck_breakdown(state.table_data)).classes("w-full mt-2")
-                ab_cols = [
-                    {"name": "stage_id", "label": "Node ID", "field": "stage_id", "align": "left"},
-                    {"name": "kind", "label": "Kind", "field": "kind", "align": "left"},
-                    {"name": "status", "label": "Status", "field": "status", "align": "center"},
-                    {"name": "ga_delta", "label": "Δ G_A (dB)", "field": "ga_delta", "align": "right"},
-                    {"name": "cum_nf_delta", "label": "Δ Cum NF", "field": "cum_nf_delta", "align": "right"},
-                    {"name": "cum_iip3_delta", "label": "Δ Cum IIP3", "field": "cum_iip3_delta", "align": "right"},
-                    {"name": "p1db_delta", "label": "Δ P1dB Mgn", "field": "p1db_delta", "align": "right"},
-                    {"name": "changes", "label": "Param Diffs", "field": "changes", "align": "left"},
-                ]
-                with ui.element("div").classes("w-full overflow-x-auto"):
-                    ab_table_el = ui.table(columns=ab_cols, rows=[], row_key="stage_id").props(
-                        "flat bordered dense"
-                    ).classes("corede-stage-table w-full mt-2")
+                    bottleneck_plot = ui.plotly(plot_bottleneck_breakdown(state.table_data)).classes("w-full mt-2")
+                    ab_cols = [
+                        {"name": "stage_id", "label": "Node ID", "field": "stage_id", "align": "left"},
+                        {"name": "kind", "label": "Kind", "field": "kind", "align": "left"},
+                        {"name": "status", "label": "Status", "field": "status", "align": "center"},
+                        {"name": "ga_delta", "label": "Δ G_A (dB)", "field": "ga_delta", "align": "right"},
+                        {"name": "cum_nf_delta", "label": "Δ Cum NF", "field": "cum_nf_delta", "align": "right"},
+                        {"name": "cum_iip3_delta", "label": "Δ Cum IIP3", "field": "cum_iip3_delta", "align": "right"},
+                        {"name": "p1db_delta", "label": "Δ P1dB Mgn", "field": "p1db_delta", "align": "right"},
+                        {"name": "changes", "label": "Param Diffs", "field": "changes", "align": "left"},
+                    ]
+                    with ui.element("div").classes("w-full overflow-x-auto"):
+                        ab_table_el = ui.table(columns=ab_cols, rows=[], row_key="stage_id").props(
+                            "flat bordered dense"
+                        ).classes("corede-stage-table w-full mt-2")
+                legacy_ab_box.set_visibility(not bool(session.slots or session.imported_results))
+                compare_refresh_fn = compare_mode_host.refresh
 
             with ui.tab_panel(tab_sweep).classes("p-1"):
                 sweep_status_banner()
@@ -4770,6 +5400,139 @@ def index() -> None:
                 cosite_harm_table_el = ui.table(columns=ch_cols, rows=[]).props("flat bordered dense").classes("w-full")
 
             with ui.tab_panel(tab_coherence):
+                @ui.refreshable
+                def guided_coherence_panel() -> None:
+                    sl = session.active_slot
+                    if sl is None:
+                        return
+                    coh_s = sl.doc.coherence
+                    scen_s = sl.doc.scenario
+                    rec = sl.last_record
+                    n_ch = max(1, int(coh_s.n_channels))
+                    cur_skew = float(max(coh_s.per_channel_clock_skew_ps)) if coh_s.per_channel_clock_skew_ps else 0.0
+                    cur_rf_ns = (
+                        float(max(coh_s.per_channel_rf_delay_s) - min(coh_s.per_channel_rf_delay_s)) * 1e9
+                        if coh_s.per_channel_rf_delay_s and len(coh_s.per_channel_rf_delay_s) >= 2
+                        else (float(coh_s.per_channel_rf_delay_s[0]) * 1e9 if coh_s.per_channel_rf_delay_s else 0.0)
+                    )
+                    multi_coh = bool(scen_s.coherence_temp_corners_c and len(scen_s.coherence_temp_corners_c) > 1)
+
+                    def _upd_coh(**kw: Any) -> None:
+                        session.update_doc(
+                            sl.slot_id,
+                            lambda doc: doc.model_copy(update={"coherence": doc.coherence.model_copy(update=kw)}),
+                        )
+                        _on_guided_slot_mutated(sl.slot_id)
+
+                    with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-3 mb-2"):
+                        ui.label("Guided Two-Channel Coherence Setup").classes("text-xs font-bold text-slate-800 mb-1")
+                        with ui.row().classes("w-full gap-2 flex-wrap items-end"):
+                            ui.number(
+                                "Antennas",
+                                value=coh_s.n_antennas,
+                                min=2,
+                                max=16,
+                                step=1,
+                                on_change=lambda e: _upd_coh(n_antennas=int(e.value or 2)) if e.value is not None else None,
+                            ).props("outlined dense").classes("w-24")
+                            ui.number(
+                                "Channels",
+                                value=coh_s.n_channels,
+                                min=1,
+                                max=16,
+                                step=1,
+                                on_change=lambda e: _upd_coh(
+                                    n_channels=int(e.value or 2),
+                                    per_channel_clock_skew_ps=[0.0] * (max(1, int(e.value or 2)) - 1) + [cur_skew],
+                                    per_channel_rf_delay_s=[0.0] * (max(1, int(e.value or 2)) - 1) + [cur_rf_ns * 1e-9],
+                                )
+                                if e.value is not None
+                                else None,
+                            ).props("outlined dense").classes("w-24")
+                            ui.number(
+                                "ADC Clock Skew (ps)",
+                                value=cur_skew,
+                                min=0.0,
+                                max=500.0,
+                                step=1.0,
+                                on_change=lambda e: _upd_coh(
+                                    per_channel_clock_skew_ps=[0.0] * (n_ch - 1) + [float(e.value)]
+                                    if n_ch >= 2
+                                    else [float(e.value)]
+                                )
+                                if e.value is not None
+                                else None,
+                            ).props("outlined dense").classes("w-36")
+                            ui.number(
+                                "Skew Tempco (ps/°C)",
+                                value=float(coh_s.clock_skew_tempco_ps_per_c),
+                                min=-20.0,
+                                max=20.0,
+                                step=0.1,
+                                on_change=lambda e: _upd_coh(clock_skew_tempco_ps_per_c=float(e.value))
+                                if e.value is not None
+                                else None,
+                            ).props("outlined dense").classes("w-36")
+                            ui.number(
+                                "RF Delay Spread (ns)",
+                                value=cur_rf_ns,
+                                min=0.0,
+                                max=100.0,
+                                step=0.25,
+                                on_change=lambda e: _upd_coh(
+                                    per_channel_rf_delay_s=[0.0] * (n_ch - 1) + [float(e.value) * 1e-9]
+                                    if n_ch >= 2
+                                    else [float(e.value) * 1e-9]
+                                )
+                                if e.value is not None
+                                else None,
+                            ).props("outlined dense").classes("w-36")
+                            ui.select(
+                                options={"nom": "Nominal Temp Only", "corners": "All Corners (-40/+25/+85 °C)"},
+                                value="corners" if multi_coh else "nom",
+                                label="Coherence Corners",
+                                on_change=lambda e: (
+                                    session.update_doc(
+                                        sl.slot_id,
+                                        lambda doc: doc.model_copy(
+                                            update={
+                                                "scenario": doc.scenario.model_copy(
+                                                    update={
+                                                        "coherence_temp_corners_c": (-40.0, 25.0, 85.0)
+                                                        if e.value == "corners"
+                                                        else None
+                                                    }
+                                                )
+                                            }
+                                        ),
+                                    ),
+                                    _on_guided_slot_mutated(sl.slot_id),
+                                ),
+                            ).props("outlined dense").classes("w-52")
+
+                        if rec is not None:
+                            sk_m = rec.metrics.get("CLOCK_SKEW_PHASE")
+                            rf_m = rec.metrics.get("RF_DELAY_PHASE")
+                            with ui.row().classes("w-full gap-2 flex-wrap mt-2"):
+                                if sk_m is not None:
+                                    sk_vals = [v for v in sk_m.values if v is not None]
+                                    sk_txt = f"{min(sk_vals):.2f}–{max(sk_vals):.2f} deg" if sk_vals else (sk_m.unavailable_reason or "Unavailable")
+                                    with ui.card().classes("px-3 py-1.5 border border-slate-200 min-w-[240px]"):
+                                        ui.label(f"ADC Clock-Skew Phase ({sk_m.channel_pair})").classes("text-[11px] font-bold text-blue-900")
+                                        ui.label(sk_txt).classes("text-sm font-bold text-slate-900")
+                                        ui.label(f"Temps: {sk_m.evaluated_temps_c} °C | Plane: {sk_m.reference_plane}").classes("text-[10px] text-slate-500")
+                                if rf_m is not None:
+                                    rf_vals = [v for v in rf_m.values if v is not None]
+                                    rf_txt = f"{max(rf_vals):.2f} deg" if rf_vals else "Unavailable"
+                                    with ui.card().classes("px-3 py-1.5 border border-slate-200 min-w-[240px]"):
+                                        ui.label(f"RF Delay Phase ±RTBW/2 ({rf_m.channel_pair})").classes("text-[11px] font-bold text-teal-900")
+                                        ui.label(rf_txt).classes("text-sm font-bold text-slate-900")
+                                        ui.label(f"RTBW={float(rf_m.metadata.get('rtbw_hz', 0))/1e6:g} MHz | Temps: {rf_m.evaluated_temps_c} °C").classes("text-[10px] text-slate-500")
+
+                guided_coherence_panel()
+                coherence_mechanisms_plot = ui.plotly(
+                    plot_empty_state("Coherence Phase Mechanisms", "Open Coherence / DF tab to inspect clock skew vs. RF delay.")
+                ).classes("w-full mb-2")
                 with ui.row().classes("items-end gap-2.5 mb-2 flex-wrap"):
                     df_n_ant_input = ui.number(
                         label="M Antennas",

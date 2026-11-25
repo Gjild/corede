@@ -16,9 +16,11 @@ from corede.engine.cascade import (
     ADCInterfaceResult,
     CascadeResult,
     _combine_worst_case_cascade,
+    classify_chain_topology,
     evaluate_adc_headroom_corners,
     evaluate_adc_interface,
     evaluate_cascade,
+    validate_chain_topology,
 )
 from corede.engine.coherence import (
     CoherenceResult,
@@ -246,6 +248,11 @@ def evaluate_design_with_details(
         }
     )
 
+    topo_errors = validate_chain_topology(eval_chain)
+    if topo_errors:
+        raise ValueError(" ".join(topo_errors))
+    topo_info = classify_chain_topology(eval_chain)
+
     if forced_eval_grid_hz is not None:
         req_grid, _ = resolve_evaluation_grid(eval_chain, eff_scenario)
         ev_grid = np.asarray(forced_eval_grid_hz, dtype=float)
@@ -374,7 +381,17 @@ def evaluate_design_with_details(
     )
 
     channel_array = doc.coherence.to_channel_array(eval_chain, array_id=f"{doc.design_id}_array")
-    if eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 1:
+    if eff_scenario.coherence_temp_corners_c is not None and len(eff_scenario.coherence_temp_corners_c) > 0:
+        eff_coh_corners: tuple[float, ...] = tuple(float(t) for t in eff_scenario.coherence_temp_corners_c)
+    elif mode == "guided":
+        t_coh_nom = float(eff_scenario.temp_c if eff_scenario.temp_c is not None else cfg_eval.temp_nom_c)
+        eff_coh_corners = (t_coh_nom,)
+    elif eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 0:
+        eff_coh_corners = tuple(float(t) for t in eff_scenario.temp_corners_c)
+    else:
+        eff_coh_corners = (float(eff_scenario.temp_c if eff_scenario.temp_c is not None else cfg_eval.temp_nom_c),)
+
+    if len(eff_coh_corners) > 1:
         coh_list = [
             evaluate_coherence(
                 channel_array,
@@ -385,13 +402,13 @@ def evaluate_design_with_details(
                 temp_c=tc,
                 conservatism=cfg_eval.model_copy(update={"temp_corner": "nom"}),
             )
-            for tc in eff_scenario.temp_corners_c
+            for tc in eff_coh_corners
         ]
         coh_id = build_evaluation_identity(
             kind="coherence",
             chain=eval_chain,
             freqs_hz=ev_grid,
-            temp_corners=tuple(float(t) for t in eff_scenario.temp_corners_c),
+            temp_corners=eff_coh_corners,
             conservatism=cfg_eval,
             scenario_label=f"ChannelArray:{channel_array.id}",
             scenario_payload=build_coherence_scenario_payload(
@@ -401,20 +418,15 @@ def evaluate_design_with_details(
                 field_strength_uv_m=doc.coherence.field_strength_uv_m,
             ),
         )
-        coh = _combine_worst_case_coherence(coh_list, eff_scenario.temp_corners_c, coh_id)
+        coh = _combine_worst_case_coherence(coh_list, eff_coh_corners, coh_id)
     else:
-        t_coh = (
-            float(eff_scenario.temp_corners_c[0])
-            if (eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) == 1)
-            else eff_scenario.temp_c
-        )
         coh = evaluate_coherence(
             channel_array,
             ev_grid,
             signal_power_dbm=doc.coherence.signal_power_dbm,
             field_strength_uv_m=doc.coherence.field_strength_uv_m,
             blocker_power_dbm=doc.coherence.blocker_power_dbm,
-            temp_c=t_coh,
+            temp_c=eff_coh_corners[0],
             conservatism=cfg_eval,
         )
 
@@ -613,18 +625,41 @@ def evaluate_design_with_details(
     # Coherence metrics
     ch_pair = f"ch0-ch{doc.coherence.n_channels - 1}" if doc.coherence.n_channels >= 2 else "ch0"
     coh_temps = [float(t) for t in coh.evaluated_temp_corners_c]
+    skew_vals = _sanitized_float_list(coh.clock_skew_phase_deg)
+    skew_worst_temps = (
+        [float(t) for t in coh.worst_corner_temp_c["clock_skew"]]
+        if coh.worst_corner_temp_c and "clock_skew" in coh.worst_corner_temp_c
+        else None
+    )
+    skew_lim_temp: float | None = None
+    if coh.clock_skew_available and skew_vals:
+        valid_skew = [(i, v) for i, v in enumerate(skew_vals) if v is not None]
+        if valid_skew:
+            max_i = max(valid_skew, key=lambda item: item[1])[0]
+            if skew_worst_temps is not None and max_i < len(skew_worst_temps):
+                skew_lim_temp = float(skew_worst_temps[max_i])
+            elif len(coh_temps) == 1:
+                skew_lim_temp = float(coh_temps[0])
+
+    rf_del_vec = doc.coherence.per_channel_rf_delay_s
+    rf_delay_spread_s = float(max(rf_del_vec) - min(rf_del_vec)) if rf_del_vec and len(rf_del_vec) >= 2 else 0.0
+
     metrics["CLOCK_SKEW_PHASE"] = MetricSeriesRecord(
         metric="CLOCK_SKEW_PHASE",
         units="deg",
         reference_plane="adc_input",
         channel_pair=ch_pair,
         freqs_hz=freqs_list,
-        values=_sanitized_float_list(coh.clock_skew_phase_deg),
+        values=skew_vals,
         evaluated_temps_c=coh_temps,
         evidence_status="UNAVAILABLE" if not coh.clock_skew_available else "IN_COVERAGE",
         evidence_qualification="incomplete" if not coh.clock_skew_available else "assumption_qualified",
         unavailable_reason=coh.clock_skew_unavailable_reason,
-        metadata={"adc_input_freqs_hz": [float(f) for f in casc.freqs_if_hz]},
+        metadata={
+            "adc_input_freqs_hz": [float(f) for f in casc.freqs_if_hz],
+            "worst_corner_temp_c": skew_worst_temps,
+            "limiting_temp_c": skew_lim_temp,
+        },
     )
     metrics["RF_DELAY_PHASE"] = MetricSeriesRecord(
         metric="RF_DELAY_PHASE",
@@ -636,7 +671,11 @@ def evaluate_design_with_details(
         evaluated_temps_c=coh_temps,
         evidence_status="IN_COVERAGE",
         evidence_qualification="assumption_qualified",
-        metadata={"rtbw_hz": float(casc.rtbw_hz)},
+        metadata={
+            "rtbw_hz": float(casc.rtbw_hz),
+            "rf_delay_spread_s": rf_delay_spread_s,
+            "formula": "360 * (RTBW / 2) * delta_tau_RF",
+        },
     )
 
     all_warnings = list(casc.warnings)
@@ -678,6 +717,7 @@ def evaluate_design_with_details(
         "headroom_cw_blockers": cw_blockers,
         "headroom_barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
         "assumption_sources": dict(eff_scenario.assumption_sources),
+        "topology": topo_info.model_dump(mode="python"),
     }
 
     sub_ids: dict[str, EvaluationIdentity] = {}

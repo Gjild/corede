@@ -37,6 +37,7 @@ from corede.engine.cascade import (
 )
 from corede.engine.coherence import AOASNRSweepResult, CoherenceResult, PLLLoopBWSweepResult, TDOABudgetResult
 from corede.engine.compare import ChainDiffResult, Sweep1DResult, Sweep2DResult
+from corede.engine.comparison import ComparisonRecord
 from corede.engine.cosite import CoSiteResult
 from corede.engine.models import ADC, K_BOLTZMANN, LO, Chain, Fidelity, RequirementSpec
 from corede.engine.montecarlo import MonteCarloResult, TornadoResult
@@ -1972,4 +1973,165 @@ def plot_monte_carlo_distributions(
         x_title=f"{metric} ({dist.unit})",
         y_title="Trial Count" if dist.samples is not None else "Envelope",
         height=410,
+    )
+
+
+def plot_coherence_phase_mechanisms(
+    coherence_res: CoherenceResult,
+    *,
+    rtbw_hz: float,
+    rf_delay_limit_deg: float | None = None,
+    mapped_adc_freqs_hz: np.ndarray | Sequence[float] | None = None,
+    freq_unit: str = "MHz",
+) -> go.Figure:
+    """Plot ADC Clock-Skew Phase and RF Path-Delay Phase Excursion (±RTBW/2) as separate mechanisms.
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    scale = 1e6 if freq_unit == "MHz" else 1e9
+    fx = np.asarray(coherence_res.freqs_rf_hz, dtype=float) / scale
+    fig = go.Figure()
+
+    if coherence_res.clock_skew_available:
+        adc_f = (
+            np.asarray(mapped_adc_freqs_hz, dtype=float) / scale
+            if mapped_adc_freqs_hz is not None
+            else fx
+        )
+        hover_txt = [
+            f"RF={f_rf:.2f} {freq_unit} | ADC Input={f_if:.2f} {freq_unit} | Skew={val:.3f} deg"
+            for f_rf, f_if, val in zip(fx, adc_f, coherence_res.clock_skew_phase_deg)
+        ]
+        fig.add_trace(
+            go.Scatter(
+                x=fx,
+                y=coherence_res.clock_skew_phase_deg,
+                name="ADC Clock-Skew Phase (deg, at ADC input freq)",
+                mode="lines+markers",
+                line=dict(color="#2563eb", width=2.5),
+                text=hover_txt,
+                hoverinfo="text",
+            )
+        )
+    else:
+        fig.add_annotation(
+            x=0.5,
+            y=0.88,
+            xref="paper",
+            yref="paper",
+            text=f"ADC Clock-Skew Phase unavailable: {coherence_res.clock_skew_unavailable_reason or 'No ADC endpoint'}",
+            showarrow=False,
+            font=dict(size=11, color="#b45309"),
+            bgcolor="rgba(254, 243, 199, 0.85)",
+            bordercolor="#f59e0b",
+            borderwidth=1,
+        )
+
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=coherence_res.rf_coax_slope_phase_deg,
+            name=f"RF Delay Excursion ±RTBW/2 (RTBW={rtbw_hz / 1e6:.3g} MHz)",
+            mode="lines+markers",
+            line=dict(color="#0f766e", width=2.5, dash="dash"),
+        )
+    )
+
+    if rf_delay_limit_deg is not None and math.isfinite(float(rf_delay_limit_deg)):
+        fig.add_hline(
+            y=float(rf_delay_limit_deg),
+            line_dash="dot",
+            line_color="#dc2626",
+            line_width=2.0,
+            annotation_text=f"RF Delay Limit ({float(rf_delay_limit_deg):.2f} deg)",
+        )
+
+    return _apply_standard_layout(
+        fig,
+        title="Coherence Phase Mechanisms: ADC Clock Skew vs. RF Path Delay (±RTBW/2)",
+        x_title=f"RF Frequency ({freq_unit})",
+        y_title="Phase Error / Excursion (deg)",
+        height=390,
+        margin_t=60,
+        legend_bottom=True,
+    )
+
+
+def plot_comparison_traces(
+    comparison: ComparisonRecord,
+    metric: str,
+    *,
+    freq_unit: str = "MHz",
+) -> go.Figure:
+    """Plot Candidate A vs. Candidate B traces and pointwise (B - A) delta over common comparable points.
+
+    Enforces ``layout.uirevision = "constant"``.
+    """
+    mc = comparison.metrics.get(metric)
+    if mc is None:
+        return plot_empty_state(f"Comparison: {metric}", f"Metric '{metric}' is not present in this comparison.")
+    if not mc.delta_available or not mc.common_freqs_hz:
+        a_str = f"{mc.worst_a:.2f} {mc.units_value}" if mc.worst_a is not None else "N/A"
+        b_str = f"{mc.worst_b:.2f} {mc.units_value}" if mc.worst_b is not None else "N/A"
+        return plot_empty_state(
+            f"Comparison: {metric} (Delta Unavailable)",
+            f"{mc.delta_unavailable_reason or 'No comparable overlap.'} (A={a_str}, B={b_str})",
+        )
+
+    scale = 1e6 if freq_unit == "MHz" else 1e9
+    fx = np.asarray(mc.common_freqs_hz, dtype=float) / scale
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.12,
+        subplot_titles=(
+            f"{metric} ({mc.units_value}) — {comparison.design_a_name} vs. {comparison.design_b_name}",
+            f"Pointwise Delta (B − A, {mc.units_delta})",
+        ),
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=mc.values_a,
+            name=f"A: {comparison.design_a_name}",
+            mode="lines+markers",
+            line=dict(color="#2563eb", width=2.2),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=mc.values_b,
+            name=f"B: {comparison.design_b_name}",
+            mode="lines+markers",
+            line=dict(color="#ea580c", width=2.2, dash="dash"),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=fx,
+            y=mc.pointwise_deltas,
+            name=f"Delta B − A ({mc.units_delta})",
+            mode="lines+markers",
+            line=dict(color="#0f766e", width=2.2),
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#64748b", row=2, col=1)
+    fig.update_yaxes(title_text=f"{metric} ({mc.units_value})", row=1, col=1)
+    fig.update_yaxes(title_text=f"Δ ({mc.units_delta})", row=2, col=1)
+    fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=2, col=1)
+
+    return _apply_standard_layout(
+        fig,
+        title=f"Candidate Comparison: {metric} ({comparison.mode.replace('_', ' ').title()})",
+        height=480,
+        margin_t=62,
+        legend_bottom=True,
     )

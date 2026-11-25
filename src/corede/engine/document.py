@@ -296,6 +296,7 @@ class EvaluationScenario(BaseModel):
     snr_min_db: float = 10.0
     temp_c: float | None = 25.0
     temp_corners_c: tuple[float, ...] | None = None
+    coherence_temp_corners_c: tuple[float, ...] | None = None
     p_avail_s_dbm: float = -30.0
     max_blocker_dbm: float = -30.0
     conservatism: ConservatismConfig = Field(default_factory=ConservatismConfig.nominal)
