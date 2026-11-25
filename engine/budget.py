@@ -676,6 +676,7 @@ def level_chain_gain(
     adc: ADC | None = None,
     temp_c: float | None = None,
     linearity_mode: Literal["coherent", "incoherent"] = "coherent",
+    conservatism: ConservatismConfig | None = None,
     quantize_dsa_step: bool = True,
     gain_bounds_db: tuple[float, float] | None = None,
     tol_db: float = 1e-3,
@@ -718,6 +719,7 @@ def level_chain_gain(
             p_avail_s_dbm=max_blocker_dbm,
             temp_c=temp_c,
             linearity_mode=linearity_mode,
+            conservatism=conservatism,
         )
         n0_adc_w_hz = K_BOLTZMANN * res.t_sys_k * res.g_t_tot
         loading_db = w_to_dbm(n0_adc_w_hz) - adc_nsd_dbm_hz

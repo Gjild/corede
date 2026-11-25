@@ -18,12 +18,12 @@ from jinja2 import Environment, select_autoescape
 
 from engine.cascade import CascadeResult
 from engine.compare import ChainDiffResult
-from engine.models import Chain
+from engine.models import Chain, SwitchedBank
 from render.tables import build_stage_table
 
 _SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }}" height="{{ height }}" viewBox="0 0 {{ width }} {{ height }}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
   <defs>
-    <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+    <marker id="active-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
       <polygon points="0 0, 8 3, 0 6" fill="#475569" />
     </marker>
   </defs>
@@ -33,7 +33,7 @@ _SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }}" h
   <text x="{{ width - 24 }}" y="34" fill="#cbd5e1" font-size="11" text-anchor="end">{{ kpi_summary }}</text>
 
   {% for edge in edges %}
-  <line x1="{{ edge.x1 }}" y1="{{ edge.y }}" x2="{{ edge.x2 }}" y2="{{ edge.y }}" stroke="#475569" stroke-width="2" marker-end="url(#arrow)" />
+  <line x1="{{ edge.x1 }}" y1="{{ edge.y }}" x2="{{ edge.x2 }}" y2="{{ edge.y }}" stroke="#475569" stroke-width="2" marker-end="url(#active-arrow)" />
   <text x="{{ edge.mid_x }}" y="{{ edge.y - 7 }}" fill="#334155" font-size="10" text-anchor="middle">{{ edge.label }}</text>
   {% endfor %}
 
@@ -140,22 +140,21 @@ def render_chain_svg(
         curr_x += box_w + gap
 
     # Stage cards
+    eval_f_hz = float(result.freqs_rf_hz[freq_idx])
     for k, st in enumerate(chain.stages):
         r = row_by_id.get(st.id)
         p_in_label = f"{r.p_in_blocker_dbm:+.1f} dBm" if (r and r.p_in_blocker_dbm is not None) else ""
         _add_edge(p_in_label)
 
-        ga_db = (
-            float(10.0 * math.log10(max(result.g_a_stage[k, freq_idx], 1e-30)))
-            if math.isfinite(result.g_a_stage[k, freq_idx])
-            else float("nan")
-        )
-        nf_pct = r.nf_contrib_pct if (r and r.nf_contrib_pct is not None) else 0.0
-        tsys_pct = r.t_sys_contrib_pct if (r and r.t_sys_contrib_pct is not None) else 0.0
-        iip3_pct = r.iip3_contrib_pct if (r and r.iip3_contrib_pct is not None) else 0.0
+        ga_db = r.g_a_db if (r and r.g_a_db is not None) else float("nan")
+        osc_flag = bool(r.oscillation_hazard) if r is not None else bool(result.oscillation_hazard_mask[freq_idx])
+        nf_pct_s = f"{r.nf_contrib_pct:.1f}%" if (r and r.nf_contrib_pct is not None) else "-"
+        tsys_pct_s = f"{r.t_sys_contrib_pct:.1f}%" if (r and r.t_sys_contrib_pct is not None) else "-"
+        iip3_pct_s = f"{r.iip3_contrib_pct:.1f}%" if (r and r.iip3_contrib_pct is not None) else "-"
 
         p1db_m = r.p1db_margin_db if r else None
         pmax_m = r.p_max_cw_margin_db if r else None
+        p1db_tc = r.p1db_corner_c if (r and table.multi_corner) else None
         k_min = None
         for seg_res in result.segment_results:
             if st.id in seg_res.rollett_k_min:
@@ -166,27 +165,52 @@ def render_chain_svg(
             if k_min is None and result.if_segment_result is not None:
                 k_min = result.if_segment_result.rollett_k_min.get(st.id)
 
-        # PASS / MARGIN / FAIL border status
-        stroke = "#16a34a"  # PASS
-        status_color = "#15803d"
-        if (p1db_m is not None and p1db_m < 0.0) or (pmax_m is not None and pmax_m < 0.0):
+        # Explicit OSC / FAIL / MARGIN / PASS / LINEAR border status
+        if osc_flag or not math.isfinite(ga_db):
+            stroke = "#dc2626"
+            status_color = "#b91c1c"
+        elif (p1db_m is not None and p1db_m < 0.0) or (pmax_m is not None and pmax_m < 0.0):
             stroke = "#dc2626"
             status_color = "#b91c1c"
         elif (p1db_m is not None and p1db_m < 3.0) or (k_min is not None and k_min < 1.0):
             stroke = "#d97706"
             status_color = "#b45309"
+        elif p1db_m is None and pmax_m is None:
+            stroke = "#475569"
+            status_color = "#475569"
+        else:
+            stroke = "#16a34a"
+            status_color = "#15803d"
 
         badge_parts: list[str] = []
         badge_fill = "#334155"
+        if osc_flag or not math.isfinite(ga_db):
+            badge_parts.append("OSC/INVALID")
+            badge_fill = "#dc2626"
         if r and r.diff_status:
             badge_parts.append(r.diff_status)
-            badge_fill = "#2563eb"
+            if badge_fill == "#334155":
+                badge_fill = "#2563eb"
         if k_min is not None and k_min < 1.0:
             badge_parts.append(f"K={k_min:.2f}<1")
-            badge_fill = "#d97706"
+            if badge_fill != "#dc2626":
+                badge_fill = "#d97706"
 
-        p1_str = f"P1dB mgn {p1db_m:+.1f} dB" if p1db_m is not None else "Linear/Passive"
+        if osc_flag:
+            p1_str = "OSC / INVALID"
+        elif p1db_m is not None:
+            tc_sfx = f" @{p1db_tc:+.0f}C" if p1db_tc is not None else ""
+            p1_str = f"P1dB {p1db_m:+.1f} dB{tc_sfx}"
+        else:
+            p1_str = "Linear/Passive"
         dc_val = 0.0 if st.bypassed else float(st.effective_dc_power_w())
+
+        kind_desc = st.kind
+        if isinstance(st, SwitchedBank) and not st.bypassed:
+            act_br = st.select_branch_for_freq(eval_f_hz)
+            kind_desc = f"bank:{act_br.branch_id}"
+        if st.bypassed:
+            kind_desc = f"{kind_desc} [BYP]"
 
         boxes.append(
             {
@@ -201,10 +225,10 @@ def render_chain_svg(
                 "header_fill": "#1e293b" if not st.is_passive else "#334155",
                 "id": st.id,
                 "fidelity": st.fidelity.value,
-                "kind_line": f"{st.kind} {'[BYP]' if st.bypassed else ''}".strip(),
+                "kind_line": kind_desc,
                 "line1": f"G_A={ga_db:+.2f} dB" if math.isfinite(ga_db) else "G_A=NaN (OSC)",
-                "line2": f"NF:{nf_pct:.1f}% Tsys:{tsys_pct:.1f}%",
-                "line3": f"IIP3:{iip3_pct:.1f}% | {dc_val:.2f}W",
+                "line2": f"NF:{nf_pct_s} Tsys:{tsys_pct_s}",
+                "line3": f"IIP3:{iip3_pct_s} | {dc_val:.2f}W",
                 "line4": p1_str,
                 "status_color": status_color,
                 "badge": " | ".join(badge_parts),

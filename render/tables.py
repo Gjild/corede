@@ -19,7 +19,7 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from engine.budget import SupplyRailRollup
-from engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, lin_to_db, w_to_dbm
+from engine.cascade import CascadeResult, dbm_to_w, lin_to_db, w_to_dbm
 from engine.compare import ChainDiffResult, StageDiff
 from engine.models import Chain
 
@@ -30,17 +30,22 @@ from engine.models import Chain
 class StageTableRow(BaseModel):
     """Structured row for Stage Power & Dual Bottleneck Tables."""
 
-    row_kind: Literal["stage", "antenna_noise", "image_noise", "total"]
+    row_kind: Literal["stage", "removed_stage", "antenna_noise", "image_noise", "total"]
     stage_id: str
     label: str
     kind: str
     fidelity: str
     diff_status: str | None = None
+    g_a_db: float | None = None
+    oscillation_hazard: bool = False
     p_in_mds_dbm: float | None = None
     p_in_blocker_dbm: float | None = None
     p_out_blocker_dbm: float | None = None
     p1db_margin_db: float | None = None
     p_max_cw_margin_db: float | None = None
+    p1db_corner_c: float | None = None
+    pmax_corner_c: float | None = None
+    vi_corner_c: float | None = None
     v_peak_v: float | None = None
     i_rms_a: float | None = None
     stress_text: str = "-"
@@ -62,6 +67,8 @@ class StageTableData(BaseModel):
     max_blocker_dbm: float
     linearity_mode: str
     has_diff: bool = False
+    multi_corner: bool = False
+    evaluated_temp_corners_c: tuple[float, ...] = (25.0,)
     columns: list[dict[str, Any]]
     rows: list[StageTableRow]
     total_nf_contrib_pct: float
@@ -71,7 +78,29 @@ class StageTableData(BaseModel):
     def to_dict_rows(self) -> list[dict[str, Any]]:
         """Format rows as plain dictionaries suitable for NiceGUI QTable or CSV."""
         out: list[dict[str, Any]] = []
+        show_corner = self.multi_corner
         for r in self.rows:
+            is_rem = r.row_kind == "removed_stage"
+            rem_sfx = " (A only)" if is_rem else ""
+
+            def _fmt_rem(val: float | None, fmt: str, delta_lbl: str | None = None) -> str:
+                if is_rem:
+                    base = _fmt_num(val, fmt)
+                    return f"{base}{rem_sfx}" if base != "-" else "-"
+                return _fmt_with_delta(val, delta_lbl, fmt)
+
+            def _fmt_mgn(val: float | None, corner_c: float | None) -> str:
+                base = _fmt_num(val, "{:+.2f}")
+                if base == "-":
+                    return "OSC" if r.oscillation_hazard else "-"
+                if show_corner and corner_c is not None and math.isfinite(corner_c):
+                    return f"{base} @{corner_c:+.0f}C"
+                return base
+
+            stress_str = r.stress_text
+            if show_corner and stress_str != "-" and r.vi_corner_c is not None and math.isfinite(r.vi_corner_c):
+                stress_str = f"{stress_str} @{r.vi_corner_c:+.0f}C"
+
             out.append(
                 {
                     "row_kind": r.row_kind,
@@ -82,20 +111,29 @@ class StageTableData(BaseModel):
                     "p_in_mds": _fmt_num(r.p_in_mds_dbm, "{:.2f}"),
                     "p_in_blocker": _fmt_num(r.p_in_blocker_dbm, "{:.2f}"),
                     "p_out_blocker": _fmt_num(r.p_out_blocker_dbm, "{:.2f}"),
-                    "p1db_margin": _fmt_num(r.p1db_margin_db, "{:+.2f}"),
-                    "p_max_cw_margin": _fmt_num(r.p_max_cw_margin_db, "{:+.2f}"),
-                    "vi_stress": r.stress_text,
-                    "nf_contrib": _fmt_with_delta(r.nf_contrib_pct, r.delta_labels.get("nf_contrib_pct"), "{:.1f}%"),
-                    "t_sys_contrib": _fmt_with_delta(
-                        r.t_sys_contrib_pct, r.delta_labels.get("t_sys_contrib_pct"), "{:.1f}%"
+                    "p1db_margin": _fmt_mgn(r.p1db_margin_db, r.p1db_corner_c),
+                    "p_max_cw_margin": _fmt_mgn(r.p_max_cw_margin_db, r.pmax_corner_c),
+                    "vi_stress": stress_str,
+                    "nf_contrib": _fmt_rem(r.nf_contrib_pct, "{:.1f}%", r.delta_labels.get("nf_contrib_pct")),
+                    "t_sys_contrib": _fmt_rem(
+                        r.t_sys_contrib_pct, "{:.1f}%", r.delta_labels.get("t_sys_contrib_pct")
                     ),
-                    "iip3_contrib": _fmt_with_delta(
-                        r.iip3_contrib_pct, r.delta_labels.get("iip3_contrib_pct"), "{:.1f}%"
+                    "iip3_contrib": _fmt_rem(
+                        r.iip3_contrib_pct, "{:.1f}%", r.delta_labels.get("iip3_contrib_pct")
                     ),
-                    "cum_gt": _fmt_with_delta(r.cum_gt_db, r.delta_labels.get("cum_gt_db"), "{:+.2f}"),
-                    "cum_nf": _fmt_with_delta(r.cum_nf_db, r.delta_labels.get("cum_nf_db"), "{:.2f}"),
-                    "cum_iip3": _fmt_with_delta(r.cum_iip3_dbm, r.delta_labels.get("cum_iip3_dbm"), "{:+.2f}"),
-                    "dc_power": _fmt_num(r.dc_power_w, "{:.2f}"),
+                    "cum_gt": _fmt_rem(r.cum_gt_db, "{:+.2f}", r.delta_labels.get("cum_gt_db")),
+                    "cum_nf": _fmt_rem(r.cum_nf_db, "{:.2f}", r.delta_labels.get("cum_nf_db")),
+                    "cum_iip3": _fmt_rem(r.cum_iip3_dbm, "{:+.2f}", r.delta_labels.get("cum_iip3_dbm")),
+                    "dc_power": (
+                        f"{_fmt_num(r.dc_power_w, '{:.2f}')}{rem_sfx}"
+                        if is_rem and _fmt_num(r.dc_power_w, "{:.2f}") != "-"
+                        else _fmt_num(r.dc_power_w, "{:.2f}")
+                    ),
+                    # Numeric sort keys for tabular UIs
+                    "_sort_nf_pct": r.nf_contrib_pct if (r.nf_contrib_pct is not None and not is_rem) else -1e9,
+                    "_sort_tsys_pct": r.t_sys_contrib_pct if (r.t_sys_contrib_pct is not None and not is_rem) else -1e9,
+                    "_sort_iip3_pct": r.iip3_contrib_pct if (r.iip3_contrib_pct is not None and not is_rem) else -1e9,
+                    "_sort_p1db_mgn": r.p1db_margin_db if r.p1db_margin_db is not None else 1e9,
                 }
             )
         return out
@@ -132,40 +170,50 @@ def _resolve_blocker_vi_scale(
     result: CascadeResult,
     freq_idx: int,
     max_blocker_dbm: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return exact (|V_port_stage|, I_RMS_stage) scaled to ``max_blocker_dbm``."""
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return engine-owned (|V_port_stage|, I_RMS_stage, blocker_shift_db) at ``max_blocker_dbm``.
+
+    Never invokes an unparameterized fallback cascade (which would drop temperature corners,
+    conservatism, or source/load termination conditions).
+    """
     n_stages = len(chain.stages)
     if n_stages == 0:
-        return np.empty((0,), dtype=float), np.empty((0,), dtype=float)
+        return np.empty((0,), dtype=float), np.empty((0,), dtype=float), 0.0
 
-    p_avail_target_w = float(dbm_to_w(max_blocker_dbm))
-    p_avail_eval_w: float | None = None
+    eval_p_dbm: float | None = (
+        float(result.eval_identity.p_avail_s_dbm)
+        if (result.eval_identity is not None and result.eval_identity.p_avail_s_dbm is not None)
+        else None
+    )
+    if eval_p_dbm is None:
+        if np.isfinite(result.g_t_tot[freq_idx]) and result.g_t_tot[freq_idx] > 1e-25:
+            p_eval_w = float(result.p_del_load_w[freq_idx] / result.g_t_tot[freq_idx])
+            if p_eval_w > 0.0 and math.isfinite(p_eval_w):
+                eval_p_dbm = float(w_to_dbm(p_eval_w))
+        else:
+            for k in range(n_stages):
+                gt_k = result.g_t_cum_to_stage[k, freq_idx]
+                if np.isfinite(gt_k) and gt_k > 1e-25:
+                    p_eval_w = float(result.p_del_stage_w[k, freq_idx] / gt_k)
+                    if p_eval_w > 0.0 and math.isfinite(p_eval_w):
+                        eval_p_dbm = float(w_to_dbm(p_eval_w))
+                        break
 
-    if np.isfinite(result.g_t_tot[freq_idx]) and result.g_t_tot[freq_idx] > 1e-25:
-        p_avail_eval_w = float(result.p_del_load_w[freq_idx] / result.g_t_tot[freq_idx])
-    else:
-        for k in range(n_stages):
-            gt_k = result.g_t_cum_to_stage[k, freq_idx]
-            if np.isfinite(gt_k) and gt_k > 1e-25:
-                p_avail_eval_w = float(result.p_del_stage_w[k, freq_idx] / gt_k)
-                break
+    blocker_shift_db = (float(max_blocker_dbm) - eval_p_dbm) if eval_p_dbm is not None else 0.0
+    scale = 10.0 ** (blocker_shift_db / 20.0)
 
-    if p_avail_eval_w is not None and p_avail_eval_w > 0.0 and np.isfinite(p_avail_eval_w):
-        scale = math.sqrt(p_avail_target_w / p_avail_eval_w)
+    if result.stage_v_peak_v is not None and result.stage_i_rms_a is not None:
+        v_peak = np.asarray(result.stage_v_peak_v[:, freq_idx], dtype=float) * scale
+        i_rms = np.asarray(result.stage_i_rms_a[:, freq_idx], dtype=float) * scale
+        return v_peak, i_rms, blocker_shift_db
+
+    if eval_p_dbm is not None:
         v_peak = np.abs(result.v_port_stage[:, freq_idx]) * scale
         i_rms = (np.abs(result.i_port_stage[:, freq_idx]) * scale) / math.sqrt(2.0)
-        return v_peak, i_rms
+        return v_peak, i_rms, blocker_shift_db
 
-    # Exact fallback evaluation at the target blocker power when transmission is ~0
-    spot_res = evaluate_cascade(
-        chain,
-        np.array([float(result.freqs_rf_hz[freq_idx])]),
-        p_avail_s_dbm=max_blocker_dbm,
-        linearity_mode=result.linearity_mode,
-    )
-    v_peak = np.abs(spot_res.v_port_stage[:, 0])
-    i_rms = np.abs(spot_res.i_port_stage[:, 0]) / math.sqrt(2.0)
-    return v_peak, i_rms
+    nan_arr = np.full((n_stages,), np.nan, dtype=float)
+    return nan_arr, nan_arr.copy(), 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -196,27 +244,29 @@ def build_stage_table(
     freq_hz = float(result.freqs_rf_hz[freq_idx])
     n_stages = len(chain.stages)
     mds_in_dbm = float(result.mds_rbw_dbm[freq_idx])
-    v_peak_arr, i_rms_arr = _resolve_blocker_vi_scale(chain, result, freq_idx, max_blocker_dbm)
+    v_peak_arr, i_rms_arr, blocker_shift_db = _resolve_blocker_vi_scale(chain, result, freq_idx, max_blocker_dbm)
+    osc_here = bool(result.oscillation_hazard_mask[freq_idx])
+    multi_corner = len(result.evaluated_temp_corners_c) > 1
 
     diff_by_id: dict[str, StageDiff] = {}
     if diff_result is not None:
         diff_by_id = {sd.stage_id: sd for sd in diff_result.stage_diffs}
 
     columns = [
-        {"name": "stage", "label": "Stage", "field": "stage", "align": "left"},
-        {"name": "fidelity", "label": "Fidelity", "field": "fidelity", "align": "center"},
-        {"name": "p_in_mds", "label": "P_in (MDS)", "field": "p_in_mds", "align": "right"},
-        {"name": "p_in_blocker", "label": "P_in (Blk)", "field": "p_in_blocker", "align": "right"},
-        {"name": "p_out_blocker", "label": "P_out (Blk)", "field": "p_out_blocker", "align": "right"},
-        {"name": "p1db_margin", "label": "P1dB Mgn", "field": "p1db_margin", "align": "right"},
-        {"name": "p_max_cw_margin", "label": "Pmax Mgn", "field": "p_max_cw_margin", "align": "right"},
+        {"name": "stage", "label": "Stage", "field": "stage", "align": "left", "sortable": True},
+        {"name": "fidelity", "label": "Fidelity", "field": "fidelity", "align": "center", "sortable": True},
+        {"name": "p_in_mds", "label": "P_in MDS (dBm)", "field": "p_in_mds", "align": "right"},
+        {"name": "p_in_blocker", "label": "P_in Blk (dBm)", "field": "p_in_blocker", "align": "right"},
+        {"name": "p_out_blocker", "label": "P_out Blk (dBm)", "field": "p_out_blocker", "align": "right"},
+        {"name": "p1db_margin", "label": "P1dB Mgn (dB)", "field": "p1db_margin", "align": "right"},
+        {"name": "p_max_cw_margin", "label": "Pmax Mgn (dB)", "field": "p_max_cw_margin", "align": "right"},
         {"name": "vi_stress", "label": "Vpk / Irms Stress", "field": "vi_stress", "align": "right"},
         {"name": "nf_contrib", "label": "NF %", "field": "nf_contrib", "align": "right"},
         {"name": "t_sys_contrib", "label": "T_sys %", "field": "t_sys_contrib", "align": "right"},
         {"name": "iip3_contrib", "label": "IIP3 %", "field": "iip3_contrib", "align": "right"},
-        {"name": "cum_gt", "label": "Cum G_T", "field": "cum_gt", "align": "right"},
-        {"name": "cum_nf", "label": "Cum NF", "field": "cum_nf", "align": "right"},
-        {"name": "cum_iip3", "label": "Cum IIP3", "field": "cum_iip3", "align": "right"},
+        {"name": "cum_gt", "label": "Cum G_T (dB)", "field": "cum_gt", "align": "right"},
+        {"name": "cum_nf", "label": "Cum NF (dB)", "field": "cum_nf", "align": "right"},
+        {"name": "cum_iip3", "label": "Cum IIP3 (dBm)", "field": "cum_iip3", "align": "right"},
         {"name": "dc_power", "label": "DC (W)", "field": "dc_power", "align": "right"},
     ]
 
@@ -259,6 +309,12 @@ def build_stage_table(
     def _build_stage_row(k: int) -> StageTableRow:
         nonlocal total_nf_pct, total_tsys_pct, total_iip3_pct, total_dc_w
         st = chain.stages[k]
+        if result.g_a_stage_db is not None:
+            raw_ga = float(result.g_a_stage_db[k, freq_idx])
+        else:
+            raw_ga = float(lin_to_db(result.g_a_stage[k, freq_idx]))
+        ga_db_val = raw_ga if math.isfinite(raw_ga) else None
+
         gt_in_lin = float(result.g_t_cum_to_stage[k, freq_idx])
         gt_in_db = float(lin_to_db(gt_in_lin)) if np.isfinite(gt_in_lin) and gt_in_lin > 0.0 else float("nan")
         gt_out_lin = (
@@ -268,24 +324,58 @@ def build_stage_table(
         )
         gt_out_db = float(lin_to_db(gt_out_lin)) if np.isfinite(gt_out_lin) and gt_out_lin > 0.0 else float("nan")
 
-        p_in_mds = mds_in_dbm + gt_in_db if math.isfinite(gt_in_db) else None
-        p_in_blk = max_blocker_dbm + gt_in_db if math.isfinite(gt_in_db) else None
-        p_out_blk = max_blocker_dbm + gt_out_db if math.isfinite(gt_out_db) else None
+        p_in_mds = mds_in_dbm + gt_in_db if (math.isfinite(gt_in_db) and math.isfinite(mds_in_dbm)) else None
+        if result.stage_p_in_blocker_dbm is not None:
+            raw_pin = float(result.stage_p_in_blocker_dbm[k, freq_idx]) + blocker_shift_db
+            p_in_blk = raw_pin if math.isfinite(raw_pin) else None
+        else:
+            p_in_blk = max_blocker_dbm + gt_in_db if math.isfinite(gt_in_db) else None
+
+        if result.stage_p_out_blocker_dbm is not None:
+            raw_pout = float(result.stage_p_out_blocker_dbm[k, freq_idx]) + blocker_shift_db
+            p_out_blk = raw_pout if math.isfinite(raw_pout) else None
+        else:
+            p_out_blk = max_blocker_dbm + gt_out_db if math.isfinite(gt_out_db) else None
 
         p1db_margin: float | None = None
-        p1db_50 = getattr(st, "p1db_dbm", None)
-        if p1db_50 is not None and not st.bypassed and p_in_blk is not None:
-            mismatch_50 = max(1.0 - abs(result.s11_stage[k, freq_idx]) ** 2, 1e-30)
-            p1db_del_dbm = float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50))
-            p1db_margin = p1db_del_dbm - p_in_blk
+        if result.stage_p1db_margin_db is not None:
+            raw_p1 = float(result.stage_p1db_margin_db[k, freq_idx]) - blocker_shift_db
+            p1db_margin = raw_p1 if math.isfinite(raw_p1) else None
+        else:
+            p1db_50 = getattr(st, "p1db_dbm", None)
+            if p1db_50 is not None and not st.bypassed and p_in_blk is not None:
+                mismatch_50 = 1.0 - abs(result.s11_stage[k, freq_idx]) ** 2
+                if math.isfinite(mismatch_50) and mismatch_50 > 0.0:
+                    p1db_del_dbm = float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50))
+                    p1db_margin = p1db_del_dbm - p_in_blk
 
         pmax_margin: float | None = None
-        p_max_cw = getattr(st, "p_max_cw_dbm", None)
-        if p_max_cw is not None and not st.bypassed and p_in_blk is not None:
-            pmax_margin = float(p_max_cw) - p_in_blk
+        if result.stage_p_max_cw_margin_db is not None:
+            raw_pm = float(result.stage_p_max_cw_margin_db[k, freq_idx]) - blocker_shift_db
+            pmax_margin = raw_pm if math.isfinite(raw_pm) else None
+        else:
+            p_max_cw = getattr(st, "p_max_cw_dbm", None)
+            if p_max_cw is not None and not st.bypassed and p_in_blk is not None:
+                pmax_margin = float(p_max_cw) - p_in_blk
 
-        v_pk = float(v_peak_arr[k])
-        i_rms = float(i_rms_arr[k])
+        p1db_corner_c = (
+            float(result.stage_p1db_worst_corner_c[k, freq_idx])
+            if (result.stage_p1db_worst_corner_c is not None and np.isfinite(result.stage_p1db_worst_corner_c[k, freq_idx]))
+            else None
+        )
+        pmax_corner_c = (
+            float(result.stage_pmax_worst_corner_c[k, freq_idx])
+            if (result.stage_pmax_worst_corner_c is not None and np.isfinite(result.stage_pmax_worst_corner_c[k, freq_idx]))
+            else None
+        )
+        vi_corner_c = (
+            float(result.stage_vi_worst_corner_c[k, freq_idx])
+            if (result.stage_vi_worst_corner_c is not None and np.isfinite(result.stage_vi_worst_corner_c[k, freq_idx]))
+            else None
+        )
+
+        v_pk = float(v_peak_arr[k]) if math.isfinite(float(v_peak_arr[k])) else None
+        i_rms = float(i_rms_arr[k]) if math.isfinite(float(i_rms_arr[k])) else None
 
         nf_pct = float(result.nf_contrib_pct[k, freq_idx]) if np.isfinite(result.nf_contrib_pct[k, freq_idx]) else None
         tsys_pct = (
@@ -342,11 +432,16 @@ def build_stage_table(
             kind=st.kind,
             fidelity=st.fidelity.value,
             diff_status=diff_status,
+            g_a_db=ga_db_val,
+            oscillation_hazard=osc_here,
             p_in_mds_dbm=p_in_mds,
             p_in_blocker_dbm=p_in_blk,
             p_out_blocker_dbm=p_out_blk,
             p1db_margin_db=p1db_margin,
             p_max_cw_margin_db=pmax_margin,
+            p1db_corner_c=p1db_corner_c,
+            pmax_corner_c=pmax_corner_c,
+            vi_corner_c=vi_corner_c,
             v_peak_v=v_pk,
             i_rms_a=i_rms,
             stress_text=_fmt_stress(v_pk, i_rms),
@@ -368,7 +463,7 @@ def build_stage_table(
             if sd.status == "removed":
                 rows.append(
                     StageTableRow(
-                        row_kind="stage",
+                        row_kind="removed_stage",
                         stage_id=sd.stage_id,
                         label=f"{sd.stage_id} [REMOVED]",
                         kind=sd.kind,
@@ -459,6 +554,8 @@ def build_stage_table(
         max_blocker_dbm=max_blocker_dbm,
         linearity_mode=result.linearity_mode,
         has_diff=diff_result is not None,
+        multi_corner=multi_corner,
+        evaluated_temp_corners_c=tuple(float(t) for t in result.evaluated_temp_corners_c),
         columns=columns,
         rows=rows,
         total_nf_contrib_pct=total_nf_pct,
@@ -512,7 +609,14 @@ def format_stage_table_html(table: StageTableData) -> str:
 def build_supply_rail_table(rollup: SupplyRailRollup) -> list[dict[str, Any]]:
     """Convert ``SupplyRailRollup`` into plain tabular dictionaries for UI or text/HTML."""
     rows: list[dict[str, Any]] = []
+    any_limit_checked = any(r.max_current_ma is not None for r in rollup.rails)
     for r in rollup.rails:
+        if r.overcurrent:
+            status_str = "OVERCURRENT"
+        elif r.max_current_ma is None:
+            status_str = "NO LIMIT"
+        else:
+            status_str = "OK"
         rows.append(
             {
                 "rail_name": r.rail_name,
@@ -521,12 +625,17 @@ def build_supply_rail_table(rollup: SupplyRailRollup) -> list[dict[str, Any]]:
                 "load_power_w": f"{r.load_power_w:.3f}",
                 "reg_loss_w": f"{r.regulator_loss_w:.3f}",
                 "input_power_w": f"{r.input_power_w:.3f}",
-                "limit_ma": f"{r.max_current_ma:.1f}" if r.max_current_ma is not None else "-",
+                "limit_ma": f"{r.max_current_ma:.1f}" if r.max_current_ma is not None else "Unbounded",
                 "margin_pct": f"{r.margin_pct:+.1f}%" if r.margin_pct is not None else "-",
-                "status": "OVERCURRENT" if r.overcurrent else "OK",
+                "status": status_str,
                 "stages": ", ".join(r.stage_ids) or "-",
             }
         )
+    tot_status = (
+        "OVERCURRENT"
+        if rollup.any_overcurrent
+        else ("OK" if any_limit_checked else "NO LIMITS")
+    )
     rows.append(
         {
             "rail_name": "TOTAL",
@@ -537,7 +646,7 @@ def build_supply_rail_table(rollup: SupplyRailRollup) -> list[dict[str, Any]]:
             "input_power_w": f"{rollup.total_input_power_w:.3f}",
             "limit_ma": "-",
             "margin_pct": "-",
-            "status": "OVERCURRENT" if rollup.any_overcurrent else "OK",
+            "status": tot_status,
             "stages": f"x{rollup.channel_multiplier} ch",
         }
     )

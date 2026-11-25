@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from engine.budget import SupplyRailRollup, SystemBudget, compute_budget, compute_supply_rail_rollup
+from engine.budget import SupplyRailRollup, SystemBudget, compute_budget, compute_supply_rail_rollup, resolve_adc_fullscale
 from engine.cascade import CascadeResult, LPIAuditResult, evaluate_cascade
 from engine.coherence import CoherenceResult
 from engine.compare import EVBDiffResult
@@ -43,11 +43,12 @@ from engine.identity import (
     build_evaluation_identity,
     resolve_eval_temp_corners,
 )
-from engine.models import AuditWarning, Chain, ConservatismConfig, Fidelity, RequirementSpec
+from engine.models import AuditWarning, Chain, ChannelArray, ConservatismConfig, Fidelity, RequirementSpec
 from engine.montecarlo import MonteCarloResult, TornadoResult, run_monte_carlo, run_oat_tornado
 from engine.spurs import SpurPlanResult
 from render.diagram import render_chain_svg
-from render.system_diagram import render_system_svg
+from render.plots import extract_level_ladder_traces
+from render.system_diagram import render_multichannel_system_svg, render_system_svg
 from render.tables import (
     build_stage_table,
     format_stage_table_html,
@@ -55,10 +56,15 @@ from render.tables import (
 )
 
 _REPORT_CSS = """
-@page { size: letter landscape; margin: 12mm; }
+@page { size: letter landscape; margin: 10mm; }
 @media print {
-  body { background: #fff !important; color: #0f172a !important; font-size: 9pt; }
-  .section { break-inside: avoid; box-shadow: none !important; border: 1px solid #cbd5e1 !important; }
+  body { background: #fff !important; color: #0f172a !important; font-size: 8.5pt; padding: 0 !important; }
+  .section { box-shadow: none !important; border: 1px solid #cbd5e1 !important; page-break-inside: auto; break-inside: auto; }
+  .kpi-grid, .callout, .callout-info, .svg-wrap, tr { break-inside: avoid; page-break-inside: avoid; }
+  thead { display: table-header-group; }
+  table { font-size: 7.5pt !important; }
+  table.corede-stage-table { font-size: 6.8pt !important; table-layout: fixed; }
+  table.corede-stage-table th, table.corede-stage-table td { padding: 3px 4px !important; overflow-wrap: anywhere; }
   .no-print { display: none !important; }
 }
 * { box-sizing: border-box; }
@@ -67,6 +73,7 @@ body {
   background: #f8fafc; color: #0f172a; margin: 0; padding: 20px; line-height: 1.45;
 }
 .container { max-width: 1380px; margin: 0 auto; }
+svg, .svg-wrap svg { max-width: 100%; height: auto; display: block; }
 .header-banner {
   background: #0f172a; color: #f8fafc; padding: 18px 24px; border-radius: 8px;
   margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center;
@@ -85,9 +92,10 @@ body {
 .kpi-label { font-size: 11px; color: #475569; text-transform: uppercase; letter-spacing: 0.04em; }
 .kpi-val { font-size: 18px; font-weight: 700; color: #0f172a; margin-top: 2px; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
-th, td { border: 1px solid #cbd5e1; padding: 5px 8px; text-align: left; }
+th, td { border: 1px solid #cbd5e1; padding: 5px 8px; text-align: left; overflow-wrap: anywhere; }
 th { background: #f1f5f9; font-weight: 600; color: #1e293b; }
 tr.row-total td { font-weight: 700; background: #f1f5f9; }
+tr.row-removed_stage td { color: #64748b; background: #f8fafc; font-style: italic; }
 tr.row-overcurrent td { background: #fef2f2; color: #991b1b; font-weight: 600; }
 .badge {
   display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
@@ -154,54 +162,157 @@ def _inline_tornado_svg(tornado: TornadoResult, *, top_n: int = 10) -> str:
 
 
 def _inline_level_ladder_svg(chain: Chain, casc: CascadeResult, *, freq_idx: int, max_blocker_dbm: float) -> str:
-    """Render a compact pure-Python inline SVG RF Level Ladder summary across stages."""
+    """Render a full-featured static pure-Python SVG RF Level Ladder sharing live ladder data."""
     n = len(chain.stages)
     if n == 0:
         return ""
-    width = 860
-    height = 220
-    pad_l, pad_r, pad_t, pad_b = 55, 25, 22, 42
+    tr = extract_level_ladder_traces(chain, casc, freq_idx=freq_idx, max_blocker_dbm=max_blocker_dbm)
+    if bool(tr["oscillation_hazard"]):
+        return "<p><em>Level ladder suppressed: oscillation hazard at reference frequency.</em></p>"
+
+    labels: list[str] = tr["x_labels"]  # type: ignore[assignment]
+    sig_pts = [float(v) for v in tr["signal_mds_dbm"]]  # type: ignore[arg-type]
+    blk_pts = [float(v) for v in tr["blocker_env_dbm"]]  # type: ignore[arg-type]
+    noi_rbw = [float(v) for v in tr["noise_rbw_dbm"]]  # type: ignore[arg-type]
+    noi_rtbw = [float(v) for v in tr["noise_rtbw_dbm"]]  # type: ignore[arg-type]
+    noi_elint = [float(v) for v in tr["noise_elint_dbm"]] if tr["noise_elint_dbm"] is not None else None  # type: ignore[arg-type]
+    mds_elint = [float(v) for v in tr["signal_mds_elint_dbm"]] if tr["signal_mds_elint_dbm"] is not None else None  # type: ignore[arg-type]
+    ip1_pts: list[float | None] = tr["ip1db_del_dbm"]  # type: ignore[assignment]
+    iip3_pts: list[float | None] = tr["iip3_del_dbm"]  # type: ignore[assignment]
+
+    if any(not math.isfinite(v) for v in sig_pts) or any(not math.isfinite(v) for v in blk_pts):
+        return "<p><em>Level ladder suppressed: non-finite cascade result at reference frequency.</em></p>"
+
+    all_y: list[float] = [*sig_pts, *blk_pts, *noi_rbw, *noi_rtbw]
+    if noi_elint:
+        all_y.extend(v for v in noi_elint if math.isfinite(v))
+    if mds_elint:
+        all_y.extend(v for v in mds_elint if math.isfinite(v))
+    all_y.extend(v for v in ip1_pts if v is not None and math.isfinite(v))
+    all_y.extend(v for v in iip3_pts if v is not None and math.isfinite(v))
+
+    adc_p_fs: float | None = None
+    adc_nsd_rbw: float | None = None
+    if chain.adc is not None and (chain.adc.v_fs_pp_v is not None or chain.adc.p_fs_dbm is not None):
+        adc_p_fs, _, adc_nsd_hz, _ = resolve_adc_fullscale(chain.adc)
+        adc_nsd_rbw = adc_nsd_hz + 10.0 * math.log10(chain.rbw_hz)
+        all_y.extend([adc_p_fs, adc_nsd_rbw])
+
+    y_min = math.floor((min(all_y) - 8.0) / 20.0) * 20.0
+    y_max = math.ceil((max(all_y) + 8.0) / 20.0) * 20.0
+    if y_max <= y_min:
+        y_min, y_max = -160.0, 40.0
+
+    rotated_x = len(labels) >= 8
+    width = 960
+    height = 310 if rotated_x else 280
+    pad_l, pad_r, pad_t, pad_b = 64, 30, 38, (72 if rotated_x else 46)
     plot_w = width - pad_l - pad_r
     plot_h = height - pad_t - pad_b
-    labels = [st.id for st in chain.stages] + ["Load"]
-    gt_nodes = list(casc.g_t_cum_to_stage[:, freq_idx]) + [casc.g_t_tot[freq_idx]]
-    mds_ant = float(casc.mds_rbw_dbm[freq_idx])
-    if (
-        bool(casc.oscillation_hazard_mask[freq_idx])
-        or not math.isfinite(mds_ant)
-        or any((not math.isfinite(float(g))) or float(g) <= 0.0 for g in gt_nodes)
-    ):
-        return "<p><em>Level ladder suppressed: oscillation hazard or non-finite cascade result at reference frequency.</em></p>"
-    gt_db = [10.0 * math.log10(max(float(g), 1e-30)) for g in gt_nodes]
-    sig_pts = [mds_ant + g for g in gt_db]
-    blk_pts = [max_blocker_dbm + g for g in gt_db]
-    y_min = min(min(sig_pts), -125.0) - 5.0
-    y_max = max(max(blk_pts), 15.0) + 5.0
 
     def _xy(idx: int, dbm: float) -> tuple[float, float]:
         x = pad_l + (idx / max(len(labels) - 1, 1)) * plot_w
         y = pad_t + (y_max - dbm) / max(y_max - y_min, 1.0) * plot_h
         return x, y
 
-    sig_poly = " ".join(f"{_xy(i, v)[0]:.1f},{_xy(i, v)[1]:.1f}" for i, v in enumerate(sig_pts))
-    blk_poly = " ".join(f"{_xy(i, v)[0]:.1f},{_xy(i, v)[1]:.1f}" for i, v in enumerate(blk_pts))
+    def _poly(vals: list[float]) -> str:
+        return " ".join(f"{_xy(i, v)[0]:.1f},{_xy(i, v)[1]:.1f}" for i, v in enumerate(vals) if math.isfinite(v))
+
+    freq_mhz = float(casc.freqs_rf_hz[freq_idx]) / 1e6
+    corner_txt = ""
+    if tr["multi_corner"] and isinstance(tr["noise_corner_c"], float) and isinstance(tr["blocker_corner_c"], float):
+        corner_txt = f" | Noise@{tr['noise_corner_c']:+.0f}C, Blk@{tr['blocker_corner_c']:+.0f}C"
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" style="max-width:100%;height:auto;">',
+        f'<text x="{pad_l}" y="15" font-size="11" font-weight="700" fill="#0f172a">'
+        f'RF Level Ladder @ {freq_mhz:.2f} MHz (Blk={max_blocker_dbm:.0f} dBm, RBW={chain.rbw_hz/1e3:.1f} kHz{html.escape(corner_txt)})</text>',
         f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" fill="#f8fafc" stroke="#cbd5e1"/>',
-        f'<polyline fill="none" stroke="#16a34a" stroke-width="2.5" points="{sig_poly}"/>',
-        f'<polyline fill="none" stroke="#ea580c" stroke-width="2.5" points="{blk_poly}"/>',
-        f'<text x="{pad_l + 6}" y="{pad_t + 14}" font-size="10" fill="#ea580c" font-weight="700">Max Blocker Envelope (dBm)</text>',
-        f'<text x="{pad_l + 190}" y="{pad_t + 14}" font-size="10" fill="#16a34a" font-weight="700">Signal MDS Envelope (dBm)</text>',
     ]
+
+    # Y-axis gridlines & numeric dBm ticks
+    y_step = 20.0 if (y_max - y_min) <= 180.0 else 40.0
+    tick_val = y_min
+    while tick_val <= y_max + 1e-6:
+        _, yt = _xy(0, tick_val)
+        lines.append(f'<line x1="{pad_l}" y1="{yt:.1f}" x2="{pad_l + plot_w}" y2="{yt:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
+        lines.append(f'<text x="{pad_l - 8}" y="{yt + 3.5:.1f}" font-size="9.5" text-anchor="end" fill="#475569">{tick_val:+.0f}</text>')
+        tick_val += y_step
+    lines.append(
+        f'<text x="14" y="{pad_t + plot_h / 2:.1f}" font-size="10" fill="#334155" font-weight="600" '
+        f'transform="rotate(-90 14 {pad_t + plot_h / 2:.1f})" text-anchor="middle">Level (dBm)</text>'
+    )
+
+    # ADC nominal reference lines
+    if adc_p_fs is not None:
+        _, y_fs = _xy(0, adc_p_fs)
+        lines.append(
+            f'<line x1="{pad_l}" y1="{y_fs:.1f}" x2="{pad_l + plot_w}" y2="{y_fs:.1f}" '
+            f'stroke="#991b1b" stroke-width="1.3" stroke-dasharray="6,3"/>'
+        )
+        lines.append(
+            f'<text x="{pad_l + plot_w - 4}" y="{y_fs - 4:.1f}" font-size="9" text-anchor="end" fill="#991b1b">'
+            f'ADC P_FS Nom ({adc_p_fs:+.1f} dBm)</text>'
+        )
+    if adc_nsd_rbw is not None:
+        _, y_nsd = _xy(0, adc_nsd_rbw)
+        lines.append(
+            f'<line x1="{pad_l}" y1="{y_nsd:.1f}" x2="{pad_l + plot_w}" y2="{y_nsd:.1f}" '
+            f'stroke="#1e40af" stroke-width="1.2" stroke-dasharray="3,3"/>'
+        )
+        lines.append(
+            f'<text x="{pad_l + plot_w - 4}" y="{y_nsd - 4:.1f}" font-size="9" text-anchor="end" fill="#1e40af">'
+            f'ADC NSD@RBW ({adc_nsd_rbw:.1f} dBm)</text>'
+        )
+
+    # Main envelopes
+    lines.append(f'<polyline fill="none" stroke="#0284c7" stroke-width="1.6" stroke-dasharray="3,3" points="{_poly(noi_rtbw)}"/>')
+    lines.append(f'<polyline fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5,3" points="{_poly(noi_rbw)}"/>')
+    if noi_elint is not None:
+        lines.append(f'<polyline fill="none" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="6,2,2,2" points="{_poly(noi_elint)}"/>')
+    if mds_elint is not None:
+        lines.append(f'<polyline fill="none" stroke="#15803d" stroke-width="2.0" stroke-dasharray="2,2" points="{_poly(mds_elint)}"/>')
+    lines.append(f'<polyline fill="none" stroke="#16a34a" stroke-width="2.4" points="{_poly(sig_pts)}"/>')
+    lines.append(f'<polyline fill="none" stroke="#ea580c" stroke-width="2.6" points="{_poly(blk_pts)}"/>')
+
+    # Compact legend strip above plot box
+    legend_items = [
+        ("#ea580c", "Max Blocker"),
+        ("#16a34a", "MDS RBW"),
+        ("#2563eb", "Noise RBW"),
+        ("#0284c7", "Noise RTBW"),
+        ("#dc2626", "Stage IP1dB"),
+        ("#7e22ce", "Stage IIP3"),
+    ]
+    if mds_elint is not None:
+        legend_items.insert(2, ("#0d9488", "ELINT B_det/MDS"))
+    lx = pad_l
+    for col, lbl in legend_items:
+        lines.append(f'<rect x="{lx}" y="22" width="9" height="9" rx="2" fill="{col}"/>')
+        lines.append(f'<text x="{lx + 13}" y="30" font-size="9.5" fill="#334155">{html.escape(lbl)}</text>')
+        lx += 20 + len(lbl) * 6
+
+    # Per-stage dots, IP1dB triangles, IIP3 diamonds & X labels
     for i, lbl in enumerate(labels):
         x, ys = _xy(i, sig_pts[i])
         _, yb = _xy(i, blk_pts[i])
-        lines.append(f'<circle cx="{x:.1f}" cy="{ys:.1f}" r="3.5" fill="#16a34a"/>')
-        lines.append(f'<circle cx="{x:.1f}" cy="{yb:.1f}" r="3.5" fill="#ea580c"/>')
-        lines.append(
-            f'<text x="{x:.1f}" y="{height - 16}" font-size="10" text-anchor="middle" fill="#334155">{html.escape(lbl)}</text>'
-        )
+        lines.append(f'<circle cx="{x:.1f}" cy="{ys:.1f}" r="3.2" fill="#16a34a"/>')
+        lines.append(f'<circle cx="{x:.1f}" cy="{yb:.1f}" r="3.2" fill="#ea580c"/>')
+        if ip1_pts[i] is not None and math.isfinite(ip1_pts[i]):  # type: ignore[arg-type]
+            _, yp1 = _xy(i, float(ip1_pts[i]))  # type: ignore[arg-type]
+            lines.append(f'<polygon points="{x:.1f},{yp1 + 4.5:.1f} {x - 4.2:.1f},{yp1 - 3.5:.1f} {x + 4.2:.1f},{yp1 - 3.5:.1f}" fill="#dc2626"/>')
+        if iip3_pts[i] is not None and math.isfinite(iip3_pts[i]):  # type: ignore[arg-type]
+            _, yi3 = _xy(i, float(iip3_pts[i]))  # type: ignore[arg-type]
+            lines.append(f'<polygon points="{x:.1f},{yi3 - 4.5:.1f} {x + 4.2:.1f},{yi3:.1f} {x:.1f},{yi3 + 4.5:.1f} {x - 4.2:.1f},{yi3:.1f}" fill="#7e22ce"/>')
+        if rotated_x:
+            lines.append(
+                f'<text x="{x:.1f}" y="{pad_t + plot_h + 14:.1f}" font-size="9" text-anchor="end" '
+                f'fill="#334155" transform="rotate(-32 {x:.1f} {pad_t + plot_h + 14:.1f})">{html.escape(lbl)}</text>'
+            )
+        else:
+            lines.append(
+                f'<text x="{x:.1f}" y="{pad_t + plot_h + 18:.1f}" font-size="9.5" text-anchor="middle" fill="#334155">{html.escape(lbl)}</text>'
+            )
     lines.append("</svg>")
     return "\n".join(lines)
 
@@ -223,6 +334,8 @@ def _check_identity_match(
     require_freqs: bool = True,
     require_temps: bool = True,
     require_conservatism: bool = True,
+    require_blocker: bool = False,
+    require_elint: bool = False,
 ) -> None:
     """Strictly validate that a precomputed result's EvaluationIdentity matches the report context."""
     if actual is None:
@@ -251,6 +364,29 @@ def _check_identity_match(
             f"(actual={actual.conservatism_preset}/{actual.linearity_mode} vs "
             f"expected={expected.conservatism_preset}/{expected.linearity_mode})."
         )
+    if require_blocker and expected.p_avail_s_dbm is not None:
+        if actual.p_avail_s_dbm is None or not math.isclose(
+            float(actual.p_avail_s_dbm), float(expected.p_avail_s_dbm), rel_tol=1e-9, abs_tol=1e-9
+        ):
+            raise ValueError(
+                f"Precomputed {label} is stale: blocker power mismatch "
+                f"(actual={actual.p_avail_s_dbm} dBm vs expected={expected.p_avail_s_dbm} dBm)."
+            )
+    if require_elint:
+        exp_pw = expected.extra.get("pulse_width_s")
+        act_pw = actual.extra.get("pulse_width_s")
+        if exp_pw is not None:
+            if (
+                act_pw is None
+                or not math.isclose(float(act_pw), float(exp_pw), rel_tol=1e-9, abs_tol=1e-15)
+                or not math.isclose(float(actual.extra.get("pd", 0.9)), float(expected.extra.get("pd", 0.9)), rel_tol=1e-9)
+                or not math.isclose(float(actual.extra.get("pfa", 1e-6)), float(expected.extra.get("pfa", 1e-6)), rel_tol=1e-9)
+                or int(actual.extra.get("n_pulses", 1)) != int(expected.extra.get("n_pulses", 1))
+            ):
+                raise ValueError(
+                    f"Precomputed {label} is stale: Pulsed-ELINT parameters mismatch "
+                    f"(actual={actual.extra} vs expected={expected.extra})."
+                )
 
 
 def _status_badge_html(status: ComplianceStatus) -> str:
@@ -300,9 +436,11 @@ def generate_pdr_cdr_report(
     lpi_result: LPIAuditResult | None = None,
     cosite_result: CoSiteResult | None = None,
     coherence_result: CoherenceResult | None = None,
+    channel_array: ChannelArray | None = None,
     allow_alternate_phase3_scenarios: bool = False,
     enforce_spec_conditions: bool = False,
     max_blocker_dbm: float = -30.0,
+    ref_freq_idx: int | None = None,
     output_path: Path | str | None = None,
 ) -> str:
     """Generate a 100% self-contained, offline print-to-PDF HTML5 PDR/CDR proof package."""
@@ -310,9 +448,13 @@ def generate_pdr_cdr_report(
     validated_overrides = validate_spec_limits(spec_limits)
     eff_mc_limits = resolve_mc_spec_limits(spec, validated_overrides)
 
-    # Resolve canonical report EvaluationContext (single owner for temp corners & linearity)
+    # Resolve canonical report EvaluationContext (single owner for temp corners, blocker & ELINT)
     cfg = conservatism or ConservatismConfig.nominal()
     eff_temps = resolve_eval_temp_corners(temp_c=temp_c, conservatism=cfg)
+    elint_pw = spec.pulse_width_s if (spec is not None and spec.is_pulsed_elint) else None
+    elint_pd = (spec.pd or 0.9) if spec is not None else 0.9
+    elint_pfa = (spec.pfa or 1e-6) if spec is not None else 1e-6
+    elint_np = (spec.n_pulses or 1) if spec is not None else 1
     expected_id = build_evaluation_identity(
         kind="cascade",
         chain=chain,
@@ -322,10 +464,22 @@ def generate_pdr_cdr_report(
         linearity_mode=cfg.linearity_mode,
         conservatism=cfg,
         p_avail_s_dbm=max_blocker_dbm,
+        extra={
+            "pulse_width_s": elint_pw,
+            "pd": float(elint_pd),
+            "pfa": float(elint_pfa),
+            "n_pulses": int(elint_np),
+        },
     )
 
     if cascade_result is not None:
-        _check_identity_match("cascade_result", cascade_result.eval_identity, expected_id)
+        _check_identity_match(
+            "cascade_result",
+            cascade_result.eval_identity,
+            expected_id,
+            require_blocker=True,
+            require_elint=(elint_pw is not None),
+        )
         casc = cascade_result
     else:
         casc = evaluate_cascade(
@@ -334,10 +488,10 @@ def generate_pdr_cdr_report(
             p_avail_s_dbm=max_blocker_dbm,
             linearity_mode=cfg.linearity_mode,
             temp_c=temp_c,
-            pulse_width_s=spec.pulse_width_s if (spec is not None and spec.is_pulsed_elint) else None,
-            pd=(spec.pd or 0.9) if spec is not None else 0.9,
-            pfa=(spec.pfa or 1e-6) if spec is not None else 1e-6,
-            n_pulses=(spec.n_pulses or 1) if spec is not None else 1,
+            pulse_width_s=elint_pw,
+            pd=elint_pd,
+            pfa=elint_pfa,
+            n_pulses=elint_np,
             conservatism=cfg,
         )
 
@@ -411,52 +565,72 @@ def generate_pdr_cdr_report(
         cs_id = cosite_result.eval_identity
         if cs_id is None:
             raise ValueError("Precomputed cosite_result is missing an EvaluationIdentity.")
-        if cs_id.freqs_digest != expected_id.freqs_digest or cs_id.temp_corners_c != expected_id.temp_corners_c:
-            if not allow_alternate_phase3_scenarios:
-                raise ValueError(
-                    f"Precomputed cosite_result grid/temp identity ({cs_id.short_id}, T={cs_id.temp_corners_c}) "
-                    f"does not match primary report ({expected_id.short_id}, T={expected_id.temp_corners_c})."
-                )
-        if cs_id.chain_digest != expected_id.chain_digest:
-            if not allow_alternate_phase3_scenarios:
-                raise ValueError(
-                    f"Precomputed cosite_result chain identity ({cs_id.chain_digest[:12]}) does not match "
-                    f"primary chain ({expected_id.chain_digest[:12]}). Pass allow_alternate_phase3_scenarios=True "
-                    "to include an explicitly labeled alternate scenario."
-                )
+        cs_chain_ok = cs_id.chain_digest == expected_id.chain_digest
+        cs_freq_ok = cs_id.freqs_digest == expected_id.freqs_digest
+        cs_temp_ok = cs_id.temp_corners_c == expected_id.temp_corners_c
+        if not (cs_freq_ok and cs_temp_ok) and not allow_alternate_phase3_scenarios:
+            raise ValueError(
+                f"Precomputed cosite_result grid/temp identity ({cs_id.short_id}, T={cs_id.temp_corners_c}) "
+                f"does not match primary report ({expected_id.short_id}, T={expected_id.temp_corners_c})."
+            )
+        if not cs_chain_ok and not allow_alternate_phase3_scenarios:
+            raise ValueError(
+                f"Precomputed cosite_result chain identity ({cs_id.chain_digest[:12]}) does not match "
+                f"primary chain ({expected_id.chain_digest[:12]}). Pass allow_alternate_phase3_scenarios=True "
+                "to include an explicitly labeled alternate scenario."
+            )
+        if cs_chain_ok and cs_freq_ok and cs_temp_ok:
             phase3_scenario_notes.append(
-                f"Co-Site scenario '{cosite_result.profile_name}' evaluated on alternate chain variant "
-                f"(id={cs_id.short_id}, T={cs_id.temp_corners_c}C vs primary id={expected_id.short_id})."
+                f"Co-Site scenario '{cosite_result.profile_name}' matched primary chain, grid & T={cs_id.temp_corners_c}C "
+                f"(id={cs_id.short_id})."
             )
         else:
+            diffs = []
+            if not cs_chain_ok:
+                diffs.append(f"chain {cs_id.chain_digest[:8]}!=primary {expected_id.chain_digest[:8]}")
+            if not cs_freq_ok:
+                diffs.append("grid differs")
+            if not cs_temp_ok:
+                diffs.append(f"T={cs_id.temp_corners_c}C vs primary {expected_id.temp_corners_c}C")
             phase3_scenario_notes.append(
-                f"Co-Site scenario '{cosite_result.profile_name}' matched primary chain (id={cs_id.short_id})."
+                f"Co-Site scenario '{cosite_result.profile_name}' evaluated under alternate conditions "
+                f"({', '.join(diffs)}; id={cs_id.short_id})."
             )
 
     if coherence_result is not None:
         coh_id = coherence_result.eval_identity
         if coh_id is None:
             raise ValueError("Precomputed coherence_result is missing an EvaluationIdentity.")
-        if coh_id.freqs_digest != expected_id.freqs_digest or coh_id.temp_corners_c != expected_id.temp_corners_c:
-            if not allow_alternate_phase3_scenarios:
-                raise ValueError(
-                    f"Precomputed coherence_result grid/temp identity ({coh_id.short_id}, T={coh_id.temp_corners_c}) "
-                    f"does not match primary report ({expected_id.short_id}, T={expected_id.temp_corners_c})."
-                )
-        if coh_id.chain_digest != expected_id.chain_digest:
-            if not allow_alternate_phase3_scenarios:
-                raise ValueError(
-                    f"Precomputed coherence_result base-chain identity ({coh_id.chain_digest[:12]}) does not match "
-                    f"primary chain ({expected_id.chain_digest[:12]}). Pass allow_alternate_phase3_scenarios=True "
-                    "to include an explicitly labeled alternate scenario."
-                )
+        coh_chain_ok = coh_id.chain_digest == expected_id.chain_digest
+        coh_freq_ok = coh_id.freqs_digest == expected_id.freqs_digest
+        coh_temp_ok = coh_id.temp_corners_c == expected_id.temp_corners_c
+        if not (coh_freq_ok and coh_temp_ok) and not allow_alternate_phase3_scenarios:
+            raise ValueError(
+                f"Precomputed coherence_result grid/temp identity ({coh_id.short_id}, T={coh_id.temp_corners_c}) "
+                f"does not match primary report ({expected_id.short_id}, T={expected_id.temp_corners_c})."
+            )
+        if not coh_chain_ok and not allow_alternate_phase3_scenarios:
+            raise ValueError(
+                f"Precomputed coherence_result base-chain identity ({coh_id.chain_digest[:12]}) does not match "
+                f"primary chain ({expected_id.chain_digest[:12]}). Pass allow_alternate_phase3_scenarios=True "
+                "to include an explicitly labeled alternate scenario."
+            )
+        if coh_chain_ok and coh_freq_ok and coh_temp_ok:
             phase3_scenario_notes.append(
-                f"Coherence array '{coherence_result.array_id}' evaluated on alternate channel-array chain "
-                f"(id={coh_id.short_id}, T={coh_id.temp_corners_c}C vs primary id={expected_id.short_id})."
+                f"Coherence array '{coherence_result.array_id}' matched primary chain, grid & T={coh_id.temp_corners_c}C "
+                f"(id={coh_id.short_id})."
             )
         else:
+            diffs = []
+            if not coh_chain_ok:
+                diffs.append(f"base chain {coh_id.chain_digest[:8]}!=primary {expected_id.chain_digest[:8]}")
+            if not coh_freq_ok:
+                diffs.append("grid differs")
+            if not coh_temp_ok:
+                diffs.append(f"T={coh_id.temp_corners_c}C vs primary {expected_id.temp_corners_c}C")
             phase3_scenario_notes.append(
-                f"Coherence array '{coherence_result.array_id}' matched primary chain (id={coh_id.short_id})."
+                f"Coherence array '{coherence_result.array_id}' evaluated under alternate conditions "
+                f"({', '.join(diffs)}; id={coh_id.short_id})."
             )
 
     # Unified compliance evaluation shared with headless API and UI
@@ -476,7 +650,11 @@ def generate_pdr_cdr_report(
         enforce_spec_conditions=enforce_spec_conditions,
     )
 
-    ref_idx = min(freqs.size // 2, freqs.size - 1)
+    ref_idx = (
+        max(0, min(int(ref_freq_idx), freqs.size - 1))
+        if ref_freq_idx is not None
+        else min(freqs.size // 2, freqs.size - 1)
+    )
     rep_title = title or f"PDR / CDR RF Receiver Proof Package — {chain.name}"
     timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -825,14 +1003,22 @@ def generate_pdr_cdr_report(
     parts.append(format_supply_rail_table_html(rollup))
     parts.append("</div>")
 
-    # 8. Architecture Diagram & Stage Power/Bottleneck Table
+    # 8. Architecture Diagrams & Stage Power/Bottleneck Table (SPEC_v10 §3.8: both system & active-path SVGs)
     parts.append('<div class="section">')
-    parts.append("<h2>8. Receiver Architecture &amp; Stage-by-Stage Level / Bottleneck Audit</h2>")
-    try:
-        sys_svg = render_system_svg(chain, result=casc, freq_idx=ref_idx)
-    except Exception:
-        sys_svg = render_chain_svg(chain, result=casc, freq_idx=ref_idx)
+    parts.append(
+        f"<h2>8. Receiver Architecture &amp; Stage-by-Stage Level / Bottleneck Audit "
+        f"(@ {freqs[ref_idx] / 1e6:.2f} MHz, Blocker={max_blocker_dbm:.0f} dBm)</h2>"
+    )
+    sys_svg = render_system_svg(chain, result=casc, freq_idx=ref_idx)
+    active_svg = render_chain_svg(chain, casc, freq_idx=ref_idx, max_blocker_dbm=max_blocker_dbm)
+    parts.append('<p style="font-size:12px;font-weight:600;margin:6px 0 2px;">System-Level Multi-Branch Architecture (SVG)</p>')
     parts.append(f'<div class="svg-wrap">{sys_svg}</div>')
+    parts.append('<p style="font-size:12px;font-weight:600;margin:8px 0 2px;">Active Signal Path Strip (SVG)</p>')
+    parts.append(f'<div class="svg-wrap">{active_svg}</div>')
+    if channel_array is not None:
+        mc_svg = render_multichannel_system_svg(channel_array, result=casc, freq_idx=ref_idx)
+        parts.append('<p style="font-size:12px;font-weight:600;margin:8px 0 2px;">Multi-Channel Coherent Array, LOTree &amp; CalTree (SVG)</p>')
+        parts.append(f'<div class="svg-wrap">{mc_svg}</div>')
     parts.append(f'<div class="svg-wrap">{_inline_level_ladder_svg(chain, casc, freq_idx=ref_idx, max_blocker_dbm=max_blocker_dbm)}</div>')
     tbl = build_stage_table(chain, casc, freq_idx=ref_idx, max_blocker_dbm=max_blocker_dbm)
     parts.append(f'<div style="overflow-x:auto;">{format_stage_table_html(tbl)}</div>')
@@ -865,15 +1051,36 @@ def generate_pdr_cdr_report(
         )
         parts.append("</div>")
 
-    # 10. Optional Co-Site & Multi-Channel Coherence Summary
-    if cosite_result is not None or coherence_result is not None:
+    # 10. Optional Diagnostic Summaries (Spurs, LPI, Co-Site & Multi-Channel Coherence)
+    if any(x is not None for x in (spur_result, lpi_result, cosite_result, coherence_result)):
         parts.append('<div class="section">')
-        parts.append("<h2>10. Co-Site EW Survivability &amp; Multi-Channel Coherence Summary</h2>")
+        parts.append("<h2>10. Spur, LPI/EMSEC, Co-Site EW &amp; Multi-Channel Coherence Diagnostics</h2>")
         if phase3_scenario_notes:
             parts.append(
                 '<div class="callout-info"><b>Scenario Identity:</b> '
                 + " | ".join(html.escape(n) for n in phase3_scenario_notes)
                 + "</div>"
+            )
+        if spur_result is not None:
+            min_fix = float(np.nanmin(spur_result.fixed_spur_sfdr_db)) if spur_result.fixed_spur_sfdr_db.size else float("nan")
+            min_eff = float(np.nanmin(spur_result.effective_sfdr_db)) if spur_result.effective_sfdr_db.size else float("nan")
+            parts.append(
+                f"<p><b>Spur Plan (P_RF={spur_result.p_rf_dbm:.1f} dBm):</b> "
+                f"In-RTBW Spurs={len(spur_result.in_band_spurs)} (Total={len(spur_result.spurs)}) | "
+                f"Worst Fixed-Spur SFDR={min_fix:.1f} dB | Worst Effective SFDR={min_eff:.1f} dB</p>"
+            )
+        if lpi_result is not None:
+            worst_lpi = (
+                f"{lpi_result.worst_case_emission_dbm:+.1f} dBm"
+                if math.isfinite(lpi_result.worst_case_emission_dbm)
+                else "No Active Emitters"
+            )
+            clamped_any = any(e.oob_s12_clamped for e in lpi_result.emissions)
+            parts.append(
+                f"<p><b>LPI / EMSEC Reverse-Isolation Audit:</b> "
+                f"Worst Emission={worst_lpi} (Limit={lpi_result.max_lpi_dbm:+.1f} dBm) | "
+                f"Emitters Checked={len(lpi_result.emissions)} | "
+                f"OOB S12 Clamped={'YES' if clamped_any else 'NO'}</p>"
             )
         if cosite_result is not None:
             parts.append(

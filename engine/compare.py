@@ -25,7 +25,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from engine.budget import SystemBudget
 from engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, w_to_dbm
-from engine.identity import EvaluationIdentity, build_evaluation_identity
+from engine.identity import (
+    EvaluationIdentity,
+    build_chain_digest,
+    build_evaluation_identity,
+    collect_chain_file_stamps,
+)
 from engine.models import AuditWarning, Chain, ConservatismConfig, RequirementSpec, RFNode, replace_stage
 
 
@@ -277,14 +282,21 @@ def _extract_stage_metrics(
     cum_iip3_dbm = float(res.cum_iip3_dbm[idx, f_idx]) if np.isfinite(res.cum_iip3_dbm[idx, f_idx]) else None
 
     g_t_in_db = float(10.0 * np.log10(max(res.g_t_cum_to_stage[idx, f_idx], 1e-30)))
-    p_in_blocker_dbm = max_blocker_dbm + g_t_in_db
+    if res.stage_p_in_blocker_dbm is not None and np.isfinite(res.stage_p_in_blocker_dbm[idx, f_idx]):
+        p_in_blocker_dbm = float(res.stage_p_in_blocker_dbm[idx, f_idx])
+    else:
+        p_in_blocker_dbm = max_blocker_dbm + g_t_in_db
 
     p1db_margin_db: float | None = None
-    p1db_50 = getattr(st, "p1db_dbm", None)
-    if p1db_50 is not None and not st.bypassed:
-        mismatch_50 = max(1.0 - abs(res.s11_stage[idx, f_idx]) ** 2, 1e-30)
-        p1db_del_dbm = float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50))
-        p1db_margin_db = p1db_del_dbm - p_in_blocker_dbm
+    if res.stage_p1db_margin_db is not None:
+        raw_mgn = float(res.stage_p1db_margin_db[idx, f_idx])
+        p1db_margin_db = raw_mgn if math.isfinite(raw_mgn) else None
+    else:
+        p1db_50 = getattr(st, "p1db_dbm", None)
+        if p1db_50 is not None and not st.bypassed:
+            mismatch_50 = max(1.0 - abs(res.s11_stage[idx, f_idx]) ** 2, 1e-30)
+            p1db_del_dbm = float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50))
+            p1db_margin_db = p1db_del_dbm - p_in_blocker_dbm
 
     nf_pct = float(res.nf_contrib_pct[idx, f_idx]) if np.isfinite(res.nf_contrib_pct[idx, f_idx]) else None
     tsys_pct = float(res.t_sys_contrib_pct[idx, f_idx]) if np.isfinite(res.t_sys_contrib_pct[idx, f_idx]) else None
@@ -326,6 +338,10 @@ def diff_chains(
     t_ant_k: float | np.ndarray | None = None,
     gamma_s: complex | np.ndarray | None = None,
     gamma_l: complex | np.ndarray = 0.0,
+    pulse_width_s: float | None = None,
+    pd: float = 0.9,
+    pfa: float = 1e-6,
+    n_pulses: int = 1,
     conservatism: ConservatismConfig | None = None,
 ) -> ChainDiffResult:
     """Compare two RF receiver chains strictly by unique ``node.id`` (SPEC_v10 §3.7).
@@ -347,6 +363,10 @@ def diff_chains(
         gamma_l=gamma_l,
         linearity_mode=linearity_mode,
         temp_c=temp_c,
+        pulse_width_s=pulse_width_s,
+        pd=pd,
+        pfa=pfa,
+        n_pulses=n_pulses,
         conservatism=conservatism,
     )
     res_b = evaluate_cascade(
@@ -358,8 +378,48 @@ def diff_chains(
         gamma_l=gamma_l,
         linearity_mode=linearity_mode,
         temp_c=temp_c,
+        pulse_width_s=pulse_width_s,
+        pd=pd,
+        pfa=pfa,
+        n_pulses=n_pulses,
         conservatism=conservatism,
     )
+    return _assemble_chain_diff(
+        chain_a,
+        chain_b,
+        freqs,
+        res_a,
+        res_b,
+        ref_freq_idx=ref_freq_idx,
+        max_blocker_dbm=max_blocker_dbm,
+    )
+
+
+def reslice_chain_diff(diff: ChainDiffResult, ref_freq_idx: int) -> ChainDiffResult:
+    """Re-slice an existing ChainDiffResult at a new frequency index with zero cascade calls."""
+    if not (0 <= ref_freq_idx < diff.freqs_hz.size):
+        raise IndexError(f"ref_freq_idx={ref_freq_idx} out of range for {diff.freqs_hz.size} frequencies.")
+    return _assemble_chain_diff(
+        diff.chain_a,
+        diff.chain_b,
+        diff.freqs_hz,
+        diff.result_a,
+        diff.result_b,
+        ref_freq_idx=ref_freq_idx,
+        max_blocker_dbm=diff.max_blocker_dbm,
+    )
+
+
+def _assemble_chain_diff(
+    chain_a: Chain,
+    chain_b: Chain,
+    freqs: np.ndarray,
+    res_a: CascadeResult,
+    res_b: CascadeResult,
+    *,
+    ref_freq_idx: int,
+    max_blocker_dbm: float,
+) -> ChainDiffResult:
 
     map_a = {st.id: (i, st) for i, st in enumerate(chain_a.stages)}
     map_b = {st.id: (i, st) for i, st in enumerate(chain_b.stages)}
@@ -559,6 +619,14 @@ def diff_chains(
         "dc_power_w": _make_metric_delta("DC Power", "W", _chain_dc_power_w(chain_a), _chain_dc_power_w(chain_b), higher_is_better=False),
         "cost_usd": _make_metric_delta("Cost", "USD", _chain_cost_usd(chain_a), _chain_cost_usd(chain_b), higher_is_better=False),
     }
+    if res_a.mds_elint_dbm is not None and res_b.mds_elint_dbm is not None:
+        summary_deltas["mds_elint_dbm"] = _make_metric_delta(
+            "MDS (ELINT)",
+            "dBm",
+            float(res_a.mds_elint_dbm[f]),
+            float(res_b.mds_elint_dbm[f]),
+            higher_is_better=False,
+        )
 
     return ChainDiffResult(
         chain_a=chain_a,
@@ -582,6 +650,65 @@ def diff_chains(
 # ---------------------------------------------------------------------------
 # 1D Parametric Sweep (Native Pydantic .model_copy)
 # ---------------------------------------------------------------------------
+_SWEEP_FIELD_CATALOG: list[tuple[str, str, float, float, float]] = [
+    ("gain_delta_db", "S2P Gain Delta (dB)", -10.0, 10.0, 0.5),
+    ("gain_db", "Gain (dB)", 5.0, 30.0, 0.5),
+    ("attenuation_db", "DSA Attenuation (dB)", 0.0, 20.0, 0.5),
+    ("nf_db", "Noise Figure (dB)", 0.5, 10.0, 0.2),
+    ("insertion_loss_db", "Insertion Loss (dB)", 0.2, 10.0, 0.2),
+    ("conversion_gain_db", "Conversion Gain (dB)", -15.0, 5.0, 0.5),
+    ("iip3_dbm", "IIP3 (dBm)", -10.0, 40.0, 1.0),
+    ("iip2_dbm", "IIP2 (dBm)", 10.0, 80.0, 2.0),
+    ("p1db_dbm", "IP1dB (dBm)", -15.0, 30.0, 1.0),
+    ("length_m", "Cable Length (m)", 0.5, 30.0, 0.5),
+    ("vswr", "VSWR", 1.0, 3.0, 0.05),
+    ("r_irm_db", "Mixer IRM (dB)", 0.0, 45.0, 1.0),
+    ("stopband_floor_db", "Stopband Floor (dB)", -80.0, -30.0, 2.0),
+    ("switch_loss_db", "Switch Loss (dB)", 0.2, 5.0, 0.2),
+]
+
+_SPARAM_PROTECTED_SWEEP_FIELDS = frozenset({"gain_db", "insertion_loss_db", "conversion_gain_db"})
+
+
+def eligible_sweep_fields(stage: RFNode) -> list[tuple[str, str, float, float, float]]:
+    """Return valid tunable sweep fields & default (min, max, step) for a concrete stage node."""
+    model_fields = type(stage).model_fields
+    out: list[tuple[str, str, float, float, float]] = []
+    for fname, label, def_lo, def_hi, step in _SWEEP_FIELD_CATALOG:
+        if fname not in model_fields:
+            continue
+        if stage.is_sparam_backed and fname in _SPARAM_PROTECTED_SWEEP_FIELDS:
+            continue
+        if not stage.is_sparam_backed and fname == "gain_delta_db":
+            continue
+        curr = getattr(stage, fname, None)
+        if curr is None and fname != "gain_delta_db":
+            continue
+        if curr is not None and isinstance(curr, (int, float)) and math.isfinite(float(curr)):
+            c = float(curr)
+            if fname == "attenuation_db":
+                max_att = float(getattr(stage, "max_attenuation_db", 31.5))
+                lo, hi = 0.0, min(max_att, max(20.0, c + 10.0))
+            elif fname == "gain_delta_db":
+                lo, hi = max(-25.0, c - 6.0), min(25.0, c + 6.0)
+            elif fname == "vswr":
+                lo, hi = 1.0, max(2.5, c + 1.0)
+            elif fname == "length_m":
+                lo, hi = max(0.0, c * 0.2), max(5.0, c * 2.0)
+            elif fname == "stopband_floor_db":
+                lo, hi = min(-70.0, c - 15.0), max(-30.0, c + 15.0)
+            else:
+                span = max(abs(def_hi - def_lo) * 0.4, 4.0)
+                lo = max(def_lo, c - span) if fname in ("nf_db", "insertion_loss_db", "switch_loss_db", "r_irm_db") else c - span
+                hi = c + span
+            if hi <= lo:
+                lo, hi = def_lo, def_hi
+        else:
+            lo, hi = def_lo, def_hi
+        out.append((fname, label, round(float(lo), 2), round(float(hi), 2), float(step)))
+    return out
+
+
 def _apply_param_override(
     chain: Chain,
     param_path: str | tuple[str, str],
@@ -603,19 +730,29 @@ def _apply_param_override(
         target, field = param_path.split(".", 1)
 
     if target == "chain":
+        if field not in type(chain).model_fields:
+            raise ValueError(f"Field '{field}' is not a valid parameter on Chain.")
         return chain.model_copy(update={field: value}), temp_c
     if target == "antenna":
         if chain.antenna is None:
             raise ValueError("Cannot sweep 'antenna.*' when Chain.antenna is None.")
+        if field not in type(chain.antenna).model_fields:
+            raise ValueError(f"Field '{field}' is not a valid parameter on Antenna '{chain.antenna.id}'.")
         return chain.model_copy(update={"antenna": chain.antenna.model_copy(update={field: value})}), temp_c
     if target == "adc":
         if chain.adc is None:
             raise ValueError("Cannot sweep 'adc.*' when Chain.adc is None.")
+        if field not in type(chain.adc).model_fields:
+            raise ValueError(f"Field '{field}' is not a valid parameter on ADC '{chain.adc.id}'.")
         return chain.model_copy(update={"adc": chain.adc.model_copy(update={field: value})}), temp_c
 
     stage = next((st for st in chain.stages if st.id == target), None)
     if stage is None:
         raise KeyError(f"Target stage '{target}' not found in Chain '{chain.name}'.")
+    if field not in type(stage).model_fields:
+        raise ValueError(
+            f"Field '{field}' is not a valid parameter on stage '{target}' ({type(stage).__name__})."
+        )
     updated_stage = stage.model_copy(update={field: value})
     return replace_stage(chain, target, updated_stage), temp_c
 
@@ -765,6 +902,8 @@ def sweep_2d(
 
     lbl_x = ".".join(param_path_x) if isinstance(param_path_x, tuple) else param_path_x
     lbl_y = ".".join(param_path_y) if isinstance(param_path_y, tuple) else param_path_y
+    if lbl_x == lbl_y:
+        raise ValueError(f"sweep_2d() X and Y axes cannot target the same parameter '{lbl_x}'.")
 
     shape3 = (nx, ny, nf)
     g_t_tot_db = np.empty(shape3, dtype=float)
@@ -802,17 +941,27 @@ def sweep_2d(
             sfdr2_thermal_db[ix, iy] = res.sfdr2_thermal_db
             dc_power_w[ix, iy] = _chain_dc_power_w(ch_xy)
 
-            stage_margins = []
-            for k, st in enumerate(ch_xy.stages):
-                p1db_50 = getattr(st, "p1db_dbm", None)
-                if p1db_50 is not None and not st.bypassed:
-                    mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
-                    p1db_del_dbm = w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)
-                    p_in_blk = max_blocker_dbm + 10.0 * np.log10(np.maximum(res.g_t_cum_to_stage[k], 1e-30))
-                    stage_margins.append(p1db_del_dbm - p_in_blk)
-            min_p1db_margin_db[ix, iy] = (
-                np.min(np.stack(stage_margins, axis=0), axis=0) if stage_margins else np.inf
-            )
+            if res.stage_p1db_margin_db is not None and res.stage_p1db_margin_db.size > 0:
+                finite_rows = [
+                    res.stage_p1db_margin_db[k]
+                    for k, st in enumerate(ch_xy.stages)
+                    if getattr(st, "p1db_dbm", None) is not None and not st.bypassed
+                ]
+                min_p1db_margin_db[ix, iy] = (
+                    np.min(np.stack(finite_rows, axis=0), axis=0) if finite_rows else np.inf
+                )
+            else:
+                stage_margins = []
+                for k, st in enumerate(ch_xy.stages):
+                    p1db_50 = getattr(st, "p1db_dbm", None)
+                    if p1db_50 is not None and not st.bypassed:
+                        mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
+                        p1db_del_dbm = w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)
+                        p_in_blk = max_blocker_dbm + 10.0 * np.log10(np.maximum(res.g_t_cum_to_stage[k], 1e-30))
+                        stage_margins.append(p1db_del_dbm - p_in_blk)
+                min_p1db_margin_db[ix, iy] = (
+                    np.min(np.stack(stage_margins, axis=0), axis=0) if stage_margins else np.inf
+                )
 
     feasible_mask = _compute_feasible_mask(
         freqs,
@@ -938,18 +1087,28 @@ def sweep(
         dc_power_w[idx] = _chain_dc_power_w(mutated_chain)
 
         # Worst-case stage delivered P1dB margin across stages at each frequency
-        stage_margins = []
-        for k, st in enumerate(mutated_chain.stages):
-            p1db_50 = getattr(st, "p1db_dbm", None)
-            if p1db_50 is not None and not st.bypassed:
-                mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
-                p1db_del_dbm = w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)
-                p_in_blk = max_blocker_dbm + 10.0 * np.log10(np.maximum(res.g_t_cum_to_stage[k], 1e-30))
-                stage_margins.append(p1db_del_dbm - p_in_blk)
-        if stage_margins:
-            min_p1db_margin_db[idx] = np.min(np.stack(stage_margins, axis=0), axis=0)
+        if res.stage_p1db_margin_db is not None and res.stage_p1db_margin_db.size > 0:
+            finite_rows = [
+                res.stage_p1db_margin_db[k]
+                for k, st in enumerate(mutated_chain.stages)
+                if getattr(st, "p1db_dbm", None) is not None and not st.bypassed
+            ]
+            min_p1db_margin_db[idx] = (
+                np.min(np.stack(finite_rows, axis=0), axis=0) if finite_rows else np.inf
+            )
         else:
-            min_p1db_margin_db[idx] = np.inf
+            stage_margins = []
+            for k, st in enumerate(mutated_chain.stages):
+                p1db_50 = getattr(st, "p1db_dbm", None)
+                if p1db_50 is not None and not st.bypassed:
+                    mismatch_50 = np.maximum(1.0 - np.abs(res.s11_stage[k]) ** 2, 1e-30)
+                    p1db_del_dbm = w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)
+                    p_in_blk = max_blocker_dbm + 10.0 * np.log10(np.maximum(res.g_t_cum_to_stage[k], 1e-30))
+                    stage_margins.append(p1db_del_dbm - p_in_blk)
+            if stage_margins:
+                min_p1db_margin_db[idx] = np.min(np.stack(stage_margins, axis=0), axis=0)
+            else:
+                min_p1db_margin_db[idx] = np.inf
 
     feasible_mask = _compute_feasible_mask(
         freqs,
@@ -1264,8 +1423,9 @@ def generate_override_snippet(
     """Emit valid, compilable, executable Python reproducing ``current`` from ``baseline``."""
     engine_imports: set[str] = {"bypass_stage", "insert_stage", "replace_stage"}
     extra_imports: set[str] = set()
+    base_digest, _ = build_chain_digest(baseline)
     body_lines: list[str] = [
-        f"# Native Python/Pydantic overrides relative to '{baseline.name}'",
+        f"# Native Python/Pydantic overrides relative to '{baseline.name}' (baseline digest={base_digest[:12]})",
     ]
     base_map = {st.id: st for st in baseline.stages}
     curr_ids = [st.id for st in current.stages]
@@ -1339,11 +1499,40 @@ def generate_override_snippet(
         param_updates = {k: v for k, v in raw_updates.items() if k != "bypassed"}
         if param_updates:
             var_name = f"_s_{_safe_py_ident(st.id)}"
-            upd_expr = _format_py_expr(param_updates, engine_imports=engine_imports, extra_imports=extra_imports)
-            body_lines.append(
-                f"{var_name} = next(s for s in {chain_var}.stages if s.id == {st.id!r})"
-                f".model_copy(update={upd_expr})"
-            )
+            if base_st.is_sparam_backed and not st.is_sparam_backed:
+                # Explicitly detach S-parameter backing via .to_parametric(...) before scalar edits
+                detached_ref = base_st.to_parametric()
+                detach_overrides: dict[str, Any] = {}
+                for fname in type(st).model_fields:
+                    if fname in ("kind", "bypassed"):
+                        continue
+                    va_d = getattr(detached_ref, fname)
+                    vb_d = getattr(st, fname)
+                    if fname == "s_params":
+                        if (va_d is None) != (vb_d is None):
+                            detach_overrides[fname] = vb_d
+                        continue
+                    if va_d != vb_d:
+                        detach_overrides[fname] = vb_d
+                if detach_overrides:
+                    kw_parts = [
+                        f"{k}={_format_py_expr(v, engine_imports=engine_imports, extra_imports=extra_imports)}"
+                        for k, v in detach_overrides.items()
+                    ]
+                    body_lines.append(
+                        f"{var_name} = next(s for s in {chain_var}.stages if s.id == {st.id!r})"
+                        f".to_parametric({', '.join(kw_parts)})"
+                    )
+                else:
+                    body_lines.append(
+                        f"{var_name} = next(s for s in {chain_var}.stages if s.id == {st.id!r}).to_parametric()"
+                    )
+            else:
+                upd_expr = _format_py_expr(param_updates, engine_imports=engine_imports, extra_imports=extra_imports)
+                body_lines.append(
+                    f"{var_name} = next(s for s in {chain_var}.stages if s.id == {st.id!r})"
+                    f".model_copy(update={upd_expr})"
+                )
             body_lines.append(f"{chain_var} = replace_stage({chain_var}, {st.id!r}, {var_name})")
 
     # Chain-level / Antenna / ADC updates
@@ -1423,9 +1612,12 @@ def export_chain_sidecar_json(
     ``load_chain_sidecar_json``), preserving topology edits, inline complex S-parameters,
     tolerances, provenance, and chain-level RBW/RTBW/SNR settings.
     """
+    stamps = collect_chain_file_stamps(chain)
     payload: dict[str, Any] = {
         "schema_version": "1.0",
+        "sidecar_kind": "chain_sidecar_with_external_references",
         "chain": _json_safe(chain.model_dump(mode="python")),
+        "external_artifacts": [s.model_dump() for s in stamps],
     }
     if eval_conditions is not None:
         payload["eval_conditions"] = _json_safe(eval_conditions)

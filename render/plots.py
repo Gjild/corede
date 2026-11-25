@@ -16,6 +16,8 @@ Implements SPEC_v10 Section 3.8:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from typing import Literal
 
 import numpy as np
 import plotly.graph_objects as go
@@ -23,6 +25,7 @@ from plotly.subplots import make_subplots
 
 from engine.budget import BandBudgetResult, resolve_adc_fullscale
 from engine.cascade import (
+    ADCInterfaceResult,
     AGCSweepResult,
     CascadeResult,
     LPIAuditResult,
@@ -31,7 +34,7 @@ from engine.cascade import (
     lin_to_db,
     w_to_dbm,
 )
-from engine.coherence import AOASNRSweepResult, CoherenceResult, PLLLoopBWSweepResult
+from engine.coherence import AOASNRSweepResult, CoherenceResult, PLLLoopBWSweepResult, TDOABudgetResult
 from engine.compare import ChainDiffResult, Sweep1DResult, Sweep2DResult
 from engine.cosite import CoSiteResult
 from engine.models import ADC, K_BOLTZMANN, LO, Chain, Fidelity, RequirementSpec
@@ -44,23 +47,202 @@ def _apply_standard_layout(
     fig: go.Figure,
     *,
     title: str,
-    x_title: str,
-    y_title: str,
+    x_title: str | None = None,
+    y_title: str | None = None,
     height: int = 440,
+    hovermode: str = "x unified",
+    margin_t: int = 78,
+    legend_bottom: bool = False,
 ) -> go.Figure:
-    """Apply consistent theme and mandatory uirevision='constant' to every Plotly figure."""
-    fig.update_layout(
-        title=title,
-        xaxis_title=x_title,
-        yaxis_title=y_title,
+    """Apply consistent theme and mandatory uirevision='constant' to every Plotly figure.
+
+    When ``x_title`` / ``y_title`` are omitted (multi-subplot figures), existing per-subplot
+    axis titles are preserved untouched.
+    """
+    layout_kwargs: dict[str, object] = dict(
+        title=dict(text=title, x=0.01, xanchor="left", y=0.98, yanchor="top"),
         height=height,
         template="plotly_white",
         uirevision="constant",
-        hovermode="x unified",
-        margin=dict(l=60, r=45, t=55, b=50),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0),
+        hovermode=hovermode,
+        margin=dict(l=64, r=52, t=margin_t, b=76 if legend_bottom else 52),
+        legend=(
+            dict(orientation="h", yanchor="top", y=-0.16, xanchor="left", x=0.0)
+            if legend_bottom
+            else dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0)
+        ),
     )
+    if x_title is not None:
+        layout_kwargs["xaxis_title"] = x_title
+    if y_title is not None:
+        layout_kwargs["yaxis_title"] = y_title
+    fig.update_layout(**layout_kwargs)
     return fig
+
+
+def _pick_single_corner_results(
+    result: CascadeResult,
+    freq_idx: int,
+    corner_temp_c: float | None = None,
+) -> tuple[CascadeResult, CascadeResult, float | None, float | None]:
+    """Select physically self-consistent single-corner CascadeResults for Level Ladder traces.
+
+    Returns ``(noise_res, blocker_res, noise_corner_c, blocker_corner_c)``.
+    """
+    if not result.corner_results:
+        c_t = float(result.evaluated_temp_corners_c[0]) if result.evaluated_temp_corners_c else None
+        return result, result, c_t, c_t
+
+    if corner_temp_c is not None and float(corner_temp_c) in result.corner_results:
+        chosen = result.corner_results[float(corner_temp_c)]
+        return chosen, chosen, float(corner_temp_c), float(corner_temp_c)
+
+    # Worst operating noise corner (highest T_sys)
+    noise_tc: float | None = None
+    if "T_sys" in result.worst_corner_temp_c and np.isfinite(result.worst_corner_temp_c["T_sys"][freq_idx]):
+        cand = float(result.worst_corner_temp_c["T_sys"][freq_idx])
+        if cand in result.corner_results:
+            noise_tc = cand
+    if noise_tc is None:
+        noise_tc = max(
+            result.corner_results.keys(),
+            key=lambda tc: float(result.corner_results[tc].t_sys_k[freq_idx])
+            if np.isfinite(result.corner_results[tc].t_sys_k[freq_idx])
+            else -np.inf,
+        )
+
+    # Worst compression / max blocker stress corner (lowest min stage P1dB margin, else max G_T)
+    def _blocker_severity(tc: float) -> float:
+        cr = result.corner_results[tc]  # type: ignore[index]
+        if cr.stage_p1db_margin_db is not None and cr.stage_p1db_margin_db.size > 0:
+            col = cr.stage_p1db_margin_db[:, freq_idx]
+            finite = col[np.isfinite(col)]
+            if finite.size > 0:
+                return -float(np.min(finite))
+        gt = float(cr.g_t_tot_db[freq_idx])
+        return gt if math.isfinite(gt) else -np.inf
+
+    blocker_tc = max(result.corner_results.keys(), key=_blocker_severity)
+    return result.corner_results[noise_tc], result.corner_results[blocker_tc], noise_tc, blocker_tc
+
+
+def extract_level_ladder_traces(
+    chain: Chain,
+    result: CascadeResult,
+    *,
+    freq_idx: int,
+    max_blocker_dbm: float,
+    corner_temp_c: float | None = None,
+) -> dict[str, object]:
+    """Extract physically self-consistent per-stage RF Level Ladder traces from engine outputs.
+
+    Shared by interactive Plotly ``plot_level_ladder()`` and static report SVG export.
+    """
+    n_stages = len(chain.stages)
+    x_labels = [st.id for st in chain.stages] + ["ADC / Load"]
+
+    noise_res, blocker_res, noise_tc, blocker_tc = _pick_single_corner_results(
+        result, freq_idx, corner_temp_c=corner_temp_c
+    )
+
+    # Signal & thermal noise from one physical corner (`noise_res`)
+    gt_noise_lin = np.empty((n_stages + 1,), dtype=float)
+    if n_stages > 0:
+        gt_noise_lin[:n_stages] = noise_res.g_t_cum_to_stage[:, freq_idx]
+    gt_noise_lin[n_stages] = noise_res.g_t_tot[freq_idx]
+    gt_noise_db = lin_to_db(np.maximum(gt_noise_lin, 1e-30))
+
+    mds_ant_dbm = float(noise_res.mds_rbw_dbm[freq_idx])
+    signal_mds_dbm = mds_ant_dbm + gt_noise_db
+
+    signal_mds_elint_dbm: np.ndarray | None = None
+    if noise_res.mds_elint_dbm is not None:
+        signal_mds_elint_dbm = float(noise_res.mds_elint_dbm[freq_idx]) + gt_noise_db
+
+    # Blocker envelope from one physical corner (`blocker_res`)
+    gt_blk_lin = np.empty((n_stages + 1,), dtype=float)
+    if n_stages > 0:
+        gt_blk_lin[:n_stages] = blocker_res.g_t_cum_to_stage[:, freq_idx]
+    gt_blk_lin[n_stages] = blocker_res.g_t_tot[freq_idx]
+    gt_blk_db = lin_to_db(np.maximum(gt_blk_lin, 1e-30))
+    blocker_env_dbm = max_blocker_dbm + gt_blk_db
+
+    # Use engine-precomputed per-stage delivered noise arrays (avoid physics duplication)
+    if noise_res.stage_noise_rbw_dbm is not None and noise_res.stage_noise_rtbw_dbm is not None:
+        noise_rbw_dbm = np.asarray(noise_res.stage_noise_rbw_dbm[:, freq_idx], dtype=float)
+        noise_rtbw_dbm = np.asarray(noise_res.stage_noise_rtbw_dbm[:, freq_idx], dtype=float)
+        noise_elint_dbm = (
+            np.asarray(noise_res.stage_noise_elint_dbm[:, freq_idx], dtype=float)
+            if noise_res.stage_noise_elint_dbm is not None
+            else None
+        )
+    else:
+        # Fallback for hand-constructed CascadeResults in legacy unit tests
+        n_floor_rbw = float(noise_res.noise_floor_rbw_dbm[freq_idx])
+        n_floor_rtbw = float(noise_res.noise_floor_rtbw_dbm[freq_idx])
+        noise_rbw_dbm = n_floor_rbw + gt_noise_db
+        noise_rtbw_dbm = n_floor_rtbw + gt_noise_db
+        noise_elint_dbm = (
+            float(noise_res.noise_floor_elint_dbm[freq_idx]) + gt_noise_db
+            if noise_res.noise_floor_elint_dbm is not None
+            else None
+        )
+
+    # Engine-precomputed delivered IP1dB and IIP3 limits
+    ip1db_del_dbm: list[float | None] = []
+    iip3_del_dbm: list[float | None] = []
+    if blocker_res.stage_ip1db_del_dbm is not None and noise_res.stage_iip3_del_dbm is not None:
+        for k in range(n_stages):
+            p1_v = float(blocker_res.stage_ip1db_del_dbm[k, freq_idx])
+            i3_v = float(noise_res.stage_iip3_del_dbm[k, freq_idx])
+            ip1db_del_dbm.append(p1_v if math.isfinite(p1_v) else None)
+            iip3_del_dbm.append(i3_v if math.isfinite(i3_v) else None)
+    else:
+        for k, st in enumerate(chain.stages):
+            if st.bypassed:
+                ip1db_del_dbm.append(None)
+                iip3_del_dbm.append(None)
+                continue
+            mismatch_50 = 1.0 - abs(blocker_res.s11_stage[k, freq_idx]) ** 2
+            if not math.isfinite(mismatch_50) or mismatch_50 <= 0.0:
+                ip1db_del_dbm.append(None)
+                iip3_del_dbm.append(None)
+                continue
+            f_stage_hz = (
+                float(noise_res.stage_freqs_hz[k][freq_idx])
+                if k < len(noise_res.stage_freqs_hz)
+                else float(noise_res.freqs_rf_hz[freq_idx])
+            )
+            p1db_50 = getattr(st, "p1db_dbm", None)
+            iip3_tbl = getattr(st, "iip3_vs_freq_hz", None)
+            if iip3_tbl:
+                iip3_50_w = float(_interp_power_table_w(iip3_tbl, np.array([f_stage_hz]))[0])
+                iip3_del_dbm.append(float(w_to_dbm(iip3_50_w * mismatch_50)))
+            else:
+                iip3_50 = getattr(st, "iip3_dbm", None)
+                iip3_del_dbm.append(float(w_to_dbm(dbm_to_w(float(iip3_50)) * mismatch_50)) if iip3_50 is not None else None)
+            ip1db_del_dbm.append(float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)) if p1db_50 is not None else None)
+    ip1db_del_dbm.append(None)
+    iip3_del_dbm.append(None)
+
+    b_det_hz = (1.0 / float(noise_res.elint_params[0])) if (noise_res.elint_params and noise_res.elint_params[0]) else None
+
+    return {
+        "x_labels": x_labels,
+        "signal_mds_dbm": signal_mds_dbm,
+        "signal_mds_elint_dbm": signal_mds_elint_dbm,
+        "noise_rbw_dbm": noise_rbw_dbm,
+        "noise_rtbw_dbm": noise_rtbw_dbm,
+        "noise_elint_dbm": noise_elint_dbm,
+        "b_det_hz": b_det_hz,
+        "blocker_env_dbm": blocker_env_dbm,
+        "ip1db_del_dbm": ip1db_del_dbm,
+        "iip3_del_dbm": iip3_del_dbm,
+        "noise_corner_c": noise_tc,
+        "blocker_corner_c": blocker_tc,
+        "multi_corner": bool(result.corner_results),
+        "oscillation_hazard": bool(result.oscillation_hazard_mask[freq_idx]),
+    }
 
 
 def _per_stage_level_traces(
@@ -69,103 +251,16 @@ def _per_stage_level_traces(
     *,
     freq_idx: int,
     max_blocker_dbm: float,
+    corner_temp_c: float | None = None,
 ) -> dict[str, object]:
-    """Compute exact delivered per-stage Signal MDS, Thermal Noise, Blocker, IP1dB, and IIP3."""
-    n_stages = len(chain.stages)
-    x_labels = [st.id for st in chain.stages] + ["ADC / Load"]
-
-    mds_ant_dbm = float(result.mds_rbw_dbm[freq_idx])
-
-    # Wave-derived delivered signal & max-blocker envelopes at each stage input + final load
-    gt_nodes_lin = np.empty((n_stages + 1,), dtype=float)
-    if n_stages > 0:
-        gt_nodes_lin[:n_stages] = result.g_t_cum_to_stage[:, freq_idx]
-    gt_nodes_lin[n_stages] = result.g_t_tot[freq_idx]
-    gt_nodes_db = lin_to_db(np.maximum(gt_nodes_lin, 1e-30))
-
-    signal_mds_dbm = mds_ant_dbm + gt_nodes_db
-    blocker_env_dbm = max_blocker_dbm + gt_nodes_db
-
-    # Exact delivered thermal noise floor at each stage input + final load:
-    # N_del,k(B) = k_B * B * T_avail,k * (G_T^(0..k-1) / prod_{j<k} G_A,j)
-    t_avail_nodes = np.empty((n_stages + 1,), dtype=float)
-    ga_cum_nodes = np.ones((n_stages + 1,), dtype=float)
-
-    t_curr = float(result.t_ant_sig_k[freq_idx])
-    ga_cum = 1.0
-
-    # Support M=0 (Direct-RF), M=1 (Single-Superhet), and M=2 (Dual-Superhet) mixer image folding
-    mixer_indices = [
-        i for i, st in enumerate(chain.stages) if st.kind == "mixer" and not st.bypassed
-    ]
-
-    for k in range(n_stages):
-        t_avail_nodes[k] = t_curr
-        ga_cum_nodes[k] = ga_cum
-        if k in mixer_indices:
-            m_pos = mixer_indices.index(k)
-            if m_pos == 0:
-                img_pct_arr = result.image1_t_sys_contrib_pct if result.image1_t_sys_contrib_pct is not None else result.image_t_sys_contrib_pct
-            else:
-                img_pct_arr = result.image2_t_sys_contrib_pct if result.image2_t_sys_contrib_pct is not None else np.zeros_like(result.t_sys_k)
-            t_im_fold = float(img_pct_arr[freq_idx] / 100.0 * result.t_sys_k[freq_idx])
-            t_out_im_over_rirm = t_im_fold * ga_cum
-            t_curr = (t_curr + t_out_im_over_rirm + float(result.t_e_stage_k[k, freq_idx])) * float(
-                result.g_a_stage[k, freq_idx]
-            )
-        else:
-            t_curr = (t_curr + float(result.t_e_stage_k[k, freq_idx])) * float(
-                result.g_a_stage[k, freq_idx]
-            )
-        ga_cum *= float(result.g_a_stage[k, freq_idx])
-
-    t_avail_nodes[n_stages] = t_curr
-    ga_cum_nodes[n_stages] = ga_cum
-
-    mismatch_ratio = gt_nodes_lin / np.maximum(ga_cum_nodes, 1e-300)
-    t_del_nodes = t_avail_nodes * mismatch_ratio
-    noise_rbw_dbm = w_to_dbm(K_BOLTZMANN * chain.rbw_hz * t_del_nodes)
-    noise_rtbw_dbm = w_to_dbm(K_BOLTZMANN * chain.rtbw_hz * t_del_nodes)
-
-    # Delivered IP1dB and IIP3 markers (consistent with Eq #6: *_del = *_50 * (1 - |S11|^2))
-    ip1db_del_dbm: list[float | None] = []
-    iip3_del_dbm: list[float | None] = []
-    for k, st in enumerate(chain.stages):
-        if st.bypassed:
-            ip1db_del_dbm.append(None)
-            iip3_del_dbm.append(None)
-            continue
-        mismatch_50 = 1.0 - abs(result.s11_stage[k, freq_idx]) ** 2
-        if not math.isfinite(mismatch_50) or mismatch_50 <= 0.0:
-            ip1db_del_dbm.append(None)
-            iip3_del_dbm.append(None)
-            continue
-        f_stage_hz = (
-            float(result.stage_freqs_hz[k][freq_idx])
-            if k < len(result.stage_freqs_hz)
-            else float(result.freqs_rf_hz[freq_idx])
-        )
-        p1db_50 = getattr(st, "p1db_dbm", None)
-        iip3_tbl = getattr(st, "iip3_vs_freq_hz", None)
-        if iip3_tbl:
-            iip3_50_w = float(_interp_power_table_w(iip3_tbl, np.array([f_stage_hz]))[0])
-            iip3_del_dbm.append(float(w_to_dbm(iip3_50_w * mismatch_50)))
-        else:
-            iip3_50 = getattr(st, "iip3_dbm", None)
-            iip3_del_dbm.append(float(w_to_dbm(dbm_to_w(float(iip3_50)) * mismatch_50)) if iip3_50 is not None else None)
-        ip1db_del_dbm.append(float(w_to_dbm(dbm_to_w(float(p1db_50)) * mismatch_50)) if p1db_50 is not None else None)
-    ip1db_del_dbm.append(None)
-    iip3_del_dbm.append(None)
-
-    return {
-        "x_labels": x_labels,
-        "signal_mds_dbm": signal_mds_dbm,
-        "noise_rbw_dbm": noise_rbw_dbm,
-        "noise_rtbw_dbm": noise_rtbw_dbm,
-        "blocker_env_dbm": blocker_env_dbm,
-        "ip1db_del_dbm": ip1db_del_dbm,
-        "iip3_del_dbm": iip3_del_dbm,
-    }
+    """Backward-compatible alias for ``extract_level_ladder_traces``."""
+    return extract_level_ladder_traces(
+        chain,
+        result,
+        freq_idx=freq_idx,
+        max_blocker_dbm=max_blocker_dbm,
+        corner_temp_c=corner_temp_c,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +275,9 @@ def plot_level_ladder(
     adc: ADC | None = None,
     diff_result: ChainDiffResult | None = None,
     show_rtbw_noise: bool = True,
+    show_baseline_overlay: bool = True,
+    corner_temp_c: float | None = None,
+    adc_interface: ADCInterfaceResult | None = None,
 ) -> go.Figure:
     """Plot the Stage-by-Stage RF Level Ladder on a shared dBm axis (SPEC_v10 §3.8).
 
@@ -189,8 +287,19 @@ def plot_level_ladder(
     if not (0 <= freq_idx < n_freq):
         raise IndexError(f"freq_idx={freq_idx} out of range for {n_freq} frequencies.")
 
-    traces = _per_stage_level_traces(chain, result, freq_idx=freq_idx, max_blocker_dbm=max_blocker_dbm)
+    traces = extract_level_ladder_traces(
+        chain,
+        result,
+        freq_idx=freq_idx,
+        max_blocker_dbm=max_blocker_dbm,
+        corner_temp_c=corner_temp_c,
+    )
     x_labels: list[str] = traces["x_labels"]  # type: ignore[assignment]
+    multi_corner = bool(traces["multi_corner"])
+    noise_tc = traces["noise_corner_c"]
+    blk_tc = traces["blocker_corner_c"]
+    blk_tag = f" @{blk_tc:+.0f}C" if (multi_corner and isinstance(blk_tc, float)) else ""
+    noi_tag = f" @{noise_tc:+.0f}C" if (multi_corner and isinstance(noise_tc, float)) else ""
 
     fig = go.Figure()
     fig.add_trace(
@@ -216,7 +325,7 @@ def plot_level_ladder(
             x=x_labels,
             y=traces["blocker_env_dbm"],
             mode="lines+markers",
-            name=f"Max Blocker ({max_blocker_dbm:.0f} dBm in)",
+            name=f"Max Blocker ({max_blocker_dbm:.0f} dBm{blk_tag})",
             line=dict(color="#ea580c", width=3),
             marker=dict(size=7),
         )
@@ -227,9 +336,32 @@ def plot_level_ladder(
                 x=x_labels,
                 y=traces["noise_rtbw_dbm"],
                 mode="lines+markers",
-                name=f"Thermal Noise (RTBW={chain.rtbw_hz / 1e6:.1f} MHz)",
+                name=f"Thermal Noise (RTBW={chain.rtbw_hz / 1e6:.1f} MHz{noi_tag})",
                 line=dict(color="#0284c7", width=2, dash="dot"),
-                marker=dict(size=6),
+                marker=dict(size=5),
+            )
+        )
+    if traces["noise_elint_dbm"] is not None and traces["b_det_hz"] is not None:
+        b_det_mhz = float(traces["b_det_hz"]) / 1e6  # type: ignore[arg-type]
+        fig.add_trace(
+            go.Scatter(
+                x=x_labels,
+                y=traces["noise_elint_dbm"],
+                mode="lines+markers",
+                name=f"Thermal Noise (B_det={b_det_mhz:.2f} MHz{noi_tag})",
+                line=dict(color="#0d9488", width=2, dash="dashdot"),
+                marker=dict(size=5),
+            )
+        )
+    if traces["signal_mds_elint_dbm"] is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=x_labels,
+                y=traces["signal_mds_elint_dbm"],
+                mode="lines+markers",
+                name=f"Signal MDS (Pulsed-ELINT{noi_tag})",
+                line=dict(color="#15803d", width=2.5, dash="dot"),
+                marker=dict(symbol="square", size=6),
             )
         )
     fig.add_trace(
@@ -237,7 +369,7 @@ def plot_level_ladder(
             x=x_labels,
             y=traces["noise_rbw_dbm"],
             mode="lines+markers",
-            name=f"Thermal Noise (RBW={chain.rbw_hz / 1e3:.1f} kHz)",
+            name=f"Thermal Noise (RBW={chain.rbw_hz / 1e3:.1f} kHz{noi_tag})",
             line=dict(color="#2563eb", width=2, dash="dash"),
             marker=dict(size=6),
         )
@@ -247,24 +379,28 @@ def plot_level_ladder(
             x=x_labels,
             y=traces["signal_mds_dbm"],
             mode="lines+markers",
-            name=f"Signal MDS (SNR={chain.snr_min_db:.1f} dB)",
+            name=f"Signal MDS (SNR={chain.snr_min_db:.1f} dB{noi_tag})",
             line=dict(color="#16a34a", width=3),
             marker=dict(size=7),
         )
     )
 
-    # ADC full-scale & NSD horizontal references
+    # ADC nominal full-scale & NSD references (scoped explicitly to load end)
     adc_eff = adc or chain.adc
     if adc_eff is not None and (adc_eff.v_fs_pp_v is not None or adc_eff.p_fs_dbm is not None):
         p_fs_dbm, _, adc_nsd_dbm_hz, _ = resolve_adc_fullscale(adc_eff)
         adc_noise_rbw = adc_nsd_dbm_hz + 10.0 * math.log10(chain.rbw_hz)
         adc_noise_rtbw = adc_nsd_dbm_hz + 10.0 * math.log10(chain.rtbw_hz)
 
+        p_fs_lbl = f"ADC P_FS Nominal ({p_fs_dbm:+.1f} dBm)"
+        if adc_interface is not None and math.isfinite(adc_interface.clipping_margin_hard_db):
+            p_fs_lbl += f" | Die-Pin Mgn {adc_interface.clipping_margin_hard_db:+.1f} dB"
+
         fig.add_hline(
             y=p_fs_dbm,
             line_dash="dashdot",
             line_color="#991b1b",
-            annotation_text=f"ADC P_FS ({p_fs_dbm:+.1f} dBm)",
+            annotation_text=p_fs_lbl,
             annotation_position="top right",
         )
         fig.add_hline(
@@ -283,16 +419,20 @@ def plot_level_ladder(
                 annotation_position="top left",
             )
 
-    # ID-aligned A/B Baseline Ghost Overlay
-    if diff_result is not None:
-        tr_a = _per_stage_level_traces(
+    # ID-aligned A/B Baseline Ghost Overlay (optional; discrete markers if stages reordered)
+    if diff_result is not None and show_baseline_overlay:
+        tr_a = extract_level_ladder_traces(
             diff_result.chain_a,
             diff_result.result_a,
             freq_idx=freq_idx,
             max_blocker_dbm=max_blocker_dbm,
+            corner_temp_c=corner_temp_c,
         )
         a_labels: list[str] = tr_a["x_labels"]  # type: ignore[assignment]
         a_idx_by_id = {lbl: idx for idx, lbl in enumerate(a_labels)}
+        reordered = bool(diff_result.reordered_ids)
+        ghost_mode = "markers" if reordered else "lines+markers"
+        ghost_sfx = " (Baseline A, markers—reordered)" if reordered else " (Baseline A)"
 
         blk_a = [
             float(tr_a["blocker_env_dbm"][a_idx_by_id[lbl]]) if lbl in a_idx_by_id else None  # type: ignore[index]
@@ -310,10 +450,10 @@ def plot_level_ladder(
             go.Scatter(
                 x=x_labels,
                 y=blk_a,
-                mode="lines+markers",
-                name="Max Blocker (Baseline A)",
+                mode=ghost_mode,
+                name=f"Blocker{ghost_sfx}",
                 line=dict(color="rgba(234, 88, 12, 0.45)", width=2, dash="dash"),
-                marker=dict(symbol="circle-open", size=6),
+                marker=dict(symbol="circle-open", size=8 if reordered else 6, color="rgba(234, 88, 12, 0.7)"),
                 connectgaps=False,
             )
         )
@@ -321,10 +461,10 @@ def plot_level_ladder(
             go.Scatter(
                 x=x_labels,
                 y=noi_a,
-                mode="lines+markers",
-                name="Thermal Noise RBW (Baseline A)",
+                mode=ghost_mode,
+                name=f"Noise RBW{ghost_sfx}",
                 line=dict(color="rgba(37, 99, 235, 0.45)", width=2, dash="dash"),
-                marker=dict(symbol="circle-open", size=6),
+                marker=dict(symbol="circle-open", size=8 if reordered else 6, color="rgba(37, 99, 235, 0.7)"),
                 connectgaps=False,
             )
         )
@@ -332,21 +472,29 @@ def plot_level_ladder(
             go.Scatter(
                 x=x_labels,
                 y=mds_a,
-                mode="lines+markers",
-                name="Signal MDS (Baseline A)",
+                mode=ghost_mode,
+                name=f"MDS RBW{ghost_sfx}",
                 line=dict(color="rgba(22, 163, 74, 0.45)", width=2, dash="dash"),
-                marker=dict(symbol="circle-open", size=6),
+                marker=dict(symbol="circle-open", size=8 if reordered else 6, color="rgba(22, 163, 74, 0.7)"),
                 connectgaps=False,
             )
         )
 
     freq_mhz = float(result.freqs_rf_hz[freq_idx]) / 1e6
+    corner_note = ""
+    if multi_corner:
+        if corner_temp_c is not None:
+            corner_note = f" [Single Corner {corner_temp_c:+.0f}°C]"
+        elif isinstance(noise_tc, float) and isinstance(blk_tc, float):
+            corner_note = f" [Noise@{noise_tc:+.0f}°C, Blk@{blk_tc:+.0f}°C]"
     return _apply_standard_layout(
         fig,
-        title=f"Stage-by-Stage RF Level Ladder — {chain.name} @ {freq_mhz:.2f} MHz",
+        title=f"Stage-by-Stage RF Level Ladder — {chain.name} @ {freq_mhz:.2f} MHz{corner_note}",
         x_title="Stage Input Reference Plane (ID-Aligned)",
         y_title="Delivered Level / Limit (dBm)",
-        height=480,
+        height=500,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -465,12 +613,13 @@ def plot_sfdr_waterfall(
 
     fig.update_yaxes(title_text="Level (dBm)", row=1, col=1)
     fig.update_yaxes(title_text="SFDR (dB)", row=2, col=1)
+    fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=2, col=1)
     return _apply_standard_layout(
         fig,
-        title="Thermal Dynamic-Range Waterfall (RBW Sensitivity & SFDR)",
-        x_title=f"RF Frequency ({freq_unit})",
-        y_title="Level (dBm)",
-        height=540,
+        title="Dynamic-Range Waterfall (COMINT / Pulsed-ELINT Sensitivity & SFDR)",
+        height=560,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -570,12 +719,13 @@ def plot_frequency_response(
     fig.update_yaxes(title_text="Gain (dB)", row=1, col=1)
     fig.update_yaxes(title_text="NF_IEEE (dB)", row=2, col=1, secondary_y=False)
     fig.update_yaxes(title_text="T_sys (K)", row=2, col=1, secondary_y=True)
+    fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=2, col=1)
     return _apply_standard_layout(
         fig,
         title="Frequency Response & Noise Performance",
-        x_title=f"RF Frequency ({freq_unit})",
-        y_title="Gain (dB)",
-        height=540,
+        height=560,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -634,33 +784,58 @@ def plot_sweep_1d(
         secondary_y=True,
     )
 
-    # Shade contiguous feasible intervals when feasible_mask is present
+    # Shade contiguous feasible intervals & explicitly mark isolated feasible points
+    feas_note = ""
     if sweep_result.feasible_mask is not None:
-        feas = sweep_result.feasible_mask[:, f]
-        in_seg = False
-        x0 = float(x[0])
-        for idx, ok in enumerate(feas):
-            if ok and not in_seg:
-                in_seg = True
-                x0 = float(x[idx])
-            elif not ok and in_seg:
-                in_seg = False
-                x1 = float(x[idx - 1])
-                fig.add_vrect(x0=x0, x1=x1, fillcolor="rgba(34, 197, 94, 0.14)", line_width=0)
-        if in_seg:
-            fig.add_vrect(x0=x0, x1=float(x[-1]), fillcolor="rgba(34, 197, 94, 0.14)", line_width=0)
+        feas = np.asarray(sweep_result.feasible_mask[:, f], dtype=bool)
+        n_feas = int(np.sum(feas))
+        dx_half = 0.25 * float(np.min(np.diff(np.sort(x)))) if x.size > 1 else 0.5
+        if n_feas == 0:
+            feas_note = " — 0 Feasible Points (Check Spec / Budget Constraints)"
+        else:
+            feas_note = f" — {n_feas}/{x.size} Feasible"
+            in_seg = False
+            seg_start = 0
+            for idx, ok in enumerate(feas):
+                if ok and not in_seg:
+                    in_seg = True
+                    seg_start = idx
+                elif not ok and in_seg:
+                    in_seg = False
+                    seg_end = idx - 1
+                    x0 = float(x[seg_start]) - (dx_half if seg_start == seg_end else 0.0)
+                    x1 = float(x[seg_end]) + (dx_half if seg_start == seg_end else 0.0)
+                    fig.add_vrect(x0=x0, x1=x1, fillcolor="rgba(34, 197, 94, 0.16)", line_width=0)
+            if in_seg:
+                seg_end = int(x.size - 1)
+                x0 = float(x[seg_start]) - (dx_half if seg_start == seg_end else 0.0)
+                x1 = float(x[seg_end]) + (dx_half if seg_start == seg_end else 0.0)
+                fig.add_vrect(x0=x0, x1=x1, fillcolor="rgba(34, 197, 94, 0.16)", line_width=0)
+            fig.add_trace(
+                go.Scatter(
+                    x=x[feas],
+                    y=sweep_result.nf_ieee_db[feas, f],
+                    mode="markers",
+                    name="Feasible Points",
+                    marker=dict(symbol="circle-open", size=11, color="#16a34a", line=dict(width=2.5)),
+                ),
+                row=1,
+                col=1,
+                secondary_y=False,
+            )
 
     fig.update_yaxes(title_text="NF_IEEE (dB)", row=1, col=1, secondary_y=False)
     fig.update_yaxes(title_text="IIP3 (dBm)", row=1, col=1, secondary_y=True)
     fig.update_yaxes(title_text="SFDR3 (dB)", row=2, col=1, secondary_y=False)
     fig.update_yaxes(title_text="Min P1dB Margin (dB)", row=2, col=1, secondary_y=True)
+    fig.update_xaxes(title_text=label, row=2, col=1)
     freq_mhz = float(sweep_result.freqs_hz[f]) / 1e6
     return _apply_standard_layout(
         fig,
-        title=f"1D Parametric Trade Sweep: {label} @ {freq_mhz:.2f} MHz",
-        x_title=label,
-        y_title="NF_IEEE (dB)",
-        height=540,
+        title=f"1D Parametric Trade Sweep: {label} @ {freq_mhz:.2f} MHz{feas_note}",
+        height=560,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -668,12 +843,16 @@ def plot_sweep_1d(
 # 5. Closed-Sum Bottleneck Breakdown
 # ---------------------------------------------------------------------------
 def plot_bottleneck_breakdown(table: StageTableData) -> go.Figure:
-    """Plot closed-sum NF %, T_sys %, and IIP3 % attribution per stage."""
-    rows = [r for r in table.rows if r.row_kind != "total"]
+    """Plot closed-sum NF %, T_sys %, and IIP3 % attribution strictly for active Chain B stages."""
+    rows = [
+        r
+        for r in table.rows
+        if r.row_kind not in ("total", "removed_stage") and r.diff_status != "REMOVED"
+    ]
     labels = [r.label for r in rows]
-    nf_vals = [r.nf_contrib_pct or 0.0 for r in rows]
-    tsys_vals = [r.t_sys_contrib_pct or 0.0 for r in rows]
-    iip3_vals = [r.iip3_contrib_pct or 0.0 for r in rows]
+    nf_vals = [r.nf_contrib_pct for r in rows]
+    tsys_vals = [r.t_sys_contrib_pct for r in rows]
+    iip3_vals = [r.iip3_contrib_pct for r in rows]
 
     fig = go.Figure()
     fig.add_trace(go.Bar(x=labels, y=nf_vals, name="NF Contrib % (T_rx)", marker_color="#dc2626"))
@@ -682,10 +861,10 @@ def plot_bottleneck_breakdown(table: StageTableData) -> go.Figure:
     fig.update_layout(barmode="group")
     return _apply_standard_layout(
         fig,
-        title=f"Closed-Sum Bottleneck Attribution @ {table.freq_hz / 1e6:.2f} MHz",
+        title=f"Closed-Sum Bottleneck Attribution (Active Chain) @ {table.freq_hz / 1e6:.2f} MHz",
         x_title="Stage / Noise Source",
         y_title="Contribution (%)",
-        height=400,
+        height=410,
     )
 
 
@@ -703,13 +882,24 @@ def plot_sweep_2d(
     f = ref_freq_idx
     z = getattr(sweep2d, metric)[:, :, f].T  # shape (n_y, n_x) for Plotly Heatmap
 
+    has_feas_mask = sweep2d.feasible_mask is not None
+    feas_2d = np.asarray(sweep2d.feasible_mask[:, :, f], dtype=bool) if has_feas_mask else None
+    n_feas = int(np.sum(feas_2d)) if feas_2d is not None else -1
+    any_feas = (n_feas > 0) if has_feas_mask else True
+
+    pareto_sub = (
+        "NF_IEEE vs. IIP3 Pareto Frontier"
+        if any_feas
+        else "NF_IEEE vs. IIP3 Unconstrained Frontier (0 Feasible)"
+    )
+
     fig = make_subplots(
         rows=1,
         cols=2 if show_pareto else 1,
-        horizontal_spacing=0.12,
+        horizontal_spacing=0.14,
         subplot_titles=(
             f"{metric} Surface @ {sweep2d.freqs_hz[f] / 1e6:.1f} MHz",
-            "NF_IEEE vs. IIP3 Pareto Frontier",
+            pareto_sub,
         )
         if show_pareto
         else (f"{metric} Surface @ {sweep2d.freqs_hz[f] / 1e6:.1f} MHz",),
@@ -720,14 +910,14 @@ def plot_sweep_2d(
             y=sweep2d.values_y,
             z=z,
             colorscale="Viridis",
-            colorbar=dict(title=metric, x=0.44 if show_pareto else 1.02),
+            colorbar=dict(title=metric, x=0.43 if show_pareto else 1.02),
             name=metric,
         ),
         row=1,
         col=1,
     )
-    if sweep2d.feasible_mask is not None:
-        feas_pts = np.argwhere(sweep2d.feasible_mask[:, :, f])
+    if feas_2d is not None:
+        feas_pts = np.argwhere(feas_2d)
         if feas_pts.size > 0:
             fig.add_trace(
                 go.Scatter(
@@ -744,30 +934,60 @@ def plot_sweep_2d(
     if show_pareto:
         nf_all = sweep2d.nf_ieee_db[:, :, f].ravel()
         i3_all = sweep2d.iip3_dbm[:, :, f].ravel()
-        fig.add_trace(
-            go.Scatter(
-                x=nf_all,
-                y=i3_all,
-                mode="markers",
-                name="Grid Points",
-                marker=dict(size=7, color="#94a3b8"),
-            ),
-            row=1,
-            col=2,
-        )
+        if feas_2d is not None:
+            feas_flat = feas_2d.ravel()
+            infeas_flat = ~feas_flat
+            if np.any(infeas_flat):
+                fig.add_trace(
+                    go.Scatter(
+                        x=nf_all[infeas_flat],
+                        y=i3_all[infeas_flat],
+                        mode="markers",
+                        name="Infeasible Points",
+                        marker=dict(size=7, color="#94a3b8", symbol="x"),
+                    ),
+                    row=1,
+                    col=2,
+                )
+            if np.any(feas_flat):
+                fig.add_trace(
+                    go.Scatter(
+                        x=nf_all[feas_flat],
+                        y=i3_all[feas_flat],
+                        mode="markers",
+                        name="Feasible Points",
+                        marker=dict(size=7, color="#2563eb"),
+                    ),
+                    row=1,
+                    col=2,
+                )
+        else:
+            fig.add_trace(
+                go.Scatter(
+                    x=nf_all,
+                    y=i3_all,
+                    mode="markers",
+                    name="Grid Points",
+                    marker=dict(size=7, color="#94a3b8"),
+                ),
+                row=1,
+                col=2,
+            )
         par_idx = np.argwhere(sweep2d.pareto_mask[:, :, f])
         if par_idx.size > 0:
             p_nf = sweep2d.nf_ieee_db[par_idx[:, 0], par_idx[:, 1], f]
             p_i3 = sweep2d.iip3_dbm[par_idx[:, 0], par_idx[:, 1], f]
             order = np.argsort(p_nf)
+            front_color = "#16a34a" if any_feas else "#d97706"
+            front_name = "Feasible Pareto Front" if any_feas else "Unconstrained Frontier (0 Feasible)"
             fig.add_trace(
                 go.Scatter(
                     x=p_nf[order],
                     y=p_i3[order],
                     mode="lines+markers",
-                    name="Pareto Front",
-                    line=dict(color="#16a34a", width=2.5),
-                    marker=dict(size=10, color="#16a34a"),
+                    name=front_name,
+                    line=dict(color=front_color, width=2.5, dash="solid" if any_feas else "dash"),
+                    marker=dict(size=10, color=front_color),
                 ),
                 row=1,
                 col=2,
@@ -777,12 +997,14 @@ def plot_sweep_2d(
 
     fig.update_xaxes(title_text=sweep2d.param_path_x, row=1, col=1)
     fig.update_yaxes(title_text=sweep2d.param_path_y, row=1, col=1)
+    feas_tag = f" ({n_feas}/{z.size} feasible)" if has_feas_mask else ""
     return _apply_standard_layout(
         fig,
-        title=f"2D Trade Sweep: {sweep2d.param_path_x} vs. {sweep2d.param_path_y}",
-        x_title=sweep2d.param_path_x,
-        y_title=sweep2d.param_path_y,
-        height=470,
+        title=f"2D Trade Sweep: {sweep2d.param_path_x} vs. {sweep2d.param_path_y}{feas_tag}",
+        height=490,
+        hovermode="closest",
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -790,12 +1012,13 @@ def plot_agc_sweep(
     agc_tracking: AGCSweepResult,
     agc_frozen: AGCSweepResult | None = None,
 ) -> go.Figure:
-    """Plot tracking vs. dwell_frozen AGC P_out, NF, SFDR3, and compression curves."""
+    """Plot tracking vs. dwell_frozen AGC P_out, compression (secondary Y), NF, and SFDR3."""
     fig = make_subplots(
         rows=2,
         cols=1,
         shared_xaxes=True,
         vertical_spacing=0.10,
+        specs=[[{"secondary_y": True}], [{}]],
         subplot_titles=("Output Power & Compression Transfer", "Instantaneous NF_IEEE & SFDR3"),
     )
     x = agc_tracking.p_in_dbm
@@ -803,6 +1026,7 @@ def plot_agc_sweep(
         go.Scatter(x=x, y=agc_tracking.p_out_dbm, name="P_out (Tracking)", line=dict(color="#2563eb", width=2.5)),
         row=1,
         col=1,
+        secondary_y=False,
     )
     fig.add_trace(
         go.Scatter(
@@ -829,26 +1053,30 @@ def plot_agc_sweep(
             ),
             row=1,
             col=1,
+            secondary_y=False,
         )
         fig.add_trace(
             go.Scatter(
                 x=xf,
                 y=agc_frozen.compression_db,
                 name="Compression dB (Dwell-Frozen)",
-                line=dict(color="#991b1b", dash="dot"),
+                line=dict(color="#991b1b", dash="dot", width=2.2),
             ),
             row=1,
             col=1,
+            secondary_y=True,
         )
 
-    fig.update_yaxes(title_text="Level / Comp (dBm / dB)", row=1, col=1)
+    fig.update_yaxes(title_text="P_out (dBm)", row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="Compression (dB)", row=1, col=1, secondary_y=True)
     fig.update_yaxes(title_text="NF / SFDR3 (dB)", row=2, col=1)
+    fig.update_xaxes(title_text="Input Signal / Blocker Power (dBm)", row=2, col=1)
     return _apply_standard_layout(
         fig,
         title=f"AGC Transfer & Compression @ {agc_tracking.freq_hz / 1e6:.2f} MHz",
-        x_title="Input Signal / Blocker Power (dBm)",
-        y_title="Level (dBm)",
-        height=520,
+        height=540,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -939,9 +1167,14 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
         line_color="#991b1b",
         annotation_text=f"LPI Limit ({lpi_result.max_lpi_dbm:.1f} dBm)",
     )
+    worst_lbl = (
+        f"Worst={lpi_result.worst_case_emission_dbm:+.1f} dBm"
+        if math.isfinite(lpi_result.worst_case_emission_dbm)
+        else "No Active LO/Clock Emitters"
+    )
     return _apply_standard_layout(
         fig,
-        title=f"Multi-State LPI Reverse-Isolation Audit (Worst={lpi_result.worst_case_emission_dbm:+.1f} dBm)",
+        title=f"Multi-State LPI Reverse-Isolation Audit ({worst_lbl})",
         x_title="Gain State & Internal Emitter",
         y_title="Antenna-Port Emission (dBm)",
         height=430,
@@ -958,6 +1191,8 @@ def plot_cosite_desense_breakdown(
 ) -> go.Figure:
     """Plot Co-Site Desense Breakdown cleanly separating TX Noise/Harmonics vs RX Mechanisms.
 
+    Keeps Tuned RF (Row 1) and Folded IF/Spur (Row 2) X-axes independent and preserves
+    non-finite/absent contributions as NaN gaps rather than synthetic floor lines.
     Enforces ``layout.uirevision = "constant"``.
     """
     scale = 1e6 if freq_unit == "MHz" else 1e9
@@ -967,28 +1202,29 @@ def plot_cosite_desense_breakdown(
     fig = make_subplots(
         rows=2,
         cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.12,
+        shared_xaxes=False,
+        vertical_spacing=0.16,
         subplot_titles=(
-            "Antenna-Referred RBW Noise & Desense Breakdown (dBm)",
-            "TX-Emitted Harmonics vs RX-Generated HD2/HD3 & OOB IMD (dBm)",
+            "Antenna-Referred RBW Noise & Desense Breakdown vs. Tuned RF (dBm)",
+            "TX-Emitted Harmonics vs RX-Generated HD2/HD3 & OOB IMD vs. Folded Freq (dBm)",
         ),
     )
 
-    def _clean_inf(arr: np.ndarray, floor: float = -180.0) -> np.ndarray:
-        return np.where(np.isfinite(arr), arr, floor)
+    def _finite_or_nan(arr: np.ndarray) -> np.ndarray:
+        return np.where(np.isfinite(arr), arr, np.nan)
 
     fig.add_trace(
-        go.Scatter(x=fx, y=rm.thermal_noise_rbw_dbm, name="Thermal Floor (RBW)", line=dict(color="#16a34a", width=2.5)),
+        go.Scatter(x=fx, y=_finite_or_nan(rm.thermal_noise_rbw_dbm), name="Thermal Floor (RBW)", line=dict(color="#16a34a", width=2.5)),
         row=1,
         col=1,
     )
     fig.add_trace(
         go.Scatter(
             x=fx,
-            y=_clean_inf(rm.p_recip_rbw_dbm),
+            y=_finite_or_nan(rm.p_recip_rbw_dbm),
             name="Reciprocal Mixing (RBW)",
             line=dict(color="#7e22ce", width=2.5),
+            connectgaps=False,
         ),
         row=1,
         col=1,
@@ -996,9 +1232,10 @@ def plot_cosite_desense_breakdown(
     fig.add_trace(
         go.Scatter(
             x=fx,
-            y=_clean_inf(rm.p_coch_rbw_dbm),
+            y=_finite_or_nan(rm.p_coch_rbw_dbm),
             name="Co-Channel + Nyquist-Aliased",
             line=dict(color="#ea580c", width=2.2, dash="dash"),
+            connectgaps=False,
         ),
         row=1,
         col=1,
@@ -1006,9 +1243,10 @@ def plot_cosite_desense_breakdown(
     fig.add_trace(
         go.Scatter(
             x=fx,
-            y=_clean_inf(rm.p_tx_noise_rbw_dbm),
+            y=_finite_or_nan(rm.p_tx_noise_rbw_dbm),
             name="TX Broadband Noise N_TX",
             line=dict(color="#dc2626", width=2.2, dash="dot"),
+            connectgaps=False,
         ),
         row=1,
         col=1,
@@ -1017,9 +1255,10 @@ def plot_cosite_desense_breakdown(
         fig.add_trace(
             go.Scatter(
                 x=fx,
-                y=_clean_inf(rm.adc_intrinsic_jitter_rbw_dbm),
+                y=_finite_or_nan(rm.adc_intrinsic_jitter_rbw_dbm),
                 name="ADC Intrinsic Jitter Floor",
                 line=dict(color="#0284c7", width=1.8, dash="dashdot"),
+                connectgaps=False,
             ),
             row=1,
             col=1,
@@ -1065,7 +1304,9 @@ def plot_cosite_desense_breakdown(
             col=1,
         )
 
+    fig.update_xaxes(title_text=f"Tuned RF Frequency ({freq_unit})", row=1, col=1)
     fig.update_yaxes(title_text="RBW Level (dBm)", row=1, col=1)
+    fig.update_xaxes(title_text=f"Folded IF / Spur Frequency ({freq_unit})", row=2, col=1)
     fig.update_yaxes(title_text="Ant-Equiv Spur (dBm)", row=2, col=1)
     return _apply_standard_layout(
         fig,
@@ -1073,9 +1314,9 @@ def plot_cosite_desense_breakdown(
             f"Co-Site Desense & Harmonic Breakdown — {cosite_res.profile_name} "
             f"(POI Loss={cosite_res.poi_loss_frac * 100:.1f}%)"
         ),
-        x_title=f"Frequency ({freq_unit})",
-        y_title="Level (dBm)",
-        height=560,
+        height=600,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -1177,9 +1418,9 @@ def plot_pll_phase_noise_mask(
     return _apply_standard_layout(
         fig,
         title=f"LO / ParametricPLL Phase-Noise Mask — {lo.id} (x{multiplier_n})",
-        x_title="Offset Frequency df (Hz)" if not has_trade else "Frequency / Loop BW",
-        y_title="SSB Phase Noise (dBc/Hz)",
-        height=560 if has_trade else 430,
+        height=580 if has_trade else 440,
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -1187,26 +1428,31 @@ def plot_aoa_tdoa_breakdown(
     coherence_res: CoherenceResult,
     *,
     snr_sweep: AOASNRSweepResult | None = None,
+    tdoa_budget: TDOABudgetResult | None = None,
     freq_unit: str = "MHz",
 ) -> go.Figure:
-    """Plot 3-domain AOA bearing error + SNR CRLB (and optional AOA vs Signal Power curve).
+    """Plot 3-domain AOA bearing error + SNR CRLB (and optional AOA vs Signal Power & TDOA curve).
 
     Enforces ``layout.uirevision = "constant"``.
     """
     scale = 1e6 if freq_unit == "MHz" else 1e9
     fx = coherence_res.freqs_rf_hz / scale
     has_snr = snr_sweep is not None
+    has_tdoa = tdoa_budget is not None
+    n_rows = 1 + int(has_snr) + int(has_tdoa)
+
+    titles = ["AOA Error Domain Separation (Calibrated RX vs Antenna Manifold vs Heading vs SNR CRLB)"]
+    if has_snr:
+        assert snr_sweep is not None
+        titles.append(f"AOA Error vs. Terminal Signal Power @ {snr_sweep.freq_hz / 1e6:.1f} MHz")
+    if has_tdoa:
+        titles.append("Distributed TDOA Range-Difference Error vs. RF Frequency (m)")
 
     fig = make_subplots(
-        rows=2 if has_snr else 1,
+        rows=n_rows,
         cols=1,
-        vertical_spacing=0.14,
-        subplot_titles=(
-            "AOA Error Domain Separation (Calibrated RX vs Antenna Manifold vs Heading vs SNR CRLB)",
-            f"AOA Error vs. Terminal Signal Power @ {snr_sweep.freq_hz / 1e6:.1f} MHz",
-        )
-        if has_snr
-        else ("AOA Error Domain Separation",),
+        vertical_spacing=0.14 if n_rows == 2 else 0.12,
+        subplot_titles=tuple(titles),
     )
 
     fig.add_trace(
@@ -1262,6 +1508,7 @@ def plot_aoa_tdoa_breakdown(
     fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=1, col=1)
     fig.update_yaxes(title_text="RMS AOA Error (deg)", row=1, col=1)
 
+    next_row = 2
     if snr_sweep is not None:
         fig.add_trace(
             go.Scatter(
@@ -1270,7 +1517,7 @@ def plot_aoa_tdoa_breakdown(
                 name="SNR CRLB Floor",
                 line=dict(color="#0f766e", width=2.2, dash="dash"),
             ),
-            row=2,
+            row=next_row,
             col=1,
         )
         fig.add_trace(
@@ -1280,7 +1527,7 @@ def plot_aoa_tdoa_breakdown(
                 name="Hardware + Manifold Floor",
                 line=dict(color="#2563eb", width=2.0, dash="dot"),
             ),
-            row=2,
+            row=next_row,
             col=1,
         )
         fig.add_trace(
@@ -1290,18 +1537,46 @@ def plot_aoa_tdoa_breakdown(
                 name="Total AOA vs P_sig",
                 line=dict(color="#dc2626", width=2.6),
             ),
-            row=2,
+            row=next_row,
             col=1,
         )
-        fig.update_xaxes(title_text="Terminal Signal Power (dBm)", row=2, col=1)
-        fig.update_yaxes(title_text="RMS AOA Error (deg)", row=2, col=1)
+        fig.update_xaxes(title_text="Terminal Signal Power (dBm)", row=next_row, col=1)
+        fig.update_yaxes(title_text="RMS AOA Error (deg)", row=next_row, col=1)
+        next_row += 1
+
+    if tdoa_budget is not None:
+        ft = tdoa_budget.freqs_rf_hz / scale
+        fig.add_trace(
+            go.Scatter(
+                x=ft,
+                y=tdoa_budget.range_diff_error_m,
+                name="TDOA Total Range-Diff Error (m)",
+                line=dict(color="#4f46e5", width=2.6),
+            ),
+            row=next_row,
+            col=1,
+        )
+        if hasattr(tdoa_budget, "crlb_timing_s") and tdoa_budget.crlb_timing_s is not None:
+            crlb_m = np.asarray(tdoa_budget.crlb_timing_s, dtype=float) * 299792458.0
+            fig.add_trace(
+                go.Scatter(
+                    x=ft,
+                    y=crlb_m,
+                    name="TDOA Thermal CRLB (m)",
+                    line=dict(color="#0d9488", width=2.0, dash="dash"),
+                ),
+                row=next_row,
+                col=1,
+            )
+        fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=next_row, col=1)
+        fig.update_yaxes(title_text="Range-Diff Error (m)", row=next_row, col=1)
 
     return _apply_standard_layout(
         fig,
-        title=f"Multi-Channel DF Coherence & AOA Error Breakdown — {coherence_res.array_id}",
-        x_title=f"RF Frequency ({freq_unit})",
-        y_title="RMS AOA Error (deg)",
-        height=560 if has_snr else 430,
+        title=f"Multi-Channel DF Coherence & AOA/TDOA Breakdown — {coherence_res.array_id}",
+        height=440 if n_rows == 1 else (580 if n_rows == 2 else 740),
+        margin_t=62,
+        legend_bottom=True,
     )
 
 
@@ -1331,6 +1606,7 @@ def plot_tornado_risk(
     items.reverse()  # Highest impact at top of y-axis
 
     nom = float(tornado.nominal_metric)
+    ordered_categories = [f"{e.stage_id}.{e.parameter}" for e in items]
     for fid in (Fidelity.ESTIMATED, Fidelity.DATASHEET, Fidelity.SPARAM, Fidelity.EVB_MEASURED):
         sub = [e for e in items if e.fidelity == fid]
         if not sub:
@@ -1344,12 +1620,18 @@ def plot_tornado_risk(
                 name=fid.value,
                 marker_color=_FIDELITY_COLORS[fid],
                 customdata=[
-                    (e.delta_label, e.evb_priority_score, ", ".join(e.active_warnings) or "none")
+                    (
+                        e.delta_label,
+                        e.evb_priority_score,
+                        ", ".join(e.active_warnings) or "none",
+                        e.high_metric,
+                        e.swing_abs,
+                    )
                     for e in sub
                 ],
                 hovertemplate=(
                     "<b>%{y}</b> (" + fid.value + ")<br>"
-                    f"Range: %{{base:.2f}} .. %{{x:.2f}} delta ({tornado.unit})<br>"
+                    f"Range: %{{base:.2f}} .. %{{customdata[3]:.2f}} (Δ %{{customdata[4]:.2f}} {tornado.unit})<br>"
                     "Perturb: %{customdata[0]} | EVB Prio: %{customdata[1]:.2f}<br>"
                     "Warnings: %{customdata[2]}<extra></extra>"
                 ),
@@ -1370,8 +1652,10 @@ def plot_tornado_risk(
         x_title=f"{tornado.target_metric} ({tornado.unit})",
         y_title="Stage Parameter",
         height=max(380, 140 + 34 * len(items)),
+        hovermode="closest",
     )
-    fig.update_layout(barmode="overlay", hovermode="closest")
+    fig.update_yaxes(categoryorder="array", categoryarray=ordered_categories)
+    fig.update_layout(barmode="overlay")
     return fig
 
 

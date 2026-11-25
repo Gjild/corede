@@ -2,6 +2,7 @@
 
 from render.diagram import render_chain_svg
 from render.plots import (
+    extract_level_ladder_traces,
     plot_agc_sweep,
     plot_aoa_tdoa_breakdown,
     plot_bottleneck_breakdown,
@@ -35,6 +36,7 @@ __all__ = [
     "StageTableRow",
     "build_stage_table",
     "build_supply_rail_table",
+    "extract_level_ladder_traces",
     "format_stage_table_html",
     "format_stage_table_text",
     "format_supply_rail_table_html",

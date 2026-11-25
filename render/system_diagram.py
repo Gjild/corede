@@ -9,11 +9,12 @@ Implements SPEC_v10 Section 3.8:
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from jinja2 import Environment, select_autoescape
 
-from engine.cascade import CascadeResult
+from engine.cascade import CascadeResult, lin_to_db
 from engine.models import (
     Balun,
     BiasTee,
@@ -30,17 +31,21 @@ from engine.models import (
 
 _SYS_SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }}" height="{{ height }}" viewBox="0 0 {{ width }} {{ height }}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
   <defs>
-    <marker id="sys-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+    <marker id="{{ rf_marker_id }}" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
       <polygon points="0 0, 8 3, 0 6" fill="#475569" />
     </marker>
-    <marker id="lo-arrow" markerWidth="7" markerHeight="5" refX="6" refY="2.5" orient="auto">
+    <marker id="{{ lo_marker_id }}" markerWidth="7" markerHeight="5" refX="6" refY="2.5" orient="auto">
       <polygon points="0 0, 7 2.5, 0 5" fill="#7c3aed" />
     </marker>
   </defs>
   <rect x="0" y="0" width="{{ width }}" height="{{ height }}" fill="#f8fafc" rx="8" />
-  <rect x="12" y="10" width="{{ width - 24 }}" height="38" fill="#0f172a" rx="6" />
-  <text x="24" y="34" fill="#f8fafc" font-size="13" font-weight="bold">{{ title }}</text>
+  <rect x="12" y="10" width="{{ width - 24 }}" height="{{ header_h }}" fill="#0f172a" rx="6" />
+  <text x="24" y="30" fill="#f8fafc" font-size="13" font-weight="bold">{{ title }}</text>
+  {% if stacked_header %}
+  <text x="24" y="48" fill="#cbd5e1" font-size="11">{{ subtitle }}</text>
+  {% else %}
   <text x="{{ width - 24 }}" y="34" fill="#cbd5e1" font-size="11" text-anchor="end">{{ subtitle }}</text>
+  {% endif %}
 
   {% for z in zones %}
   <rect x="{{ z.x }}" y="{{ z.y }}" width="{{ z.w }}" height="{{ z.h }}" rx="8"
@@ -51,10 +56,14 @@ _SYS_SVG_TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="{{ width }
   {% for edge in edges %}
   <line x1="{{ edge.x1 }}" y1="{{ edge.y1 }}" x2="{{ edge.x2 }}" y2="{{ edge.y2 }}"
         stroke="{{ edge.color }}" stroke-width="{{ edge.w }}"
-        {% if edge.arrow == 'lo' %}marker-end="url(#lo-arrow)"{% elif edge.arrow == 'rf' %}marker-end="url(#sys-arrow)"{% endif %} />
+        {% if edge.arrow == 'lo' %}marker-end="url(#{{ lo_marker_id }})"{% elif edge.arrow == 'rf' %}marker-end="url(#{{ rf_marker_id }})"{% endif %} />
   {% if edge.label %}
   <text x="{{ edge.lx }}" y="{{ edge.ly }}" fill="{{ edge.color }}" font-size="9" text-anchor="middle">{{ edge.label }}</text>
   {% endif %}
+  {% endfor %}
+
+  {% for note in notes %}
+  <text x="{{ note.x }}" y="{{ note.y }}" fill="#64748b" font-size="10" font-weight="bold" text-anchor="middle">{{ note.text }}</text>
   {% endfor %}
 
   {% for box in boxes %}
@@ -92,23 +101,23 @@ def render_system_svg(
             freq_idx=freq_idx,
             title=title,
         )
-    eval_freq_hz = (
-        float(result.freqs_rf_hz[min(freq_idx, result.freqs_rf_hz.size - 1)])
-        if result is not None
-        else 1.0e9
-    )
+    f_clamped = min(freq_idx, result.freqs_rf_hz.size - 1) if result is not None else 0
+    eval_freq_hz = float(result.freqs_rf_hz[f_clamped]) if result is not None else 1.0e9
 
     # Detect Mast-Head vs Shelter boundary around long TransmissionLine / BiasTee
     split_idx: int | None = None
+    split_inferred = False
     if masthead_end_id is not None:
         split_idx = next((i for i, s in enumerate(chain.stages) if s.id == masthead_end_id), None)
     else:
         for i, st in enumerate(chain.stages):
             if isinstance(st, TransmissionLine) and st.length_m >= 2.0:
                 split_idx = i - 1
+                split_inferred = True
                 break
             if isinstance(st, BiasTee):
                 split_idx = i - 1
+                split_inferred = True
                 break
 
     boxes: list[dict[str, Any]] = []
@@ -125,7 +134,7 @@ def render_system_svg(
         (len(st.branches) for st in chain.stages if isinstance(st, SwitchedBank)),
         default=1,
     )
-    branch_h = 54
+    branch_h = 68
     branch_gap = 12
     bank_span_h = max(box_h, max_branches * (branch_h + branch_gap) - branch_gap)
     main_y = 95 + max(0, (bank_span_h - box_h) // 2)
@@ -181,10 +190,13 @@ def render_system_svg(
             shelter_x_start = curr_x - 8
 
         if isinstance(st, SwitchedBank):
-            # Render SPnT fan-out parallel branches
-            bank_w = box_w + 46
+            # Render SPnT fan-out parallel branches with width sized to prevent label overflow
+            max_br_title = max((len(f"{st.id}:{br.branch_id}") for br in st.branches), default=12)
+            inner_br_w = max(box_w + 16, max_br_title * 7 + 20)
+            bank_w = inner_br_w + 52
             n_br = len(st.branches)
-            tot_bh = n_br * branch_h + (n_br - 1) * branch_gap
+            br_h = 68
+            tot_bh = n_br * br_h + (n_br - 1) * branch_gap
             top_by = main_y + box_h // 2 - tot_bh // 2
             active_br = st.select_branch_for_freq(eval_freq_hz)
 
@@ -197,17 +209,21 @@ def render_system_svg(
             _connect(curr_x, main_y + box_h // 2, bus_in_x, main_y + box_h // 2, arrow="none")
 
             for b_i, br in enumerate(sorted(st.branches, key=lambda b: b.f_low_hz)):
-                by = top_by + b_i * (branch_h + branch_gap)
-                mid_y = by + branch_h // 2
+                by = top_by + b_i * (br_h + branch_gap)
+                mid_y = by + br_h // 2
                 is_act = br.branch_id == active_br.branch_id
                 _connect(bus_in_x, main_y + box_h // 2, curr_x + 26, mid_y, color="#2563eb" if is_act else "#94a3b8", arrow="none")
                 _connect(curr_x + bank_w - 26, mid_y, bus_out_x, main_y + box_h // 2, color="#2563eb" if is_act else "#94a3b8", arrow="none")
+                chain_preview = "->".join(sub.id for sub in br.stages[:2])
+                if len(br.stages) > 2:
+                    chain_preview += f"+{len(br.stages) - 2}"
+                line3_txt = chain_preview if chain_preview else (f"Cj={st.c_junc_f*1e15:.0f} fF" if st.c_junc_f else "")
                 boxes.append(
                     {
                         "x": curr_x + 26,
                         "y": by,
-                        "w": bank_w - 52,
-                        "h": branch_h,
+                        "w": inner_br_w,
+                        "h": br_h,
                         "fill": "#eff6ff" if is_act else "#f8fafc",
                         "stroke": "#2563eb" if is_act else "#94a3b8",
                         "stroke_w": 2.2 if is_act else 1.2,
@@ -216,7 +232,7 @@ def render_system_svg(
                         "title": f"{st.id}:{br.branch_id}",
                         "line1": f"{br.f_low_hz / 1e9:.2f}-{br.f_high_hz / 1e9:.2f} GHz",
                         "line2": "ACTIVE PATH" if is_act else f"Iso {st.switch_isolation_db:.0f} dB",
-                        "line3": f"Cj={st.c_junc_f*1e15:.0f} fF" if st.c_junc_f else "",
+                        "line3": line3_txt,
                     }
                 )
             prev_right = bus_out_x
@@ -231,21 +247,50 @@ def render_system_svg(
         if shelter_x_start is None and (split_idx is None or idx > split_idx):
             shelter_x_start = curr_x - 8
 
-        line1 = st.kind
-        line2 = f"Loss={getattr(st, 'insertion_loss_db', 0.0):.1f} dB"
+        # Resolve solved stage gain when result is provided (respects .s2p, gain_delta_db, tempco, bypass)
+        ga_solved_db: float | None = None
+        if result is not None and idx < result.g_a_stage.shape[0]:
+            raw_ga = (
+                float(result.g_a_stage_db[idx, f_clamped])
+                if result.g_a_stage_db is not None
+                else float(lin_to_db(result.g_a_stage[idx, f_clamped]))
+            )
+            ga_solved_db = raw_ga if math.isfinite(raw_ga) else float("nan")
+
+        byp_tag = " [BYP]" if st.bypassed else ""
+        line1 = f"{st.kind}{byp_tag}"
+        line2 = (
+            f"G_A={ga_solved_db:+.1f} dB"
+            if (ga_solved_db is not None and math.isfinite(ga_solved_db))
+            else (
+                "G_A=NaN (OSC)"
+                if ga_solved_db is not None
+                else f"Loss={getattr(st, 'insertion_loss_db', 0.0):.1f} dB (nom)"
+            )
+        )
         line3 = f"VSWR={getattr(st, 'vswr', 1.0):.2f}"
-        fill = "#ffffff"
+        fill = "#ffffff" if not st.bypassed else "#f1f5f9"
         stroke = "#334155"
         header = "#334155"
 
         if st.kind == "lna":
-            fill, stroke, header = "#f0fdf4", "#15803d", "#166534"
-            line2 = f"G={st.gain_db:+.1f} dB"
+            fill, stroke, header = ("#f0fdf4" if not st.bypassed else "#f1f5f9"), "#15803d", "#166534"
+            if st.bypassed:
+                line2 = f"G_A={ga_solved_db:+.1f} dB" if (ga_solved_db is not None and math.isfinite(ga_solved_db)) else "BYPASSED"
+            elif ga_solved_db is not None:
+                delta_s = f" (Δ{st.gain_delta_db:+.1f})" if st.gain_delta_db else ""
+                line2 = f"G_A={ga_solved_db:+.1f} dB{delta_s}" if math.isfinite(ga_solved_db) else "G_A=NaN (OSC)"
+            else:
+                eff_nom = float(st.gain_db) + float(st.gain_delta_db or 0.0)
+                line2 = f"G={eff_nom:+.1f} dB (nom)"
             line3 = f"NF={st.nf_db:.1f} | IIP3={st.iip3_dbm:.0f}"
         elif isinstance(st, Mixer):
-            fill, stroke, header = "#fff7ed", "#c2410c", "#9a3412"
-            line1 = f"mixer ({st.lo_side}-LO)"
-            line2 = f"Gc={st.conversion_gain_db:+.1f} dB"
+            fill, stroke, header = ("#fff7ed" if not st.bypassed else "#f1f5f9"), "#c2410c", "#9a3412"
+            line1 = f"mixer ({st.lo_side}-LO){byp_tag}"
+            if ga_solved_db is not None and math.isfinite(ga_solved_db):
+                line2 = f"G_A={ga_solved_db:+.1f} dB"
+            else:
+                line2 = f"Gc={st.conversion_gain_db:+.1f} dB (nom)"
             line3 = f"LO={st.lo_freq_hz / 1e9:.2f} GHz"
             # Draw LO + optional Multiplier injection block below Mixer
             lo_y = main_y + box_h + 44
@@ -330,6 +375,7 @@ def render_system_svg(
     total_h = max(main_y + box_h + (135 if has_mixer else 40), top_by + tot_bh + 35 if any(isinstance(s, SwitchedBank) for s in chain.stages) else 260)
 
     if split_idx is not None and mast_x_start is not None and mast_x_end is not None and shelter_x_start is not None:
+        mast_lbl = "MAST-HEAD ZONE (INFERRED)" if split_inferred else "MAST-HEAD / ANTENNA ZONE"
         zones.append(
             {
                 "x": mast_x_start,
@@ -339,7 +385,7 @@ def render_system_svg(
                 "fill": "rgba(14, 165, 233, 0.05)",
                 "stroke": "#0284c7",
                 "text_fill": "#0369a1",
-                "label": "MAST-HEAD / ANTENNA ZONE",
+                "label": mast_lbl,
             }
         )
         zones.append(
@@ -369,15 +415,24 @@ def render_system_svg(
         )
 
     diag_title = title or f"{chain.name} — System Block Diagram"
-    subtitle = f"f_RF={eval_freq_hz / 1e9:.3f} GHz | RTBW={chain.rtbw_hz / 1e6:.1f} MHz | RBW={chain.rbw_hz / 1e3:.1f} kHz"
+    mode_tag = "Solved G_A" if result is not None else "Nominal Specs"
+    subtitle = f"f_RF={eval_freq_hz / 1e9:.3f} GHz ({mode_tag}) | RTBW={chain.rtbw_hz / 1e6:.1f} MHz | RBW={chain.rbw_hz / 1e3:.1f} kHz"
+    est_banner_px = int(len(diag_title) * 8.0 + len(subtitle) * 6.8 + 80)
+    stacked_header = est_banner_px > total_w
+    header_h = 52 if stacked_header else 38
 
     return _SYS_ENV.from_string(_SYS_SVG_TEMPLATE).render(
         width=total_w,
-        height=total_h,
+        height=total_h + (14 if stacked_header else 0),
+        header_h=header_h,
+        stacked_header=stacked_header,
+        rf_marker_id="sys-rf-arrow",
+        lo_marker_id="sys-lo-arrow",
         title=diag_title,
         subtitle=subtitle,
         zones=zones,
         edges=edges,
+        notes=[],
         boxes=boxes,
     )
 
@@ -419,11 +474,15 @@ def render_multichannel_system_svg(
             }
         )
 
-    n_vis_ch = min(channel_array.n_channels, 5)
+    n_total_ch = channel_array.n_channels
+    has_ellipsis = n_total_ch > 5
+    displayed_indices = [0, 1, 2, 3, n_total_ch - 1] if has_ellipsis else list(range(n_total_ch))
     lane_h = 66
     lane_gap = 12
-    top_y = 86
-    ch_span_h = n_vis_ch * lane_h + (n_vis_ch - 1) * lane_gap
+    ellipsis_gap = 22 if has_ellipsis else 0
+    top_y = 98
+    ch_span_h = len(displayed_indices) * lane_h + (len(displayed_indices) - 1) * lane_gap + ellipsis_gap
+    notes: list[dict[str, Any]] = []
 
     # Column X coordinates
     ant_x = 24
@@ -482,17 +541,37 @@ def render_multichannel_system_svg(
         rf_x = 196
         adc_x = 382
 
-    # 3. Parallel Receiver Channels CH1 .. CHN
+    # 3. Parallel Receiver Channels CH1 .. CHN (using true channel index even when truncated)
     ch_centers_y: list[int] = []
     agc_tag = "GANGED" if channel_array.agc_mode == "ganged" else "INDEP-AGC"
-    for ch_i in range(n_vis_ch):
-        cy = top_y + ch_i * (lane_h + lane_gap)
+    for slot_i, actual_ch_idx in enumerate(displayed_indices):
+        extra_y = ellipsis_gap if (has_ellipsis and slot_i == len(displayed_indices) - 1) else 0
+        cy = top_y + slot_i * (lane_h + lane_gap) + extra_y
+        if has_ellipsis and slot_i == len(displayed_indices) - 1:
+            omitted_n = n_total_ch - 5
+            notes.append(
+                {
+                    "x": (rf_x + adc_x + box_w) // 2,
+                    "y": cy - 8,
+                    "text": f"... ({omitted_n} channel{'s' if omitted_n != 1 else ''} omitted: CH5..CH{n_total_ch - 1}) ...",
+                }
+            )
         mid_cy = cy + lane_h // 2
         ch_centers_y.append(mid_cy)
         _connect(fan_src_x, ant_mid_y + 36, rf_x - 3, mid_cy, arrow="rf")
         _connect(rf_x + rf_w, mid_cy, adc_x - 3, mid_cy, arrow="rf")
 
-        ch_label = f"CH{ch_i + 1}" if ch_i < 4 or channel_array.n_channels <= 5 else f"CH{channel_array.n_channels}"
+        ch_label = f"CH{actual_ch_idx + 1}"
+        rf_del_ps = (
+            channel_array.per_channel_rf_delay_s[actual_ch_idx] * 1e12
+            if (channel_array.per_channel_rf_delay_s and actual_ch_idx < len(channel_array.per_channel_rf_delay_s))
+            else 0.0
+        )
+        clk_skew_ps = (
+            channel_array.per_channel_clock_skew_ps[actual_ch_idx]
+            if (channel_array.per_channel_clock_skew_ps and actual_ch_idx < len(channel_array.per_channel_clock_skew_ps))
+            else 0.0
+        )
         boxes.append(
             {
                 "x": rf_x,
@@ -507,7 +586,7 @@ def render_multichannel_system_svg(
                 "title": f"{ch_label}: {chain.name[:14]}",
                 "line1": f"{len(chain.stages)} stages | {agc_tag}",
                 "line2": f"RTBW={chain.rtbw_hz / 1e6:.0f} MHz",
-                "line3": f"dT_RF={(channel_array.per_channel_rf_delay_s[ch_i]*1e12 if channel_array.per_channel_rf_delay_s else 0.0):.1f} ps",
+                "line3": f"dT_RF={rf_del_ps:.1f} ps",
             }
         )
         adc_info = chain.adc
@@ -524,7 +603,7 @@ def render_multichannel_system_svg(
                 "header_fill": "#5b21b6",
                 "title": f"{ch_label} ADC",
                 "line1": f"fs={adc_info.fs_hz / 1e9:.2f} GHz" if adc_info else "Digital Out",
-                "line2": f"Skew={(channel_array.per_channel_clock_skew_ps[ch_i] if channel_array.per_channel_clock_skew_ps else 0.0):.1f} ps",
+                "line2": f"Skew={clk_skew_ps:.1f} ps",
                 "line3": f"Sync={channel_array.tdoa_clock_sync_ns:.0f} ns",
             }
         )
@@ -622,13 +701,19 @@ def render_multichannel_system_svg(
         )
         lo_y_curr += 84
 
-    total_w = max(adc_x + box_w + 30, 740)
+    diag_title = title or f"{channel_array.name or channel_array.id} — Multi-Channel Coherent Topology"
+    subtitle = (
+        f"f_RF={eval_freq_hz / 1e9:.3f} GHz | N={channel_array.n_channels} ch / M={channel_array.n_antennas} ant | "
+        f"Sync={channel_array.tdoa_clock_sync_ns:.0f} ns"
+    )
+    est_title_w = int(max(len(diag_title) * 8.2, len(subtitle) * 7.0) + 60)
+    total_w = max(adc_x + box_w + 30, est_title_w, 760)
     total_h = max(lo_y_curr + 20, top_y + ch_span_h + 40)
 
     zones.append(
         {
             "x": 14,
-            "y": 58,
+            "y": 70,
             "w": total_w - 28,
             "h": max(ch_span_h + 40, 140),
             "fill": "rgba(14, 165, 233, 0.04)",
@@ -652,17 +737,17 @@ def render_multichannel_system_svg(
             }
         )
 
-    diag_title = title or f"{channel_array.name or channel_array.id} — Multi-Channel Coherent Topology"
-    subtitle = (
-        f"f_RF={eval_freq_hz / 1e9:.3f} GHz | N={channel_array.n_channels} ch / M={channel_array.n_antennas} ant | "
-        f"Sync={channel_array.tdoa_clock_sync_ns:.0f} ns"
-    )
     return _SYS_ENV.from_string(_SYS_SVG_TEMPLATE).render(
         width=total_w,
         height=total_h,
+        header_h=52,
+        stacked_header=True,
+        rf_marker_id="mc-rf-arrow",
+        lo_marker_id="mc-lo-arrow",
         title=diag_title,
         subtitle=subtitle,
         zones=zones,
         edges=edges,
+        notes=notes,
         boxes=boxes,
     )

@@ -174,6 +174,23 @@ class CascadeResult:
     evaluated_temp_corners_c: tuple[float, ...] = (25.0,)
     elint_params: tuple[float | None, float, float, int] | None = None
     eval_identity: EvaluationIdentity | None = None
+    # Engine-owned per-stage ladder, headroom & stress envelopes (avoid physics duplication in render/ui)
+    g_a_stage_db: np.ndarray | None = None
+    stage_ip1db_del_dbm: np.ndarray | None = None
+    stage_iip3_del_dbm: np.ndarray | None = None
+    stage_p_in_blocker_dbm: np.ndarray | None = None
+    stage_p_out_blocker_dbm: np.ndarray | None = None
+    stage_p1db_margin_db: np.ndarray | None = None
+    stage_p_max_cw_margin_db: np.ndarray | None = None
+    stage_v_peak_v: np.ndarray | None = None
+    stage_i_rms_a: np.ndarray | None = None
+    stage_noise_rbw_dbm: np.ndarray | None = None
+    stage_noise_rtbw_dbm: np.ndarray | None = None
+    stage_noise_elint_dbm: np.ndarray | None = None
+    stage_p1db_worst_corner_c: np.ndarray | None = None
+    stage_pmax_worst_corner_c: np.ndarray | None = None
+    stage_vi_worst_corner_c: np.ndarray | None = None
+    corner_results: dict[float, CascadeResult] | None = None
 
 
 def split_domain_segments(
@@ -1273,6 +1290,7 @@ def _combine_worst_case_cascade(
     )
 
     worst_corner_map: dict[str, np.ndarray] = {}
+    t_arr: np.ndarray | None = None
     if corner_temps_c is not None and len(corner_temps_c) == len(results):
         t_arr = np.asarray(corner_temps_c, dtype=float)
         worst_corner_map = {
@@ -1285,6 +1303,98 @@ def _combine_worst_case_cascade(
             "G_A": np.where(osc_mask, np.nan, t_arr[idx_ga]),
             "SFDR3": np.where(osc_mask, np.nan, t_arr[idx_sfdr3]),
         }
+
+    def _select_stage_extrema(
+        arrays: list[np.ndarray],
+        mode: Literal["max", "min"],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        stacked = np.stack(arrays, axis=0)
+        if stacked.shape[1] == 0:
+            return stacked[0], np.zeros(stacked.shape[1:], dtype=int)
+        all_nan = np.all(~np.isfinite(stacked), axis=0)
+        any_bad = osc_mask[None, ...] | (~all_nan & np.any(~np.isfinite(stacked), axis=0))
+        fill = -np.inf if mode == "max" else np.inf
+        safe = np.where(np.isfinite(stacked), stacked, fill)
+        idx = np.argmax(safe, axis=0) if mode == "max" else np.argmin(safe, axis=0)
+        val = np.take_along_axis(stacked, idx[None, ...], axis=0)[0]
+        val = np.where(all_nan | any_bad, np.nan, val)
+        return val, idx
+
+    def _stage_corner_temps(val: np.ndarray, idx: np.ndarray) -> np.ndarray | None:
+        if t_arr is None:
+            return None
+        if val.shape[0] == 0:
+            return np.empty(val.shape, dtype=float)
+        return np.where(np.isfinite(val), t_arr[idx], np.nan)
+
+    g_a_stage_db = lin_to_db(g_a_stage) if g_a_stage.shape[0] > 0 else np.empty(g_a_stage.shape, dtype=float)
+    stage_p_in_blocker_dbm, _ = (
+        _select_stage_extrema([r.stage_p_in_blocker_dbm for r in results if r.stage_p_in_blocker_dbm is not None], "max")
+        if base.stage_p_in_blocker_dbm is not None
+        else (None, None)
+    )
+    stage_p_out_blocker_dbm, _ = (
+        _select_stage_extrema([r.stage_p_out_blocker_dbm for r in results if r.stage_p_out_blocker_dbm is not None], "max")
+        if base.stage_p_out_blocker_dbm is not None
+        else (None, None)
+    )
+    if base.stage_p1db_margin_db is not None:
+        stage_p1db_margin_db, idx_p1db = _select_stage_extrema(
+            [r.stage_p1db_margin_db for r in results if r.stage_p1db_margin_db is not None], "min"
+        )
+        stage_p1db_worst_corner_c = _stage_corner_temps(stage_p1db_margin_db, idx_p1db)
+    else:
+        stage_p1db_margin_db, idx_p1db, stage_p1db_worst_corner_c = None, None, None
+
+    if base.stage_p_max_cw_margin_db is not None:
+        stage_p_max_cw_margin_db, idx_pmax = _select_stage_extrema(
+            [r.stage_p_max_cw_margin_db for r in results if r.stage_p_max_cw_margin_db is not None], "min"
+        )
+        stage_pmax_worst_corner_c = _stage_corner_temps(stage_p_max_cw_margin_db, idx_pmax)
+    else:
+        stage_p_max_cw_margin_db, stage_pmax_worst_corner_c = None, None
+
+    if base.stage_v_peak_v is not None and base.stage_i_rms_a is not None:
+        stage_v_peak_v, idx_vi = _select_stage_extrema(
+            [r.stage_v_peak_v for r in results if r.stage_v_peak_v is not None], "max"
+        )
+        stage_i_rms_a, _ = _select_stage_extrema(
+            [r.stage_i_rms_a for r in results if r.stage_i_rms_a is not None], "max"
+        )
+        stage_vi_worst_corner_c = _stage_corner_temps(stage_v_peak_v, idx_vi)
+    else:
+        stage_v_peak_v, stage_i_rms_a, stage_vi_worst_corner_c = None, None, None
+
+    stage_ip1db_del_dbm = (
+        _select_stage_extrema([r.stage_ip1db_del_dbm for r in results if r.stage_ip1db_del_dbm is not None], "min")[0]
+        if base.stage_ip1db_del_dbm is not None
+        else None
+    )
+    stage_iip3_del_dbm = (
+        _select_stage_extrema([r.stage_iip3_del_dbm for r in results if r.stage_iip3_del_dbm is not None], "min")[0]
+        if base.stage_iip3_del_dbm is not None
+        else None
+    )
+    stage_noise_rbw_dbm = (
+        _gather_stage([r.stage_noise_rbw_dbm for r in results if r.stage_noise_rbw_dbm is not None], idx_tsys)
+        if base.stage_noise_rbw_dbm is not None
+        else None
+    )
+    stage_noise_rtbw_dbm = (
+        _gather_stage([r.stage_noise_rtbw_dbm for r in results if r.stage_noise_rtbw_dbm is not None], idx_tsys)
+        if base.stage_noise_rtbw_dbm is not None
+        else None
+    )
+    stage_noise_elint_dbm = (
+        _gather_stage([r.stage_noise_elint_dbm for r in results if r.stage_noise_elint_dbm is not None], idx_tsys)
+        if base.stage_noise_elint_dbm is not None
+        else None
+    )
+    corner_results_map = (
+        {float(tc): r for tc, r in zip(corner_temps_c, results)}
+        if (corner_temps_c is not None and len(corner_temps_c) == len(results))
+        else None
+    )
 
     return CascadeResult(
         freqs_rf_hz=base.freqs_rf_hz,
@@ -1363,6 +1473,22 @@ def _combine_worst_case_cascade(
         evaluated_temp_corners_c=eval_temps,
         elint_params=base.elint_params,
         eval_identity=eval_identity,
+        g_a_stage_db=g_a_stage_db,
+        stage_ip1db_del_dbm=stage_ip1db_del_dbm,
+        stage_iip3_del_dbm=stage_iip3_del_dbm,
+        stage_p_in_blocker_dbm=stage_p_in_blocker_dbm,
+        stage_p_out_blocker_dbm=stage_p_out_blocker_dbm,
+        stage_p1db_margin_db=stage_p1db_margin_db,
+        stage_p_max_cw_margin_db=stage_p_max_cw_margin_db,
+        stage_v_peak_v=stage_v_peak_v,
+        stage_i_rms_a=stage_i_rms_a,
+        stage_noise_rbw_dbm=stage_noise_rbw_dbm,
+        stage_noise_rtbw_dbm=stage_noise_rtbw_dbm,
+        stage_noise_elint_dbm=stage_noise_elint_dbm,
+        stage_p1db_worst_corner_c=stage_p1db_worst_corner_c,
+        stage_pmax_worst_corner_c=stage_pmax_worst_corner_c,
+        stage_vi_worst_corner_c=stage_vi_worst_corner_c,
+        corner_results=corner_results_map,
     )
 
 
@@ -2320,6 +2446,88 @@ def evaluate_cascade(
         },
     )
 
+    # Engine-owned per-stage level ladder, headroom & stress envelopes
+    m_st = len(chain.stages)
+    b_shape = g_t_tot.shape
+    g_a_stage_db_arr = lin_to_db(g_a_stage) if m_st > 0 else np.empty((0, *b_shape), dtype=float)
+    p_del_stage_dbm_arr = np.where(~osc_mask[None, ...], w_to_dbm(p_del_stage_w), np.nan)
+    p_del_load_dbm_arr = np.where(~osc_mask, w_to_dbm(p_del_load_w), np.nan)
+    stage_p_out_blk = np.empty((m_st, *b_shape), dtype=float)
+    if m_st > 0:
+        if m_st > 1:
+            stage_p_out_blk[:-1] = p_del_stage_dbm_arr[1:]
+        stage_p_out_blk[-1] = p_del_load_dbm_arr
+
+    stage_ip1db_del = np.full((m_st, *b_shape), np.nan, dtype=float)
+    stage_iip3_del = np.full((m_st, *b_shape), np.nan, dtype=float)
+    stage_p1db_mgn = np.full((m_st, *b_shape), np.nan, dtype=float)
+    stage_pmax_mgn = np.full((m_st, *b_shape), np.nan, dtype=float)
+    for k_st, st in enumerate(chain.stages):
+        if st.bypassed:
+            continue
+        m_50 = 1.0 - np.abs(s11_stage[k_st]) ** 2
+        valid_m = np.isfinite(m_50) & (m_50 > 0.0) & (~osc_mask)
+        safe_m = np.where(valid_m, m_50, 1.0)
+        p1db_50 = getattr(st, "p1db_dbm", None)
+        if p1db_50 is not None:
+            ip1_k = np.where(valid_m, w_to_dbm(dbm_to_w(float(p1db_50)) * safe_m), np.nan)
+            stage_ip1db_del[k_st] = ip1_k
+            stage_p1db_mgn[k_st] = ip1_k - p_del_stage_dbm_arr[k_st]
+        p_max_cw = getattr(st, "p_max_cw_dbm", None)
+        if p_max_cw is not None:
+            stage_pmax_mgn[k_st] = np.where(~osc_mask, float(p_max_cw) - p_del_stage_dbm_arr[k_st], np.nan)
+        iip3_tbl = getattr(st, "iip3_vs_freq_hz", None)
+        if iip3_tbl:
+            f_st = stage_freqs_hz[k_st] if k_st < len(stage_freqs_hz) else freqs_rf
+            iip3_w_k = _interp_power_table_w(iip3_tbl, f_st)
+            stage_iip3_del[k_st] = np.where(valid_m, w_to_dbm(iip3_w_k * safe_m), np.nan)
+        else:
+            iip3_50 = getattr(st, "iip3_dbm", None)
+            if iip3_50 is not None:
+                stage_iip3_del[k_st] = np.where(valid_m, w_to_dbm(dbm_to_w(float(iip3_50)) * safe_m), np.nan)
+
+    stage_v_peak = np.where(~osc_mask[None, ...], np.abs(v_port_stage), np.nan)
+    stage_i_rms = np.where(~osc_mask[None, ...], np.abs(i_port_stage) / math.sqrt(2.0), np.nan)
+
+    # Exact delivered thermal noise floor at each stage input + final load
+    t_avail_nodes = np.empty((m_st + 1, *b_shape), dtype=float)
+    ga_cum_nodes = np.ones((m_st + 1, *b_shape), dtype=float)
+    t_curr = np.array(t_ant_sig_b, dtype=float, copy=True)
+    ga_cum = np.ones(b_shape, dtype=float)
+    for k_st in range(m_st):
+        t_avail_nodes[k_st] = t_curr
+        ga_cum_nodes[k_st] = ga_cum
+        if k_st in mixer_indices:
+            m_pos = mixer_indices.index(k_st)
+            if m_pos == 0:
+                img_pct_arr = image1_tsys_pct if image1_tsys_pct is not None else image_t_sys_contrib_pct
+            else:
+                img_pct_arr = image2_tsys_pct if image2_tsys_pct is not None else np.zeros_like(t_sys_k)
+            t_im_fold = (img_pct_arr / 100.0) * t_sys_k
+            t_curr = (t_curr + t_im_fold * ga_cum + t_e_stage[k_st]) * g_a_stage[k_st]
+        else:
+            t_curr = (t_curr + t_e_stage[k_st]) * g_a_stage[k_st]
+        ga_cum = ga_cum * g_a_stage[k_st]
+    t_avail_nodes[m_st] = t_curr
+    ga_cum_nodes[m_st] = ga_cum
+
+    gt_nodes_lin = np.empty((m_st + 1, *b_shape), dtype=float)
+    if m_st > 0:
+        gt_nodes_lin[:m_st] = g_t_cum_to_stage
+    gt_nodes_lin[m_st] = g_t_tot
+    t_del_nodes = np.where(~osc_mask[None, ...], t_avail_nodes * (gt_nodes_lin / np.maximum(ga_cum_nodes, 1e-300)), np.nan)
+    stage_noise_rbw = w_to_dbm(K_BOLTZMANN * chain.rbw_hz * t_del_nodes)
+    stage_noise_rtbw = w_to_dbm(K_BOLTZMANN * chain.rtbw_hz * t_del_nodes)
+    stage_noise_elint = (
+        w_to_dbm(K_BOLTZMANN * (1.0 / float(pulse_width_s)) * t_del_nodes)
+        if pulse_width_s is not None
+        else None
+    )
+    t_corner_scalar = float(eff_temp_corners[0])
+    stage_p1db_tc = np.where(np.isfinite(stage_p1db_mgn), t_corner_scalar, np.nan)
+    stage_pmax_tc = np.where(np.isfinite(stage_pmax_mgn), t_corner_scalar, np.nan)
+    stage_vi_tc = np.where(np.isfinite(stage_v_peak), t_corner_scalar, np.nan)
+
     return CascadeResult(
         freqs_rf_hz=freqs_rf,
         freqs_if_hz=freqs_if,
@@ -2332,7 +2540,7 @@ def evaluate_cascade(
         g_a_stage=g_a_stage,
         g_t_cum_to_stage=g_t_cum_to_stage,
         p_del_stage_w=p_del_stage_w,
-        p_del_stage_dbm=w_to_dbm(p_del_stage_w),
+        p_del_stage_dbm=p_del_stage_dbm_arr,
         v_port_stage=v_port_stage,
         i_port_stage=i_port_stage,
         s11_stage=s11_stage,
@@ -2348,7 +2556,7 @@ def evaluate_cascade(
         g_t_tot=g_t_tot,
         g_t_tot_db=lin_to_db(g_t_tot),
         p_del_load_w=p_del_load_w,
-        p_del_load_dbm=w_to_dbm(p_del_load_w),
+        p_del_load_dbm=p_del_load_dbm_arr,
         t_rx_ieee_k=t_rx_ieee,
         f_rx_ieee=f_rx_ieee,
         nf_ieee_db=nf_ieee_db,
@@ -2396,6 +2604,21 @@ def evaluate_cascade(
         evaluated_temp_corners_c=eff_temp_corners,
         elint_params=(pulse_width_s, float(pd), float(pfa), int(n_pulses)) if pulse_width_s is not None else None,
         eval_identity=eval_id,
+        g_a_stage_db=g_a_stage_db_arr,
+        stage_ip1db_del_dbm=stage_ip1db_del,
+        stage_iip3_del_dbm=stage_iip3_del,
+        stage_p_in_blocker_dbm=p_del_stage_dbm_arr,
+        stage_p_out_blocker_dbm=stage_p_out_blk,
+        stage_p1db_margin_db=stage_p1db_mgn,
+        stage_p_max_cw_margin_db=stage_pmax_mgn,
+        stage_v_peak_v=stage_v_peak,
+        stage_i_rms_a=stage_i_rms,
+        stage_noise_rbw_dbm=stage_noise_rbw,
+        stage_noise_rtbw_dbm=stage_noise_rtbw,
+        stage_noise_elint_dbm=stage_noise_elint,
+        stage_p1db_worst_corner_c=stage_p1db_tc,
+        stage_pmax_worst_corner_c=stage_pmax_tc,
+        stage_vi_worst_corner_c=stage_vi_tc,
     )
 
 
