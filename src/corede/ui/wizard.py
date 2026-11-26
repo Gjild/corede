@@ -45,11 +45,8 @@ class _WizardDraft:
         "auto",
         "ieee_290k",
         "quiet_rural",
-        "rural",
         "residential",
-        "city",
         "urban",
-        "galactic",
         "custom",
     ] = "auto"
     t_ant_custom_k: float = 290.0
@@ -153,11 +150,8 @@ def open_new_design_wizard(
             mode: Literal[
                 "ieee_290k",
                 "quiet_rural",
-                "rural",
                 "residential",
-                "city",
                 "urban",
-                "galactic",
                 "custom",
             ] = "residential" if float(draft.f_min_mhz) < 300.0 else "ieee_290k"
         else:
@@ -169,7 +163,7 @@ def open_new_design_wizard(
             gain_type="ieee",
             gain_db=2.0,
             t_ant_mode=mode,
-            t_ant_custom_k=float(draft.t_ant_custom_k) if mode == "custom" else None,
+            t_ant_k=float(draft.t_ant_custom_k) if mode == "custom" else None,
         )
 
     def _selected_chain() -> Chain:
@@ -231,11 +225,8 @@ def open_new_design_wizard(
                                 "auto": "Auto (ITU-R P.372 <300 MHz, else 290 K)",
                                 "ieee_290k": "IEEE 290 K (Thermal Only)",
                                 "quiet_rural": "ITU-R P.372 Quiet Rural",
-                                "rural": "ITU-R P.372 Rural",
                                 "residential": "ITU-R P.372 Residential",
-                                "city": "ITU-R P.372 City",
                                 "urban": "ITU-R P.372 Urban",
-                                "galactic": "Galactic",
                                 "custom": "Custom T_ant (K)",
                             },
                             value=draft.t_ant_mode,
@@ -497,12 +488,22 @@ def open_new_design_wizard(
             # Step 3: Signal Paths & Coherence
             # ----------------------------------------------------------
             with ui.step("Signal Paths & Coherence"):
-                ui.label(
-                    "Guided coherent model: one common signal path shared by 2 antenna elements and 2 simultaneous channels."
-                ).classes("text-xs text-slate-700 mb-2")
+                @ui.refreshable
+                def _step3_scope_note() -> None:
+                    mode_lbl = "simultaneous" if draft.n_antennas == draft.n_channels else "time_multiplexed"
+                    scope_lbl = (
+                        "guided 2-element, 2-channel simultaneous scope"
+                        if draft.n_antennas == 2 and draft.n_channels == 2
+                        else f"extended array scope ({draft.n_antennas} Ant / {draft.n_channels} Ch {mode_lbl})"
+                    )
+                    ui.label(
+                        f"Coherent model: one common signal path shared across {scope_lbl}."
+                    ).classes("text-xs text-slate-700 mb-2")
+
+                _step3_scope_note()
                 with ui.row().classes("w-full gap-2 flex-wrap"):
-                    ui.number("Antennas", value=draft.n_antennas, min=2, max=16, step=1, on_change=lambda e: setattr(draft, "n_antennas", int(e.value or 2))).props("outlined dense").classes("w-28")
-                    ui.number("Channels", value=draft.n_channels, min=1, max=16, step=1, on_change=lambda e: setattr(draft, "n_channels", int(e.value or 2))).props("outlined dense").classes("w-28")
+                    ui.number("Antennas", value=draft.n_antennas, min=2, max=16, step=1, on_change=lambda e: (setattr(draft, "n_antennas", int(e.value or 2)), _step3_scope_note.refresh())).props("outlined dense").classes("w-28")
+                    ui.number("Channels", value=draft.n_channels, min=1, max=16, step=1, on_change=lambda e: (setattr(draft, "n_channels", int(e.value or 2)), _step3_scope_note.refresh())).props("outlined dense").classes("w-28")
                     ui.number("Baseline (m)", value=draft.baseline_m, min=0.05, step=0.05, on_change=lambda e: setattr(draft, "baseline_m", float(e.value or 0.5))).props("outlined dense").classes("w-28")
                     ui.select({"ganged": "Ganged AGC", "independent": "Independent AGC"}, value=draft.agc_mode, label="AGC Mode", on_change=lambda e: setattr(draft, "agc_mode", e.value)).props("outlined dense").classes("w-36")
                 with ui.row().classes("w-full gap-2 flex-wrap mt-2"):

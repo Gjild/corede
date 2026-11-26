@@ -1635,7 +1635,7 @@ def plot_pll_phase_noise_mask(
     fig = make_subplots(
         rows=2 if has_trade else 1,
         cols=1,
-        vertical_spacing=0.14,
+        vertical_spacing=0.22,
         specs=[[{}], [{"secondary_y": True}]] if has_trade else [[{}]],
         subplot_titles=(
             "SSB Phase Noise L(df) vs. Co-Site Mask",
@@ -1715,7 +1715,7 @@ def plot_pll_phase_noise_mask(
     return _apply_standard_layout(
         fig,
         title=f"LO / ParametricPLL Phase-Noise Mask — {lo.id} (x{multiplier_n})",
-        height=580 if has_trade else 440,
+        height=620 if has_trade else 440,
         margin_t=62,
         legend_bottom=True,
     )

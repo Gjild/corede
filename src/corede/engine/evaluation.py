@@ -33,6 +33,7 @@ from corede.engine.document import DesignDocument, DesignRequirements, Evaluatio
 from corede.engine.evidence import ArtifactMaterializer
 from corede.engine.identity import (
     EvaluationIdentity,
+    build_chain_digest,
     build_coherence_scenario_payload,
     build_evaluation_identity,
     canonical_digest,
@@ -329,6 +330,16 @@ def evaluate_design_with_details(
             )
             for tc in corners
         ]
+        elint_extra = (
+            {
+                "pulse_width_s": float(eff_reqs.spec.pulse_width_s),
+                "pd": float(eff_reqs.spec.pd or 0.9),
+                "pfa": float(eff_reqs.spec.pfa or 1e-6),
+                "n_pulses": int(eff_reqs.spec.n_pulses or 1),
+            }
+            if eff_reqs.spec.is_pulsed_elint and eff_reqs.spec.pulse_width_s is not None
+            else None
+        )
         casc_id = build_evaluation_identity(
             kind="cascade",
             chain=sens_chain,
@@ -337,6 +348,7 @@ def evaluate_design_with_details(
             linearity_mode=eff_lin,
             conservatism=cfg_eval,
             p_avail_s_dbm=eff_p_avail,
+            extra=elint_extra,
         )
         casc = _combine_worst_case_cascade(c_list, corner_temps_c=corners, eval_identity=casc_id)
     else:
@@ -813,8 +825,8 @@ def evaluate_design_with_details(
     if eff_scenario.blocker_eval_mode == "agc_mitigated":
         eff_conds["sensitivity_state_name"] = sens_state_name
         eff_conds["blocker_state_name"] = blk_state_name
-        eff_conds["sensitivity_chain_digest"] = canonical_digest(sens_chain.model_dump(mode="python"))
-        eff_conds["blocker_chain_digest"] = canonical_digest(blk_chain.model_dump(mode="python"))
+        eff_conds["sensitivity_chain_digest"] = build_chain_digest(sens_chain)[0]
+        eff_conds["blocker_chain_digest"] = build_chain_digest(blk_chain)[0]
 
     sub_ids: dict[str, EvaluationIdentity] = {}
     if casc.eval_identity is not None:

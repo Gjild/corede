@@ -125,7 +125,8 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None or sl.last_coherence is None:
             return
         cr = sl.last_coherence
-        caches = session.ensure_domain(sl.slot_id, "coherence_extras")
+        extras_ready = session.is_domain_fresh(sl.slot_id, "coherence_extras")
+        caches = sl.domain_caches if extras_ready else None
         max_aoa = float(np.nanmax(cr.aoa_total_rms_deg)) if cr.aoa_total_rms_deg.size else float("nan")
         max_cal = float(np.nanmax(cr.aoa_rx_calibrated_deg)) if cr.aoa_rx_calibrated_deg.size else float("nan")
         min_amb = float(np.nanmin(cr.ambiguity_margin_deg)) if cr.ambiguity_margin_deg.size else float("nan")
@@ -133,9 +134,13 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             ui.badge(f"Max Total RMS AOA: {max_aoa:.3f}°", color="primary").props("outline dense")
             ui.badge(f"Calibrated RX Floor: {max_cal:.3f}°", color="teal").props("outline dense")
             ui.badge(f"Min Ambiguity Margin: {min_amb:+.2f}°", color="positive" if min_amb >= 0 else "negative").props("outline dense")
-            if caches.tdoa_budget is not None:
+            if caches is not None and caches.tdoa_budget is not None:
                 ui.badge(f"TDOA RMS: {float(np.nanmax(caches.tdoa_budget.total_tdoa_rms_ns)):.2f} ns", color="deep-purple").props("outline dense")
-        if caches.channel_array is not None and sl.last_cascade is not None:
+            elif not extras_ready:
+                ui.spinner(size="xs")
+                ui.label("Computing TDOA/Scan extras...").classes("text-xs text-slate-500")
+                ctx.on_ensure_domain_async(sl.slot_id, "coherence_extras")
+        if caches is not None and caches.channel_array is not None and sl.last_cascade is not None:
             svg_html = render_multichannel_system_svg(caches.channel_array, result=sl.last_cascade, freq_idx=sl.freq_idx)
             with ui.expansion("Multi-Channel Array & LO/Cal Tree Diagram (SVG)", value=False).classes("w-full mt-2"):
                 ui.html(svg_html, sanitize=False).classes("w-full overflow-x-auto")
@@ -152,15 +157,17 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         coherence_controls.refresh()
         coherence_kpis_and_svg.refresh()
         if sl.last_coherence is not None and mech_plot is not None:
-            mech_plot.update_figure(plot_coherence_phase_mechanisms(sl.last_coherence))
-        caches = session.ensure_domain(sl.slot_id, "coherence_extras")
+            mech_plot.update_figure(
+                plot_coherence_phase_mechanisms(sl.last_coherence, rtbw_hz=float(sl.doc.scenario.rtbw_hz))
+            )
+        extras_ready = session.is_domain_fresh(sl.slot_id, "coherence_extras")
+        caches = sl.domain_caches if extras_ready else None
         if aoa_plot is not None and sl.last_coherence is not None:
             aoa_plot.update_figure(
                 plot_aoa_tdoa_breakdown(
                     sl.last_coherence,
-                    aoa_snr_sweep=caches.aoa_snr,
-                    scan_budget=caches.scan_budget,
-                    tdoa_budget=caches.tdoa_budget,
+                    snr_sweep=caches.aoa_snr if caches is not None else None,
+                    tdoa_budget=caches.tdoa_budget if caches is not None else None,
                 )
             )
 

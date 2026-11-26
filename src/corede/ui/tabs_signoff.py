@@ -39,7 +39,15 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None:
             return
         audit = sl.doc.effective_audit_settings
-        caches = session.ensure_domain(sl.slot_id, "signoff")
+        if not session.is_domain_fresh(sl.slot_id, "signoff"):
+            with ui.row().classes("items-center gap-2 py-3"):
+                ui.spinner(size="sm")
+                ui.label("Computing Sign-Off audits (Spurs, LPI, Tornado, Monte Carlo)...").classes(
+                    "text-xs text-slate-600"
+                )
+            ctx.on_ensure_domain_async(sl.slot_id, "signoff")
+            return
+        caches = sl.domain_caches
         comp = caches.signoff_compliance
 
         with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-2"):
@@ -49,37 +57,52 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     value=audit.reva_target_metric,
                     label="Tornado Metric",
                     on_change=lambda e: (
-                        session.update_audit_settings(sl.slot_id, reva_target_metric=str(e.value)),
-                        ctx.on_slot_mutated(sl.slot_id),
+                        None
+                        if ctx.syncing_controls
+                        else (
+                            session.update_audit_settings(sl.slot_id, reva_target_metric=str(e.value)),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
                     ),
                 ).props("outlined dense").classes("w-36")
-                ui.number(
+                mc_in = ui.number(
                     "MC Trials",
                     value=int(audit.mc_trials),
                     min=20,
                     max=5000,
                     step=100,
-                    on_change=lambda e: (
-                        session.update_audit_settings(sl.slot_id, mc_trials=max(20, int(e.value or 200)))
-                        if e.value is not None
-                        else None,
-                        ctx.on_slot_mutated(sl.slot_id),
-                    ),
                 ).props("outlined dense").classes("w-28")
+
+                def _apply_mc(val: Any) -> None:
+                    if ctx.syncing_controls or val is None:
+                        return
+                    session.update_audit_settings(sl.slot_id, mc_trials=max(20, int(val)))
+                    ctx.on_slot_mutated(sl.slot_id)
+
+                mc_in.on("blur", lambda _, w=mc_in: _apply_mc(w.value))
+                mc_in.on("keydown.enter", lambda _, w=mc_in: _apply_mc(w.value))
                 ui.switch(
                     "Synthetic Demo EVB Overlay",
                     value=bool(audit.evb_overlay_enabled),
                     on_change=lambda e: (
-                        session.update_audit_settings(sl.slot_id, evb_overlay_enabled=bool(e.value)),
-                        ctx.on_slot_mutated(sl.slot_id),
+                        None
+                        if ctx.syncing_controls
+                        else (
+                            session.update_audit_settings(sl.slot_id, evb_overlay_enabled=bool(e.value)),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
                     ),
                 )
                 ui.switch(
                     "De-embed 2x Thru",
                     value=bool(audit.evb_deembed_enabled),
                     on_change=lambda e: (
-                        session.update_audit_settings(sl.slot_id, evb_deembed_enabled=bool(e.value)),
-                        ctx.on_slot_mutated(sl.slot_id),
+                        None
+                        if ctx.syncing_controls
+                        else (
+                            session.update_audit_settings(sl.slot_id, evb_deembed_enabled=bool(e.value)),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
                     ),
                 )
             with ui.row().classes("items-center gap-1.5 flex-wrap"):
@@ -266,7 +289,9 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             return
         signoff_controls_and_tables.refresh()
         exports_and_svg_panel.refresh()
-        caches = session.ensure_domain(sl.slot_id, "signoff")
+        if not session.is_domain_fresh(sl.slot_id, "signoff"):
+            return
+        caches = sl.domain_caches
         if tornado_plot is not None and caches.tornado is not None:
             tornado_plot.update_figure(plot_tornado_risk(caches.tornado))
         if mc_plot is not None and caches.mc is not None:

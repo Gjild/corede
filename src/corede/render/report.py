@@ -638,7 +638,8 @@ def generate_pdr_cdr_report(
             "tornado_result",
             tornado_result.eval_identity,
             expected_id,
-            require_conservatism=(conservatism is not None),
+            require_temps=False,
+            require_conservatism=False,
         )
         tornado = tornado_result
     else:

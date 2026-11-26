@@ -33,6 +33,7 @@ from corede.engine import (
     BandSpec,
     BenchNFPreview,
     apply_adc_s1p,
+    apply_agc_state,
     CalTree,
     CascadeResult,
     Chain,
@@ -1511,11 +1512,17 @@ class WorkbenchSession:
         """Set EvaluationScenario.blocker_eval_mode and optionally DesignRequirements.min_adc_headroom_db."""
         def _upd(doc: DesignDocument) -> DesignDocument:
             new_scen = doc.scenario.model_copy(update={"blocker_eval_mode": mode})
-            new_reqs = (
-                doc.requirements.model_copy(update={"min_adc_headroom_db": min_adc_headroom_db})
-                if update_min_adc_headroom
-                else doc.requirements
-            )
+            if update_min_adc_headroom:
+                targets = list(doc.requirements.enabled_targets)
+                if min_adc_headroom_db is not None and "ADC_CLIPPING_HEADROOM" not in targets:
+                    targets.append("ADC_CLIPPING_HEADROOM")
+                elif min_adc_headroom_db is None:
+                    targets = [t for t in targets if t != "ADC_CLIPPING_HEADROOM"]
+                new_reqs = doc.requirements.model_copy(
+                    update={"min_adc_headroom_db": min_adc_headroom_db, "enabled_targets": targets}
+                )
+            else:
+                new_reqs = doc.requirements
             return doc.model_copy(update={"scenario": new_scen, "requirements": new_reqs})
 
         return self.update_doc(slot_id, _upd)
@@ -1845,6 +1852,84 @@ class WorkbenchSession:
             }
         )
 
+    def is_domain_fresh(
+        self,
+        slot_id: str,
+        domain: Literal[
+            "budget",
+            "spurs",
+            "agc",
+            "lpi",
+            "cosite",
+            "coherence_extras",
+            "mc",
+            "tornado",
+            "rail_rollup",
+            "evb_diff",
+            "signoff",
+        ],
+    ) -> bool:
+        """Return True if ``domain`` is already cached and current for ``slot_id`` without computing."""
+        slot = self.slots.get(slot_id)
+        if slot is None or slot.result_stale or slot.last_record is None or slot.last_cascade is None:
+            return False
+        caches = slot.domain_caches
+        doc = slot.doc
+        audit = doc.effective_audit_settings
+        freqs = slot.last_record.evaluated_grid_hz
+        if not freqs:
+            return False
+
+        if domain == "budget":
+            return caches.is_fresh("budget", self._domain_key(slot, "budget")) and caches.budget is not None
+        if domain == "spurs":
+            return caches.is_fresh("spurs", self._domain_key(slot, "spurs")) and caches.spurs is not None
+        if domain == "agc":
+            f_ref = float(freqs[slot.freq_idx])
+            key = self._domain_key(slot, "agc", {"f_ref": f_ref, "n_agc": len(doc.agc_states)})
+            return caches.is_fresh("agc", key) and caches.agc_tracking is not None
+        if domain == "lpi":
+            key = self._domain_key(slot, "lpi", {"f_loop": audit.pll_f_loop_khz, "pp": audit.ping_pong_lo, "n_agc": len(doc.agc_states)})
+            return caches.is_fresh("lpi", key) and caches.lpi is not None
+        if domain == "cosite":
+            key = self._domain_key(
+                slot,
+                "cosite",
+                {
+                    "prof": audit.cosite_profile_name,
+                    "cpl": audit.cosite_coupling_db,
+                    "notch": audit.cosite_notch_enabled,
+                    "blank": audit.cosite_blanking_enabled,
+                    "f_loop": audit.pll_f_loop_khz,
+                    "pp": audit.ping_pong_lo,
+                },
+            )
+            return caches.is_fresh("cosite", key) and caches.cosite is not None
+        if domain == "coherence_extras":
+            f_ref = float(freqs[slot.freq_idx])
+            key = self._domain_key(slot, "coherence_extras", {"f_ref": f_ref})
+            return caches.is_fresh("coherence_extras", key) and caches.aoa_snr is not None
+        if domain == "rail_rollup":
+            return caches.is_fresh("rail_rollup", self._domain_key(slot, "rail_rollup")) and caches.rail_rollup is not None
+        if domain == "tornado":
+            return caches.is_fresh("tornado", self._domain_key(slot, "tornado", {"metric": audit.reva_target_metric})) and caches.tornado is not None
+        if domain == "mc":
+            eff_limits = resolve_mc_spec_limits(doc.requirements.spec, None)
+            return caches.is_fresh("mc", self._domain_key(slot, "mc", {"trials": audit.mc_trials, "limits": eff_limits})) and caches.mc is not None
+        if domain == "evb_diff":
+            return caches.is_fresh("evb_diff", self._domain_key(slot, "evb_diff", {"ov": audit.evb_overlay_enabled, "de": audit.evb_deembed_enabled}))
+        if domain == "signoff":
+            key = self._domain_key(slot, "signoff", {"trials": audit.mc_trials, "metric": audit.reva_target_metric})
+            return (
+                caches.is_fresh("signoff", key)
+                and caches.signoff_compliance is not None
+                and all(
+                    self.is_domain_fresh(slot_id, dep)  # type: ignore[arg-type]
+                    for dep in ("spurs", "lpi", "rail_rollup", "tornado", "mc", "evb_diff")
+                )
+            )
+        return False
+
     def ensure_domain(
         self,
         slot_id: str,
@@ -2163,6 +2248,8 @@ class WorkbenchSession:
                     coherence_result=slot.last_coherence,
                     rf_delay_phase_limit_deg=doc.requirements.max_rf_delay_phase_deg,
                     rf_delay_rtbw_hz=doc.requirements.rf_delay_rtbw_hz,
+                    adc_interface=slot.last_adc_res,
+                    min_adc_headroom_db=doc.requirements.min_adc_headroom_db,
                     require_evidenced_for_unqualified_pass=(slot.eval_mode == "guided"),
                     include_diagnostics=True,
                 )
@@ -2296,13 +2383,20 @@ class WorkbenchSession:
             self.ensure_domain(slot_id, "signoff")
 
         rec = slot.last_record
-        rep_chain = slot.last_resolved_chain or slot.doc.chain
+        base_chain = slot.last_resolved_chain or slot.doc.chain
+        rep_chain = base_chain
+        is_agc_shifted = False
+        if slot.doc.scenario.blocker_eval_mode == "agc_mitigated" and slot.doc.agc_states:
+            s_name = slot.doc.sensitivity_state_name or slot.doc.agc_states[0].name
+            s_obj = next((st for st in slot.doc.agc_states if st.name == s_name), slot.doc.agc_states[0])
+            rep_chain = apply_agc_state(base_chain, s_obj)
+            is_agc_shifted = True
         rep_freqs = np.asarray(rec.evaluated_grid_hz, dtype=float)
         rev = slot.doc.content_revision
         caches = slot.domain_caches
 
         def _fresh(dom: str, val: Any) -> Any:
-            return val if caches.revisions.get(dom) == rev else None
+            return val if (not is_agc_shifted and caches.revisions.get(dom) == rev) else None
 
         eff_lin = slot.doc.scenario.linearity_mode or slot.doc.scenario.conservatism.linearity_mode
         cfg_eval = slot.doc.scenario.conservatism.model_copy(update={"linearity_mode": eff_lin})

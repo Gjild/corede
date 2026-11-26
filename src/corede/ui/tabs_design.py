@@ -303,31 +303,37 @@ def build_design_workspace(
                 options=[
                     "ieee_290k",
                     "quiet_rural",
-                    "rural",
                     "residential",
-                    "city",
                     "urban",
-                    "galactic",
                     "custom",
                 ],
                 value=ant.t_ant_mode,
                 label="T_ant Mode",
                 on_change=lambda e: (
-                    session.update_antenna(sl.slot_id, {"t_ant_mode": str(e.value)}),
-                    ctx.on_slot_mutated(sl.slot_id),
+                    None
+                    if ctx.syncing_controls
+                    else (
+                        session.update_antenna(
+                            sl.slot_id,
+                            {"t_ant_mode": "custom", "t_ant_k": float(ant.t_ant_k or 290.0)}
+                            if str(e.value) == "custom"
+                            else {"t_ant_mode": str(e.value)},
+                        ),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    )
                 ),
             ).props("outlined dense").classes("w-full mb-1.5")
             if ant.t_ant_mode == "custom":
                 t_c_inp = ui.number(
                     "Custom T_ant (K)",
-                    value=float(ant.t_ant_custom_k or 290.0),
+                    value=float(ant.t_ant_k or 290.0),
                     min=1.0,
                     step=10.0,
                 ).props("outlined dense").classes("w-full mb-1.5")
                 t_c_inp.on(
                     "blur",
                     lambda _, w=t_c_inp: (
-                        session.update_antenna(sl.slot_id, {"t_ant_custom_k": float(w.value or 290.0)}),
+                        session.update_antenna(sl.slot_id, {"t_ant_k": float(w.value or 290.0)}),
                         ctx.on_slot_mutated(sl.slot_id),
                     ),
                 )
@@ -435,9 +441,28 @@ def build_design_workspace(
         if isinstance(stage, SwitchedBank):
             with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mb-1.5 gap-1"):
                 ui.label(f"SwitchedBank Branches ({len(stage.branches)})").classes("text-xs font-bold text-slate-800")
+                cj_ff = float(stage.c_junc_f) * 1e15 if stage.c_junc_f is not None else None
+                cj_in = ui.number(
+                    "Switch Junction Cap c_junc (fF)",
+                    value=cj_ff,
+                    min=0.0,
+                    max=10000.0,
+                    step=5.0,
+                ).props("outlined dense clearable").classes("w-full mb-1")
+                cj_in.on(
+                    "blur",
+                    lambda _, w=cj_in: (
+                        session.update_stage_fields(
+                            sl.slot_id,
+                            stage.id,
+                            {"c_junc_f": float(w.value) * 1e-15 if w.value is not None else None},
+                        ),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                )
                 for b_idx, br in enumerate(stage.branches):
                     with ui.row().classes("w-full items-center gap-1 flex-wrap"):
-                        ui.label(br.name).classes("text-[11px] font-semibold w-24 truncate")
+                        ui.label(getattr(br, "name", None) or br.branch_id).classes("text-[11px] font-semibold w-24 truncate")
                         f_lo_in = ui.number(
                             "f_low (MHz)",
                             value=float(br.f_low_hz) / 1e6,
@@ -463,11 +488,22 @@ def build_design_workspace(
                         f_lo_in.on("blur", lambda _, fn=_upd_branch: fn())
                         f_hi_in.on("blur", lambda _, fn=_upd_branch: fn())
         for fname, lbl, lo, hi, step in EDITABLE_STAGE_FIELDS:
+            if fname == "c_junc_f":
+                continue
+            if stage.is_sparam_backed and fname in ("gain_db", "insertion_loss_db", "conversion_gain_db"):
+                continue
+            if fname == "gain_delta_db" and not stage.is_sparam_backed:
+                continue
+            if isinstance(stage, Mixer) and stage.lo_mode == "tuned_if" and fname == "lo_freq_hz":
+                continue
             if not hasattr(stage, fname):
                 continue
             cur_v = getattr(stage, fname, None)
             if cur_v is None:
-                continue
+                if fname == "gain_delta_db" and stage.is_sparam_backed:
+                    cur_v = 0.0
+                else:
+                    continue
             num = ui.number(lbl, value=float(cur_v), min=lo, max=hi, step=step).props("outlined dense").classes("w-full mb-1.5")
 
             def _apply_stage(val: Any, f: str = fname) -> None:
@@ -482,6 +518,8 @@ def build_design_workspace(
 
             num.on("blur", lambda _, w=num, f=fname: _apply_stage(w.value, f))
 
+    with drawer:
+        drawer_content()
     drawer_content_ref["refresh"] = drawer_content.refresh
 
     # ------------------------------------------------------------------
@@ -646,7 +684,7 @@ def build_design_workspace(
         design_subtab["value"] = val
         refresh_display()
 
-    with ui.tabs(value="ladder", on_change=lambda e: _on_subtab_change(str(e.value))).props(
+    with ui.tabs(value="ladder").props(
         "dense inline-label align=left"
     ).classes("w-full bg-slate-50 border border-slate-200 rounded mt-1") as sub_tabs:
         st_ladder = ui.tab("ladder", label="RF Level Ladder & Stage Table", icon="stacked_line_chart")
@@ -747,6 +785,8 @@ def build_design_workspace(
                 freq_plot.update_figure(plot_frequency_response(sl.last_cascade, budget=caches.budget))
             if sfdr_plot is not None:
                 sfdr_plot.update_figure(plot_sfdr_waterfall(sl.last_cascade, spec=sl.doc.requirements.spec))
+
+    sub_tabs.on_value_change(lambda e: _on_subtab_change(str(e.value)))
 
     def refresh_full() -> None:
         refresh_display()

@@ -387,7 +387,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.include_audits:
                 audit = doc.effective_audit_settings
                 spur_res = analyze_spurs(
-                    eff_chain,
+                    report_chain,
                     freqs,
                     p_rf_dbm=float(doc.scenario.max_blocker_dbm),
                     temp_c=float(casc.evaluated_temp_corners_c[0]),
@@ -410,7 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 from corede.engine import resolve_mc_spec_limits
 
                 mc_res = run_monte_carlo(
-                    eff_chain,
+                    report_chain,
                     freqs,
                     n_trials=int(audit.mc_trials),
                     conservatism=doc.scenario.conservatism,
@@ -436,7 +436,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lpi_result=lpi_res,
                 mc_result=mc_res,
                 coherence_result=coh,
-                channel_array=doc.coherence.to_channel_array(eff_chain, array_id=f"{doc.design_id}_array"),
+                channel_array=doc.coherence.to_channel_array(report_chain, array_id=f"{doc.design_id}_array"),
                 adc_interface=adc_res,
                 max_blocker_dbm=float(doc.scenario.max_blocker_dbm),
                 output_path=args.out,

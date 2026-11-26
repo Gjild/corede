@@ -28,10 +28,12 @@ class WorkbenchUIContext:
     syncing_controls: bool = False
     refresh_hooks: list[Callable[[], None]] = field(default_factory=list)
     workspace_refreshers: dict[str, Callable[[], None]] = field(default_factory=dict)
+    in_flight_domains: set[tuple[str, str]] = field(default_factory=set)
 
     # Callbacks wired by app.py
     on_activate_slot: Callable[[str, bool], None] = lambda sid, ev: None
     on_slot_mutated: Callable[[str], None] = lambda sid: None
+    on_ensure_domain_async: Callable[[str, str], None] = lambda sid, dom: None
     on_refresh_display: Callable[[], None] = lambda: None
     on_open_new_design: Callable[[], None] = lambda: None
     on_open_file_dialog: Callable[[], None] = lambda: None
@@ -403,7 +405,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             if spec_cur.is_pulsed_elint:
                 ui.number(
                     "tau_p (ns)",
-                    value=float(spec_cur.pulse_width_s or 100e-9) * 1e9,
+                    value=round(float(spec_cur.pulse_width_s or 100e-9) * 1e9, 6),
                     min=1.0,
                     step=10.0,
                     on_change=lambda e: (
@@ -420,6 +422,66 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                         )
                     ),
                 ).props("outlined dense").classes("w-24")
+                ui.number(
+                    "Pd",
+                    value=float(spec_cur.pd or 0.9),
+                    min=0.1,
+                    max=0.999,
+                    step=0.05,
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls or e.value is None
+                        else (
+                            session.set_pulsed_elint_params(
+                                sl.slot_id,
+                                enabled=True,
+                                pd=float(e.value),
+                                target_elint_mds_dbm=spec_cur.target_elint_mds_dbm,
+                            ),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
+                    ),
+                ).props("outlined dense").classes("w-20")
+                ui.number(
+                    "Pfa",
+                    value=float(spec_cur.pfa or 1e-6),
+                    min=1e-12,
+                    max=0.1,
+                    step=1e-6,
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls or e.value is None
+                        else (
+                            session.set_pulsed_elint_params(
+                                sl.slot_id,
+                                enabled=True,
+                                pfa=float(e.value),
+                                target_elint_mds_dbm=spec_cur.target_elint_mds_dbm,
+                            ),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
+                    ),
+                ).props("outlined dense").classes("w-24")
+                ui.number(
+                    "N_p",
+                    value=int(spec_cur.n_pulses or 1),
+                    min=1,
+                    max=10000,
+                    step=1,
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls or e.value is None
+                        else (
+                            session.set_pulsed_elint_params(
+                                sl.slot_id,
+                                enabled=True,
+                                n_pulses=int(e.value),
+                                target_elint_mds_dbm=spec_cur.target_elint_mds_dbm,
+                            ),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
+                    ),
+                ).props("outlined dense").classes("w-20")
                 ui.number(
                     "Target ELINT (dBm)",
                     value=spec_cur.target_elint_mds_dbm,
@@ -456,9 +518,21 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                             )
                         ),
                     ).props("dense").classes("w-28")
+                t_hr = (
+                    tuple(float(t) for t in sl.last_record.effective_conditions["temp_corners_headroom_c"])
+                    if (
+                        sl.last_record is not None
+                        and sl.last_record.effective_conditions.get("temp_corners_headroom_c")
+                    )
+                    else t_casc
+                )
                 t_casc_str = "/".join(f"{t:+g}" for t in t_casc)
+                t_hr_str = "/".join(f"{t:+g}" for t in t_hr)
                 t_coh_str = "/".join(f"{t:+g}" for t in t_coh)
-                ui.badge(f"T_casc={t_casc_str}°C | T_coh={t_coh_str}°C", color="blue-grey").props("outline dense")
+                ui.badge(
+                    f"T_casc={t_casc_str}°C | T_hr={t_hr_str}°C | T_coh={t_coh_str}°C",
+                    color="blue-grey",
+                ).props("outline dense")
 
     ctx.refresh_hooks.extend([open_docs_bar.refresh, scenario_bar.refresh])
     open_docs_bar()

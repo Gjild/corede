@@ -616,7 +616,7 @@ def apply_scalar_datasheet_update(
     for fn, val in updates.items():
         if not hasattr(stage, fn):
             continue
-        upd_dict[fn] = float(val)
+        upd_dict[fn] = int(val) if isinstance(val, int) and not isinstance(val, bool) else float(val)
         grp = field_to_group.get(fn)
         if grp is not None and not (grp == "s_params" and stage.is_sparam_backed):
             prov[grp] = ParameterProvenance(source=source, origin="datasheet_scalar_update", note=note)

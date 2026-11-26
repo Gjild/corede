@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx2
 import numpy as np
+import pytest
 from nicegui import core, ui
 from nicegui.testing.general import prepare_simulation
 from nicegui.testing.user import User
@@ -18,14 +19,19 @@ from corede.ui.session import WorkbenchSession
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_nicegui_root_get_200_and_live_render() -> None:
-    """Verify GET /, live NiceGUI index render, zero stale auto-restore crash, and New Design wizard open."""
+def test_nicegui_root_get_200_and_live_render(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify GET /, live NiceGUI index render, zero runtime exceptions on tab build/switch, and wizard open."""
+    exceptions: list[BaseException] = []
+
+    def _on_exc(exc: BaseException) -> None:
+        exceptions.append(exc)
 
     async def _run() -> None:
         if not core.app.config.has_run_config:
             prepare_simulation()
         import corede.ui.app  # noqa: F401 - registers @ui.page('/')
 
+        core.app.on_exception(_on_exc)
         async with core.app.router.lifespan_context(core.app):
             async with httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(core.app),
@@ -50,6 +56,14 @@ def test_nicegui_root_get_200_and_live_render() -> None:
                     await user.should_see("Redo")
                     await user.should_not_see("The restored scenario ID differs from the saved ID")
 
+                    # Exercise workspace tab switching cleanly without NameError
+                    user.find(kind=ui.tab, content="Optimize & Compare").click()
+                    await user.should_see("1D / 2D Pareto Sweep")
+                    user.find(kind=ui.tab, content="RF Integrity Audits").click()
+                    await user.should_see("Spurs & Image")
+                    user.find(kind=ui.tab, content="Design & Ladder").click()
+                    await user.should_see("RF Level Ladder & Stage Table")
+
                     user.find(kind=ui.button, content="New Design").click()
                     await user.should_see("New Design — Guided Coherent Trade Setup")
                     await user.should_see("Antenna Noise Model (T_ant)")
@@ -58,6 +72,10 @@ def test_nicegui_root_get_200_and_live_render() -> None:
                         user.client.delete()
 
     asyncio.run(_run())
+    captured = capsys.readouterr()
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+    assert "NameError" not in captured.err and "NameError" not in captured.out
+    assert "Traceback" not in captured.err and "Traceback" not in captured.out
 
 
 def test_guided_e2e_s2p_compare_replay_and_html_report(tmp_path: Path) -> None:
@@ -190,21 +208,31 @@ def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
 
     dsa_ids = [s.id for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.DSA)]
     states = [
-        rf.AGCState(name="sens", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
+        rf.AGCState(name="sens", dsa_attenuations_db={sid: 1.0 for sid in dsa_ids}),
         rf.AGCState(name="blk", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
     ]
     sess.set_agc_states(slot.slot_id, states, sensitivity_state_name="sens", blocker_state_name="blk")
     sess.set_blocker_eval_mode(
         slot.slot_id, "agc_mitigated", min_adc_headroom_db=6.0, update_min_adc_headroom=True
     )
+    assert "ADC_CLIPPING_HEADROOM" in sess.slots[slot.slot_id].doc.requirements.enabled_targets
     sess.evaluate_slot_sync(slot.slot_id)
     caches = sess.ensure_domain(slot.slot_id, "agc")
     assert caches.agc_tracking is not None
     assert caches.agc_tracking.state_names == ["sens", "blk"]
 
-    # Stage Drawer completeness helpers: Mixer, Antenna, ADC .s1p
+    # Report export under agc_mitigated with non-zero sens DSA attenuation must pass strict identity checks
+    html_mit, _ = sess.build_slot_report_html(slot.slot_id, ensure_signoff=True)
+    assert "agc_mitigated" in html_mit
+
+    # Stage Drawer completeness helpers: Mixer, SwitchedBank c_junc_f, Antenna, ADC .s1p
     mix = next(s for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.Mixer))
     sess.update_stage_fields(slot.slot_id, mix.id, {"lo_side": "high"})
+    bank = next((s for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.SwitchedBank)), None)
+    if bank is not None:
+        sess.update_stage_fields(slot.slot_id, bank.id, {"c_junc_f": 25e-15})
+        upd_bank = next(s for s in sess.slots[slot.slot_id].doc.chain.stages if s.id == bank.id)
+        assert isinstance(upd_bank, rf.SwitchedBank) and upd_bank.c_junc_f == pytest.approx(25e-15)
     if sess.slots[slot.slot_id].doc.chain.antenna is not None:
         sess.update_antenna(slot.slot_id, {"t_ant_mode": "quiet_rural"})
     sess.attach_adc_s1p(slot.slot_id, b"# GHz S MA R 50\n0.1 0.1 0\n2.0 0.12 -10\n", "adc_smoke.s1p")

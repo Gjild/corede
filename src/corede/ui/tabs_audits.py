@@ -36,7 +36,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     cosite_plot: ui.plotly | None = None
     pll_plot: ui.plotly | None = None
 
-    with ui.tabs(value="spurs", on_change=lambda e: (subtab_state.__setitem__("value", str(e.value)), refresh())).props(
+    with ui.tabs(value="spurs").props(
         "dense inline-label align=left"
     ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2") as audit_tabs:
         t_spurs = ui.tab("spurs", label="Spurs & Image", icon="blur_on")
@@ -51,7 +51,13 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 sl = session.active_slot
                 if sl is None:
                     return
-                caches = session.ensure_domain(sl.slot_id, "spurs")
+                if not session.is_domain_fresh(sl.slot_id, "spurs"):
+                    with ui.row().classes("items-center gap-2 py-2"):
+                        ui.spinner(size="sm")
+                        ui.label("Computing Spurs & Image plan...").classes("text-xs text-slate-600")
+                    ctx.on_ensure_domain_async(sl.slot_id, "spurs")
+                    return
+                caches = sl.domain_caches
                 sr = caches.spurs
                 if sr is None:
                     ui.label(caches.errors.get("spurs") or "Spur analysis unavailable.").classes("text-xs text-red-700")
@@ -142,6 +148,29 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     ctx.on_slot_mutated(sl.slot_id)
 
                                 num_d.on("blur", lambda _, w=num_d, fn=_upd_dsa: fn(w.value))
+                            all_sids = [s.id for s in doc.chain.stages]
+                            ui.select(
+                                options=all_sids,
+                                value=list(st_agc.bypassed_stage_ids),
+                                label="Bypassed Stages",
+                                multiple=True,
+                                on_change=lambda e, s_idx=idx_s: (
+                                    session.set_agc_states(
+                                        sl.slot_id,
+                                        [
+                                            (
+                                                s.model_copy(update={"bypassed_stage_ids": list(e.value or [])})
+                                                if i == s_idx
+                                                else s
+                                            )
+                                            for i, s in enumerate(doc.agc_states)
+                                        ],
+                                        sensitivity_state_name=doc.sensitivity_state_name,
+                                        blocker_state_name=doc.blocker_state_name,
+                                    ),
+                                    ctx.on_slot_mutated(sl.slot_id),
+                                ),
+                            ).props("outlined dense use-chips").classes("min-w-[180px]")
                             ui.button(
                                 icon="delete",
                                 color="negative",
@@ -180,7 +209,13 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 sl = session.active_slot
                 if sl is None:
                     return
-                caches = session.ensure_domain(sl.slot_id, "lpi")
+                if not session.is_domain_fresh(sl.slot_id, "lpi"):
+                    with ui.row().classes("items-center gap-2 py-2"):
+                        ui.spinner(size="sm")
+                        ui.label("Computing LPI / EMSEC audit...").classes("text-xs text-slate-600")
+                    ctx.on_ensure_domain_async(sl.slot_id, "lpi")
+                    return
+                caches = sl.domain_caches
                 lr = caches.lpi
                 if lr is None:
                     ui.label(caches.errors.get("lpi") or "LPI audit unavailable.").classes("text-xs text-red-700")
@@ -210,58 +245,84 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ctx.on_slot_mutated(sl.slot_id),
                         ),
                     ).props("outlined dense").classes("w-72")
-                    ui.number(
+                    cpl_in = ui.number(
                         "Coupling (dB)",
                         value=float(audit.cosite_coupling_db),
                         min=-100.0,
                         max=0.0,
                         step=1.0,
-                        on_change=lambda e: (
-                            session.update_audit_settings(sl.slot_id, cosite_coupling_db=float(e.value))
-                            if e.value is not None
-                            else None,
-                            ctx.on_slot_mutated(sl.slot_id),
-                        ),
                     ).props("outlined dense").classes("w-28")
+
+                    def _apply_cpl(val: Any) -> None:
+                        if ctx.syncing_controls or val is None:
+                            return
+                        session.update_audit_settings(sl.slot_id, cosite_coupling_db=float(val))
+                        ctx.on_slot_mutated(sl.slot_id)
+
+                    cpl_in.on("blur", lambda _, w=cpl_in: _apply_cpl(w.value))
+                    cpl_in.on("keydown.enter", lambda _, w=cpl_in: _apply_cpl(w.value))
+
                     ui.switch(
                         "Notch",
                         value=bool(audit.cosite_notch_enabled),
                         on_change=lambda e: (
-                            session.update_audit_settings(sl.slot_id, cosite_notch_enabled=bool(e.value)),
-                            ctx.on_slot_mutated(sl.slot_id),
+                            None
+                            if ctx.syncing_controls
+                            else (
+                                session.update_audit_settings(sl.slot_id, cosite_notch_enabled=bool(e.value)),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            )
                         ),
                     )
                     ui.switch(
                         "Blanking",
                         value=bool(audit.cosite_blanking_enabled),
                         on_change=lambda e: (
-                            session.update_audit_settings(sl.slot_id, cosite_blanking_enabled=bool(e.value)),
-                            ctx.on_slot_mutated(sl.slot_id),
+                            None
+                            if ctx.syncing_controls
+                            else (
+                                session.update_audit_settings(sl.slot_id, cosite_blanking_enabled=bool(e.value)),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            )
                         ),
                     )
-                    ui.number(
+                    floop_in = ui.number(
                         "PLL f_loop (kHz)",
                         value=float(audit.pll_f_loop_khz),
                         min=1.0,
                         max=5000.0,
                         step=10.0,
-                        on_change=lambda e: (
-                            session.update_audit_settings(sl.slot_id, pll_f_loop_khz=float(e.value))
-                            if e.value is not None and float(e.value) > 0
-                            else None,
-                            ctx.on_slot_mutated(sl.slot_id),
-                        ),
                     ).props("outlined dense").classes("w-32")
+
+                    def _apply_floop(val: Any) -> None:
+                        if ctx.syncing_controls or val is None or float(val) <= 0:
+                            return
+                        session.update_audit_settings(sl.slot_id, pll_f_loop_khz=float(val))
+                        ctx.on_slot_mutated(sl.slot_id)
+
+                    floop_in.on("blur", lambda _, w=floop_in: _apply_floop(w.value))
+                    floop_in.on("keydown.enter", lambda _, w=floop_in: _apply_floop(w.value))
+
                     ui.switch(
                         "Ping-Pong LO",
                         value=bool(audit.ping_pong_lo),
                         on_change=lambda e: (
-                            session.update_audit_settings(sl.slot_id, ping_pong_lo=bool(e.value)),
-                            ctx.on_slot_mutated(sl.slot_id),
+                            None
+                            if ctx.syncing_controls
+                            else (
+                                session.update_audit_settings(sl.slot_id, ping_pong_lo=bool(e.value)),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            )
                         ),
                     )
 
-                caches = session.ensure_domain(sl.slot_id, "cosite")
+                if not session.is_domain_fresh(sl.slot_id, "cosite"):
+                    with ui.row().classes("items-center gap-2 py-2"):
+                        ui.spinner(size="sm")
+                        ui.label("Computing Co-Site EW & PLL trade...").classes("text-xs text-slate-600")
+                    ctx.on_ensure_domain_async(sl.slot_id, "cosite")
+                    return
+                caches = sl.domain_caches
                 cs = caches.cosite
                 if cs is not None:
                     with ui.row().classes("gap-2 flex-wrap mb-1"):
@@ -283,22 +344,31 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         sub = subtab_state["value"]
         if sub == "spurs":
             spurs_summary.refresh()
-            caches = session.ensure_domain(sl.slot_id, "spurs")
+            if not session.is_domain_fresh(sl.slot_id, "spurs"):
+                return
+            caches = sl.domain_caches
             if spur_plot is not None and caches.spurs is not None:
                 spur_plot.update_figure(plot_spur_map(caches.spurs))
         elif sub == "agc":
             agc_summary.refresh()
-            caches = session.ensure_domain(sl.slot_id, "agc")
+            if not session.is_domain_fresh(sl.slot_id, "agc"):
+                ctx.on_ensure_domain_async(sl.slot_id, "agc")
+                return
+            caches = sl.domain_caches
             if agc_plot is not None and caches.agc_tracking is not None and caches.agc_frozen is not None:
                 agc_plot.update_figure(plot_agc_sweep(caches.agc_tracking, caches.agc_frozen))
         elif sub == "lpi":
             lpi_summary.refresh()
-            caches = session.ensure_domain(sl.slot_id, "lpi")
+            if not session.is_domain_fresh(sl.slot_id, "lpi"):
+                return
+            caches = sl.domain_caches
             if lpi_plot is not None and caches.lpi is not None:
                 lpi_plot.update_figure(plot_lpi_spectrum(caches.lpi))
         elif sub == "cosite":
             cosite_controls.refresh()
-            caches = session.ensure_domain(sl.slot_id, "cosite")
+            if not session.is_domain_fresh(sl.slot_id, "cosite"):
+                return
+            caches = sl.domain_caches
             if cosite_plot is not None and caches.cosite is not None:
                 cosite_plot.update_figure(plot_cosite_desense_breakdown(caches.cosite))
             if pll_plot is not None and caches.active_lo is not None:
@@ -309,5 +379,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         scan_trade=caches.pll_trade,
                     )
                 )
+
+    audit_tabs.on_value_change(lambda e: (subtab_state.__setitem__("value", str(e.value)), ui.timer(0.05, refresh, once=True)))
 
     return refresh

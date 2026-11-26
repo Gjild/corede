@@ -165,7 +165,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         except Exception as exc:
             ui.notify(f"Synthesis error: {exc}", type="negative")
 
-    with ui.tabs(value="compare", on_change=lambda e: (subtab_state.__setitem__("value", str(e.value)), refresh())).props(
+    with ui.tabs(value="compare").props(
         "dense inline-label align=left"
     ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2") as opt_tabs:
         t_cmp = ui.tab("compare", label="Compare (A/B & Common Scenario)", icon="compare_arrows")
@@ -313,5 +313,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             _update_sweep_plot()
         elif subtab_state["value"] == "leveler":
             leveler_panel.refresh()
+
+    opt_tabs.on_value_change(lambda e: (subtab_state.__setitem__("value", str(e.value)), refresh()))
 
     return refresh

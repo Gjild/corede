@@ -135,6 +135,31 @@ def index() -> None:
 
         background_tasks.create(_worker(), name=f"eval-{slot_id}")
 
+    def _ensure_domain_async(slot_id: str, domain: str) -> None:
+        key = (slot_id, domain)
+        if key in ctx.in_flight_domains or slot_id not in session.slots:
+            return
+        ctx.in_flight_domains.add(key)
+
+        async def _worker() -> None:
+            try:
+                await run.io_bound(session.ensure_domain, slot_id, domain)  # type: ignore[arg-type]
+            except Exception:
+                pass
+            finally:
+                ctx.in_flight_domains.discard(key)
+            if getattr(page_client, "is_deleted", False):
+                return
+            if session.active_slot_id == slot_id:
+                with page_client:
+                    ctx.syncing_controls = True
+                    try:
+                        _refresh_active_workspace()
+                    finally:
+                        ctx.syncing_controls = False
+
+        background_tasks.create(_worker(), name=f"domain-{slot_id}-{domain}")
+
     def _activate_slot(slot_id: str, evaluate_if_needed: bool = False) -> None:
         slot = session.switch_slot(slot_id)
         if evaluate_if_needed and (slot.last_record is None or slot.result_stale):
@@ -319,6 +344,7 @@ def index() -> None:
     # Wire context callbacks
     ctx.on_activate_slot = _activate_slot
     ctx.on_slot_mutated = _on_slot_mutated
+    ctx.on_ensure_domain_async = _ensure_domain_async
     ctx.on_open_new_design = _open_new_design
     ctx.on_open_file_dialog = _open_file_dialog
     ctx.on_open_workspace_picker = _open_workspace_picker
@@ -384,7 +410,7 @@ def index() -> None:
             except Exception:
                 pass
 
-        with ui.tabs(value="design", on_change=lambda e: _switch_ws(str(e.value))).props(
+        with ui.tabs(value="design").props(
             "dense inline-label outside-arrows mobile-arrows align=left"
         ).classes("w-full bg-white rounded shadow-sm") as ws_tabs:
             tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart")
@@ -407,7 +433,7 @@ def index() -> None:
             ctx.active_workspace = ws_name
             if ws_tabs.value != ws_name:
                 ws_tabs.set_value(ws_name)
-            _refresh_active_workspace()
+            ui.timer(0.06, _refresh_active_workspace, once=True)
 
         ctx.on_switch_workspace = _switch_ws
 
@@ -427,9 +453,7 @@ def index() -> None:
             with ui.tab_panel(tab_signoff).classes("p-1"):
                 ctx.workspace_refreshers["signoff"] = build_signoff_workspace(ctx)
 
-        with drawer:
-            if "refresh" in drawer_content_ref:
-                drawer_content_ref["refresh"]()
+        ws_tabs.on_value_change(lambda e: _switch_ws(str(e.value)))
 
         # Initial render for default preset slot
         _refresh_all(rebuild_drawer=True)

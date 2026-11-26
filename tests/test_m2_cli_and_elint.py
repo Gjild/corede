@@ -75,7 +75,16 @@ def test_cli_eval_compare_replay_and_report_roundtrip(tmp_path: Path, capsys: py
     assert cli.main(["replay", str(insp_json)]) == 2
     capsys.readouterr()
 
-    # report generation
+    # Tampered metric discrepancy -> replay --strict returns exit code 1
+    tampered = rf.load_comparison_json(cmp_json)
+    tampered_mds = tampered.metrics["MDS"].model_copy(update={"worst_b": float(tampered.metrics["MDS"].worst_b or 0.0) + 1.5})
+    tampered = tampered.model_copy(update={"metrics": {**tampered.metrics, "MDS": tampered_mds}})
+    tampered_json = tmp_path / "tampered.comparison.json"
+    rf.export_comparison_json(tampered, tampered_json)
+    assert cli.main(["replay", str(tampered_json), "--strict"]) == 1
+    capsys.readouterr()
+
+    # report generation (including agc_mitigated with --include-audits)
     rpt_html = tmp_path / "rev2_report.html"
     assert cli.main(["report", "--design", str(doc_b), "--out", str(rpt_html), "--include-audits"]) == 0
     out_rpt = capsys.readouterr().out
@@ -83,6 +92,25 @@ def test_cli_eval_compare_replay_and_report_roundtrip(tmp_path: Path, capsys: py
     html_txt = rpt_html.read_text(encoding="utf-8")
     assert "<!DOCTYPE html>" in html_txt
     assert "0be032e7ee34" in html_txt
+
+    doc_b_obj = rf.load_design_document(doc_b)
+    doc_mit = doc_b_obj.model_copy(
+        update={
+            "agc_states": [
+                rf.AGCState(name="sens", dsa_attenuations_db={"dsa1": 1.0}),
+                rf.AGCState(name="blk", dsa_attenuations_db={"dsa1": 12.0}),
+            ],
+            "sensitivity_state_name": "sens",
+            "blocker_state_name": "blk",
+            "scenario": doc_b_obj.scenario.model_copy(update={"blocker_eval_mode": "agc_mitigated"}),
+        }
+    )
+    mit_path = tmp_path / "rev2_mit.corede.json"
+    rf.save_design_document(doc_mit, mit_path)
+    mit_html = tmp_path / "rev2_mit_report.html"
+    assert cli.main(["report", "--design", str(mit_path), "--out", str(mit_html), "--include-audits"]) == 0
+    capsys.readouterr()
+    assert "agc_mitigated" in mit_html.read_text(encoding="utf-8")
 
 
 def test_infeasible_knee_diagnostics_and_3row_plot() -> None:
