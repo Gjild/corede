@@ -253,11 +253,18 @@ class WorkbenchSession:
         rec, casc, coh, adc_res, comp = outcome
         slot.last_record = rec
         try:
-            slot.last_resolved_chain = ArtifactMaterializer().resolve_chain_artifacts(
+            resolved_base = ArtifactMaterializer().resolve_chain_artifacts(
                 slot.doc.chain, slot.doc.artifacts, slot.doc.evidence_bindings
             )
         except Exception:
-            slot.last_resolved_chain = slot.doc.chain
+            resolved_base = slot.doc.chain
+        slot.last_resolved_chain = resolved_base.model_copy(
+            update={
+                "rbw_hz": float(slot.doc.scenario.rbw_hz),
+                "rtbw_hz": float(slot.doc.scenario.rtbw_hz),
+                "snr_min_db": float(slot.doc.scenario.snr_min_db),
+            }
+        )
         slot.last_cascade = casc
         slot.last_coherence = coh
         slot.last_adc_res = adc_res

@@ -61,6 +61,16 @@ def export_comparison_json(record: ComparisonRecord, path: Path | str | None = N
     return text
 
 
+def _normalize_v1_comparison_payload(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Strip serialized computed keys inside embedded v1 snapshots before strict validation."""
+    out = dict(parsed)
+    for snap_key in ("snapshot_a", "snapshot_b"):
+        snap = out.get(snap_key)
+        if isinstance(snap, dict) and snap.get("format_version") == 1 and "content_revision" in snap:
+            out[snap_key] = {k: v for k, v in snap.items() if k != "content_revision"}
+    return out
+
+
 def load_comparison_json(source: str | Path) -> ComparisonRecord:
     """Load a ComparisonRecord from JSON text or a file path."""
     raw_str = (
@@ -69,6 +79,8 @@ def load_comparison_json(source: str | Path) -> ComparisonRecord:
         else (Path(source).read_text(encoding="utf-8") if not str(source).lstrip().startswith("{") and Path(str(source)).exists() else str(source))
     )
     parsed = json.loads(raw_str)
+    if isinstance(parsed, dict):
+        parsed = _normalize_v1_comparison_payload(parsed)
     return ComparisonRecord.model_validate(json_restore(parsed))
 
 

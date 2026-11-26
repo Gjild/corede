@@ -55,7 +55,7 @@ GUIDED_EVALUATED_TARGETS: frozenset[str] = frozenset(
 class MetricSeriesRecord(BaseModel):
     """Machine-readable series or scalar metric with scope, plane, and evidence status."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
 
     metric: str
     units: str
@@ -81,6 +81,8 @@ class MetricSeriesRecord(BaseModel):
 class ArrayEvaluationSummary(BaseModel):
     """Resolved array configuration and guided-scope check."""
 
+    model_config = ConfigDict(extra="forbid")
+
     n_antennas: int
     n_channels: int
     array_mode: Literal["simultaneous", "time_multiplexed"]
@@ -90,6 +92,8 @@ class ArrayEvaluationSummary(BaseModel):
 
 class StageEvidenceSummary(BaseModel):
     """Per-stage evidence and NF/IIP3 provenance summary."""
+
+    model_config = ConfigDict(extra="forbid")
 
     stage_id: str
     name: str
@@ -105,7 +109,7 @@ class StageEvidenceSummary(BaseModel):
 class SharedEvaluationRecord(BaseModel):
     """Canonical resolved evaluation record shared across browser, CLI, HTML report, and exports."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     result_version: Literal[1] = 1
     solver_version: str = Field(default_factory=get_solver_version)
@@ -262,6 +266,7 @@ def evaluate_design_with_details(
     cfg = eff_scenario.conservatism
     eff_lin = eff_scenario.linearity_mode or cfg.linearity_mode
     cfg_eval = cfg.model_copy(update={"linearity_mode": eff_lin})
+    eff_p_avail = eff_scenario.effective_p_avail_s_dbm
 
     # Resolve temperature corners
     if eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 1:
@@ -270,7 +275,7 @@ def evaluate_design_with_details(
             evaluate_cascade(
                 eval_chain,
                 ev_grid,
-                p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+                p_avail_s_dbm=eff_p_avail,
                 linearity_mode=eff_lin,
                 temp_c=tc,
                 pulse_width_s=eff_reqs.spec.pulse_width_s if eff_reqs.spec.is_pulsed_elint else None,
@@ -288,7 +293,7 @@ def evaluate_design_with_details(
             temp_corners=corners,
             linearity_mode=eff_lin,
             conservatism=cfg_eval,
-            p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+            p_avail_s_dbm=eff_p_avail,
         )
         casc = _combine_worst_case_cascade(c_list, corner_temps_c=corners, eval_identity=casc_id)
     else:
@@ -300,7 +305,7 @@ def evaluate_design_with_details(
         casc = evaluate_cascade(
             eval_chain,
             ev_grid,
-            p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+            p_avail_s_dbm=eff_p_avail,
             linearity_mode=eff_lin,
             temp_c=t_single,
             pulse_width_s=eff_reqs.spec.pulse_width_s if eff_reqs.spec.is_pulsed_elint else None,
@@ -709,7 +714,7 @@ def evaluate_design_with_details(
         "temp_corners_cascade_c": eval_temps_list,
         "temp_corners_coherence_c": coh_temps,
         "temp_corners_headroom_c": adc_corners_used,
-        "p_avail_s_dbm": float(eff_scenario.p_avail_s_dbm),
+        "p_avail_s_dbm": float(eff_p_avail),
         "max_blocker_dbm": float(eff_scenario.max_blocker_dbm),
         "linearity_mode": eff_lin,
         "conservatism_preset": cfg_eval.preset_name,
@@ -735,7 +740,7 @@ def evaluate_design_with_details(
         temp_corners=casc.evaluated_temp_corners_c,
         linearity_mode=eff_lin,
         conservatism=cfg_eval,
-        p_avail_s_dbm=eff_scenario.p_avail_s_dbm,
+        p_avail_s_dbm=eff_p_avail,
         scenario_label=doc.name,
         scenario_payload={
             "mode": mode,

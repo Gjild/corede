@@ -355,6 +355,7 @@ class WorkbenchState:
     tagged_warnings: list[tuple[str, str, AuditWarning]] = field(default_factory=list)
     guided_warnings: list[AuditWarning] = field(default_factory=list)
     _synced_slot_rev: tuple[str, str] | None = None
+    is_guided_slot: bool = False
 
     def __post_init__(self) -> None:
         if not self.requirement_source:
@@ -862,7 +863,11 @@ class WorkbenchState:
                     max_blocker_dbm=self.max_blocker_dbm,
                     n_points=int(self.freqs_hz.size),
                 )
-                extra_bands = elint_default_bands() if self.spec.is_pulsed_elint else sub6_default_bands()
+                extra_bands = (
+                    []
+                    if self.is_guided_slot
+                    else (elint_default_bands() if self.spec.is_pulsed_elint else sub6_default_bands())
+                )
                 self.budget = compute_budget(
                     self.spec,
                     bands=[band, *extra_bands],
@@ -1252,6 +1257,7 @@ def index() -> None:
             except Exception:
                 resolved_chain = doc.chain
 
+        state.is_guided_slot = True
         state.chain = resolved_chain
         state.spec = doc.requirements.spec
         state.requirement_source = doc.name
@@ -3939,21 +3945,47 @@ def index() -> None:
         tabs.set_value(state.active_tab)
         _update_active_tab_visuals()
 
+    pending_legacy_workspace_raw: str | None = None
+    legacy_restore_banner: ui.row | None = None
+
     async def _restore_local_workspace() -> None:
-        nonlocal workspace_loaded, workspace_last_saved
+        nonlocal workspace_loaded, workspace_last_saved, pending_legacy_workspace_raw
         try:
             raw = await ui.run_javascript(f"localStorage.getItem({json.dumps(_WORKSPACE_STORAGE_KEY)})")
-            if raw:
-                _open_workspace_json(raw)
-                workspace_last_saved = raw
+            if raw and not session.slots:
+                pending_legacy_workspace_raw = str(raw)
+                workspace_last_saved = str(raw)
+                if legacy_restore_banner is not None:
+                    legacy_restore_banner.set_visibility(True)
         except Exception as exc:
-            ui.notify(f"Local workspace could not be restored. {exc}", type="warning")
+            ui.notify(f"Local workspace check failed. {exc}", type="warning")
         finally:
             workspace_loaded = True
 
+    def _apply_pending_legacy_workspace() -> None:
+        nonlocal pending_legacy_workspace_raw
+        if not pending_legacy_workspace_raw:
+            return
+        try:
+            _open_workspace_json(pending_legacy_workspace_raw)
+        except Exception as exc:
+            ui.notify(f"Local workspace could not be restored. {exc}", type="negative")
+            return
+        pending_legacy_workspace_raw = None
+        if legacy_restore_banner is not None:
+            legacy_restore_banner.set_visibility(False)
+
+    def _discard_pending_legacy_workspace() -> None:
+        nonlocal pending_legacy_workspace_raw, workspace_last_saved
+        pending_legacy_workspace_raw = None
+        workspace_last_saved = ""
+        if legacy_restore_banner is not None:
+            legacy_restore_banner.set_visibility(False)
+        ui.run_javascript(f"try {{ localStorage.removeItem({json.dumps(_WORKSPACE_STORAGE_KEY)}); }} catch (_) {{}}")
+
     def _save_local_workspace() -> None:
         nonlocal workspace_last_saved
-        if not workspace_loaded:
+        if not workspace_loaded or session.active_slot is not None:
             return
         data = state.workspace_json()
         if data == workspace_last_saved:
@@ -4132,6 +4164,7 @@ def index() -> None:
         previous = state.__dict__.copy()
         try:
             pristine, spec, freqs = state.presets[name]
+            state.is_guided_slot = False
             state.preset_name = name
             state.chain = state.preset_drafts.get(name, pristine).model_copy(deep=True)
             view = state.preset_views.get(name)
@@ -4343,7 +4376,7 @@ def index() -> None:
             temp_c=state.effective_temp_c(),
         )
         state.tornado_cache_key = state._tornado_cache_key()
-        if tornado_plot is not None and state.tornado_result is not None:
+        if state.active_tab == "reva" and tornado_plot is not None and state.tornado_result is not None:
             tornado_plot.update_figure(plot_tornado_risk(state.tornado_result))
         ui.notify(f"Updated OAT Tornado for {state.reva_target_metric}.", type="positive")
 
@@ -4486,7 +4519,7 @@ def index() -> None:
     def _refresh_sweep() -> None:
         sweep_status_banner.refresh()
         sweep_picker.refresh()
-        if sweep_plot is None:
+        if state.active_tab != "sweep" or sweep_plot is None:
             return
         result = state.sweep_result
         if result is None:
@@ -4580,29 +4613,38 @@ def index() -> None:
                 if sl.last_record is None or sl.result_stale:
                     session.evaluate_slot_sync(sl.slot_id)
                     _sync_legacy_state_from_slot(sl)
-                if sl.last_record is not None:
-                    rec = sl.last_record
-                    rep_chain = sl.last_resolved_chain or sl.doc.chain
-                    rep_freqs = np.asarray(rec.evaluated_grid_hz, dtype=float)
-                    html_doc = generate_pdr_cdr_report(
-                        rep_chain,
-                        rep_freqs,
-                        spec=sl.doc.requirements.spec,
-                        conservatism=sl.doc.scenario.conservatism,
-                        temp_c=sl.doc.scenario.temp_c,
-                        cascade_result=sl.last_cascade,
-                        coherence_result=sl.last_coherence,
-                        adc_interface=sl.last_adc_res,
-                        ladder_corner_c=sl.doc.reference_view.ladder_corner_c,
-                        max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
-                        ref_freq_idx=sl.freq_idx,
-                        shared_record=rec,
-                    )
-                    ui.download(
-                        html_doc.encode("utf-8"),
-                        filename=_safe_filename(sl.doc.name, f"_{rec.full_short_id}_pdr_cdr_report.html"),
+                if sl.last_record is None:
+                    ui.notify(
+                        sl.last_error or "Cannot generate PDR/CDR report: active design has no valid evaluation.",
+                        type="negative",
+                        timeout=8000,
                     )
                     return
+                rec = sl.last_record
+                rep_chain = sl.last_resolved_chain or sl.doc.chain
+                rep_freqs = np.asarray(rec.evaluated_grid_hz, dtype=float)
+                html_doc = generate_pdr_cdr_report(
+                    rep_chain,
+                    rep_freqs,
+                    spec=sl.doc.requirements.spec,
+                    conservatism=sl.doc.scenario.conservatism,
+                    temp_c=sl.doc.scenario.temp_c,
+                    temp_corners_c=sl.doc.scenario.temp_corners_c,
+                    linearity_mode=sl.doc.scenario.linearity_mode or sl.doc.scenario.conservatism.linearity_mode,
+                    p_avail_s_dbm=sl.doc.scenario.effective_p_avail_s_dbm,
+                    cascade_result=sl.last_cascade,
+                    coherence_result=sl.last_coherence,
+                    adc_interface=sl.last_adc_res,
+                    ladder_corner_c=sl.doc.reference_view.ladder_corner_c,
+                    allow_alternate_phase3_scenarios=True,
+                    max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
+                    ref_freq_idx=sl.freq_idx,
+                    shared_record=rec,
+                )
+                fname = _safe_filename(sl.doc.name, f"_{rec.full_short_id}_pdr_cdr_report.html")
+                ui.download(html_doc.encode("utf-8"), filename=fname)
+                ui.notify(f"Downloaded {fname}", type="positive")
+                return
             # Ensure all diagnostic domains are freshly computed for the active revision
             state.recompute(full=True)
             context = state.report_context()
@@ -4632,13 +4674,12 @@ def index() -> None:
                 max_blocker_dbm=state.max_blocker_dbm,
                 ref_freq_idx=state.freq_idx,
             )
-            ui.download(
-                html_doc.encode("utf-8"),
-                filename=_safe_filename(state.chain.name, f"_{scenario}_pdr_cdr_report.html"),
-            )
+            fname = _safe_filename(state.chain.name, f"_{scenario}_pdr_cdr_report.html")
+            ui.download(html_doc.encode("utf-8"), filename=fname)
+            ui.notify(f"Downloaded {fname}", type="positive")
             _update_active_tab_visuals()
         except Exception as exc:
-            ui.notify(f"Report generation error: {exc}", type="negative")
+            ui.notify(f"Report generation error: {exc}", type="negative", timeout=8000)
 
     def _on_tab_change(tab_name: str) -> None:
         if tab_name not in _WORKBENCH_TABS:
@@ -5188,6 +5229,21 @@ def index() -> None:
                             ),
                         ).props("flat dense size=sm no-caps color=deep-purple")
                     ui.label("Click or Enter any card to edit").classes("text-[10px] text-slate-400 hidden sm:inline")
+                legacy_restore_banner = ui.row().classes(
+                    "w-full items-center justify-between bg-amber-50 border border-amber-300 rounded px-3 py-1.5"
+                )
+                legacy_restore_banner.set_visibility(False)
+                with legacy_restore_banner:
+                    ui.label("A legacy browser-saved workspace draft was found in localStorage.").classes(
+                        "text-xs text-amber-900"
+                    )
+                    with ui.row().classes("items-center gap-2"):
+                        ui.button("Restore Legacy Workspace", on_click=_apply_pending_legacy_workspace).props(
+                            "unelevated color=amber-8 dense size=sm no-caps"
+                        )
+                        ui.button("Discard", on_click=_discard_pending_legacy_workspace).props(
+                            "flat color=slate dense size=sm no-caps"
+                        )
                 with (
                     ui.element("div")
                     .props('id="corede-stage-wrap"')
@@ -5303,7 +5359,7 @@ def index() -> None:
 
                 @ui.refreshable
                 def compare_mode_host() -> None:
-                    has_guided = bool(session.slots or session.imported_results or session.compare.last_record)
+                    has_guided = bool(session.slots or session.imported_results or session.compare.last_comparison)
                     if legacy_ab_box is not None:
                         legacy_ab_box.set_visibility(not has_guided)
                     if has_guided:

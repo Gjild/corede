@@ -172,7 +172,7 @@ def json_restore(obj: Any) -> Any:
 class CoherenceSetup(BaseModel):
     """Persisted array/coherence setup; derives ChannelArray.base_chain from document Chain."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
 
     n_antennas: int = Field(default=2, ge=2)
     n_channels: int = Field(default=2, ge=1)
@@ -263,7 +263,7 @@ class CoherenceSetup(BaseModel):
 class DesignRequirements(BaseModel):
     """Typed requirements paired with explicit target enablement and per-target scopes."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
 
     spec: RequirementSpec
     enabled_targets: list[str] = Field(default_factory=list)
@@ -284,7 +284,7 @@ class DesignRequirements(BaseModel):
 class EvaluationScenario(BaseModel):
     """Explicit operating conditions and grid settings saved with a DesignDocument."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
 
     freqs_hz: list[float] | None = None
     grid_mode: Literal["fixed", "adaptive"] = "adaptive"
@@ -297,7 +297,7 @@ class EvaluationScenario(BaseModel):
     temp_c: float | None = 25.0
     temp_corners_c: tuple[float, ...] | None = None
     coherence_temp_corners_c: tuple[float, ...] | None = None
-    p_avail_s_dbm: float = -30.0
+    p_avail_s_dbm: float | None = None
     max_blocker_dbm: float = -30.0
     conservatism: ConservatismConfig = Field(default_factory=ConservatismConfig.nominal)
     linearity_mode: Literal["coherent", "incoherent"] | None = None
@@ -308,8 +308,15 @@ class EvaluationScenario(BaseModel):
     headroom_n_if_grid: int = Field(default=128, ge=32)
     assumption_sources: dict[str, str] = Field(default_factory=dict)
 
+    @property
+    def effective_p_avail_s_dbm(self) -> float:
+        """Canonical cascade available blocker power (defaults to max_blocker_dbm when unset)."""
+        return float(self.p_avail_s_dbm if self.p_avail_s_dbm is not None else self.max_blocker_dbm)
+
     @model_validator(mode="after")
     def _validate_scenario(self) -> EvaluationScenario:
+        if self.p_avail_s_dbm is not None and not math.isfinite(self.p_avail_s_dbm):
+            raise ValueError("EvaluationScenario.p_avail_s_dbm must be finite when specified.")
         if self.freqs_hz is not None:
             if len(self.freqs_hz) < 2:
                 raise ValueError("EvaluationScenario.freqs_hz must contain at least 2 points.")
@@ -328,7 +335,7 @@ class EvaluationScenario(BaseModel):
 class ReferenceViewSelection(BaseModel):
     """Display-only reference slice selection (outside numerical evaluation identity)."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
 
     freq_idx: int = Field(default=0, ge=0)
     ladder_corner_c: float | None = None
@@ -376,7 +383,7 @@ def allocate_stage_id(
 class DesignDocument(BaseModel):
     """Versioned declarative receiver design document (.corede.json)."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     format: Literal["corede.design"] = "corede.design"
     format_version: Literal[1] = 1
@@ -455,6 +462,13 @@ def save_design_document(
     return p, unresolved
 
 
+def _normalize_v1_design_payload(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Strip serialized computed keys on v1 payloads before strict extra='forbid' validation."""
+    if parsed.get("format_version") == 1:
+        return {k: v for k, v in parsed.items() if k != "content_revision"}
+    return dict(parsed)
+
+
 def load_design_document(source: str | Path) -> DesignDocument:
     """Load and validate a DesignDocument from JSON text or a file path."""
     if isinstance(source, Path):
@@ -482,7 +496,7 @@ def load_design_document(source: str | Path) -> DesignDocument:
             f"Unsupported design document format_version: {parsed.get('format_version')!r} (supported: 1)."
         )
 
-    parsed_clean = {k: v for k, v in parsed.items() if k != "content_revision"}
+    parsed_clean = _normalize_v1_design_payload(parsed)
     restored = json_restore(parsed_clean)
     doc = DesignDocument.model_validate(restored)
 

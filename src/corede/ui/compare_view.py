@@ -446,7 +446,7 @@ def build_compare_panel(
         _run_and_refresh()
 
     def _update_cmp_plot() -> None:
-        if cmp_plot is not None and session.compare.last_comparison is not None:
+        if cmp_plot is not None and getattr(cmp_plot, "visible", True) and session.compare.last_comparison is not None:
             cmp_plot.update_figure(plot_comparison_traces(session.compare.last_comparison, session.compare.selected_metric))
 
     def _render_common_scenario_controls() -> None:

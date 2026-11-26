@@ -46,6 +46,8 @@ _METRIC_REDUCTION: dict[str, Literal["max", "min", "point"]] = {
 class DecisionNote(BaseModel):
     """Engineer's recorded trade decision and rationale (outside numerical evaluation identity)."""
 
+    model_config = ConfigDict(extra="forbid")
+
     decision: Literal["select_a", "select_b", "defer"]
     rationale: str = Field(min_length=1)
     decisive_metric: str | None = None
@@ -56,7 +58,7 @@ class DecisionNote(BaseModel):
 class MetricComparison(BaseModel):
     """Comparison summary and pointwise delta (B - A) for a single metric."""
 
-    model_config = ConfigDict(allow_inf_nan=False)
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
 
     metric: str
     units_value: str
@@ -86,7 +88,7 @@ class MetricComparison(BaseModel):
 class ComparisonRecord(BaseModel):
     """Portable, replayable comparison record for two receiver design revisions."""
 
-    model_config = ConfigDict(arbitrary_types_allowed=True)
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     record_version: Literal[1] = 1
     solver_version: str = Field(default_factory=get_solver_version)

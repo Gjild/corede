@@ -19,11 +19,12 @@ Implements SPEC_v10 Section 3.8 with strict Review-2 decision-boundary integrity
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import datetime
 import html
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -497,6 +498,9 @@ def generate_pdr_cdr_report(
     spec_limits: dict[str, float] | None = None,
     conservatism: ConservatismConfig | None = None,
     temp_c: float | None = None,
+    temp_corners_c: Sequence[float] | None = None,
+    linearity_mode: Literal["coherent", "incoherent"] | None = None,
+    p_avail_s_dbm: float | None = None,
     cascade_result: CascadeResult | None = None,
     budget_result: SystemBudget | None = None,
     mc_result: MonteCarloResult | None = None,
@@ -525,8 +529,29 @@ def generate_pdr_cdr_report(
     eff_mc_limits = resolve_mc_spec_limits(spec, validated_overrides)
 
     # Resolve canonical report EvaluationContext (single owner for temp corners, blocker & ELINT)
-    cfg = conservatism or ConservatismConfig.nominal()
-    eff_temps = resolve_eval_temp_corners(temp_c=temp_c, conservatism=cfg)
+    cfg_base = conservatism or ConservatismConfig.nominal()
+    eff_lin = (
+        linearity_mode
+        or (
+            shared_record.effective_conditions.get("linearity_mode")
+            if shared_record is not None
+            else None
+        )
+        or cfg_base.linearity_mode
+    )
+    cfg = cfg_base.model_copy(update={"linearity_mode": eff_lin})
+    if temp_corners_c is not None and len(temp_corners_c) > 0:
+        eff_temps = tuple(float(t) for t in temp_corners_c)
+    elif shared_record is not None and shared_record.effective_conditions.get("temp_corners_cascade_c"):
+        eff_temps = tuple(float(t) for t in shared_record.effective_conditions["temp_corners_cascade_c"])
+    else:
+        eff_temps = resolve_eval_temp_corners(temp_c=temp_c, conservatism=cfg)
+    if p_avail_s_dbm is not None:
+        eff_p_avail = float(p_avail_s_dbm)
+    elif shared_record is not None and shared_record.effective_conditions.get("p_avail_s_dbm") is not None:
+        eff_p_avail = float(shared_record.effective_conditions["p_avail_s_dbm"])
+    else:
+        eff_p_avail = float(max_blocker_dbm)
     elint_pw = spec.pulse_width_s if (spec is not None and spec.is_pulsed_elint) else None
     elint_pd = (spec.pd or 0.9) if spec is not None else 0.9
     elint_pfa = (spec.pfa or 1e-6) if spec is not None else 1e-6
@@ -539,7 +564,7 @@ def generate_pdr_cdr_report(
         temp_corners=eff_temps,
         linearity_mode=cfg.linearity_mode,
         conservatism=cfg,
-        p_avail_s_dbm=max_blocker_dbm,
+        p_avail_s_dbm=eff_p_avail,
         extra={
             "pulse_width_s": elint_pw,
             "pd": float(elint_pd),
@@ -577,7 +602,7 @@ def generate_pdr_cdr_report(
         casc = evaluate_cascade(
             chain,
             freqs,
-            p_avail_s_dbm=max_blocker_dbm,
+            p_avail_s_dbm=eff_p_avail,
             linearity_mode=cfg.linearity_mode,
             temp_c=temp_c,
             pulse_width_s=elint_pw,
@@ -697,7 +722,16 @@ def generate_pdr_cdr_report(
         coh_freq_ok = coh_id.freqs_digest == expected_id.freqs_digest
         coh_temp_ok = coh_id.temp_corners_c == expected_id.temp_corners_c
         coh_cons_ok = coh_id.conservatism_digest == expected_id.conservatism_digest
-        if not (coh_freq_ok and coh_temp_ok and coh_cons_ok) and not allow_alternate_phase3_scenarios:
+        shared_coh_authorized = bool(
+            shared_record is not None
+            and "coherence" in shared_record.sub_identities
+            and coh_id.full_fingerprint == shared_record.sub_identities["coherence"].full_fingerprint
+            and coh_chain_ok
+            and coh_freq_ok
+        )
+        if not (coh_freq_ok and coh_temp_ok and coh_cons_ok) and not (
+            allow_alternate_phase3_scenarios or shared_coh_authorized
+        ):
             raise ValueError(
                 f"Precomputed coherence_result grid/temp/conservatism identity ({coh_id.full_short_id}, T={coh_id.temp_corners_c}) "
                 f"does not match primary report ({expected_id.full_short_id}, T={expected_id.temp_corners_c})."
