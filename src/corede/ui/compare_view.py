@@ -236,9 +236,10 @@ def build_compare_panel(
             {"name": "note", "label": "Qualification / Availability", "field": "note", "align": "left"},
         ]
         ui.label("System Metric Comparison").classes("text-sm font-bold text-slate-800 mt-1")
-        ui.table(columns=metric_cols, rows=metric_rows, row_key="metric", pagination={"rowsPerPage": 0}).props(
-            "flat bordered dense hide-bottom"
-        ).classes("w-full mb-2")
+        with ui.element("div").classes("w-full overflow-x-auto mb-2"):
+            ui.table(columns=metric_cols, rows=metric_rows, row_key="metric", pagination={"rowsPerPage": 0}).props(
+                "flat bordered dense hide-bottom wrap-cells"
+            ).classes("w-full")
 
         # Governing Target Verdicts
         if cmp_rec.target_rows_a or cmp_rec.target_rows_b:
@@ -274,9 +275,10 @@ def build_compare_panel(
                 {"name": "a_val", "label": f"A ({cmp_rec.design_a_name})", "field": "a_val", "align": "left"},
                 {"name": "b_val", "label": f"B ({cmp_rec.design_b_name})", "field": "b_val", "align": "left"},
             ]
-            ui.table(columns=t_cols, rows=t_rows, row_key="metric", pagination={"rowsPerPage": 0}).props(
-                "flat bordered dense hide-bottom"
-            ).classes("w-full mb-2")
+            with ui.element("div").classes("w-full overflow-x-auto mb-2"):
+                ui.table(columns=t_cols, rows=t_rows, row_key="metric", pagination={"rowsPerPage": 0}).props(
+                    "flat bordered dense hide-bottom wrap-cells"
+                ).classes("w-full")
 
         # Engineer Decision Note (outside numerical evaluation identity)
         _render_decision_note_panel(cmp_rec)

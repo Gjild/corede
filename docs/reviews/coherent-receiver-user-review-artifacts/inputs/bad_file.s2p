@@ -1,0 +1,3 @@
+! Malformed Touchstone file for error-recovery testing
+# GHz S MA R 50
+not_a_number abc def

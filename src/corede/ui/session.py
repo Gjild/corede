@@ -698,6 +698,37 @@ class WorkbenchSession:
         )
         return slot
 
+    def update_scenario_bw(
+        self,
+        slot_id: str,
+        *,
+        rbw_hz: float,
+        rtbw_hz: float,
+        snr_min_db: float,
+    ) -> OpenDesignSlot:
+        """Update scenario and chain bandwidth/SNR settings together."""
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(
+                update={
+                    "scenario": doc.scenario.model_copy(
+                        update={
+                            "rbw_hz": float(rbw_hz),
+                            "rtbw_hz": float(rtbw_hz),
+                            "snr_min_db": float(snr_min_db),
+                        }
+                    ),
+                    "chain": doc.chain.model_copy(
+                        update={
+                            "rbw_hz": float(rbw_hz),
+                            "rtbw_hz": float(rtbw_hz),
+                            "snr_min_db": float(snr_min_db),
+                        }
+                    ),
+                }
+            ),
+        )
+
     # ------------------------------------------------------------------
     # Candidate Preview Staleness Helper
     # ------------------------------------------------------------------

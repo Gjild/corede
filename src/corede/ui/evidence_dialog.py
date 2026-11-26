@@ -65,7 +65,7 @@ def open_s2p_or_replace_dialog(
         "impact": None,
     }
 
-    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4"):
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
         with ui.row().classes("w-full items-center justify-between mb-2"):
             ui.label(f"Touchstone .s2p / Part Revision — {stage.id} ({stage.kind})").classes(
                 "text-base font-bold text-slate-900"
@@ -312,7 +312,7 @@ def open_bench_nf_dialog(
         "error": None,
     }
 
-    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4"):
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
         with ui.row().classes("w-full items-center justify-between mb-2"):
             ui.label(f"Bench / EVB NF Table — {stage.id} (LNA)").classes("text-base font-bold text-slate-900")
             ui.button(icon="close", on_click=dlg.close).props("flat dense")

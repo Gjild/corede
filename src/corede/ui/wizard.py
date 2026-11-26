@@ -223,33 +223,87 @@ def open_new_design_wizard(
                         )
                         # MDS
                         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                            ui.checkbox("Terminal MDS (<= dBm)", value=draft.enable_mds, on_change=lambda e: (setattr(draft, "enable_mds", bool(e.value)), setattr(draft, "mds_t_min_c", draft.temp_nom_c), setattr(draft, "mds_t_max_c", draft.temp_nom_c), targets_box.refresh())).props("dense")
-                            if draft.enable_mds:
+                            mds_inputs = ui.row().classes("items-center gap-2 flex-wrap")
+                            mds_inputs.set_visibility(draft.enable_mds)
+                            ui.checkbox(
+                                "Terminal MDS (<= dBm)",
+                                value=draft.enable_mds,
+                                on_change=lambda e: (
+                                    setattr(draft, "enable_mds", bool(e.value)),
+                                    setattr(draft, "mds_t_min_c", draft.temp_nom_c),
+                                    setattr(draft, "mds_t_max_c", draft.temp_nom_c),
+                                    mds_t_min_in.set_value(draft.temp_nom_c),
+                                    mds_t_max_in.set_value(draft.temp_nom_c),
+                                    mds_inputs.set_visibility(bool(e.value)),
+                                ),
+                            ).props("dense")
+                            with mds_inputs:
                                 ui.number("Limit (dBm)", value=draft.target_mds_dbm, step=1.0, on_change=lambda e: setattr(draft, "target_mds_dbm", float(e.value or -129.0))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_min (°C)", value=draft.mds_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "mds_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_max (°C)", value=draft.mds_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "mds_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                mds_t_min_in = ui.number("Req T_min (°C)", value=draft.mds_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "mds_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                mds_t_max_in = ui.number("Req T_max (°C)", value=draft.mds_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "mds_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
                         # Field Sensitivity
                         with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1"):
-                            ui.checkbox("Field Sensitivity (<= µV/m)", value=draft.enable_field, on_change=lambda e: (setattr(draft, "enable_field", bool(e.value)), setattr(draft, "field_t_min_c", draft.temp_nom_c), setattr(draft, "field_t_max_c", draft.temp_nom_c), targets_box.refresh())).props("dense")
-                            if draft.enable_field:
+                            fld_inputs = ui.row().classes("items-center gap-2 flex-wrap")
+                            fld_inputs.set_visibility(draft.enable_field)
+                            ui.checkbox(
+                                "Field Sensitivity (<= µV/m)",
+                                value=draft.enable_field,
+                                on_change=lambda e: (
+                                    setattr(draft, "enable_field", bool(e.value)),
+                                    setattr(draft, "field_t_min_c", draft.temp_nom_c),
+                                    setattr(draft, "field_t_max_c", draft.temp_nom_c),
+                                    fld_t_min_in.set_value(draft.temp_nom_c),
+                                    fld_t_max_in.set_value(draft.temp_nom_c),
+                                    fld_inputs.set_visibility(bool(e.value)),
+                                ),
+                            ).props("dense")
+                            with fld_inputs:
                                 ui.number("Limit (µV/m)", value=draft.target_field_uv_m, min=0.01, step=0.5, on_change=lambda e: setattr(draft, "target_field_uv_m", float(e.value or 3.0))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_min (°C)", value=draft.field_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "field_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_max (°C)", value=draft.field_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "field_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                fld_t_min_in = ui.number("Req T_min (°C)", value=draft.field_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "field_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                fld_t_max_in = ui.number("Req T_max (°C)", value=draft.field_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "field_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
                         # SFDR3
                         with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1"):
-                            ui.checkbox("Thermal SFDR3 (>= dB)", value=draft.enable_sfdr3, on_change=lambda e: (setattr(draft, "enable_sfdr3", bool(e.value)), setattr(draft, "sfdr3_t_min_c", draft.temp_nom_c), setattr(draft, "sfdr3_t_max_c", draft.temp_nom_c), targets_box.refresh())).props("dense")
-                            if draft.enable_sfdr3:
+                            sfdr_inputs = ui.row().classes("items-center gap-2 flex-wrap")
+                            sfdr_inputs.set_visibility(draft.enable_sfdr3)
+                            ui.checkbox(
+                                "Thermal SFDR3 (>= dB)",
+                                value=draft.enable_sfdr3,
+                                on_change=lambda e: (
+                                    setattr(draft, "enable_sfdr3", bool(e.value)),
+                                    setattr(draft, "sfdr3_t_min_c", draft.temp_nom_c),
+                                    setattr(draft, "sfdr3_t_max_c", draft.temp_nom_c),
+                                    sfdr_t_min_in.set_value(draft.temp_nom_c),
+                                    sfdr_t_max_in.set_value(draft.temp_nom_c),
+                                    sfdr_inputs.set_visibility(bool(e.value)),
+                                ),
+                            ).props("dense")
+                            with sfdr_inputs:
                                 ui.number("Limit (dB)", value=draft.target_sfdr3_db, min=20.0, step=1.0, on_change=lambda e: setattr(draft, "target_sfdr3_db", float(e.value or 80.0))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_min (°C)", value=draft.sfdr3_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "sfdr3_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_max (°C)", value=draft.sfdr3_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "sfdr3_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                sfdr_t_min_in = ui.number("Req T_min (°C)", value=draft.sfdr3_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "sfdr3_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                sfdr_t_max_in = ui.number("Req T_max (°C)", value=draft.sfdr3_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "sfdr3_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
                         # RF Delay Phase
                         with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1"):
-                            ui.checkbox("RF Delay Phase Excursion <= Limit (deg @ RTBW/2)", value=draft.enable_rf_delay, on_change=lambda e: (setattr(draft, "enable_rf_delay", bool(e.value)), setattr(draft, "rf_delay_rtbw_mhz", draft.rtbw_mhz), setattr(draft, "rf_delay_t_min_c", draft.temp_nom_c), setattr(draft, "rf_delay_t_max_c", draft.temp_nom_c), targets_box.refresh())).props("dense")
-                            if draft.enable_rf_delay:
+                            rfd_inputs = ui.row().classes("items-center gap-2 flex-wrap")
+                            rfd_inputs.set_visibility(draft.enable_rf_delay)
+                            ui.checkbox(
+                                "RF Delay Phase Excursion <= Limit (deg @ RTBW/2)",
+                                value=draft.enable_rf_delay,
+                                on_change=lambda e: (
+                                    setattr(draft, "enable_rf_delay", bool(e.value)),
+                                    setattr(draft, "rf_delay_rtbw_mhz", draft.rtbw_mhz),
+                                    setattr(draft, "rf_delay_t_min_c", draft.temp_nom_c),
+                                    setattr(draft, "rf_delay_t_max_c", draft.temp_nom_c),
+                                    rfd_rtbw_in.set_value(draft.rtbw_mhz),
+                                    rfd_t_min_in.set_value(draft.temp_nom_c),
+                                    rfd_t_max_in.set_value(draft.temp_nom_c),
+                                    rfd_inputs.set_visibility(bool(e.value)),
+                                ),
+                            ).props("dense")
+                            with rfd_inputs:
                                 ui.number("Limit (deg)", value=draft.max_rf_delay_deg, min=0.05, step=0.5, on_change=lambda e: setattr(draft, "max_rf_delay_deg", float(e.value or 3.0))).props("outlined dense").classes("w-28")
-                                ui.number("Target RTBW (MHz)", value=draft.rf_delay_rtbw_mhz, min=0.001, step=1.0, on_change=lambda e: setattr(draft, "rf_delay_rtbw_mhz", float(e.value or draft.rtbw_mhz))).props("outlined dense").classes("w-32")
-                                ui.number("Req T_min (°C)", value=draft.rf_delay_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "rf_delay_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
-                                ui.number("Req T_max (°C)", value=draft.rf_delay_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "rf_delay_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                rfd_rtbw_in = ui.number("Target RTBW (MHz)", value=draft.rf_delay_rtbw_mhz, min=0.001, step=1.0, on_change=lambda e: setattr(draft, "rf_delay_rtbw_mhz", float(e.value or draft.rtbw_mhz))).props("outlined dense").classes("w-32")
+                                rfd_t_min_in = ui.number("Req T_min (°C)", value=draft.rf_delay_t_min_c, step=5.0, on_change=lambda e: setattr(draft, "rf_delay_t_min_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
+                                rfd_t_max_in = ui.number("Req T_max (°C)", value=draft.rf_delay_t_max_c, step=5.0, on_change=lambda e: setattr(draft, "rf_delay_t_max_c", float(e.value or draft.temp_nom_c))).props("outlined dense").classes("w-28")
 
                 targets_box()
 

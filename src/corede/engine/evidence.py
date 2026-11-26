@@ -254,10 +254,25 @@ def embed_chain_artifacts(
     when the referenced path is already backed by an embedded artifact.
     """
     artifacts: dict[str, EmbeddedArtifact] = dict(existing_artifacts or {})
-    bindings_by_key: dict[tuple[str, str, str | None], EvidenceBinding] = {
-        (b.stage_id, b.field_name or b.param_group, b.state_key): b for b in (existing_bindings or ())
+    bindings_by_key: dict[tuple[str, str, str, str | None], EvidenceBinding] = {
+        (b.stage_id, b.param_group, b.field_name or b.param_group, b.state_key): b
+        for b in (existing_bindings or ())
     }
     unresolved: list[str] = []
+
+    def _find_existing(stage_id: str, attr: str, state_key: str | None) -> EvidenceBinding | None:
+        return next(
+            (
+                b
+                for b in bindings_by_key.values()
+                if b.stage_id == stage_id
+                and (b.field_name or b.param_group) == attr
+                and b.state_key == state_key
+                and b.artifact_id is not None
+                and b.artifact_id in artifacts
+            ),
+            None,
+        )
 
     def _param_group_for(attr: str) -> str:
         if attr in ("s2p_path", "state_s2p_paths", "evb_deembedded_thru"):
@@ -276,12 +291,13 @@ def embed_chain_artifacts(
             val = getattr(node, attr, None)
             if val is None:
                 continue
-            key = (node.id, attr, None)
+            pg = _param_group_for(attr)
+            key = (node.id, pg, attr, None)
             p = Path(val)
             if p.exists() and p.is_file():
                 raw_bytes = p.read_bytes()
                 sha = hashlib.sha256(raw_bytes).hexdigest()
-                existing_b = bindings_by_key.get(key)
+                existing_b = bindings_by_key.get(key) or _find_existing(node.id, attr, None)
                 if (
                     existing_b is not None
                     and existing_b.artifact_id is not None
@@ -298,7 +314,7 @@ def embed_chain_artifacts(
                 artifacts[art.artifact_id] = art
                 bindings_by_key[key] = EvidenceBinding(
                     stage_id=node.id,
-                    param_group=_param_group_for(attr),
+                    param_group=pg,
                     field_name=attr,
                     artifact_id=art.artifact_id,
                     source=existing_b.source if existing_b is not None else str(node.fidelity.value).lower(),
@@ -307,19 +323,19 @@ def embed_chain_artifacts(
                     note=existing_b.note if existing_b is not None else None,
                 )
             else:
-                existing_b = bindings_by_key.get(key)
-                if existing_b is None or existing_b.artifact_id not in artifacts:
+                existing_b = bindings_by_key.get(key) or _find_existing(node.id, attr, None)
+                if existing_b is None:
                     unresolved.append(f"{node.id}.{attr}: {val}")
 
         state_map = getattr(node, "state_s2p_paths", None)
         if isinstance(state_map, dict):
             for sk, sp in state_map.items():
-                key = (node.id, "state_s2p_paths", str(sk))
+                key = (node.id, "s_params", "state_s2p_paths", str(sk))
                 p = Path(sp)
                 if p.exists() and p.is_file():
                     raw_bytes = p.read_bytes()
                     sha = hashlib.sha256(raw_bytes).hexdigest()
-                    existing_b = bindings_by_key.get(key)
+                    existing_b = bindings_by_key.get(key) or _find_existing(node.id, "state_s2p_paths", str(sk))
                     if (
                         existing_b is not None
                         and existing_b.artifact_id is not None
@@ -346,8 +362,8 @@ def embed_chain_artifacts(
                         note=existing_b.note if existing_b is not None else None,
                     )
                 else:
-                    existing_b = bindings_by_key.get(key)
-                    if existing_b is None or existing_b.artifact_id not in artifacts:
+                    existing_b = bindings_by_key.get(key) or _find_existing(node.id, "state_s2p_paths", str(sk))
+                    if existing_b is None:
                         unresolved.append(f"{node.id}.state_s2p_paths[{sk}]: {sp}")
 
     if chain.antenna is not None:

@@ -997,15 +997,21 @@ def plot_sweep_1d(
     if working_value is not None and float(np.min(x)) <= working_value <= float(np.max(x)):
         fig.add_vline(x=working_value, line_dash="dot", line_color="#334155", row="all", col=1)
         fig.add_annotation(
-            x=working_value, y=1.0, xref="x", yref="paper", text="Working design",
-            showarrow=False, yanchor="bottom", font=dict(color="#334155", size=10),
+            x=working_value,
+            y=1.06,
+            xref="x",
+            yref="paper",
+            text="Working design",
+            showarrow=False,
+            yanchor="bottom",
+            font=dict(color="#334155", size=10),
         )
     freq_mhz = float(sweep_result.freqs_hz[f]) / 1e6
     return _apply_standard_layout(
         fig,
         title=f"1D Parametric Trade Sweep: {label} @ {freq_mhz:.2f} MHz{feas_note}",
-        height=560,
-        margin_t=62,
+        height=575,
+        margin_t=76,
         legend_bottom=True,
     )
 

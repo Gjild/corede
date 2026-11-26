@@ -353,6 +353,8 @@ class WorkbenchState:
     tab_errors: dict[str, str] = field(default_factory=dict)
     warnings: list[AuditWarning] = field(default_factory=list)
     tagged_warnings: list[tuple[str, str, AuditWarning]] = field(default_factory=list)
+    guided_warnings: list[AuditWarning] = field(default_factory=list)
+    _synced_slot_rev: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
         if not self.requirement_source:
@@ -777,11 +779,14 @@ class WorkbenchState:
         if self.mc_result is not None and self.mc_cache_key == self._mc_cache_key():
             for w in self.mc_result.warnings:
                 tagged.append(("Monte Carlo", f"N={self.mc_trials_active}", w))
+        for w in self.guided_warnings:
+            tagged.append(("Guided", self.spec.name, w))
 
-        seen: set[tuple[str, str | None, str]] = set()
+        seen: set[tuple[str, str | None, str, float | None]] = set()
         dedup_tagged: list[tuple[str, str, AuditWarning]] = []
         for src, scope, w in tagged:
-            sig = (w.code, w.stage_id, w.message)
+            f_key = round(float(w.freq_hz), 1) if w.freq_hz is not None else None
+            sig = (w.code, w.stage_id, w.message, f_key)
             if sig not in seen:
                 seen.add(sig)
                 dedup_tagged.append((src, scope, w))
@@ -1227,8 +1232,27 @@ def index() -> None:
 
     def _sync_legacy_state_from_slot(slot: OpenDesignSlot) -> None:
         """Mirror an evaluated OpenDesignSlot into WorkbenchState for existing plot/table renderers."""
+        from corede.engine import ArtifactMaterializer
+
         doc = slot.doc
-        state.chain = doc.chain
+        slot_rev = (slot.slot_id, doc.content_revision)
+        if state._synced_slot_rev != slot_rev:
+            state.domain_cache_keys.clear()
+            state.tab_errors.clear()
+            state.clear_lazy_domain_caches()
+            state._synced_slot_rev = slot_rev
+
+        if slot.last_resolved_chain is not None:
+            resolved_chain = slot.last_resolved_chain
+        else:
+            try:
+                resolved_chain = ArtifactMaterializer().resolve_chain_artifacts(
+                    doc.chain, doc.artifacts, doc.evidence_bindings
+                )
+            except Exception:
+                resolved_chain = doc.chain
+
+        state.chain = resolved_chain
         state.spec = doc.requirements.spec
         state.requirement_source = doc.name
         state.max_blocker_dbm = float(doc.scenario.max_blocker_dbm)
@@ -1261,6 +1285,7 @@ def index() -> None:
         if slot.last_cascade is not None:
             state.result = slot.last_cascade
             state.adc_interface = slot.last_adc_res
+            state.adc_interface_cache_key = state.adc_key()
             state.adc_interface_unavailable = (
                 slot.last_record.metrics["ADC_CLIPPING_HEADROOM"].unavailable_reason
                 if (slot.last_record and "ADC_CLIPPING_HEADROOM" in slot.last_record.metrics)
@@ -1268,28 +1293,54 @@ def index() -> None:
             )
             state.coherence_result = slot.last_coherence
             state.compliance_result = slot.last_compliance
-            state.rail_rollup = compute_supply_rail_rollup(doc.chain)
-            # Keep a self-diff for table/ladder renderers without cross-lineage matching
-            state.diff_result = diff_chains(
-                doc.chain,
-                doc.chain,
-                state.freqs_hz,
-                ref_freq_idx=state.freq_idx,
-                max_blocker_dbm=state.max_blocker_dbm,
-                linearity_mode=state.linearity_mode,
-                temp_c=state.temp_c,
-                conservatism=state.conservatism,
-            )
+            state.rail_rollup = compute_supply_rail_rollup(resolved_chain)
+            try:
+                state.diff_result = diff_chains(
+                    resolved_chain,
+                    resolved_chain,
+                    state.freqs_hz,
+                    ref_freq_idx=state.freq_idx,
+                    max_blocker_dbm=state.max_blocker_dbm,
+                    linearity_mode=state.linearity_mode,
+                    temp_c=state.temp_c,
+                    conservatism=state.conservatism,
+                )
+            except Exception:
+                pass
             state.table_data = build_stage_table(
-                doc.chain,
+                resolved_chain,
                 slot.last_cascade,
                 freq_idx=state.freq_idx,
                 max_blocker_dbm=state.max_blocker_dbm,
                 diff_result=None,
             )
             if slot.last_record is not None:
-                state.warnings = list(slot.last_record.warnings)
-                state.tagged_warnings = [("Guided", doc.name, w) for w in slot.last_record.warnings]
+                state.guided_warnings = list(slot.last_record.warnings)
+                state._refresh_aggregated_warnings()
+
+    def _refresh_active_slot_ui(
+        *,
+        rebuild_drawer: bool = True,
+        reset_zoom: bool = False,
+    ) -> None:
+        active_sl = session.active_slot
+        if active_sl is not None:
+            _sync_legacy_state_from_slot(active_sl)
+        if _editable_stage_id(state.selected_stage_id) is None:
+            state.selected_stage_id = None
+            if active_sl is not None:
+                active_sl.selected_stage_id = None
+            drawer.value = False
+        _sync_dependent_controls()
+        _build_or_update_stage_strip()
+        if rebuild_drawer:
+            drawer_content.refresh()
+        open_docs_bar.refresh()
+        diagnosis_strip.refresh()
+        kpi_strip.refresh()
+        _update_active_tab_visuals()
+        if reset_zoom:
+            _reset_plotly_autorange()
 
     def _schedule_slot_eval(slot_id: str) -> None:
         slot = session.slots.get(slot_id)
@@ -1313,13 +1364,9 @@ def index() -> None:
                 if not committed:
                     return
                 if session.active_slot_id == slot_id:
-                    active_sl = session.slots[slot_id]
-                    _sync_legacy_state_from_slot(active_sl)
-                    _sync_dependent_controls()
-                    _build_or_update_stage_strip()
-                    drawer_content.refresh()
-                    _update_active_tab_visuals()
-                open_docs_bar.refresh()
+                    _refresh_active_slot_ui(rebuild_drawer=True)
+                else:
+                    open_docs_bar.refresh()
 
         background_tasks.create(_worker(), name=f"eval-{slot_id}")
 
@@ -1327,25 +1374,16 @@ def index() -> None:
         slot = session.switch_slot(slot_id)
         if evaluate_if_needed and (slot.last_record is None or slot.result_stale):
             session.evaluate_slot_sync(slot_id)
-        _sync_legacy_state_from_slot(slot)
-        _sync_dependent_controls()
-        _build_or_update_stage_strip()
-        drawer_content.refresh()
-        open_docs_bar.refresh()
-        _update_active_tab_visuals()
-        _reset_plotly_autorange()
+        _refresh_active_slot_ui(rebuild_drawer=True, reset_zoom=True)
 
     def _on_guided_slot_mutated(slot_id: str) -> None:
         slot = session.slots.get(slot_id)
         if slot is None:
             return
         if session.active_slot_id == slot_id:
-            _sync_legacy_state_from_slot(slot)
-            _build_or_update_stage_strip()
-            drawer_content.refresh()
-            diagnosis_strip.refresh()
-            kpi_strip.refresh()
-        open_docs_bar.refresh()
+            _refresh_active_slot_ui(rebuild_drawer=True)
+        else:
+            open_docs_bar.refresh()
         _schedule_slot_eval(slot_id)
 
     def _export_active_slot(fmt: Literal["json", "csv"]) -> None:
@@ -1408,41 +1446,30 @@ def index() -> None:
             return
         if not sl.is_dirty:
             session.close_slot(slot_id)
-            if session.active_slot is not None:
-                _sync_legacy_state_from_slot(session.active_slot)
-                _build_or_update_stage_strip()
-            open_docs_bar.refresh()
-            _update_active_tab_visuals()
+            _refresh_active_slot_ui(rebuild_drawer=True, reset_zoom=True)
             return
-        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
+        with ui.dialog() as dlg, ui.card().classes("w-96 p-4 bg-white"):
             ui.label("Unsaved Changes").classes("text-base font-bold text-slate-900")
             ui.label(f"Design '{sl.doc.name}' has unsaved edits. Close anyway or save first?").classes(
                 "text-xs text-slate-600 mt-1 mb-3"
             )
             with ui.row().classes("w-full justify-end gap-2"):
                 ui.button("Cancel", on_click=dlg.close).props("flat dense")
-                ui.button(
-                    "Save & Close",
-                    on_click=lambda: (
-                        ui.download(session.save_slot_json(slot_id)[0].encode("utf-8"), filename=session.save_slot_json(slot_id)[1]),
-                        session.close_slot(slot_id),
-                        dlg.close(),
-                        open_docs_bar.refresh(),
-                        _update_active_tab_visuals(),
-                    ),
-                ).props("outline color=primary dense")
-                ui.button(
-                    "Discard & Close",
-                    color="negative",
-                    on_click=lambda: (
-                        session.close_slot(slot_id),
-                        dlg.close(),
-                        _sync_legacy_state_from_slot(session.active_slot) if session.active_slot else None,
-                        _build_or_update_stage_strip(),
-                        open_docs_bar.refresh(),
-                        _update_active_tab_visuals(),
-                    ),
-                ).props("unelevated dense")
+
+                def _save_and_close() -> None:
+                    raw_j, fname_j, _ = session.save_slot_json(slot_id)
+                    ui.download(raw_j.encode("utf-8"), filename=fname_j)
+                    session.close_slot(slot_id)
+                    dlg.close()
+                    _refresh_active_slot_ui(rebuild_drawer=True, reset_zoom=True)
+
+                def _discard_and_close() -> None:
+                    session.close_slot(slot_id)
+                    dlg.close()
+                    _refresh_active_slot_ui(rebuild_drawer=True, reset_zoom=True)
+
+                ui.button("Save & Close", on_click=_save_and_close).props("outline color=primary dense")
+                ui.button("Discard & Close", color="negative", on_click=_discard_and_close).props("unelevated dense")
         dlg.open()
 
     def _open_guided_file_dialog() -> None:
@@ -1472,6 +1499,7 @@ def index() -> None:
                 elif kind == "comparison_replay":
                     rep = res["replay"]
                     state.active_tab = "ab"
+                    tabs.set_value("ab")
                     if compare_refresh_fn is not None:
                         compare_refresh_fn()
                     _update_active_tab_visuals()
@@ -1482,6 +1510,7 @@ def index() -> None:
                     )
                 elif kind == "comparison_inspection":
                     state.active_tab = "ab"
+                    tabs.set_value("ab")
                     if compare_refresh_fn is not None:
                         compare_refresh_fn()
                     _update_active_tab_visuals()
@@ -1628,14 +1657,18 @@ def index() -> None:
         prev_sync = syncing_controls
         syncing_controls = True
         try:
+            sl_bw = session.active_slot
+            cur_rbw = float(sl_bw.doc.scenario.rbw_hz) if sl_bw is not None else float(state.chain.rbw_hz)
+            cur_rtbw = float(sl_bw.doc.scenario.rtbw_hz) if sl_bw is not None else float(state.chain.rtbw_hz)
+            cur_snr = float(sl_bw.doc.scenario.snr_min_db) if sl_bw is not None else float(state.chain.snr_min_db)
             if rbw_in is not None:
-                rbw_in.value = float(state.chain.rbw_hz)
+                rbw_in.value = cur_rbw
                 rbw_in.update()
             if rtbw_in is not None:
-                rtbw_in.value = float(state.chain.rtbw_hz)
+                rtbw_in.value = cur_rtbw
                 rtbw_in.update()
             if snr_in is not None:
-                snr_in.value = float(state.chain.snr_min_db)
+                snr_in.value = cur_snr
                 snr_in.update()
         finally:
             syncing_controls = prev_sync
@@ -1669,13 +1702,16 @@ def index() -> None:
             syncing_controls = prev_sync
 
     def _sync_dirty_indicators() -> None:
-        dirty = state.is_preset_dirty()
+        in_guided = session.active_slot is not None
+        dirty = (not in_guided) and state.is_preset_dirty()
+        if preset_select is not None:
+            preset_select.set_visibility(not in_guided)
         if dirty_preset_badge is not None:
             dirty_preset_badge.set_visibility(dirty)
         if reset_preset_btn is not None:
             reset_preset_btn.set_visibility(dirty)
         if undo_btn is not None:
-            undo_btn.set_visibility(undo_chain is not None)
+            undo_btn.set_visibility((not in_guided) and (undo_chain is not None))
 
     def _sync_dependent_controls() -> None:
         nonlocal syncing_controls
@@ -2345,19 +2381,22 @@ def index() -> None:
 
                         for tr in rec.target_rows:
                             t_col = "positive" if tr.status == ComplianceStatus.PASS else ("negative" if tr.status == ComplianceStatus.FAIL else "warning")
-                            mgn_s = f" ({tr.nominal_margin:+.2f} {tr.margin_unit})" if tr.nominal_margin is not None else ""
+                            mgn_s = f"{tr.nominal_margin:+.2f} {tr.margin_unit}" if tr.nominal_margin is not None else ""
+                            freq_s = f" @ {tr.limiting_freq_hz/1e6:g} MHz" if tr.limiting_freq_hz is not None else ""
+                            paren_s = f" ({mgn_s}{freq_s})" if (mgn_s or freq_s) else ""
                             dest_tab = "coherence" if tr.metric == "RF_DELAY_PHASE" else "ladder"
                             impl_stage = tr.affected_stages[0] if tr.affected_stages else (
                                 next((s.id for s in doc.chain.stages if not s.bypassed), "")
                             )
+                            reason_s = f" | {tr.evidence_status}" if tr.evidence_status else ""
                             ui.button(
-                                f"{tr.metric}: {tr.status.value}{mgn_s}",
+                                f"{tr.metric}: {tr.status.value}{paren_s}",
                                 color=t_col,
                                 on_click=lambda r=tr, sid=impl_stage, tb=dest_tab: _diagnose_stage(
                                     sid, r.limiting_freq_hz, r.limiting_temp_c, target_tab=tb
                                 ),
                             ).props("outline dense size=sm no-caps").tooltip(
-                                f"Eval: {tr.evaluated_conditions} | Req: {tr.required_conditions} | Qual: {tr.evidence_qualification}"
+                                f"Eval: {tr.evaluated_conditions} | Req: {tr.required_conditions} | Qual: {tr.evidence_qualification}{reason_s}"
                             )
             return
 
@@ -2617,7 +2656,8 @@ def index() -> None:
                     with card:
                         with ui.row().classes("w-full justify-between items-center no-wrap gap-1"):
                             l_id = ui.label(st.id).classes("text-xs font-bold text-slate-900 truncate leading-tight")
-                            b_fid = ui.badge(st.fidelity.value[:4], color="grey-7").props("dense")
+                            fid_lbl = "EVB" if st.fidelity.value == "EVB_MEASURED" else st.fidelity.value[:4]
+                            b_fid = ui.badge(fid_lbl, color="grey-7").props("dense").tooltip(st.fidelity.value)
                         l_kind = ui.label("").classes("text-[10px] text-slate-500 leading-tight")
                         l_ga = ui.label("").classes("text-[11px] font-semibold leading-tight")
                         l_nf = ui.label("").classes("text-[10px] text-slate-700 leading-tight")
@@ -2686,7 +2726,9 @@ def index() -> None:
             ref["card"].classes(
                 replace=f"w-44 shrink-0 p-1.5 cursor-pointer hover:shadow-md focus:outline-none focus:ring-2 focus:ring-blue-500 {cls}{byp_cls}{sel_ring}"
             )
-            ref["b_fid"].set_text(st.fidelity.value[:4])
+            fid_lbl = "EVB" if st.fidelity.value == "EVB_MEASURED" else st.fidelity.value[:4]
+            ref["b_fid"].set_text(fid_lbl)
+            ref["b_fid"].tooltip(st.fidelity.value)
             ref["l_kind"].set_text(f"{st.kind}{' [BYP]' if st.bypassed else ''}")
 
             if row is not None and row.oscillation_hazard:
@@ -2705,6 +2747,12 @@ def index() -> None:
                 )
                 ref["l_ga"].set_text(f"G_A: {row.g_a_db:+.2f} dB{ga_delta_s}")
                 ref["l_ga"].classes(replace="text-[11px] font-semibold text-slate-800 leading-tight")
+            elif st.bypassed:
+                ref["l_ga"].set_text("G_A: 0.00 dB (BYP)")
+                ref["l_ga"].classes(replace="text-[11px] font-semibold text-slate-500 leading-tight")
+            elif st.is_passive:
+                ref["l_ga"].set_text("Passive / Bank")
+                ref["l_ga"].classes(replace="text-[11px] font-semibold text-slate-600 leading-tight")
             else:
                 ref["l_ga"].set_text("G_A: N/A")
                 ref["l_ga"].classes(replace="text-[11px] font-semibold text-red-700 leading-tight")
@@ -2817,14 +2865,28 @@ def index() -> None:
         if not state.tagged_warnings:
             ui.label("No active AuditWarnings for evaluated solvers.").classes("text-xs text-emerald-700")
             return
-        ui.label(f"{len(state.tagged_warnings)} unique AuditWarning(s) for active scenario:").classes(
+        grouped: dict[tuple[str, str | None, str], list[tuple[str, str, AuditWarning]]] = {}
+        for entry in state.tagged_warnings:
+            w = entry[2]
+            grouped.setdefault((w.code, w.stage_id, w.message), []).append(entry)
+        ui.label(f"{len(grouped)} unique AuditWarning(s) for active scenario:").classes(
             "text-xs font-semibold text-slate-700 mb-1"
         )
-        for src, scope, w in state.tagged_warnings:
+        for (_, _, _), entries in grouped.items():
+            src, scope, w = entries[0]
+            count = len(entries)
+            freqs_mhz = sorted({round(float(e[2].freq_hz) / 1e6, 2) for e in entries if e[2].freq_hz is not None})
+            freq_txt = (
+                f" @ {', '.join(f'{f:g}' for f in freqs_mhz[:4])}{'…' if len(freqs_mhz) > 4 else ''} MHz"
+                if freqs_mhz
+                else ""
+            )
             color = "red" if w.severity.value == "critical" else ("amber" if w.severity.value == "warning" else "blue")
             with ui.row().classes("w-full items-center gap-1.5 py-0.5 flex-wrap"):
                 ui.badge(w.code, color=color).props("dense")
-                ui.badge(f"{src}: {scope}", color="blue-grey").props("dense outline")
+                if count > 1:
+                    ui.badge(f"{count}x", color="grey-7").props("dense")
+                ui.badge(f"{src}: {scope}{freq_txt}", color="blue-grey").props("dense outline")
                 if w.stage_id:
                     stage_id = _editable_stage_id(w.stage_id)
                     if stage_id is None:
@@ -3794,6 +3856,9 @@ def index() -> None:
     def _select_stage(stage_id: str, *, from_keyboard: bool = False, reveal: bool = False) -> None:
         state.selected_stage_id = stage_id
         state.last_selected_stage_id = stage_id
+        if session.active_slot is not None:
+            session.active_slot.selected_stage_id = stage_id
+            session.active_slot.last_selected_stage_id = stage_id
         drawer.value = True
         _build_or_update_stage_strip()
         drawer_content.refresh()
@@ -4049,6 +4114,7 @@ def index() -> None:
             setTimeout(() => {
               if (typeof Plotly === 'undefined') return;
               document.querySelectorAll('.js-plotly-plot').forEach((gd) => {
+                if (!gd || gd.offsetParent === null || gd.clientWidth <= 0 || gd.clientHeight <= 0) return;
                 try {
                   Plotly.relayout(gd, {'xaxis.autorange': true, 'yaxis.autorange': true});
                 } catch (_) {}
@@ -4952,29 +5018,53 @@ def index() -> None:
 
                     def _apply_chain_bw() -> None:
                         try:
-                            new_rbw = float(rbw_in.value if rbw_in.value is not None else state.chain.rbw_hz)
-                            new_rtbw = float(rtbw_in.value if rtbw_in.value is not None else state.chain.rtbw_hz)
-                            new_snr = float(snr_in.value if snr_in.value is not None else state.chain.snr_min_db)
+                            sl_bw = session.active_slot
+                            cur_rbw = float(sl_bw.doc.scenario.rbw_hz) if sl_bw is not None else float(state.chain.rbw_hz)
+                            cur_rtbw = float(sl_bw.doc.scenario.rtbw_hz) if sl_bw is not None else float(state.chain.rtbw_hz)
+                            cur_snr = float(sl_bw.doc.scenario.snr_min_db) if sl_bw is not None else float(state.chain.snr_min_db)
+                            new_rbw = float(rbw_in.value if rbw_in.value is not None else cur_rbw)
+                            new_rtbw = float(rtbw_in.value if rtbw_in.value is not None else cur_rtbw)
+                            new_snr = float(snr_in.value if snr_in.value is not None else cur_snr)
                             if (
-                                math.isclose(new_rbw, float(state.chain.rbw_hz), rel_tol=1e-9, abs_tol=1e-9)
-                                and math.isclose(new_rtbw, float(state.chain.rtbw_hz), rel_tol=1e-9, abs_tol=1e-9)
-                                and math.isclose(new_snr, float(state.chain.snr_min_db), rel_tol=1e-9, abs_tol=1e-9)
+                                math.isclose(new_rbw, cur_rbw, rel_tol=1e-9, abs_tol=1e-9)
+                                and math.isclose(new_rtbw, cur_rtbw, rel_tol=1e-9, abs_tol=1e-9)
+                                and math.isclose(new_snr, cur_snr, rel_tol=1e-9, abs_tol=1e-9)
                             ):
                                 ui.notify("Chain RBW/RTBW/SNR already match these values (no changes applied).", type="info")
                                 return
-                            _replace_chain(state.chain.model_copy(
-                                update={
-                                    "rbw_hz": new_rbw,
-                                    "rtbw_hz": new_rtbw,
-                                    "snr_min_db": new_snr,
-                                }
-                            ), rebuild_drawer=False)
+                            if sl_bw is not None:
+                                session.update_scenario_bw(
+                                    sl_bw.slot_id,
+                                    rbw_hz=new_rbw,
+                                    rtbw_hz=new_rtbw,
+                                    snr_min_db=new_snr,
+                                )
+                                _on_guided_slot_mutated(sl_bw.slot_id)
+                            else:
+                                _replace_chain(state.chain.model_copy(
+                                    update={
+                                        "rbw_hz": new_rbw,
+                                        "rtbw_hz": new_rtbw,
+                                        "snr_min_db": new_snr,
+                                    }
+                                ), rebuild_drawer=False)
                             ui.notify("Updated chain RBW/RTBW/SNR.", type="positive")
                         except Exception as exc:
                             ui.notify(str(exc), type="negative")
 
                     def _align_to_spec_click() -> None:
-                        _replace_chain(align_chain_to_spec(state.chain, state.spec), rebuild_drawer=False)
+                        sl_bw = session.active_slot
+                        if sl_bw is not None:
+                            sp = sl_bw.doc.requirements.spec
+                            session.update_scenario_bw(
+                                sl_bw.slot_id,
+                                rbw_hz=float(sp.rbw_hz),
+                                rtbw_hz=float(sp.rtbw_hz),
+                                snr_min_db=float(sp.ref_snr_db),
+                            )
+                            _on_guided_slot_mutated(sl_bw.slot_id)
+                        else:
+                            _replace_chain(align_chain_to_spec(state.chain, state.spec), rebuild_drawer=False)
                         _sync_chain_bw_inputs()
                         ui.notify("Aligned chain RBW/RTBW/SNR to RequirementSpec.", type="positive")
 
@@ -5213,7 +5303,7 @@ def index() -> None:
 
                 @ui.refreshable
                 def compare_mode_host() -> None:
-                    has_guided = bool(session.slots or session.imported_results)
+                    has_guided = bool(session.slots or session.imported_results or session.compare.last_record)
                     if legacy_ab_box is not None:
                         legacy_ab_box.set_visibility(not has_guided)
                     if has_guided:
@@ -5566,10 +5656,11 @@ def index() -> None:
                     rec = sl.last_record
                     n_ch = max(1, int(coh_s.n_channels))
                     cur_skew = float(max(coh_s.per_channel_clock_skew_ps)) if coh_s.per_channel_clock_skew_ps else 0.0
-                    cur_rf_ns = (
+                    cur_rf_ns = round(
                         float(max(coh_s.per_channel_rf_delay_s) - min(coh_s.per_channel_rf_delay_s)) * 1e9
                         if coh_s.per_channel_rf_delay_s and len(coh_s.per_channel_rf_delay_s) >= 2
-                        else (float(coh_s.per_channel_rf_delay_s[0]) * 1e9 if coh_s.per_channel_rf_delay_s else 0.0)
+                        else (float(coh_s.per_channel_rf_delay_s[0]) * 1e9 if coh_s.per_channel_rf_delay_s else 0.0),
+                        6,
                     )
                     multi_coh = bool(scen_s.coherence_temp_corners_c and len(scen_s.coherence_temp_corners_c) > 1)
 
@@ -5907,7 +5998,10 @@ def index() -> None:
                         on_click=lambda: ui.download(
                             export_tuning_snapshot_yaml(state.chain, base_chain=state.baseline_chain).encode("utf-8"),
                             filename=_safe_filename(
-                                state.chain.id if hasattr(state.chain, "id") else state.chain.name, "_snapshot.yaml"
+                                session.active_slot.doc.name
+                                if session.active_slot is not None
+                                else (state.chain.id if hasattr(state.chain, "id") else state.chain.name),
+                                "_snapshot.yaml",
                             ),
                         ),
                     ).props("outline dense")
