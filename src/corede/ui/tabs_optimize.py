@@ -1,0 +1,306 @@
+"""Workspace 2 — Optimize & Compare (Compare A/B, Guided 1D & 2D Pareto Sweep, Gain Leveler & Synthesis).
+
+Zero RF physics math: delegates strictly to ``WorkbenchSession``, ``corede.engine``, and ``corede.render``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+from nicegui import ui
+
+from corede.engine import (
+    BandSpec,
+    DSA,
+    LNA,
+    eligible_sweep_fields,
+    level_chain_gain,
+    replace_stage,
+    synthesize_gain_distribution,
+)
+from corede.engine.identity import canonical_digest
+from corede.render import plot_empty_state, plot_sweep_1d, plot_sweep_2d
+from corede.ui.compare_view import build_compare_panel
+from corede.ui.toolbar import WorkbenchUIContext
+
+
+def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
+    """Build Workspace 2 (Optimize & Compare) and return its refresh callback."""
+    session = ctx.session
+    subtab_state = {"value": "compare"}
+    sweep_plot: ui.plotly | None = None
+    sweep_cfg: dict[str, Any] = {
+        "mode": "1d",
+        "stage_x": "",
+        "field_x": "",
+        "min_x": 0.0,
+        "max_x": 20.0,
+        "steps_x": 11,
+        "stage_y": "",
+        "field_y": "",
+        "min_y": 0.0,
+        "max_y": 20.0,
+        "steps_y": 7,
+        "metric_2d": "nf_ieee_db",
+        "point_idx": 0,
+    }
+    level_cfg: dict[str, Any] = {
+        "stage_id": "",
+        "target_gain_db": 25.0,
+    }
+    sweep_controls_ref: dict[str, Any] = {}
+    leveler_panel_ref: dict[str, Any] = {}
+
+    def _update_sweep_plot() -> None:
+        sl = session.active_slot
+        if sl is None or sweep_plot is None or ctx.active_workspace != "optimize" or subtab_state["value"] != "sweep":
+            return
+        if sweep_cfg["mode"] == "1d" and session.is_guided_sweep_current(sl.slot_id) and sl.last_sweep_result is not None:
+            sweep_plot.update_figure(plot_sweep_1d(sl.last_sweep_result, ref_freq_idx=sl.freq_idx))
+        elif sweep_cfg["mode"] == "2d" and sl.domain_caches.sweep_2d is not None:
+            sweep_plot.update_figure(
+                plot_sweep_2d(sl.domain_caches.sweep_2d, ref_freq_idx=sl.freq_idx, metric=sweep_cfg["metric_2d"])
+            )
+
+    def _run_sweep() -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        try:
+            vals_x = np.linspace(float(sweep_cfg["min_x"]), float(sweep_cfg["max_x"]), int(sweep_cfg["steps_x"]))
+            if sweep_cfg["mode"] == "1d":
+                session.run_guided_sweep_1d(sl.slot_id, sweep_cfg["stage_x"], sweep_cfg["field_x"], vals_x)
+            else:
+                vals_y = np.linspace(float(sweep_cfg["min_y"]), float(sweep_cfg["max_y"]), int(sweep_cfg["steps_y"]))
+                req_k = canonical_digest(sweep_cfg)
+                session.run_sweep_2d(
+                    sl.slot_id,
+                    (sweep_cfg["stage_x"], sweep_cfg["field_x"]),
+                    vals_x,
+                    (sweep_cfg["stage_y"], sweep_cfg["field_y"]),
+                    vals_y,
+                    request_key=req_k,
+                )
+            if "refresh" in sweep_controls_ref:
+                sweep_controls_ref["refresh"]()
+            _update_sweep_plot()
+        except Exception as exc:
+            ui.notify(f"Sweep error: {exc}", type="negative")
+
+    def _preview_1d_point() -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        try:
+            session.preview_guided_sweep_point(sl.slot_id, int(sweep_cfg["point_idx"]))
+            if "refresh" in sweep_controls_ref:
+                sweep_controls_ref["refresh"]()
+        except Exception as exc:
+            ui.notify(str(exc), type="negative")
+
+    def _adopt_preview() -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        if session.adopt_preview(sl.slot_id):
+            ctx.on_slot_mutated(sl.slot_id)
+            if "refresh" in sweep_controls_ref:
+                sweep_controls_ref["refresh"]()
+            if "refresh" in leveler_panel_ref:
+                leveler_panel_ref["refresh"]()
+            ui.notify("Adopted candidate chain.", type="positive")
+
+    def _run_leveler() -> None:
+        sl = session.active_slot
+        if sl is None or sl.last_record is None:
+            return
+        try:
+            freqs = np.asarray(sl.last_record.evaluated_grid_hz, dtype=float)
+            res = level_chain_gain(
+                sl.last_resolved_chain or sl.doc.chain,
+                level_cfg["stage_id"],
+                freqs,
+                target_gain_db=float(level_cfg["target_gain_db"]),
+                conservatism=sl.doc.scenario.conservatism,
+            )
+            if res.leveled_chain is None:
+                ui.notify(res.message, type="warning")
+                return
+            session.create_preview(sl.slot_id, "Gain Leveler Preview", res.leveled_chain, res.message)
+            if "refresh" in leveler_panel_ref:
+                leveler_panel_ref["refresh"]()
+        except Exception as exc:
+            ui.notify(f"Leveler error: {exc}", type="negative")
+
+    def _run_synth() -> None:
+        sl = session.active_slot
+        if sl is None or sl.last_record is None:
+            return
+        try:
+            freqs = np.asarray(sl.last_record.evaluated_grid_hz, dtype=float)
+            dsa_ids = [s.id for s in sl.doc.chain.stages if isinstance(s, DSA) and not s.bypassed]
+            if not dsa_ids:
+                ui.notify("No active DSA stages for gain-distribution synthesis.", type="warning")
+                return
+            band = BandSpec(
+                band_id="active",
+                f_low_hz=float(freqs[0]),
+                f_high_hz=float(freqs[-1]),
+                max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
+                n_points=int(freqs.size),
+            )
+            res = synthesize_gain_distribution(
+                sl.last_resolved_chain or sl.doc.chain,
+                dsa_ids,
+                [band],
+                temp_corners=list(sl.last_cascade.evaluated_temp_corners_c) if sl.last_cascade else [25.0],
+                conservatism=sl.doc.scenario.conservatism,
+            )
+            desc = f"Feasible={res.feasible} | Violations={len(res.constraint_violations)}"
+            session.create_preview(sl.slot_id, "Gain Synthesis Preview", res.synthesized_chain, desc)
+            if "refresh" in leveler_panel_ref:
+                leveler_panel_ref["refresh"]()
+        except Exception as exc:
+            ui.notify(f"Synthesis error: {exc}", type="negative")
+
+    with ui.tabs(value="compare", on_change=lambda e: (subtab_state.__setitem__("value", str(e.value)), refresh())).props(
+        "dense inline-label align=left"
+    ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2") as opt_tabs:
+        t_cmp = ui.tab("compare", label="Compare (A/B & Common Scenario)", icon="compare_arrows")
+        t_sw = ui.tab("sweep", label="1D / 2D Pareto Sweep", icon="tune")
+        t_lvl = ui.tab("leveler", label="Gain Leveler & Synthesis", icon="auto_fix_high")
+
+    with ui.tab_panels(opt_tabs, value=t_cmp).classes("w-full p-0"):
+        with ui.tab_panel(t_cmp).classes("p-0"):
+            compare_refresh_fn = build_compare_panel(
+                session,
+                on_open_file_dialog=ctx.on_open_file_dialog,
+                workspace_io=ctx.workspace_io,
+            )
+
+        with ui.tab_panel(t_sw).classes("p-0"):
+            @ui.refreshable
+            def sweep_controls() -> None:
+                sl = session.active_slot
+                if sl is None:
+                    ui.label("Open or create a design to run sweeps.").classes("text-xs text-slate-500")
+                    return
+                chain = sl.doc.chain
+                stage_opts = {s.id: f"{s.id} ({s.kind})" for s in chain.stages if not s.bypassed and eligible_sweep_fields(s)}
+                if not stage_opts:
+                    ui.label("No eligible sweepable parameters in current chain.").classes("text-xs text-slate-500")
+                    return
+                if sweep_cfg["stage_x"] not in stage_opts:
+                    sweep_cfg["stage_x"] = next(iter(stage_opts))
+                sx = next(s for s in chain.stages if s.id == sweep_cfg["stage_x"])
+                fx_opts = {f[0]: f[1] for f in eligible_sweep_fields(sx)}
+                if sweep_cfg["field_x"] not in fx_opts:
+                    sweep_cfg["field_x"] = next(iter(fx_opts))
+
+                if sweep_cfg["stage_y"] not in stage_opts:
+                    keys = list(stage_opts.keys())
+                    sweep_cfg["stage_y"] = keys[1] if len(keys) > 1 else keys[0]
+                sy = next(s for s in chain.stages if s.id == sweep_cfg["stage_y"])
+                fy_opts = {f[0]: f[1] for f in eligible_sweep_fields(sy)}
+                if sweep_cfg["field_y"] not in fy_opts:
+                    sweep_cfg["field_y"] = next(iter(fy_opts))
+
+                with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
+                    ui.select(
+                        options={"1d": "Guided 1D Sweep", "2d": "2D Pareto Sweep"},
+                        value=sweep_cfg["mode"],
+                        label="Sweep Mode",
+                        on_change=lambda e: (sweep_cfg.__setitem__("mode", str(e.value)), sweep_controls.refresh()),
+                    ).props("outlined dense").classes("w-40")
+                    ui.select(
+                        options=stage_opts,
+                        value=sweep_cfg["stage_x"],
+                        label="X Stage",
+                        on_change=lambda e: (sweep_cfg.__setitem__("stage_x", str(e.value)), sweep_controls.refresh()),
+                    ).props("outlined dense").classes("w-40")
+                    ui.select(
+                        options=fx_opts,
+                        value=sweep_cfg["field_x"],
+                        label="X Parameter",
+                        on_change=lambda e: sweep_cfg.__setitem__("field_x", str(e.value)),
+                    ).props("outlined dense").classes("w-44")
+                    ui.number("X Min", value=sweep_cfg["min_x"], step=1.0, on_change=lambda e: sweep_cfg.__setitem__("min_x", float(e.value or 0.0))).props("outlined dense").classes("w-24")
+                    ui.number("X Max", value=sweep_cfg["max_x"], step=1.0, on_change=lambda e: sweep_cfg.__setitem__("max_x", float(e.value or 10.0))).props("outlined dense").classes("w-24")
+                    ui.number("Pts", value=sweep_cfg["steps_x"], min=2, max=101, step=1, on_change=lambda e: sweep_cfg.__setitem__("steps_x", int(e.value or 11))).props("outlined dense").classes("w-20")
+                    ui.button("Run Sweep", icon="play_arrow", on_click=_run_sweep).props("unelevated color=primary dense")
+
+                if sweep_cfg["mode"] == "2d":
+                    with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
+                        ui.select(options=stage_opts, value=sweep_cfg["stage_y"], label="Y Stage", on_change=lambda e: (sweep_cfg.__setitem__("stage_y", str(e.value)), sweep_controls.refresh())).props("outlined dense").classes("w-40")
+                        ui.select(options=fy_opts, value=sweep_cfg["field_y"], label="Y Parameter", on_change=lambda e: sweep_cfg.__setitem__("field_y", str(e.value))).props("outlined dense").classes("w-44")
+                        ui.number("Y Min", value=sweep_cfg["min_y"], step=1.0, on_change=lambda e: sweep_cfg.__setitem__("min_y", float(e.value or 0.0))).props("outlined dense").classes("w-24")
+                        ui.number("Y Max", value=sweep_cfg["max_y"], step=1.0, on_change=lambda e: sweep_cfg.__setitem__("max_y", float(e.value or 10.0))).props("outlined dense").classes("w-24")
+                        ui.number("Y Pts", value=sweep_cfg["steps_y"], min=2, max=51, step=1, on_change=lambda e: sweep_cfg.__setitem__("steps_y", int(e.value or 7))).props("outlined dense").classes("w-20")
+                        ui.select(
+                            options={"nf_ieee_db": "NF (dB)", "iip3_dbm": "IIP3 (dBm)", "sfdr3_thermal_db": "SFDR3 (dB)"},
+                            value=sweep_cfg["metric_2d"],
+                            label="2D Metric",
+                            on_change=lambda e: (sweep_cfg.__setitem__("metric_2d", str(e.value)), _update_sweep_plot()),
+                        ).props("outlined dense").classes("w-36")
+
+                if sweep_cfg["mode"] == "1d" and session.is_guided_sweep_current(sl.slot_id) and sl.last_sweep_result is not None:
+                    sw = sl.last_sweep_result
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2 mb-2"):
+                        ui.label(f"Sweep {sl.last_sweep_axis}: {sw.values.size} pts").classes("text-xs font-semibold")
+                        ui.number("Point Idx", value=sweep_cfg["point_idx"], min=0, max=max(0, sw.values.size - 1), step=1, on_change=lambda e: sweep_cfg.__setitem__("point_idx", int(e.value or 0))).props("outlined dense").classes("w-24")
+                        ui.button("Preview Point", on_click=_preview_1d_point).props("outline dense size=sm no-caps")
+                        if session.is_preview_current(sl.slot_id):
+                            assert sl.pending_preview is not None
+                            ui.badge(sl.pending_preview["description"], color="info").props("outline dense")
+                            ui.button("Adopt Preview", icon="check", on_click=_adopt_preview).props("unelevated color=positive dense size=sm no-caps")
+
+            sweep_controls_ref["refresh"] = sweep_controls.refresh
+            sweep_controls()
+            sweep_plot = ui.plotly(plot_empty_state("1D / 2D Sweep", "Click Run Sweep to explore parameter trade-offs.")).classes("w-full")
+
+        with ui.tab_panel(t_lvl).classes("p-0"):
+            @ui.refreshable
+            def leveler_panel() -> None:
+                sl = session.active_slot
+                if sl is None:
+                    return
+                opts = session.tunable_level_stage_options(sl.slot_id)
+                if not opts:
+                    ui.label("No tunable LNA/DSA stages available in active chain.").classes("text-xs text-slate-500")
+                    return
+                if level_cfg["stage_id"] not in opts:
+                    level_cfg["stage_id"] = next(iter(opts))
+                with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
+                    ui.select(
+                        options={k: f"{k} ({v})" for k, v in opts.items()},
+                        value=level_cfg["stage_id"],
+                        label="Tunable Stage",
+                        on_change=lambda e: level_cfg.__setitem__("stage_id", str(e.value)),
+                    ).props("outlined dense").classes("w-48")
+                    ui.number("Target Chain Gain (dB)", value=level_cfg["target_gain_db"], step=1.0, on_change=lambda e: level_cfg.__setitem__("target_gain_db", float(e.value or 25.0))).props("outlined dense").classes("w-40")
+                    ui.button("Level Gain (Preview)", icon="tune", on_click=_run_leveler).props("unelevated color=primary dense no-caps")
+                    ui.button("Synthesize DSA Distribution", icon="auto_fix_high", on_click=_run_synth).props("outline color=deep-purple dense no-caps")
+
+                if session.is_preview_current(sl.slot_id) and sl.pending_preview is not None:
+                    with ui.card().classes("w-full bg-emerald-50 border border-emerald-200 p-2.5"):
+                        ui.label(sl.pending_preview["title"]).classes("text-xs font-bold text-emerald-950")
+                        ui.label(sl.pending_preview["description"]).classes("text-xs text-emerald-900")
+                        ui.button("Adopt Candidate Chain", icon="check", on_click=_adopt_preview).props("unelevated color=positive dense size=sm no-caps mt-1")
+
+            leveler_panel_ref["refresh"] = leveler_panel.refresh
+            leveler_panel()
+
+    def refresh() -> None:
+        if ctx.active_workspace != "optimize":
+            return
+        if subtab_state["value"] == "compare":
+            compare_refresh_fn()
+        elif subtab_state["value"] == "sweep":
+            sweep_controls.refresh()
+            _update_sweep_plot()
+        elif subtab_state["value"] == "leveler":
+            leveler_panel.refresh()
+
+    return refresh

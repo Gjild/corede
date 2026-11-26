@@ -49,7 +49,7 @@ from corede.engine.spurs import analyze_spurs
 from corede.render.plots import _per_stage_level_traces
 from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_limits
 from corede.render.tables import build_stage_table
-from corede.ui.app import WorkbenchState
+from corede.ui.session import WorkbenchSession
 
 
 # ---------------------------------------------------------------------------
@@ -632,45 +632,56 @@ def test_worst_case_corner_attribution_closure_matches_winning_corners() -> None
 # ---------------------------------------------------------------------------
 def test_workbench_state_invalidates_mc_and_tornado_cache_on_numeric_edits() -> None:
     """Editing numeric chain parameters (same chain.name) or conservatism must invalidate MC/Tornado caches."""
-    presets = get_presets()
-    preset_name = "Direct-RF Shelter LNA (L/S-Band)"
-    base_chain, spec, freqs = presets[preset_name]
-    freqs_small = freqs[:3]
-
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=preset_name,
-        chain=base_chain.model_copy(deep=True),
-        baseline_chain=base_chain.model_copy(deep=True),
-        spec=spec,
-        freqs_hz=freqs_small,
+    session = WorkbenchSession()
+    slot = session.open_preset("Direct-RF Shelter LNA (L/S-Band)", evaluate=False)
+    session.update_doc(
+        slot.slot_id,
+        lambda doc: doc.model_copy(
+            update={"scenario": doc.scenario.model_copy(update={"freqs_hz": list(doc.scenario.freqs_hz[:3])})}
+        ),
+        remember_undo=False,
     )
-    state.recompute()
-    assert state.result is not None and state.mc_result is not None and state.tornado_result is not None
+    session.evaluate_slot_sync(slot.slot_id)
+    caches = session.ensure_domain(slot.slot_id, "signoff")
+    assert slot.last_cascade is not None and caches.mc is not None and caches.tornado is not None
 
-    mds_casc_1 = float(np.max(state.result.mds_rbw_dbm))
-    mds_mc_1 = float(state.mc_result.distributions["MDS"].nominal)
+    mds_casc_1 = float(np.max(slot.last_cascade.mds_rbw_dbm))
+    mds_mc_1 = float(caches.mc.distributions["MDS"].nominal)
     assert mds_mc_1 == pytest.approx(mds_casc_1, abs=1e-6)
-    # Spec-derived limits (MDS, SFDR3) must yield numeric yield_pct on state.mc_result
-    assert state.mc_result.distributions["MDS"].yield_pct is not None
+    # Spec-derived limits (MDS, SFDR3) must yield numeric yield_pct on caches.mc
+    assert caches.mc.distributions["MDS"].yield_pct is not None
 
-    # Mutate chain.rbw_hz by 10x while keeping IDENTICAL chain.name
-    state.chain = state.chain.model_copy(update={"rbw_hz": state.chain.rbw_hz * 10.0})
-    old_mc_key = state.mc_cache_key
-    state.recompute()
-    assert state.mc_cache_key != old_mc_key
-    mds_casc_2 = float(np.max(state.result.mds_rbw_dbm))
-    mds_mc_2 = float(state.mc_result.distributions["MDS"].nominal)
+    # Mutate rbw_hz by 10x while keeping IDENTICAL chain.name
+    old_mc_key = caches.keys["mc"]
+    session.update_scenario_bw(
+        slot.slot_id,
+        rbw_hz=float(slot.doc.scenario.rbw_hz) * 10.0,
+        rtbw_hz=float(slot.doc.scenario.rtbw_hz),
+        snr_min_db=float(slot.doc.scenario.snr_min_db),
+    )
+    session.evaluate_slot_sync(slot.slot_id)
+    caches = session.ensure_domain(slot.slot_id, "signoff")
+    assert caches.keys["mc"] != old_mc_key
+    assert slot.last_cascade is not None and caches.mc is not None
+    mds_casc_2 = float(np.max(slot.last_cascade.mds_rbw_dbm))
+    mds_mc_2 = float(caches.mc.distributions["MDS"].nominal)
     assert mds_casc_2 - mds_casc_1 == pytest.approx(10.0, abs=1e-6)
     assert mds_mc_2 - mds_mc_1 == pytest.approx(10.0, abs=1e-6)
 
     # Toggling conservatism preset also invalidates both caches
-    old_torn_key = state.tornado_cache_key
-    state.conservatism = ConservatismConfig.worst_case_revA()
-    state.recompute()
-    assert state.tornado_cache_key != old_torn_key
-    assert state.mc_result.distributions["NF_IEEE"].nominal == pytest.approx(
-        float(np.max(state.result.nf_ieee_db)), abs=1e-6
+    old_torn_key = caches.keys["tornado"]
+    session.update_doc(
+        slot.slot_id,
+        lambda doc: doc.model_copy(
+            update={"scenario": doc.scenario.model_copy(update={"conservatism": ConservatismConfig.worst_case_revA()})}
+        ),
+    )
+    session.evaluate_slot_sync(slot.slot_id)
+    caches = session.ensure_domain(slot.slot_id, "signoff")
+    assert caches.keys["tornado"] != old_torn_key
+    assert slot.last_cascade is not None and caches.mc is not None
+    assert caches.mc.distributions["NF_IEEE"].nominal == pytest.approx(
+        float(np.max(slot.last_cascade.nf_ieee_db)), abs=1e-6
     )
 
 

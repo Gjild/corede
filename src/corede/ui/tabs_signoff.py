@@ -1,0 +1,275 @@
+"""Workspace 5 — Sign-Off & Export (Governing vs. Diagnostic Compliance, MC, Tornado, Rails, EVB, Reports & Code).
+
+Zero RF physics math: delegates strictly to ``WorkbenchSession``, ``corede.engine``, and ``corede.render``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from nicegui import ui
+
+from corede.engine import (
+    ComplianceStatus,
+    export_tuning_snapshot_yaml,
+    generate_override_snippet,
+)
+from corede.render import (
+    format_supply_rail_table_html,
+    plot_empty_state,
+    plot_monte_carlo_distributions,
+    plot_tornado_risk,
+    render_chain_svg,
+    render_system_svg,
+)
+from corede.ui.toolbar import WorkbenchUIContext
+from corede.ui.workspace_io import safe_filename
+
+
+def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
+    """Build Workspace 5 (Sign-Off & Export) and return its refresh callback."""
+    session = ctx.session
+    tornado_plot: ui.plotly | None = None
+    mc_plot: ui.plotly | None = None
+
+    @ui.refreshable
+    def signoff_controls_and_tables() -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        audit = sl.doc.effective_audit_settings
+        caches = session.ensure_domain(sl.slot_id, "signoff")
+        comp = caches.signoff_compliance
+
+        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-2"):
+            with ui.row().classes("items-center gap-2 flex-wrap"):
+                ui.select(
+                    options=["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS"],
+                    value=audit.reva_target_metric,
+                    label="Tornado Metric",
+                    on_change=lambda e: (
+                        session.update_audit_settings(sl.slot_id, reva_target_metric=str(e.value)),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                ).props("outlined dense").classes("w-36")
+                ui.number(
+                    "MC Trials",
+                    value=int(audit.mc_trials),
+                    min=20,
+                    max=5000,
+                    step=100,
+                    on_change=lambda e: (
+                        session.update_audit_settings(sl.slot_id, mc_trials=max(20, int(e.value or 200)))
+                        if e.value is not None
+                        else None,
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                ).props("outlined dense").classes("w-28")
+                ui.switch(
+                    "Synthetic Demo EVB Overlay",
+                    value=bool(audit.evb_overlay_enabled),
+                    on_change=lambda e: (
+                        session.update_audit_settings(sl.slot_id, evb_overlay_enabled=bool(e.value)),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                )
+                ui.switch(
+                    "De-embed 2x Thru",
+                    value=bool(audit.evb_deembed_enabled),
+                    on_change=lambda e: (
+                        session.update_audit_settings(sl.slot_id, evb_deembed_enabled=bool(e.value)),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                )
+            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                ui.button(
+                    "Run MC (N=1000)",
+                    icon="casino",
+                    on_click=lambda: (
+                        session.update_audit_settings(sl.slot_id, mc_trials=1000),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                ).props("unelevated color=primary dense no-caps")
+                ui.button(
+                    "Download PDR/CDR HTML Report",
+                    icon="picture_as_pdf",
+                    on_click=ctx.on_download_report,
+                ).props("unelevated color=deep-purple dense no-caps")
+
+        if caches.evb_span_notice:
+            ui.label(caches.evb_span_notice).classes(
+                "text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-2 py-1 mb-2"
+            )
+
+        # Unified Governing Targets vs. Diagnostic Audits
+        if comp is not None:
+            st = comp.overall_status
+            st_col = (
+                "positive"
+                if st == ComplianceStatus.PASS
+                else ("negative" if st in (ComplianceStatus.FAIL, ComplianceStatus.INVALID) else "warning")
+            )
+            with ui.row().classes("w-full items-center gap-2 mb-1"):
+                ui.label("Governing Targets Compliance").classes("text-sm font-bold text-slate-900")
+                ui.badge(st.value, color=st_col).props("dense")
+
+            gov_rows = comp.governing_rows
+            if gov_rows:
+                g_data = [
+                    {
+                        "metric": r.metric,
+                        "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
+                        "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
+                        "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
+                        "yield": f"{r.yield_pct:.1f}%" if r.yield_pct is not None else "-",
+                        "status": r.status.value,
+                        "conditions": r.evaluated_conditions,
+                    }
+                    for r in gov_rows
+                ]
+                g_cols = [
+                    {"name": "metric", "label": "Target", "field": "metric", "align": "left"},
+                    {"name": "limit", "label": "Limit", "field": "limit", "align": "right"},
+                    {"name": "nominal", "label": "Nominal", "field": "nominal", "align": "right"},
+                    {"name": "margin", "label": "Margin", "field": "margin", "align": "right"},
+                    {"name": "yield", "label": "MC Yield", "field": "yield", "align": "right"},
+                    {"name": "status", "label": "Status", "field": "status", "align": "center"},
+                    {"name": "conditions", "label": "Evaluated Conditions", "field": "conditions", "align": "left"},
+                ]
+                ui.table(columns=g_cols, rows=g_data, row_key="metric", pagination={"rowsPerPage": 0}).props(
+                    "flat bordered dense hide-bottom wrap-cells"
+                ).classes("w-full mb-2")
+            else:
+                ui.label("No governing targets enabled (promote any diagnostic audit below to govern overall_status).").classes(
+                    "text-xs text-slate-600 mb-2"
+                )
+
+            diag_rows = comp.diagnostic_rows
+            if diag_rows:
+                ui.label("Diagnostic Audits (Advisory — Not Governing Overall Verdict)").classes(
+                    "text-sm font-bold text-slate-800 mt-1"
+                )
+                d_data = [
+                    {
+                        "metric": r.metric,
+                        "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
+                        "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
+                        "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
+                        "status": r.status.value,
+                        "note": r.note or r.evidence_status,
+                    }
+                    for r in diag_rows
+                ]
+                d_cols = [
+                    {"name": "metric", "label": "Audit Metric", "field": "metric", "align": "left"},
+                    {"name": "limit", "label": "Default Limit", "field": "limit", "align": "right"},
+                    {"name": "nominal", "label": "Nominal", "field": "nominal", "align": "right"},
+                    {"name": "margin", "label": "Margin", "field": "margin", "align": "right"},
+                    {"name": "status", "label": "Status", "field": "status", "align": "center"},
+                    {"name": "note", "label": "Evidence / Note", "field": "note", "align": "left"},
+                    {"name": "promote", "label": "Action", "field": "promote", "align": "center"},
+                ]
+                d_tbl = ui.table(columns=d_cols, rows=d_data, row_key="metric", pagination={"rowsPerPage": 0}).props(
+                    "flat bordered dense hide-bottom wrap-cells"
+                ).classes("w-full mb-2")
+                d_tbl.add_slot(
+                    "body-cell-promote",
+                    """
+                    <q-td :props="props">
+                      <q-btn flat dense no-caps size="sm" color="primary" label="Promote to Governing Target"
+                        @click="$parent.$emit('promote', props.row.metric)" />
+                    </q-td>
+                    """,
+                )
+                d_tbl.on(
+                    "promote",
+                    lambda e: (
+                        session.promote_diagnostic_target(sl.slot_id, str(e.args)),
+                        ctx.on_slot_mutated(sl.slot_id),
+                        ui.notify(f"Promoted {e.args} to Governing Targets.", type="positive"),
+                    ),
+                )
+
+        if caches.rail_rollup is not None:
+            with ui.expansion("DC Supply-Rail Power-Tree & Regulator Loss Rollup", value=False).classes("w-full mt-1"):
+                ui.html(format_supply_rail_table_html(caches.rail_rollup), sanitize=False).classes("w-full overflow-x-auto")
+
+    @ui.refreshable
+    def exports_and_svg_panel() -> None:
+        sl = session.active_slot
+        if sl is None or sl.last_cascade is None:
+            return
+        chain = sl.last_resolved_chain or sl.doc.chain
+        base_chain = sl.source_preset_chain or sl.pinned_baseline_chain or sl.doc.chain
+        snippet = generate_override_snippet(
+            base_chain,
+            chain,
+            source_label=f"Source: {sl.source_preset_name or sl.doc.name}",
+        )
+
+        def _export_eval(fmt: str) -> None:
+            try:
+                j_txt, c_txt, base = session.export_active_evaluation(sl.slot_id)
+                if fmt == "json":
+                    ui.download(j_txt.encode("utf-8"), filename=f"{base}.results.json")
+                else:
+                    ui.download(c_txt.encode("utf-8"), filename=f"{base}.results.csv")
+            except Exception as exc:
+                ui.notify(str(exc), type="negative")
+
+        with ui.expansion("Exports, Schematics (SVG) & Python .model_copy Override", value=False).classes("w-full mt-2"):
+            with ui.row().classes("gap-2 flex-wrap mb-2"):
+                ui.button("Export Evaluation JSON", icon="code", on_click=lambda: _export_eval("json")).props("outline dense no-caps")
+                ui.button("Export Evaluation CSV", icon="table_view", on_click=lambda: _export_eval("csv")).props("outline dense no-caps")
+                ui.button(
+                    "Export YAML Snapshot",
+                    icon="description",
+                    on_click=lambda: ui.download(
+                        export_tuning_snapshot_yaml(chain, base_chain=base_chain).encode("utf-8"),
+                        filename=safe_filename(sl.doc.name, "_snapshot.yaml"),
+                    ),
+                ).props("outline dense no-caps")
+                ui.button(
+                    "Copy Python .model_copy Override",
+                    icon="content_copy",
+                    on_click=lambda: (
+                        ui.run_javascript(f"navigator.clipboard?.writeText({snippet!r})"),
+                        ui.notify("Copied Python .model_copy override snippet.", type="positive"),
+                    ),
+                ).props("outline dense no-caps color=primary")
+                sys_svg = render_system_svg(chain, result=sl.last_cascade, freq_idx=sl.freq_idx)
+                act_svg = render_chain_svg(
+                    chain, sl.last_cascade, freq_idx=sl.freq_idx, max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm)
+                )
+                ui.button(
+                    "Download System SVG",
+                    icon="download",
+                    on_click=lambda: ui.download(sys_svg.encode("utf-8"), filename=safe_filename(sl.doc.name, "_system.svg")),
+                ).props("outline dense no-caps")
+                ui.button(
+                    "Download Active Path SVG",
+                    icon="download",
+                    on_click=lambda: ui.download(act_svg.encode("utf-8"), filename=safe_filename(sl.doc.name, "_active.svg")),
+                ).props("outline dense no-caps")
+            ui.code(snippet, language="python").classes("w-full text-xs")
+            ui.html(sys_svg, sanitize=False).classes("w-full overflow-x-auto mt-2")
+
+    signoff_controls_and_tables()
+    tornado_plot = ui.plotly(plot_empty_state("OAT Tornado Risk Register", "Open Sign-Off tab to evaluate.")).classes("w-full mt-2")
+    mc_plot = ui.plotly(plot_empty_state("Monte Carlo Yield Distributions", "Open Sign-Off tab to evaluate.")).classes("w-full mt-2")
+    exports_and_svg_panel()
+
+    def refresh() -> None:
+        sl = session.active_slot
+        if sl is None or ctx.active_workspace != "signoff":
+            return
+        signoff_controls_and_tables.refresh()
+        exports_and_svg_panel.refresh()
+        caches = session.ensure_domain(sl.slot_id, "signoff")
+        if tornado_plot is not None and caches.tornado is not None:
+            tornado_plot.update_figure(plot_tornado_risk(caches.tornado))
+        if mc_plot is not None and caches.mc is not None:
+            mc_plot.update_figure(plot_monte_carlo_distributions(caches.mc))
+
+    return refresh

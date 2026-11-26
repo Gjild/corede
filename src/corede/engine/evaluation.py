@@ -127,6 +127,7 @@ class SharedEvaluationRecord(BaseModel):
     array_summary: ArrayEvaluationSummary
     metrics: dict[str, MetricSeriesRecord] = Field(default_factory=dict)
     target_rows: list[ComplianceRow] = Field(default_factory=list)
+    diagnostic_rows: list[ComplianceRow] = Field(default_factory=list)
     overall_status: ComplianceStatus = ComplianceStatus.UNEVALUATED
     warnings: list[AuditWarning] = Field(default_factory=list)
     stage_evidence_summary: list[StageEvidenceSummary] = Field(default_factory=list)
@@ -237,6 +238,11 @@ def evaluate_design_with_details(
     mode: Literal["guided", "legacy"] = "guided",
     scratch_root: Path | str | None = None,
     forced_eval_grid_hz: np.ndarray | None = None,
+    spur_result: Any | None = None,
+    lpi_result: Any | None = None,
+    mc_result: Any | None = None,
+    rail_rollup: Any | None = None,
+    include_diagnostics: bool = True,
 ) -> tuple[SharedEvaluationRecord, CascadeResult, CoherenceResult, ADCInterfaceResult | None, ComplianceResult]:
     """Run the canonical resolved evaluation and return both the SharedEvaluationRecord and raw solver results."""
     eff_scenario = scenario_override or doc.scenario
@@ -388,13 +394,8 @@ def evaluate_design_with_details(
     channel_array = doc.coherence.to_channel_array(eval_chain, array_id=f"{doc.design_id}_array")
     if eff_scenario.coherence_temp_corners_c is not None and len(eff_scenario.coherence_temp_corners_c) > 0:
         eff_coh_corners: tuple[float, ...] = tuple(float(t) for t in eff_scenario.coherence_temp_corners_c)
-    elif mode == "guided":
-        t_coh_nom = float(eff_scenario.temp_c if eff_scenario.temp_c is not None else cfg_eval.temp_nom_c)
-        eff_coh_corners = (t_coh_nom,)
-    elif eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 0:
-        eff_coh_corners = tuple(float(t) for t in eff_scenario.temp_corners_c)
     else:
-        eff_coh_corners = (float(eff_scenario.temp_c if eff_scenario.temp_c is not None else cfg_eval.temp_nom_c),)
+        eff_coh_corners = tuple(float(t) for t in casc.evaluated_temp_corners_c)
 
     if len(eff_coh_corners) > 1:
         coh_list = [
@@ -435,47 +436,66 @@ def evaluate_design_with_details(
             conservatism=cfg_eval,
         )
 
-    # Scoped compliance
+    # Unified governing vs. diagnostic compliance
     enabled_list = list(eff_reqs.enabled_targets)
-    if mode == "guided":
-        guided_enabled = [t for t in enabled_list if t in GUIDED_EVALUATED_TARGETS]
-        extra_disabled = [t for t in enabled_list if t not in GUIDED_EVALUATED_TARGETS]
-    else:
-        guided_enabled = enabled_list
-        extra_disabled = []
-
     comp = evaluate_compliance(
         eval_chain,
         ev_grid,
         spec=eff_reqs.spec,
         cascade_result=casc,
+        mc_result=mc_result,
+        rail_rollup=rail_rollup,
+        spur_result=spur_result,
+        lpi_result=lpi_result,
         conservatism=cfg_eval,
         max_blocker_dbm=eff_scenario.max_blocker_dbm,
-        enabled_targets=set(guided_enabled),
+        enabled_targets=set(enabled_list),
         target_temp_scopes_c=eff_reqs.target_temp_scopes_c or None,
         coherence_result=coh,
         rf_delay_phase_limit_deg=eff_reqs.max_rf_delay_phase_deg,
         rf_delay_rtbw_hz=eff_reqs.rf_delay_rtbw_hz,
-        require_evidenced_for_unqualified_pass=True,
+        require_evidenced_for_unqualified_pass=(mode == "guided"),
+        include_diagnostics=include_diagnostics,
     )
 
-    all_rows = list(comp.rows)
-    for out_t in extra_disabled:
-        all_rows.append(
-            ComplianceRow(
-                metric=out_t,
-                operator="<=",
-                limit=None,
-                unit="n/a",
-                margin_unit="n/a",
-                status=ComplianceStatus.UNEVALUATED,
-                evaluated_conditions="Not in guided Milestone 1 set",
-                required_conditions="Enabled on DesignRequirements",
-                evidence_status="OUTSIDE_GUIDED_SET",
-                evidence_qualification="incomplete",
-                note=f"Target '{out_t}' is outside the guided Milestone 1 evaluation set.",
+    gov_rows: list[ComplianceRow] = []
+    for row in comp.governing_rows:
+        if (
+            mode == "guided"
+            and row.status == ComplianceStatus.UNEVALUATED
+            and row.metric not in GUIDED_EVALUATED_TARGETS
+            and "outside the guided" not in (row.note or "")
+        ):
+            base_note = (row.note or "").strip()
+            suffix = "Target is outside the guided core solver; run the corresponding audit to evaluate."
+            row = row.model_copy(
+                update={
+                    "note": f"{base_note} ({suffix})" if base_note else suffix,
+                }
             )
-        )
+        gov_rows.append(row)
+
+    present_gov = {r.metric for r in gov_rows}
+    for out_t in enabled_list:
+        if out_t not in present_gov:
+            gov_rows.append(
+                ComplianceRow(
+                    metric=out_t,
+                    operator="<=",
+                    limit=None,
+                    unit="n/a",
+                    margin_unit="n/a",
+                    status=ComplianceStatus.UNEVALUATED,
+                    role="governing",
+                    evaluated_conditions="No configured limit on RequirementSpec",
+                    required_conditions="Enabled on DesignRequirements",
+                    evidence_status="NO_LIMIT_CONFIGURED",
+                    evidence_qualification="incomplete",
+                    note=f"Target '{out_t}' is outside the guided core evaluation set or has no configured limit.",
+                )
+            )
+    diag_rows = list(comp.diagnostic_rows)
+    comp = comp.model_copy(update={"rows": [*gov_rows, *diag_rows]})
 
     # Metric series records
     freqs_list = [float(f) for f in ev_grid]
@@ -785,7 +805,8 @@ def evaluate_design_with_details(
         evaluated_grid_hz=freqs_list,
         array_summary=array_summary,
         metrics=metrics,
-        target_rows=all_rows,
+        target_rows=gov_rows,
+        diagnostic_rows=diag_rows,
         overall_status=comp.overall_status,
         warnings=dedup_w,
         stage_evidence_summary=_resolve_stage_evidence_summary(eval_chain, casc),

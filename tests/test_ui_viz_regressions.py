@@ -65,42 +65,59 @@ from corede.render import (
     render_multichannel_system_svg,
     render_system_svg,
 )
-from corede.ui.app import WorkbenchState, _safe_filename
+from corede.ui.session import WorkbenchSession
+from corede.ui.workspace_io import safe_filename
 
 
 def test_elint_preset_and_dynamic_channel_counts_never_crash_coherence() -> None:
     """Switching to Dual-Superhet ELINT and varying N channels must never crash coherence and must evaluate ELINT_MDS."""
-    presets = {**get_presets(), **get_elint_presets()}
-    elint_name = next(k for k in presets if "ELINT" in k)
-    ch, spec, freqs = presets[elint_name]
-    freqs_small = freqs[:4]
+    elint_presets = get_elint_presets()
+    elint_name = next(k for k in elint_presets if "ELINT" in k)
 
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=elint_name,
-        chain=ch,
-        baseline_chain=ch,
-        spec=spec,
-        freqs_hz=freqs_small,
-        freq_idx=1,
+    session = WorkbenchSession()
+    slot = session.open_preset(elint_name, evaluate=False)
+    session.update_doc(
+        slot.slot_id,
+        lambda doc: doc.model_copy(
+            update={
+                "scenario": doc.scenario.model_copy(update={"freqs_hz": list(doc.scenario.freqs_hz[:4])}),
+                "reference_view": doc.reference_view.model_copy(update={"freq_idx": 1}),
+            }
+        ),
+        remember_undo=False,
     )
-    state.recompute(full=True)
-    assert not state.tab_errors
-    assert state.coherence_result is not None
-    assert state.result is not None and state.result.mds_elint_dbm is not None
-    assert state.compliance_result is not None
-    elint_row = state.compliance_result.row_by_metric("ELINT_MDS")
+    assert session.evaluate_slot_sync(slot.slot_id) is True
+    caches = session.ensure_domain(slot.slot_id, "signoff")
+    assert not caches.errors
+    assert slot.last_coherence is not None
+    assert slot.last_cascade is not None and slot.last_cascade.mds_elint_dbm is not None
+    assert caches.signoff_compliance is not None
+    elint_row = caches.signoff_compliance.row_by_metric("ELINT_MDS")
     assert elint_row is not None
     assert elint_row.status != ComplianceStatus.UNEVALUATED
 
     # Vary N channels dynamically across 1, 2, 4, 5, 8 (must resize LOTrees cleanly)
-    state.df_n_antennas = 8
     for n_ch in (1, 2, 4, 5, 8):
-        state.df_n_channels = n_ch
-        state.ensure_domain("coherence", force=True)
-        assert "coherence" not in state.tab_errors
-        assert state.coherence_result is not None
-        assert state.channel_array is not None and state.channel_array.n_channels == n_ch
+        session.update_doc(
+            slot.slot_id,
+            lambda doc, nc=n_ch: doc.model_copy(
+                update={
+                    "coherence": doc.coherence.model_copy(
+                        update={
+                            "n_antennas": 8,
+                            "n_channels": nc,
+                            "per_channel_clock_skew_ps": [0.0] * nc,
+                            "per_channel_rf_delay_s": [0.0] * nc,
+                        }
+                    )
+                }
+            ),
+        )
+        assert session.evaluate_slot_sync(slot.slot_id) is True
+        caches = session.ensure_domain(slot.slot_id, "coherence_extras")
+        assert "coherence_extras" not in caches.errors
+        assert slot.last_coherence is not None
+        assert caches.channel_array is not None and caches.channel_array.n_channels == n_ch
 
 
 def test_worst_corner_two_lna_headroom_catches_compression_and_tracks_corner() -> None:
@@ -247,24 +264,27 @@ def test_tornado_ordering_hover_and_all_plotly_subplot_layouts() -> None:
     assert comp_trace.yaxis == "y2"
 
     # Co-Site: independent X axes & NaN gaps (no -180 floor)
-    state_s6 = WorkbenchState(
-        presets=presets,
-        preset_name="Direct-RF Mast-Head LNA (L/S-Band)",
-        chain=ch_s6,
-        baseline_chain=ch_s6,
-        spec=spec_s6,
-        freqs_hz=f_s6_s,
-        freq_idx=2,
+    session_s6 = WorkbenchSession()
+    slot_s6 = session_s6.open_preset("Direct-RF Mast-Head LNA (L/S-Band)", evaluate=False)
+    session_s6.update_doc(
+        slot_s6.slot_id,
+        lambda doc: doc.model_copy(
+            update={
+                "scenario": doc.scenario.model_copy(update={"freqs_hz": [float(f) for f in f_s6_s]}),
+                "reference_view": doc.reference_view.model_copy(update={"freq_idx": 2}),
+            }
+        ),
+        remember_undo=False,
     )
-    state_s6.ensure_domain("cosite")
-    assert state_s6.cosite_result is not None and state_s6.active_lo is not None
-    fig_cs = plot_cosite_desense_breakdown(state_s6.cosite_result)
+    caches_s6 = session_s6.ensure_domain(slot_s6.slot_id, "cosite")
+    assert caches_s6.cosite is not None and caches_s6.active_lo is not None
+    fig_cs = plot_cosite_desense_breakdown(caches_s6.cosite)
     assert fig_cs.layout.uirevision == "constant"
     assert fig_cs.layout.xaxis.matches is None
     assert "Tuned RF" in (fig_cs.layout.xaxis.title.text or "")
     assert "Folded" in (fig_cs.layout.xaxis2.title.text or "")
 
-    fig_pll = plot_pll_phase_noise_mask(state_s6.active_lo, f_loop_sweep=[50e3, 200e3], scan_trade=state_s6.pll_trade_result)
+    fig_pll = plot_pll_phase_noise_mask(caches_s6.active_lo, f_loop_sweep=[50e3, 200e3], scan_trade=caches_s6.pll_trade)
     assert fig_pll.layout.uirevision == "constant"
     assert "Offset Frequency" in (fig_pll.layout.xaxis.title.text or "")
     assert "Loop Bandwidth" in (fig_pll.layout.xaxis2.title.text or "")
@@ -419,23 +439,27 @@ def test_report_identity_validation_dual_svgs_print_css_and_scenario_notes() -> 
         pfa=spec.pfa or 1e-6,
         n_pulses=spec.n_pulses or 1,
     )
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=elint_name,
-        chain=ch,
-        baseline_chain=ch,
-        spec=spec,
-        freqs_hz=f_small,
-        conservatism=cfg,
+    session = WorkbenchSession()
+    slot = session.open_preset(elint_name, evaluate=False)
+    session.update_doc(
+        slot.slot_id,
+        lambda doc: doc.model_copy(
+            update={
+                "scenario": doc.scenario.model_copy(
+                    update={"freqs_hz": [float(f) for f in f_small], "conservatism": cfg}
+                )
+            }
+        ),
+        remember_undo=False,
     )
-    state.ensure_domain("cosite")
+    caches = session.ensure_domain(slot.slot_id, "cosite")
     html_doc = generate_pdr_cdr_report(
         ch,
         f_small,
         spec=spec,
         conservatism=cfg,
         cascade_result=casc_ok,
-        cosite_result=state.cosite_result,
+        cosite_result=caches.cosite,
         allow_alternate_phase3_scenarios=True,
         max_blocker_dbm=-30.0,
         ref_freq_idx=0,
@@ -451,42 +475,33 @@ def test_report_identity_validation_dual_svgs_print_css_and_scenario_notes() -> 
 
 def test_workbench_hot_path_latency_cosite_profile_sync_and_boundaries() -> None:
     """Hot-path and display-slice updates must be fast (<100 ms), Co-Site profile loads defaults, and boundaries hold."""
-    presets = {**get_presets(), **get_elint_presets()}
     s6_name = "Direct-RF Mast-Head LNA (L/S-Band)"
-    ch, spec, freqs = presets[s6_name]
+    session = WorkbenchSession()
+    slot = session.open_preset(s6_name, evaluate=False)
 
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=s6_name,
-        chain=ch,
-        baseline_chain=ch,
-        spec=spec,
-        freqs_hz=freqs,
-        freq_idx=freqs.size // 2,
-    )
     t0 = time.perf_counter()
-    state.recompute_hot_path()
+    assert session.evaluate_slot_sync(slot.slot_id) is True
     hot_ms = (time.perf_counter() - t0) * 1e3
 
     t1 = time.perf_counter()
-    state.freq_idx = 0
-    state.recompute_display_slice()
+    session.reslice_display_view(slot.slot_id, freq_idx=0)
     slice_ms = (time.perf_counter() - t1) * 1e3
 
     assert hot_ms < 250.0, f"Hot-path cascade took {hot_ms:.1f} ms (expected well under 100 ms target)"
     assert slice_ms < 50.0, f"Display-slice refresh took {slice_ms:.1f} ms (expected <10 ms)"
 
     # Co-Site profile defaults must populate notch/blanking switches
-    state.apply_cosite_profile_defaults("Tactical Co-Site EW (C2 Blanked + Notched)")
-    assert state.cosite_notch_enabled is True
-    assert state.cosite_blanking_enabled is True
+    session.apply_cosite_profile_defaults(slot.slot_id, "Tactical Co-Site EW (C2 Blanked + Notched)")
+    audit = slot.doc.effective_audit_settings
+    assert audit.cosite_notch_enabled is True
+    assert audit.cosite_blanking_enabled is True
 
     # Sanitized filenames must exclude illegal Windows/POSIX characters
-    fname = _safe_filename("Dual-Superhet ELINT (17.2-18 GHz -> 6 GHz IF1 -> IF2)", "_pdr_cdr_report.html")
+    fname = safe_filename("Dual-Superhet ELINT (17.2-18 GHz -> 6 GHz IF1 -> IF2)", "_pdr_cdr_report.html")
     assert not any(c in fname for c in "<>:\"/\\|?* ")
     assert fname.endswith("_pdr_cdr_report.html")
 
-    # AST boundary audit: zero nicegui in engine/ and render/, zero np.log10 in ui/app.py
+    # AST boundary audit: zero nicegui in engine/ and render/, zero physics math in all ui/*.py
     repo_root = Path(__file__).resolve().parents[1]
     for pkg in ("engine", "render"):
         for pyf in (repo_root / "src" / "corede" / pkg).glob("*.py"):
@@ -497,94 +512,77 @@ def test_workbench_hot_path_latency_cosite_profile_sync_and_boundaries() -> None
                 elif isinstance(node, ast.ImportFrom) and node.module:
                     assert node.module.split(".")[0] != "nicegui", str(pyf)
 
-    ui_src = (repo_root / "src" / "corede" / "ui" / "app.py").read_text(encoding="utf-8")
-    assert "np.log10" not in ui_src
-    assert "math.log10" not in ui_src
-    assert "K_BOLTZMANN" not in ui_src
+    for pyf in (repo_root / "src" / "corede" / "ui").glob("*.py"):
+        ui_src = pyf.read_text(encoding="utf-8")
+        assert "np.log10" not in ui_src, str(pyf)
+        assert "math.log10" not in ui_src, str(pyf)
+        assert "K_BOLTZMANN" not in ui_src, str(pyf)
 
     # Supply rail table must distinguish NO LIMIT from OK
-    rail_rows = build_supply_rail_table(state.rail_rollup)
+    caches = session.ensure_domain(slot.slot_id, "rail_rollup")
+    assert caches.rail_rollup is not None
+    rail_rows = build_supply_rail_table(caches.rail_rollup)
     assert any(r["status"] == "NO LIMIT" for r in rail_rows[:-1])
 
 
 def test_sweep_request_identity_tracks_bounds_steps_and_mode_while_reslicing_freq() -> None:
     """Finding #2: Editing sweep bounds/steps/axes/mode must mark stored sweep stale; freq/2D metric stays fresh."""
-    presets = get_presets()
+    from corede.engine.identity import canonical_digest
+
     name = "Direct-RF Mast-Head LNA (L/S-Band)"
-    ch, spec, freqs = presets[name]
-    f_small = freqs[:4]
-
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=name,
-        chain=ch,
-        baseline_chain=ch,
-        spec=spec,
-        freqs_hz=f_small,
-        freq_idx=1,
+    session = WorkbenchSession()
+    slot = session.open_preset(name, evaluate=False)
+    session.update_doc(
+        slot.slot_id,
+        lambda doc: doc.model_copy(
+            update={"scenario": doc.scenario.model_copy(update={"freqs_hz": list(doc.scenario.freqs_hz[:4])})}
+        ),
+        remember_undo=False,
     )
-    state.recompute_hot_path()
-    sw = sweep(ch, ("lna1", "gain_db"), np.linspace(10.0, 30.0, 5), f_small, spec=spec)
-    state.sweep_stage_id = "lna1"
-    state.sweep_field = "gain_db"
-    state.sweep_min = 10.0
-    state.sweep_max = 30.0
-    state.sweep_steps = 5
-    state.sweep_2d_enabled = False
-    state.sweep_result = sw
-    state.sweep_source_key = state.current_sweep_request_key()
+    session.evaluate_slot_sync(slot.slot_id)
+    req_k = canonical_digest({"mode": "2d", "x": ("lna1", "gain_db", 10.0, 30.0, 5), "y": ("dsa1", "attenuation_db", 0.0, 10.0, 3)})
+    session.run_sweep_2d(
+        slot.slot_id,
+        ("lna1", "gain_db"),
+        np.linspace(10.0, 30.0, 5),
+        ("dsa1", "attenuation_db"),
+        np.linspace(0.0, 10.0, 3),
+        request_key=req_k,
+    )
+    assert session.is_sweep_2d_current(slot.slot_id, req_k) is True
+    # Frequency reslice does NOT invalidate stored sweep
+    session.reslice_display_view(slot.slot_id, freq_idx=0)
+    assert session.is_sweep_2d_current(slot.slot_id, req_k) is True
 
-    assert state.is_sweep_stale() is False
-    # Frequency reslice and 2D display metric do NOT invalidate stored sweep
-    state.freq_idx = 0
-    state.sweep_2d_metric = "iip3_dbm"
-    assert state.is_sweep_stale() is False
-
-    # Editing Max, Points, or toggling 2D mode MUST mark stale immediately
-    state.sweep_max = 35.0
-    assert state.is_sweep_stale() is True
-    state.sweep_max = 30.0
-    assert state.is_sweep_stale() is False
-
-    state.sweep_steps = 11
-    assert state.is_sweep_stale() is True
-    state.sweep_steps = 5
-    assert state.is_sweep_stale() is False
-
-    state.sweep_2d_enabled = True
-    assert state.is_sweep_stale() is True
+    # Editing Max, Points, or toggling mode MUST mark stale immediately
+    req_k_max = canonical_digest({"mode": "2d", "x": ("lna1", "gain_db", 10.0, 35.0, 5), "y": ("dsa1", "attenuation_db", 0.0, 10.0, 3)})
+    assert session.is_sweep_2d_current(slot.slot_id, req_k_max) is False
+    req_k_pts = canonical_digest({"mode": "2d", "x": ("lna1", "gain_db", 10.0, 30.0, 11), "y": ("dsa1", "attenuation_db", 0.0, 10.0, 3)})
+    assert session.is_sweep_2d_current(slot.slot_id, req_k_pts) is False
 
 
 def test_per_preset_drafts_preserved_and_override_decoupled_from_baseline_a() -> None:
-    """Finding #3: Edits persist per preset and Python override remains reproducible after Set Baseline A."""
-    presets = get_presets()
+    """Finding #3: Edits persist per slot and Python override remains reproducible relative to source_preset_chain."""
     name = "Direct-RF Mast-Head LNA (L/S-Band)"
-    ch, spec, freqs = presets[name]
+    session = WorkbenchSession()
+    slot = session.open_preset(name, evaluate=True)
+    assert slot.is_dirty is False
+    assert slot.source_preset_chain is not None
 
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=name,
-        chain=ch.model_copy(deep=True),
-        baseline_chain=ch.model_copy(deep=True),
-        spec=spec,
-        freqs_hz=freqs[:4],
+    lna1 = next(s for s in slot.doc.chain.stages if s.id == "lna1")
+    session.update_doc(
+        slot.slot_id,
+        lambda doc: doc.model_copy(
+            update={"chain": replace_stage(doc.chain, "lna1", lna1.model_copy(update={"gain_db": 27.25}))}
+        ),
     )
-    state.recompute_hot_path()
-    assert state.is_preset_dirty() is False
+    assert slot.is_dirty is True
 
-    lna1 = next(s for s in state.chain.stages if s.id == "lna1")
-    state.chain = replace_stage(state.chain, "lna1", lna1.model_copy(update={"gain_db": 27.25}))
-    state.recompute_hot_path()
-    assert state.is_preset_dirty() is True
-    assert name in state.preset_drafts
-    assert getattr(next(s for s in state.preset_drafts[name].stages if s.id == "lna1"), "gain_db") == pytest.approx(27.25)
-
-    # Re-baselining A to the edited chain must NOT erase edits from the source-preset Python export
-    state.baseline_chain = state.chain.model_copy(deep=True)
-    snippet = generate_override_snippet(state.source_preset_chain(), state.chain, source_label=f"Source Preset: {name}")
+    # Python export relative to source_preset_chain remains reproducible
+    snippet = generate_override_snippet(slot.source_preset_chain, slot.doc.chain, source_label=f"Source Preset: {name}")
     assert "27.25" in snippet
     assert "No changes relative to baseline" not in snippet
-    ns: dict[str, object] = {"chain": state.source_preset_chain().model_copy(deep=True)}
+    ns: dict[str, object] = {"chain": slot.source_preset_chain.model_copy(deep=True)}
     exec(compile(snippet, "<repro_override>", "exec"), ns)
     replayed = ns["chain"]
     assert isinstance(replayed, Chain)
@@ -613,39 +611,28 @@ def test_cross_band_oob_baseline_suppresses_improvement_and_reports_common_span(
 
 def test_aggregated_warnings_gated_by_eval_identity_with_provenance() -> None:
     """Finding #5: Prior-preset domain warnings must never leak into another preset or stale chain revision."""
-    presets = {**get_presets(), **get_elint_presets()}
     s6_name = "Direct-RF Mast-Head LNA (L/S-Band)"
-    ch_s6, spec_s6, f_s6 = presets[s6_name]
-    elint_name = next(k for k in presets if "ELINT" in k)
-    ch_el, spec_el, f_el = presets[elint_name]
+    elint_name = next(k for k in get_elint_presets())
 
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=s6_name,
-        chain=ch_s6.model_copy(deep=True),
-        baseline_chain=ch_s6,
-        spec=spec_s6,
-        freqs_hz=f_s6[:4],
-    )
-    state.recompute_hot_path()
-    state.ensure_domain("spurs")
-    assert state.spur_result is not None
+    session = WorkbenchSession()
+    slot_s6 = session.open_preset(s6_name, evaluate=True)
+    caches = session.ensure_domain(slot_s6.slot_id, "spurs")
+    assert caches.spurs is not None
 
     # Mutate chain without re-running spurs -> stale spur warnings must be gated out automatically
-    lna1 = next(s for s in state.chain.stages if s.id == "lna1")
-    state.chain = replace_stage(state.chain, "lna1", lna1.model_copy(update={"gain_db": 19.0}))
-    state.recompute_hot_path()
-    assert not any(src == "Spurs" for src, _, _ in state.tagged_warnings)
+    lna1 = next(s for s in slot_s6.doc.chain.stages if s.id == "lna1")
+    session.update_doc(
+        slot_s6.slot_id,
+        lambda doc: doc.model_copy(
+            update={"chain": replace_stage(doc.chain, "lna1", lna1.model_copy(update={"gain_db": 19.0}))}
+        ),
+    )
+    session.evaluate_slot_sync(slot_s6.slot_id)
+    assert not any(src == "Spurs" for src, _ in session.aggregated_warnings(slot_s6.slot_id))
 
-    # Switching to ELINT and clearing caches must contain zero Direct-RF lna1/lna2 stage warnings
-    state.preset_name = elint_name
-    state.chain = ch_el.model_copy(deep=True)
-    state.baseline_chain = ch_el
-    state.spec = spec_el
-    state.freqs_hz = f_el[:4]
-    state.clear_lazy_domain_caches()
-    state.recompute_hot_path()
-    assert all(w.stage_id not in ("lna1", "lna2") for w in state.warnings)
+    # Opening ELINT slot must contain zero Direct-RF lna1/lna2 stage warnings
+    slot_el = session.open_preset(elint_name, evaluate=True)
+    assert all(w.stage_id not in ("lna1", "lna2") for _, w in session.aggregated_warnings(slot_el.slot_id))
 
 
 def test_lpi_three_states_unevaluated_adc_kickback_vs_no_emitters_vs_evaluated() -> None:
@@ -716,18 +703,11 @@ def test_level_ladder_scopes_adc_to_load_plane_and_surfaces_composite_margin() -
 
 def test_auto_level_tunable_options_and_empty_state_uirevision() -> None:
     """Findings #9 & #10: Deleting dsa1 removes it from tunable leveler options; plot_empty_state keeps uirevision."""
-    presets = get_presets()
     name = "Direct-RF Mast-Head LNA (L/S-Band)"
-    ch, spec, freqs = presets[name]
-    state = WorkbenchState(
-        presets=presets,
-        preset_name=name,
-        chain=ch.model_copy(update={"stages": [s for s in ch.stages if s.id != "dsa1"]}),
-        baseline_chain=ch,
-        spec=spec,
-        freqs_hz=freqs[:4],
-    )
-    opts = state.tunable_level_stage_options()
+    session = WorkbenchSession()
+    slot = session.open_preset(name, evaluate=False)
+    session.delete_stage(slot.slot_id, "dsa1")
+    opts = session.tunable_level_stage_options(slot.slot_id)
     assert "dsa1" not in opts
     assert "lna1" in opts
     assert "gain_db" in opts["lna1"]
@@ -789,7 +769,8 @@ def test_print_wrapped_svgs_report_figure_captions_and_multichannel_shared_bus()
 
 def test_wrapping_stage_chain_threads_and_no_scroll_strip() -> None:
     """Stage chain wraps across rows with SVG signal threads instead of a fixed-height horizontal scroll strip."""
-    ui_src = (Path(__file__).resolve().parents[1] / "src" / "corede" / "ui" / "app.py").read_text(encoding="utf-8")
+    ui_dir = Path(__file__).resolve().parents[1] / "src" / "corede" / "ui"
+    ui_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted(ui_dir.glob("*.py")))
     assert "corede-stage-wrap" in ui_src
     assert "corede-stage-cards" in ui_src
     assert "corede-stage-threads" in ui_src

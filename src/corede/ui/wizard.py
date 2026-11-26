@@ -41,6 +41,18 @@ class _WizardDraft:
     n_points: int = 41
     linearity_mode: Literal["incoherent", "coherent"] = "incoherent"
     conservatism: Literal["nominal", "pdr_rss", "worst_case_revA"] = "nominal"
+    t_ant_mode: Literal[
+        "auto",
+        "ieee_290k",
+        "quiet_rural",
+        "rural",
+        "residential",
+        "city",
+        "urban",
+        "galactic",
+        "custom",
+    ] = "auto"
+    t_ant_custom_k: float = 290.0
 
     # Optional targets (blank / disabled by default -> zero verdict rows)
     enable_mds: bool = False
@@ -123,10 +135,34 @@ def open_new_design_wizard(
             }
         )
 
+    def _resolved_antenna() -> Antenna:
+        if draft.t_ant_mode == "auto":
+            mode: Literal[
+                "ieee_290k",
+                "quiet_rural",
+                "rural",
+                "residential",
+                "city",
+                "urban",
+                "galactic",
+                "custom",
+            ] = "residential" if float(draft.f_min_mhz) < 300.0 else "ieee_290k"
+        else:
+            mode = draft.t_ant_mode
+        return Antenna(
+            id="ant1",
+            name="Wideband RX Antenna",
+            vswr=2.0,
+            gain_type="ieee",
+            gain_db=2.0,
+            t_ant_mode=mode,
+            t_ant_custom_k=float(draft.t_ant_custom_k) if mode == "custom" else None,
+        )
+
     def _selected_chain() -> Chain:
         if draft.selected_arch_key == "manual":
             spec = _build_brief_spec()
-            ant = Antenna(id="ant1", name="RX Antenna", vswr=2.0, gain_type="ieee", gain_db=2.0)
+            ant = _resolved_antenna()
             adc = _pinned_adc_or_none() or create_generic_adc("adc1", fs_hz=max(3.0e9, 2.5 * spec.f_max_hz))
             return Chain(
                 name=draft.name.strip() or "Manual Design",
@@ -161,7 +197,7 @@ def open_new_design_wizard(
                     ui.input("Design Name", value=draft.name, on_change=lambda e: setattr(draft, "name", str(e.value or ""))).props(
                         "outlined dense"
                     ).classes("w-56")
-                    ui.number("f_min (MHz)", value=draft.f_min_mhz, min=0.1, step=50.0, on_change=lambda e: setattr(draft, "f_min_mhz", float(e.value or 0.1))).props(
+                    ui.number("f_min (MHz)", value=draft.f_min_mhz, min=0.1, step=50.0, on_change=lambda e: (setattr(draft, "f_min_mhz", float(e.value or 0.1)), tant_notice_box.refresh())).props(
                         "outlined dense"
                     ).classes("w-32")
                     ui.number("f_max (MHz)", value=draft.f_max_mhz, min=0.2, step=50.0, on_change=lambda e: setattr(draft, "f_max_mhz", float(e.value or 0.2))).props(
@@ -173,6 +209,44 @@ def open_new_design_wizard(
                     ui.number("RBW (kHz)", value=draft.rbw_khz, min=0.001, step=0.5, on_change=lambda e: setattr(draft, "rbw_khz", float(e.value or 1.0))).props(
                         "outlined dense"
                     ).classes("w-32")
+
+                @ui.refreshable
+                def tant_notice_box() -> None:
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1.5"):
+                        ui.select(
+                            options={
+                                "auto": "Auto (ITU-R P.372 <300 MHz, else 290 K)",
+                                "ieee_290k": "IEEE 290 K (Thermal Only)",
+                                "quiet_rural": "ITU-R P.372 Quiet Rural",
+                                "rural": "ITU-R P.372 Rural",
+                                "residential": "ITU-R P.372 Residential",
+                                "city": "ITU-R P.372 City",
+                                "urban": "ITU-R P.372 Urban",
+                                "galactic": "Galactic",
+                                "custom": "Custom T_ant (K)",
+                            },
+                            value=draft.t_ant_mode,
+                            label="Antenna Noise Model (T_ant)",
+                            on_change=lambda e: (
+                                setattr(draft, "t_ant_mode", str(e.value)),
+                                tant_notice_box.refresh(),
+                            ),
+                        ).props("outlined dense").classes("w-72")
+                        if draft.t_ant_mode == "custom":
+                            ui.number(
+                                "T_ant (K)",
+                                value=draft.t_ant_custom_k,
+                                min=1.0,
+                                step=10.0,
+                                on_change=lambda e: setattr(draft, "t_ant_custom_k", float(e.value or 290.0)),
+                            ).props("outlined dense").classes("w-28")
+                        if float(draft.f_min_mhz) < 300.0 and draft.t_ant_mode == "auto":
+                            ui.badge(
+                                "Auto ITU-R P.372: residential external noise active below 300 MHz",
+                                color="info",
+                            ).props("outline dense")
+
+                tant_notice_box()
 
                 with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mt-2"):
                     ui.label("Nominal Operating Scenario Assumptions (Visible & Editable)").classes(
@@ -327,7 +401,7 @@ def open_new_design_wizard(
                 @ui.refreshable
                 def arch_cards() -> None:
                     spec = _build_brief_spec()
-                    draft.suggestions = suggest_architectures(spec, adc=_pinned_adc_or_none())
+                    draft.suggestions = suggest_architectures(spec, antenna=_resolved_antenna(), adc=_pinned_adc_or_none())
                     if draft.selected_arch_key not in {s.architecture_kind for s in draft.suggestions} | {"manual"}:
                         draft.selected_arch_key = draft.suggestions[0].architecture_kind if draft.suggestions else "manual"
 

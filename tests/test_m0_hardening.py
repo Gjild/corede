@@ -12,7 +12,6 @@ import pytest
 from corede import engine as rf
 from corede.designs.presets.sub6_baseline import get_presets
 from corede.render import generate_pdr_cdr_report
-from corede.ui.app import WorkbenchState
 from corede.ui.session import WorkbenchSession
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -174,29 +173,20 @@ def test_guided_budget_excludes_hardcoded_preset_bands() -> None:
     name = next(iter(presets.keys()))
     chain, spec, freqs = presets[name]
 
-    guided_state = WorkbenchState(
-        presets=presets,
-        preset_name=name,
+    session = WorkbenchSession()
+    guided_slot = session.create_from_brief(
+        name="Budget Isolation Guided",
+        f_min_hz=float(freqs[0]),
+        f_max_hz=float(freqs[-1]),
+        rtbw_hz=float(spec.rtbw_hz),
+        rbw_hz=float(spec.rbw_hz),
         chain=chain,
-        baseline_chain=chain,
-        spec=spec,
-        freqs_hz=freqs,
-        is_guided_slot=True,
     )
-    guided_state.ensure_domain("budget")
-    assert guided_state.budget is not None
-    assert list(guided_state.budget.bands.keys()) == ["active"]
+    caches_g = session.ensure_domain(guided_slot.slot_id, "budget")
+    assert caches_g.budget is not None
+    assert list(caches_g.budget.bands.keys()) == ["active"]
 
-    legacy_state = WorkbenchState(
-        presets=presets,
-        preset_name=name,
-        chain=chain,
-        baseline_chain=chain,
-        spec=spec,
-        freqs_hz=freqs,
-        is_guided_slot=False,
-    )
-    legacy_state.ensure_domain("budget")
-    assert legacy_state.budget is not None
-    assert "active" in legacy_state.budget.bands
-    assert len(legacy_state.budget.bands) > 1
+    preset_slot = session.open_preset(name, evaluate=True)
+    caches_p = session.ensure_domain(preset_slot.slot_id, "budget")
+    assert caches_p.budget is not None
+    assert list(caches_p.budget.bands.keys()) == ["active"]

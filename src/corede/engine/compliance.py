@@ -164,6 +164,7 @@ class ComplianceRow(BaseModel):
     nominal_margin: float | None = None
     yield_pct: float | None = None
     status: ComplianceStatus
+    role: Literal["governing", "diagnostic"] = "governing"
     evaluated_conditions: str
     required_conditions: str
     evidence_status: str
@@ -203,6 +204,16 @@ class ComplianceResult(BaseModel):
     required_temp_span_c: tuple[float, float] | None = None
     condition_mismatches: list[str] = Field(default_factory=list)
     warnings: list[AuditWarning] = Field(default_factory=list)
+
+    @property
+    def governing_rows(self) -> list[ComplianceRow]:
+        """Return rows that govern overall_status."""
+        return [r for r in self.rows if r.role == "governing"]
+
+    @property
+    def diagnostic_rows(self) -> list[ComplianceRow]:
+        """Return advisory diagnostic rows that do not govern overall_status."""
+        return [r for r in self.rows if r.role == "diagnostic"]
 
     def row_by_metric(self, metric: str) -> ComplianceRow | None:
         """Return the compliance row for ``metric`` if present."""
@@ -263,6 +274,7 @@ def evaluate_compliance(
     rf_delay_phase_limit_deg: float | None = None,
     rf_delay_rtbw_hz: float | None = None,
     require_evidenced_for_unqualified_pass: bool = False,
+    include_diagnostics: bool = False,
 ) -> ComplianceResult:
     """Evaluate unified compliance across all requirements with explicit condition/coverage binding."""
     freqs = np.asarray(freqs_hz, dtype=float)
@@ -491,6 +503,7 @@ def evaluate_compliance(
         row_cond_mismatch_override: bool | None = None,
         row_eval_rtbw_hz: float | None = None,
         row_req_rtbw_hz: float | None = None,
+        row_role: Literal["governing", "diagnostic"] = "governing",
     ) -> ComplianceRow:
         mspec = SUPPORTED_COMPLIANCE_METRICS[metric]
         op: Literal["<=", ">="] = "<=" if mspec.direction == "max" else ">="
@@ -555,6 +568,7 @@ def evaluate_compliance(
                 unit=mspec.unit,
                 margin_unit=mspec.margin_unit,
                 status=ComplianceStatus.NOT_APPLICABLE,
+                role=row_role,
                 evaluated_conditions=eval_cond_str,
                 required_conditions=req_cond_str,
                 evidence_status="N/A",
@@ -570,6 +584,7 @@ def evaluate_compliance(
                 unit=mspec.unit,
                 margin_unit=mspec.margin_unit,
                 status=ComplianceStatus.UNEVALUATED,
+                role=row_role,
                 evaluated_conditions=eval_cond_str,
                 required_conditions=req_cond_str,
                 evidence_status="NOT_RUN",
@@ -613,6 +628,7 @@ def evaluate_compliance(
                 margin_unit=mspec.margin_unit,
                 nominal_value=nom_val if (nom_val is not None and math.isfinite(nom_val)) else None,
                 status=ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH,
+                role=row_role,
                 evaluated_conditions=eval_cond_str,
                 required_conditions=req_cond_str,
                 evidence_status=f"CONDITION_MISMATCH; {evidence_str}",
@@ -636,6 +652,7 @@ def evaluate_compliance(
                 unit=mspec.unit,
                 margin_unit=mspec.margin_unit,
                 status=ComplianceStatus.UNEVALUATED,
+                role=row_role,
                 evaluated_conditions=eval_cond_str,
                 required_conditions=req_cond_str,
                 evidence_status="NO_MODEL_DATA",
@@ -657,6 +674,7 @@ def evaluate_compliance(
                 nominal_margin=None,
                 yield_pct=y_pct,
                 status=ComplianceStatus.INVALID,
+                role=row_role,
                 evaluated_conditions=eval_cond_str,
                 required_conditions=req_cond_str,
                 evidence_status="INVALID_OR_OSCILLATION",
@@ -701,6 +719,7 @@ def evaluate_compliance(
             nominal_margin=float(margin),
             yield_pct=y_pct,
             status=status,
+            role=row_role,
             evaluated_conditions=eval_cond_str,
             required_conditions=req_cond_str,
             evidence_status=evidence_str,
@@ -746,7 +765,15 @@ def evaluate_compliance(
         req_limits[k] = v
 
     if enabled_set is not None:
-        req_limits = {k: v for k, v in req_limits.items() if k in enabled_set}
+        ordered_items: list[tuple[str, float, Literal["governing", "diagnostic"]]] = [
+            (k, v, "governing") for k, v in req_limits.items() if k in enabled_set
+        ]
+        if include_diagnostics:
+            ordered_items.extend(
+                (k, v, "diagnostic") for k, v in req_limits.items() if k not in enabled_set
+            )
+    else:
+        ordered_items = [(k, v, "governing") for k, v in req_limits.items()]
 
     _, mixers, _ = split_domain_segments(eval_chain)
     rows: list[ComplianceRow] = []
@@ -757,7 +784,8 @@ def evaluate_compliance(
     iip3_missing = list(casc.iip3_missing_stages)
     iip3_extrap = bool(casc.iip3_extrapolated_stages)
 
-    for metric, limit in req_limits.items():
+    for metric, limit, row_role in ordered_items:
+        row_before = len(rows)
         if metric == "NF_IEEE":
             val, f_lim, t_lim, r_temps, r_tfull = _scoped_extrema(metric, "nf_ieee_db", "max")
             rows.append(_make_row(metric, limit, val, limiting_freq_hz=f_lim, limiting_temp_c=t_lim, row_eval_temps=r_temps, row_temp_full=r_tfull, row_extrap=noise_extrap, row_unverified_source_stages=noise_unverified))
@@ -1054,9 +1082,13 @@ def evaluate_compliance(
                         ),
                     )
                 )
+        if row_role == "diagnostic" and len(rows) > row_before:
+            rows[-1] = rows[-1].model_copy(update={"role": "diagnostic"})
 
-    # Determine overall compliance status strictly (most severe status wins)
-    statuses = [r.status for r in rows if r.status != ComplianceStatus.NOT_APPLICABLE]
+    # Determine overall compliance status strictly from governing rows (most severe status wins)
+    statuses = [
+        r.status for r in rows if r.role == "governing" and r.status != ComplianceStatus.NOT_APPLICABLE
+    ]
     if not statuses:
         overall = ComplianceStatus.UNEVALUATED
     elif ComplianceStatus.INVALID in statuses:

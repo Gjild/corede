@@ -40,10 +40,19 @@ def test_nicegui_root_get_200_and_live_render() -> None:
                     await user.open("/")
                     await user.should_see("New Design")
                     await user.should_see("Open File")
+                    await user.should_see("Design & Ladder")
+                    await user.should_see("Optimize & Compare")
+                    await user.should_see("RF Integrity Audits")
+                    await user.should_see("Coherence & Array")
+                    await user.should_see("Sign-Off & Export")
+                    await user.should_see("Operating Scenario & Corners:")
+                    await user.should_see("Undo")
+                    await user.should_see("Redo")
                     await user.should_not_see("The restored scenario ID differs from the saved ID")
 
                     user.find(kind=ui.button, content="New Design").click()
                     await user.should_see("New Design — Guided Coherent Trade Setup")
+                    await user.should_see("Antenna Noise Model (T_ant)")
                 finally:
                     if user.client is not None:
                         user.client.delete()

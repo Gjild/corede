@@ -19,12 +19,14 @@ from corede.engine import (
 )
 from corede.render import plot_comparison_traces, plot_empty_state, plot_level_ladder
 from corede.ui.session import WorkbenchSession
+from corede.ui.workspace_io import WorkspaceDirManager
 
 
 def build_compare_panel(
     session: WorkbenchSession,
     *,
     on_open_file_dialog: Callable[[], None],
+    workspace_io: WorkspaceDirManager | None = None,
 ) -> Callable[[], None]:
     """Build the Compare tab UI and return a ``refresh()`` callback."""
     cmp_plot: ui.plotly | None = None
@@ -90,6 +92,12 @@ def build_compare_panel(
                 icon="table_view",
                 on_click=lambda: _export_comparison("csv"),
             ).props("outline dense no-caps")
+            if workspace_io is not None:
+                ui.button(
+                    "Save to Workspace",
+                    icon="save",
+                    on_click=_save_comparison_to_ws,
+                ).props("unelevated color=positive dense no-caps")
 
         if not opts or len(opts) < 1:
             ui.label("Create or open two designs (or saved results) to compare.").classes("text-sm text-slate-600")
@@ -171,6 +179,16 @@ def build_compare_panel(
                     ui.label("Condition differences:").classes("text-[11px] font-semibold text-amber-900")
                     for diff_s in cmp_rec.condition_differences:
                         ui.badge(diff_s, color="warning").props("outline dense")
+            if cmp_rec.mode == "common_scenario":
+                sl_a = session.slots.get(src_a[4:]) if src_a.startswith("doc:") else None
+                sl_b = session.slots.get(src_b[4:]) if src_b.startswith("doc:") else None
+                a_shifted = bool(sl_a and sl_a.last_record and sl_a.last_record.full_evaluation_id != cmp_rec.full_evaluation_id_a)
+                b_shifted = bool(sl_b and sl_b.last_record and sl_b.last_record.full_evaluation_id != cmp_rec.full_evaluation_id_b)
+                if a_shifted or b_shifted:
+                    ui.label(
+                        "Note: Common Scenario evaluates both candidates on their merged frequency grid and shared scenario, "
+                        "so comparison Eval IDs can differ from standalone slot Eval IDs."
+                    ).classes("text-[11px] text-blue-900 bg-blue-50 border border-blue-200 rounded px-2 py-0.5 mt-1")
 
         # As-evaluated side-by-side conditions
         if cmp_rec.mode == "as_evaluated":
@@ -376,6 +394,15 @@ def build_compare_panel(
                 ui.download(j_txt.encode("utf-8"), filename=f"{base}.comparison.json")
             else:
                 ui.download(c_txt.encode("utf-8"), filename=f"{base}.comparison.csv")
+        except Exception as exc:
+            ui.notify(str(exc), type="negative")
+
+    def _save_comparison_to_ws() -> None:
+        if workspace_io is None:
+            return
+        try:
+            out_p = session.save_comparison_to_workspace(workspace_io)
+            ui.notify(f"Saved comparison to {out_p.name}", type="positive")
         except Exception as exc:
             ui.notify(str(exc), type="negative")
 

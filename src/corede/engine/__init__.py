@@ -52,6 +52,7 @@ from corede.engine.comparison import (
     replay_comparison,
 )
 from corede.engine.document import (
+    AuditSettings,
     CoherenceSetup,
     DesignDocument,
     DesignRequirements,
@@ -305,6 +306,7 @@ __all__ = [
     "ADCInterfaceResult",
     "ArrayEvaluationSummary",
     "ArtifactMaterializer",
+    "AuditSettings",
     "BenchNFPreview",
     "ComparisonRecord",
     "CoherenceSetup",

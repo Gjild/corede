@@ -19,43 +19,84 @@ import numpy as np
 
 from corede.engine import (
     ADC,
+    DSA,
+    LNA,
+    LO,
     ADCInterfaceResult,
+    AGCState,
+    AGCSweepResult,
+    AOASNRSweepResult,
     ArtifactMaterializer,
+    AuditSettings,
+    AuditWarning,
+    BandSpec,
     BenchNFPreview,
+    CalTree,
     CascadeResult,
     Chain,
     ChainDiffResult,
+    ChannelArray,
     CoherenceResult,
     CoherenceSetup,
     ComparisonRecord,
     ComplianceResult,
+    ComplianceStatus,
     ConservatismConfig,
+    CoSiteResult,
     DecisionNote,
     DesignDocument,
     DesignRequirements,
     EvaluationScenario,
+    EVBDiffResult,
+    GenericCoupler,
+    GenericLO,
     LegacyWorkspaceConversion,
+    LOBranch,
+    LOTree,
+    LPIAuditResult,
+    Mixer,
+    MonteCarloResult,
+    PLLLoopBWSweepResult,
     ReferenceViewSelection,
     ReplayVerificationResult,
     RequirementSpec,
     RFNode,
     S2PAttachmentPreview,
+    ScanBudgetResult,
     SharedEvaluationRecord,
+    SpurPlanResult,
+    SupplyRailRollup,
     Sweep1DResult,
+    Sweep2DResult,
     SweepConstraintFinding,
     SweepConstraintSpec,
+    SystemBudget,
+    TDOABudgetResult,
+    TornadoResult,
     allocate_stage_id,
+    analyze_spurs,
     apply_bench_nf_update,
+    apply_evb_overlays,
     apply_part_replacement,
     apply_s2p_same_part,
     apply_scalar_datasheet_update,
     bypass_stage,
     compare_as_evaluated,
     compare_common_scenario_with_details,
+    compute_budget,
+    compute_supply_rail_rollup,
     create_generic_stage,
     delete_stage,
     describe_sweep_constraints,
+    diff_before_after_evb,
+    eligible_sweep_fields,
+    evaluate_agc_sweep,
+    evaluate_compliance,
+    evaluate_cosite,
     evaluate_design_with_details,
+    evaluate_lpi_audit,
+    evaluate_scan_budget,
+    evaluate_tdoa_budget,
     export_comparison_csv,
     export_comparison_json,
     export_evaluation_csv,
@@ -74,11 +115,23 @@ from corede.engine import (
     relink_stage_artifact,
     replay_comparison,
     replace_stage_preserving_id,
+    resolve_mc_spec_limits,
+    run_monte_carlo,
+    run_oat_tornado,
     serialize_design_document,
     sweep,
+    sweep_2d,
+    sweep_aoa_vs_snr,
+    sweep_pll_loop_bw,
     sweep_point_findings,
     validate_chain_topology,
 )
+from corede.engine.identity import canonical_digest
+from corede.render import StageTableData, build_stage_table, generate_pdr_cdr_report
+from corede.ui.workspace_io import WorkspaceDirManager, safe_filename
+
+_PKG_ROOT = Path(__file__).resolve().parents[1]
+UNDO_HISTORY_LIMIT = 50
 
 EvalOutcome = tuple[
     SharedEvaluationRecord,
@@ -99,6 +152,96 @@ class RunTicket:
 
 
 @dataclass
+class SlotDomainCaches:
+    """Typed, revision-keyed lazy diagnostic caches for a single OpenDesignSlot."""
+
+    budget: SystemBudget | None = None
+    spurs: SpurPlanResult | None = None
+    agc_tracking: AGCSweepResult | None = None
+    agc_frozen: AGCSweepResult | None = None
+    lpi: LPIAuditResult | None = None
+    cosite: CoSiteResult | None = None
+    pll_trade: PLLLoopBWSweepResult | None = None
+    active_lo: LO | None = None
+    mc: MonteCarloResult | None = None
+    tornado: TornadoResult | None = None
+    rail_rollup: SupplyRailRollup | None = None
+    evb_diff: EVBDiffResult | None = None
+    evb_span_notice: str | None = None
+    evb_overlay_target_stage_id: str | None = None
+    sweep_2d: Sweep2DResult | None = None
+    sweep_2d_request_key: str | None = None
+    aoa_snr: AOASNRSweepResult | None = None
+    scan_budget: ScanBudgetResult | None = None
+    tdoa_budget: TDOABudgetResult | None = None
+    channel_array: ChannelArray | None = None
+    signoff_compliance: ComplianceResult | None = None
+    keys: dict[str, str] = field(default_factory=dict)
+    revisions: dict[str, str] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+
+    def is_fresh(self, domain: str, expected_key: str) -> bool:
+        return self.keys.get(domain) == expected_key and domain not in self.errors
+
+    def clear(self) -> None:
+        self.budget = None
+        self.spurs = None
+        self.agc_tracking = None
+        self.agc_frozen = None
+        self.lpi = None
+        self.cosite = None
+        self.pll_trade = None
+        self.active_lo = None
+        self.mc = None
+        self.tornado = None
+        self.rail_rollup = None
+        self.evb_diff = None
+        self.evb_span_notice = None
+        self.evb_overlay_target_stage_id = None
+        self.sweep_2d = None
+        self.sweep_2d_request_key = None
+        self.aoa_snr = None
+        self.scan_budget = None
+        self.tdoa_budget = None
+        self.channel_array = None
+        self.signoff_compliance = None
+        self.keys.clear()
+        self.revisions.clear()
+        self.errors.clear()
+
+
+def _resize_lo_tree(tree: LOTree | None, n_ch: int, *, source: LO | None = None) -> LOTree | None:
+    """Safely adapt an LOTree's splitter and branch list to match ``n_ch`` channels."""
+    if tree is None:
+        return None
+    upd_source = source if source is not None else tree.source
+    upd_splitter = tree.splitter.model_copy(update={"n_ways": max(2, n_ch)}) if tree.splitter is not None else None
+    src_branches = list(tree.branches)
+    new_branches: list[LOBranch] = []
+    for i in range(n_ch):
+        if i < len(src_branches):
+            new_branches.append(src_branches[i])
+        elif src_branches:
+            tpl = src_branches[-1]
+            cloned_stages = [
+                st.model_copy(update={"id": f"{st.id}_ch{i + 1}"})
+                for st in tpl.stages
+            ]
+            new_branches.append(
+                tpl.model_copy(
+                    update={
+                        "channel_id": f"ch{i + 1}",
+                        "stages": cloned_stages,
+                        "path_delay_s": float(tpl.path_delay_s) + (i - len(src_branches) + 1) * 2.0e-12,
+                    }
+                )
+            )
+        else:
+            new_branches.append(LOBranch(channel_id=f"ch{i + 1}", stages=[], path_delay_s=0.15e-9 + i * 2.0e-12))
+    return tree.model_copy(update={"source": upd_source, "splitter": upd_splitter, "branches": new_branches})
+
+
+@dataclass
 class OpenDesignSlot:
     """An open editable DesignDocument tab with independent state, selection, and results."""
 
@@ -106,10 +249,15 @@ class OpenDesignSlot:
     doc: DesignDocument
     saved_revision: str | None
     source_filename: str | None = None
+    source_origin: Literal["new", "file", "preset", "legacy_sidecar", "legacy_workspace"] = "new"
+    source_preset_name: str | None = None
+    source_preset_chain: Chain | None = None
+    workspace_rel_path: str | None = None
     selected_stage_id: str | None = None
     last_selected_stage_id: str | None = None
     last_adc: ADC | None = None
     undo_stack: list[DesignDocument] = field(default_factory=list)
+    redo_stack: list[DesignDocument] = field(default_factory=list)
     active_run_token: int = 0
     is_evaluating: bool = False
     result_stale: bool = False
@@ -119,6 +267,11 @@ class OpenDesignSlot:
     last_coherence: CoherenceResult | None = None
     last_adc_res: ADCInterfaceResult | None = None
     last_compliance: ComplianceResult | None = None
+    table_data: StageTableData | None = None
+    pinned_baseline_chain: Chain | None = None
+    pinned_baseline_label: str | None = None
+    pinned_baseline_span_hz: tuple[float, float] | None = None
+    show_baseline_overlay: bool = False
     last_error: str | None = None
     incomplete_edit_errors: list[str] = field(default_factory=list)
     legacy_missing_fields: list[str] = field(default_factory=list)
@@ -129,7 +282,7 @@ class OpenDesignSlot:
     last_sweep_ticket: RunTicket | None = None
     last_sweep_axis: tuple[str, str] | None = None
     last_sweep_objective: str = "MDS"
-    domain_caches: dict[str, Any] = field(default_factory=dict)
+    domain_caches: SlotDomainCaches = field(default_factory=SlotDomainCaches)
 
     @property
     def is_dirty(self) -> bool:
@@ -282,6 +435,15 @@ class WorkbenchSession:
                         )
                     }
                 )
+        try:
+            slot.table_data = build_stage_table(
+                slot.last_resolved_chain,
+                casc,
+                freq_idx=slot.freq_idx,
+                max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
+            )
+        except Exception:
+            slot.table_data = None
         return True
 
     def evaluate_slot_sync(self, slot_id: str) -> bool:
@@ -311,6 +473,10 @@ class WorkbenchSession:
         *,
         saved_revision: str | None = None,
         source_filename: str | None = None,
+        source_origin: Literal["new", "file", "preset", "legacy_sidecar", "legacy_workspace"] = "file",
+        source_preset_name: str | None = None,
+        source_preset_chain: Chain | None = None,
+        workspace_rel_path: str | None = None,
         eval_mode: Literal["guided", "legacy"] = "guided",
         legacy_missing_fields: list[str] | None = None,
         evaluate: bool = True,
@@ -321,6 +487,10 @@ class WorkbenchSession:
             doc=doc,
             saved_revision=saved_revision,
             source_filename=source_filename,
+            source_origin=source_origin,
+            source_preset_name=source_preset_name,
+            source_preset_chain=source_preset_chain,
+            workspace_rel_path=workspace_rel_path,
             last_adc=doc.chain.adc,
             eval_mode=eval_mode,
             legacy_missing_fields=list(legacy_missing_fields or []),
@@ -331,6 +501,108 @@ class WorkbenchSession:
         if evaluate:
             self.evaluate_slot_sync(slot_id)
         return slot
+
+    def open_preset(self, preset_name: str, *, evaluate: bool = True) -> OpenDesignSlot:
+        """Convert any built-in preset into a canonical OpenDesignSlot."""
+        from corede.designs.presets.elint_dual_superhet import get_elint_presets
+        from corede.designs.presets.sub6_baseline import get_presets
+
+        presets = {**get_presets(), **get_elint_presets()}
+        if preset_name not in presets:
+            raise KeyError(f"Unknown preset: {preset_name!r}")
+        ch, spec, freqs = presets[preset_name]
+        f_list = [float(f) for f in freqs]
+        enabled: list[str] = []
+        if spec.target_mds_dbm is not None:
+            enabled.append("MDS")
+        if spec.target_field_uv_m is not None:
+            enabled.append("FIELD_SENSITIVITY")
+        enabled.append("SFDR3")
+        if spec.is_pulsed_elint and spec.target_elint_mds_dbm is not None:
+            enabled.append("ELINT_MDS")
+        if spec.max_dc_power_w is not None:
+            enabled.append("MAX_DC_POWER")
+        t_span = (float(spec.temp_min_c), float(spec.temp_max_c))
+        scopes = {m: t_span for m in enabled}
+
+        doc = DesignDocument(
+            name=preset_name,
+            chain=ch.model_copy(deep=True),
+            coherence=CoherenceSetup(n_antennas=2, n_channels=2),
+            requirements=DesignRequirements(
+                spec=spec,
+                enabled_targets=enabled,
+                target_temp_scopes_c=scopes,
+            ),
+            scenario=EvaluationScenario(
+                freqs_hz=f_list,
+                grid_mode="fixed",
+                f_min_hz=float(f_list[0]),
+                f_max_hz=float(f_list[-1]),
+                rbw_hz=float(ch.rbw_hz),
+                rtbw_hz=float(ch.rtbw_hz),
+                snr_min_db=float(ch.snr_min_db),
+                temp_c=float(spec.temp_nom_c),
+                max_blocker_dbm=-30.0,
+                assumption_sources={"preset": preset_name},
+            ),
+            reference_view=ReferenceViewSelection(freq_idx=max(0, len(f_list) // 2)),
+        )
+        return self.open_document(
+            doc,
+            saved_revision=doc.content_revision,
+            source_origin="preset",
+            source_preset_name=preset_name,
+            source_preset_chain=ch.model_copy(deep=True),
+            eval_mode="guided",
+            evaluate=evaluate,
+        )
+
+    def open_legacy_workspace_conversion(
+        self,
+        conv: LegacyWorkspaceConversion,
+        *,
+        load_baseline: bool = False,
+        load_drafts: bool = False,
+        filename: str | None = None,
+        evaluate: bool = True,
+    ) -> list[OpenDesignSlot]:
+        """Open a LegacyWorkspaceConversion as canonical OpenDesignSlot(s) with shared lineage."""
+        opened: list[OpenDesignSlot] = []
+        active_slot = self.open_document(
+            conv.active,
+            saved_revision=None,
+            source_filename=filename,
+            source_origin="legacy_workspace",
+            eval_mode="guided",
+            evaluate=evaluate,
+        )
+        active_slot.pinned_baseline_chain = conv.baseline.chain.model_copy(deep=True)
+        active_slot.pinned_baseline_label = conv.baseline.name
+        opened.append(active_slot)
+        if load_baseline:
+            opened.append(
+                self.open_document(
+                    conv.baseline,
+                    saved_revision=None,
+                    source_origin="legacy_workspace",
+                    eval_mode="guided",
+                    evaluate=evaluate,
+                )
+            )
+        if load_drafts:
+            for d_doc in conv.drafts.values():
+                opened.append(
+                    self.open_document(
+                        d_doc,
+                        saved_revision=None,
+                        source_origin="legacy_workspace",
+                        eval_mode="guided",
+                        evaluate=evaluate,
+                    )
+                )
+        self.switch_slot(active_slot.slot_id)
+        return opened
 
     def create_from_brief(
         self,
@@ -564,6 +836,9 @@ class WorkbenchSession:
         slot.incomplete_edit_errors = []
         if remember_undo:
             slot.undo_stack.append(slot.doc)
+            if len(slot.undo_stack) > UNDO_HISTORY_LIMIT:
+                slot.undo_stack = slot.undo_stack[-UNDO_HISTORY_LIMIT:]
+            slot.redo_stack.clear()
         slot.doc = next_doc
         if next_doc.chain.adc is not None:
             slot.last_adc = next_doc.chain.adc
@@ -575,23 +850,170 @@ class WorkbenchSession:
         if not slot.undo_stack:
             return False
         prev = slot.undo_stack.pop()
+        slot.redo_stack.append(slot.doc)
+        if len(slot.redo_stack) > UNDO_HISTORY_LIMIT:
+            slot.redo_stack = slot.redo_stack[-UNDO_HISTORY_LIMIT:]
         slot.doc = prev
         slot.incomplete_edit_errors = []
         self.mark_stale(slot_id)
         return True
 
-    def update_operating_temp(self, slot_id: str, temp_c: float) -> OpenDesignSlot:
-        """Update operating temperature ONLY; preserves saved target temperature scopes."""
+    def redo(self, slot_id: str) -> bool:
+        slot = self.slots[slot_id]
+        if not slot.redo_stack:
+            return False
+        nxt = slot.redo_stack.pop()
+        slot.undo_stack.append(slot.doc)
+        if len(slot.undo_stack) > UNDO_HISTORY_LIMIT:
+            slot.undo_stack = slot.undo_stack[-UNDO_HISTORY_LIMIT:]
+        slot.doc = nxt
+        slot.incomplete_edit_errors = []
+        self.mark_stale(slot_id)
+        return True
+
+    def update_operating_corners(
+        self,
+        slot_id: str,
+        *,
+        mode: Literal["nominal", "all_corners", "custom"],
+        temp_c: float | None = None,
+        temp_corners_c: tuple[float, ...] | None = None,
+        clear_domain_overrides: bool = True,
+    ) -> OpenDesignSlot:
+        """Unified top-level Operating Scenario & Corners update (T_casc -> T_hr -> T_coh)."""
         def _upd(doc: DesignDocument) -> DesignDocument:
-            scen = doc.scenario.model_copy(
+            scen = doc.scenario
+            if mode == "nominal":
+                t_val = float(temp_c if temp_c is not None else (scen.temp_c if scen.temp_c is not None else 25.0))
+                new_corners: tuple[float, ...] | None = None
+            elif mode == "all_corners":
+                t_val = float(temp_c if temp_c is not None else (scen.temp_c if scen.temp_c is not None else 25.0))
+                new_corners = (-40.0, 25.0, 85.0)
+            else:
+                if not temp_corners_c:
+                    raise ValueError("Custom corner mode requires at least one temperature corner.")
+                new_corners = tuple(float(t) for t in temp_corners_c)
+                t_val = float(temp_c if temp_c is not None else (25.0 if 25.0 in new_corners else new_corners[0]))
+
+            upd_scen: dict[str, Any] = {
+                "temp_c": t_val,
+                "temp_corners_c": new_corners,
+            }
+            if clear_domain_overrides:
+                upd_scen["headroom_temp_c"] = None
+                upd_scen["coherence_temp_corners_c"] = None
+            return doc.model_copy(
                 update={
-                    "temp_c": float(temp_c),
-                    "headroom_temp_c": float(temp_c),
+                    "scenario": scen.model_copy(update=upd_scen),
+                    "reference_view": doc.reference_view.model_copy(update={"ladder_corner_c": None}),
                 }
             )
-            return doc.model_copy(update={"scenario": scen})
 
         return self.update_doc(slot_id, _upd)
+
+    def update_operating_temp(self, slot_id: str, temp_c: float) -> OpenDesignSlot:
+        """Update operating temperature while preserving saved target temperature scopes."""
+        return self.update_operating_corners(slot_id, mode="nominal", temp_c=float(temp_c), clear_domain_overrides=True)
+
+    def update_audit_settings(self, slot_id: str, **updates: Any) -> OpenDesignSlot:
+        """Persist AuditSettings updates on DesignDocument."""
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(
+                update={"audit_settings": doc.effective_audit_settings.model_copy(update=updates)}
+            ),
+        )
+
+    def apply_cosite_profile_defaults(self, slot_id: str, profile_name: str) -> OpenDesignSlot:
+        """Apply named Co-Site profile defaults to persisted AuditSettings."""
+        from corede.designs.presets.cosite_coherence import get_cosite_profiles
+
+        profs = get_cosite_profiles()
+        if profile_name not in profs:
+            raise KeyError(f"Unknown Co-Site profile: {profile_name!r}")
+        p = profs[profile_name]
+        return self.update_audit_settings(
+            slot_id,
+            cosite_profile_name=profile_name,
+            cosite_coupling_db=float(p.cosite_coupling_db),
+            cosite_notch_enabled=bool(p.notch_state.enabled),
+            cosite_blanking_enabled=bool(p.blanking_state.enabled),
+        )
+
+    def promote_diagnostic_target(self, slot_id: str, metric: str) -> OpenDesignSlot:
+        """Promote a diagnostic audit metric into Governing Targets."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            enabled = list(doc.requirements.enabled_targets)
+            if metric not in enabled:
+                enabled.append(metric)
+            scopes = dict(doc.requirements.target_temp_scopes_c)
+            if metric not in scopes:
+                corners = doc.scenario.temp_corners_c or (float(doc.scenario.temp_c or 25.0),)
+                scopes[metric] = (float(min(corners)), float(max(corners)))
+            spec_upd: dict[str, Any] = {}
+            if metric == "MDS" and doc.requirements.spec.target_mds_dbm is None:
+                spec_upd["target_mds_dbm"] = -120.0
+            elif metric == "MAX_DC_POWER" and doc.requirements.spec.max_dc_power_w is None:
+                spec_upd["max_dc_power_w"] = 10.0
+            elif metric == "GROUP_DELAY_RIPPLE" and doc.requirements.spec.max_group_delay_ripple_ns is None:
+                spec_upd["max_group_delay_ripple_ns"] = 2.0
+            new_spec = doc.requirements.spec.model_copy(update=spec_upd) if spec_upd else doc.requirements.spec
+            req_upd: dict[str, Any] = {
+                "spec": new_spec,
+                "enabled_targets": enabled,
+                "target_temp_scopes_c": scopes,
+            }
+            if metric == "RF_DELAY_PHASE" and doc.requirements.max_rf_delay_phase_deg is None:
+                req_upd["max_rf_delay_phase_deg"] = 3.0
+                req_upd["rf_delay_rtbw_hz"] = float(doc.scenario.rtbw_hz)
+            return doc.model_copy(
+                update={"requirements": doc.requirements.model_copy(update=req_upd)}
+            )
+
+        return self.update_doc(slot_id, _upd)
+
+    def demote_governing_target(self, slot_id: str, metric: str) -> OpenDesignSlot:
+        """Demote a governing target back to Diagnostic Audits."""
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(
+                update={
+                    "requirements": doc.requirements.model_copy(
+                        update={"enabled_targets": [m for m in doc.requirements.enabled_targets if m != metric]}
+                    )
+                }
+            ),
+        )
+
+    def reslice_display_view(
+        self,
+        slot_id: str,
+        *,
+        freq_idx: int | None = None,
+        ladder_corner_c: float | None = None,
+        clear_ladder_corner: bool = False,
+    ) -> OpenDesignSlot:
+        """Fast display-slice update (outside numerical evaluation identity)."""
+        slot = self.slots[slot_id]
+        upd: dict[str, Any] = {}
+        if freq_idx is not None:
+            upd["freq_idx"] = max(0, int(freq_idx))
+        if clear_ladder_corner:
+            upd["ladder_corner_c"] = None
+        elif ladder_corner_c is not None:
+            upd["ladder_corner_c"] = float(ladder_corner_c)
+        if upd:
+            slot.doc = slot.doc.model_copy(
+                update={"reference_view": slot.doc.reference_view.model_copy(update=upd)}
+            )
+        if slot.last_resolved_chain is not None and slot.last_cascade is not None:
+            slot.table_data = build_stage_table(
+                slot.last_resolved_chain,
+                slot.last_cascade,
+                freq_idx=slot.freq_idx,
+                max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
+            )
+        return slot
 
     def add_stage(
         self,
@@ -1231,3 +1653,619 @@ class WorkbenchSession:
             embed_snapshots=False,
         )
         return preview, findings, cmp_rec
+
+    # ------------------------------------------------------------------
+    # Typed Lazy Domain Evaluators, Unified Reports, KPIs & Workspace I/O
+    # ------------------------------------------------------------------
+    def _build_active_lo(self, chain: Chain, audit: AuditSettings) -> LO:
+        f_lo = next(
+            (m.lo_freq_hz for m in chain.stages if isinstance(m, Mixer) and not m.bypassed),
+            float(chain.adc.fs_hz) if chain.adc is not None else 3.0e9,
+        )
+        return GenericLO(
+            "ui_lo_synth",
+            freq_hz=float(f_lo),
+            power_dbm=13.0,
+            f_loop_hz=float(audit.pll_f_loop_khz) * 1e3,
+            ping_pong_lo=bool(audit.ping_pong_lo),
+        )
+
+    def _attach_lo_to_chain(self, ch: Chain, lo: LO, clock_skew_ps: float) -> Chain:
+        mix_done = False
+        new_stages = []
+        for st in ch.stages:
+            if isinstance(st, Mixer) and not st.bypassed and not mix_done:
+                new_stages.append(st.model_copy(update={"lo_source": lo}))
+                mix_done = True
+            else:
+                new_stages.append(st)
+        adc_upd = (
+            ch.adc.model_copy(
+                update={
+                    "clock_lo": lo,
+                    "clock_skew_ps": float(clock_skew_ps),
+                }
+            )
+            if ch.adc is not None
+            else None
+        )
+        return ch.model_copy(update={"stages": new_stages, "adc": adc_upd})
+
+    def _domain_key(self, slot: OpenDesignSlot, domain: str, params: dict[str, Any] | None = None) -> str:
+        assert slot.last_record is not None
+        return canonical_digest(
+            {
+                "domain": domain,
+                "content_revision": slot.doc.content_revision,
+                "eval_id": slot.last_record.full_evaluation_id,
+                "params": params or {},
+            }
+        )
+
+    def ensure_domain(
+        self,
+        slot_id: str,
+        domain: Literal[
+            "budget",
+            "spurs",
+            "agc",
+            "lpi",
+            "cosite",
+            "coherence_extras",
+            "mc",
+            "tornado",
+            "rail_rollup",
+            "evb_diff",
+            "signoff",
+        ],
+        *,
+        force: bool = False,
+    ) -> SlotDomainCaches:
+        """Lazily compute a diagnostic domain into ``slot.domain_caches`` keyed by revision & scenario."""
+        slot = self.slots[slot_id]
+        if slot.last_record is None or slot.last_cascade is None or slot.last_resolved_chain is None or slot.result_stale:
+            self.evaluate_slot_sync(slot_id)
+        if slot.last_record is None or slot.last_cascade is None or slot.last_resolved_chain is None:
+            raise ValueError(slot.last_error or "Slot evaluation failed.")
+
+        caches = slot.domain_caches
+        doc = slot.doc
+        chain = slot.last_resolved_chain
+        casc = slot.last_cascade
+        freqs = np.asarray(slot.last_record.evaluated_grid_hz, dtype=float)
+        scen = doc.scenario
+        audit = doc.effective_audit_settings
+        eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
+        cfg_eval = scen.conservatism.model_copy(update={"linearity_mode": eff_lin})
+        eff_corners = tuple(float(t) for t in casc.evaluated_temp_corners_c)
+        eff_temp = eff_corners[0] if len(eff_corners) == 1 else None
+        max_blk = float(scen.max_blocker_dbm)
+        rev = doc.content_revision
+
+        try:
+            if domain == "budget":
+                key = self._domain_key(slot, "budget")
+                if not force and caches.is_fresh("budget", key) and caches.budget is not None:
+                    return caches
+                band = BandSpec(
+                    band_id="active",
+                    f_low_hz=float(freqs[0]),
+                    f_high_hz=float(freqs[-1]),
+                    max_blocker_dbm=max_blk,
+                    n_points=int(freqs.size),
+                )
+                caches.budget = compute_budget(
+                    doc.requirements.spec,
+                    bands=[band],
+                    antenna=chain.antenna,
+                    adc=chain.adc,
+                    max_blocker_dbm=max_blk,
+                )
+                caches.keys["budget"] = key
+                caches.revisions["budget"] = rev
+                caches.errors.pop("budget", None)
+
+            elif domain == "spurs":
+                key = self._domain_key(slot, "spurs")
+                if not force and caches.is_fresh("spurs", key) and caches.spurs is not None:
+                    return caches
+                caches.spurs = analyze_spurs(
+                    chain,
+                    freqs,
+                    p_rf_dbm=max_blk,
+                    temp_c=eff_temp,
+                )
+                caches.keys["spurs"] = key
+                caches.revisions["spurs"] = rev
+                caches.errors.pop("spurs", None)
+
+            elif domain == "agc":
+                f_ref = float(freqs[slot.freq_idx])
+                key = self._domain_key(slot, "agc", {"f_ref": f_ref})
+                if not force and caches.is_fresh("agc", key) and caches.agc_tracking is not None:
+                    return caches
+                dsa_ids = [s.id for s in chain.stages if isinstance(s, DSA) and not s.bypassed]
+                agc_states = [
+                    AGCState(name="high_gain", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
+                    AGCState(name="mid_atten", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
+                    AGCState(name="high_atten", dsa_attenuations_db={sid: 24.0 for sid in dsa_ids}),
+                ]
+                p_grid = np.linspace(-100.0, 10.0, 23)
+                caches.agc_tracking = evaluate_agc_sweep(
+                    chain, f_ref, p_grid, agc_states, agc_dynamics="tracking", temp_c=eff_temp
+                )
+                caches.agc_frozen = evaluate_agc_sweep(
+                    chain, f_ref, p_grid, agc_states, agc_dynamics="dwell_frozen", temp_c=eff_temp
+                )
+                caches.keys["agc"] = key
+                caches.revisions["agc"] = rev
+                caches.errors.pop("agc", None)
+
+            elif domain == "lpi":
+                key = self._domain_key(slot, "lpi", {"f_loop": audit.pll_f_loop_khz, "pp": audit.ping_pong_lo})
+                if not force and caches.is_fresh("lpi", key) and caches.lpi is not None:
+                    return caches
+                lo_curr = self._build_active_lo(chain, audit)
+                caches.active_lo = lo_curr
+                skew_ps = float(max(doc.coherence.per_channel_clock_skew_ps) if doc.coherence.per_channel_clock_skew_ps else 0.0)
+                chain_with_lo = self._attach_lo_to_chain(chain, lo_curr, skew_ps)
+                dsa_ids = [s.id for s in chain.stages if isinstance(s, DSA) and not s.bypassed]
+                agc_states = [
+                    AGCState(name="high_gain", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
+                    AGCState(name="mid_atten", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
+                    AGCState(name="high_atten", dsa_attenuations_db={sid: 24.0 for sid in dsa_ids}),
+                ]
+                caches.lpi = evaluate_lpi_audit(
+                    chain_with_lo,
+                    agc_states=agc_states,
+                    pcb_isolation_floor_db=doc.requirements.spec.lpi_pcb_isolation_floor_db,
+                    max_lpi_dbm=doc.requirements.spec.max_lpi_dbm,
+                    temp_c=eff_temp,
+                    conservatism=cfg_eval,
+                )
+                caches.keys["lpi"] = key
+                caches.revisions["lpi"] = rev
+                caches.errors.pop("lpi", None)
+
+            elif domain == "cosite":
+                from corede.designs.presets.cosite_coherence import get_cosite_profiles
+
+                key = self._domain_key(
+                    slot,
+                    "cosite",
+                    {
+                        "prof": audit.cosite_profile_name,
+                        "cpl": audit.cosite_coupling_db,
+                        "notch": audit.cosite_notch_enabled,
+                        "blank": audit.cosite_blanking_enabled,
+                        "f_loop": audit.pll_f_loop_khz,
+                        "pp": audit.ping_pong_lo,
+                    },
+                )
+                if not force and caches.is_fresh("cosite", key) and caches.cosite is not None:
+                    return caches
+                lo_curr = self._build_active_lo(chain, audit)
+                caches.active_lo = lo_curr
+                skew_ps = float(max(doc.coherence.per_channel_clock_skew_ps) if doc.coherence.per_channel_clock_skew_ps else 0.0)
+                chain_with_lo = self._attach_lo_to_chain(chain, lo_curr, skew_ps)
+                profs = get_cosite_profiles()
+                base_prof = profs.get(audit.cosite_profile_name) or next(iter(profs.values()))
+                prof = base_prof.model_copy(
+                    update={
+                        "cosite_coupling_db": float(audit.cosite_coupling_db),
+                        "notch_state": base_prof.notch_state.model_copy(update={"enabled": bool(audit.cosite_notch_enabled)}),
+                        "blanking_state": base_prof.blanking_state.model_copy(update={"enabled": bool(audit.cosite_blanking_enabled)}),
+                    }
+                )
+                caches.cosite = evaluate_cosite(
+                    chain_with_lo,
+                    prof,
+                    freqs,
+                    temp_c=eff_temp,
+                    conservatism=cfg_eval,
+                )
+                caches.pll_trade = sweep_pll_loop_bw(
+                    chain_with_lo,
+                    prof,
+                    freqs,
+                    np.geomspace(20e3, 1.5e6, 9),
+                    lo_template=lo_curr,
+                    target_scan_rate_thz_s=1.0,
+                    ping_pong_lo=audit.ping_pong_lo,
+                )
+                caches.keys["cosite"] = key
+                caches.revisions["cosite"] = rev
+                caches.errors.pop("cosite", None)
+
+            elif domain == "coherence_extras":
+                f_ref = float(freqs[slot.freq_idx])
+                key = self._domain_key(slot, "coherence_extras", {"f_ref": f_ref})
+                if not force and caches.is_fresh("coherence_extras", key) and caches.aoa_snr is not None:
+                    return caches
+                lo_curr = self._build_active_lo(chain, audit)
+                caches.active_lo = lo_curr
+                n_ch = int(doc.coherence.n_channels)
+                arr = doc.coherence.to_channel_array(chain, array_id=f"{doc.design_id}_array")
+                if arr.lo1_tree is not None or arr.lo2_tree is not None or arr.adc_clk_tree is not None:
+                    arr = arr.model_copy(
+                        update={
+                            "lo1_tree": _resize_lo_tree(arr.lo1_tree, n_ch, source=lo_curr),
+                            "lo2_tree": _resize_lo_tree(arr.lo2_tree, n_ch),
+                            "adc_clk_tree": _resize_lo_tree(arr.adc_clk_tree, n_ch),
+                        }
+                    )
+                caches.channel_array = arr
+                coh_corners = (
+                    tuple(float(t) for t in slot.last_coherence.evaluated_temp_corners_c)
+                    if slot.last_coherence is not None
+                    else eff_corners
+                )
+                coh_temp = float(coh_corners[0]) if len(coh_corners) == 1 else float(max(coh_corners))
+                caches.aoa_snr = sweep_aoa_vs_snr(arr, f_ref, temp_c=coh_temp)
+                caches.scan_budget = evaluate_scan_budget(chain, lo_source=lo_curr, target_scan_rate_thz_s=1.0)
+                caches.tdoa_budget = evaluate_tdoa_budget(
+                    arr, freqs, signal_power_dbm=float(doc.coherence.signal_power_dbm)
+                )
+                caches.keys["coherence_extras"] = key
+                caches.revisions["coherence_extras"] = rev
+                caches.errors.pop("coherence_extras", None)
+
+            elif domain == "rail_rollup":
+                key = self._domain_key(slot, "rail_rollup")
+                if not force and caches.is_fresh("rail_rollup", key) and caches.rail_rollup is not None:
+                    return caches
+                caches.rail_rollup = compute_supply_rail_rollup(chain)
+                caches.keys["rail_rollup"] = key
+                caches.revisions["rail_rollup"] = rev
+                caches.errors.pop("rail_rollup", None)
+
+            elif domain == "tornado":
+                key = self._domain_key(slot, "tornado", {"metric": audit.reva_target_metric})
+                if not force and caches.is_fresh("tornado", key) and caches.tornado is not None:
+                    return caches
+                caches.tornado = run_oat_tornado(
+                    chain,
+                    freqs,
+                    target_metric=audit.reva_target_metric,
+                    conservatism=cfg_eval,
+                    temp_c=eff_temp,
+                )
+                caches.keys["tornado"] = key
+                caches.revisions["tornado"] = rev
+                caches.errors.pop("tornado", None)
+
+            elif domain == "mc":
+                eff_limits = resolve_mc_spec_limits(doc.requirements.spec, None)
+                key = self._domain_key(slot, "mc", {"trials": audit.mc_trials, "limits": eff_limits})
+                if not force and caches.is_fresh("mc", key) and caches.mc is not None:
+                    return caches
+                caches.mc = run_monte_carlo(
+                    chain,
+                    freqs,
+                    n_trials=int(audit.mc_trials),
+                    conservatism=cfg_eval,
+                    temp_corners=eff_corners,
+                    spec_limits=eff_limits or None,
+                    use_fidelity_defaults=True,
+                    include_samples=True,
+                    max_blocker_dbm=max_blk,
+                )
+                caches.keys["mc"] = key
+                caches.revisions["mc"] = rev
+                caches.errors.pop("mc", None)
+
+            elif domain == "evb_diff":
+                key = self._domain_key(
+                    slot,
+                    "evb_diff",
+                    {"ov": audit.evb_overlay_enabled, "de": audit.evb_deembed_enabled},
+                )
+                if not force and caches.is_fresh("evb_diff", key):
+                    return caches
+                evb_yaml = _PKG_ROOT / "parts/evb/lna_wb_2_18g_evb.yaml"
+                thru_s2p = _PKG_ROOT / "parts/evb/evb_2x_thru.s2p"
+                caches.evb_span_notice = None
+                if audit.evb_overlay_enabled and evb_yaml.exists():
+                    first_lna = next((s.id for s in chain.stages if isinstance(s, LNA) and not s.bypassed), None)
+                    caches.evb_overlay_target_stage_id = first_lna
+                    if first_lna is not None:
+                        if float(np.min(freqs)) < 2.0e9 or float(np.max(freqs)) > 18.0e9:
+                            caches.evb_span_notice = (
+                                "Sample EVB overlay (2–18 GHz demo LNA) extends outside the active band "
+                                f"({float(np.min(freqs))/1e6:.1f}–{float(np.max(freqs))/1e6:.1f} MHz); "
+                                "out-of-band frequencies are extrapolated (comparison demo only)."
+                            )
+                        thru_map = {first_lna: thru_s2p} if (audit.evb_deembed_enabled and thru_s2p.exists()) else None
+                        ov_chain = apply_evb_overlays(chain, {first_lna: evb_yaml}, deembed_thru_map=thru_map)
+                        caches.evb_diff = diff_before_after_evb(
+                            chain,
+                            ov_chain,
+                            freqs,
+                            before_label="Active Chain (Unmodified)",
+                            after_label=f"Synthetic Demo EVB Overlay on '{first_lna}'",
+                            conservatism=cfg_eval,
+                            temp_c=eff_temp,
+                            max_blocker_dbm=max_blk,
+                        )
+                    else:
+                        caches.evb_diff = None
+                else:
+                    caches.evb_overlay_target_stage_id = None
+                    caches.evb_diff = None
+                caches.keys["evb_diff"] = key
+                caches.revisions["evb_diff"] = rev
+                caches.errors.pop("evb_diff", None)
+
+            elif domain == "signoff":
+                for dep in ("spurs", "lpi", "rail_rollup", "tornado", "mc", "evb_diff"):
+                    self.ensure_domain(slot_id, dep, force=force)  # type: ignore[arg-type]
+                key = self._domain_key(slot, "signoff", {"trials": audit.mc_trials, "metric": audit.reva_target_metric})
+                if not force and caches.is_fresh("signoff", key) and caches.signoff_compliance is not None:
+                    return caches
+                caches.signoff_compliance = evaluate_compliance(
+                    chain,
+                    freqs,
+                    spec=doc.requirements.spec,
+                    cascade_result=casc,
+                    mc_result=caches.mc,
+                    rail_rollup=caches.rail_rollup,
+                    spur_result=caches.spurs,
+                    lpi_result=caches.lpi,
+                    conservatism=cfg_eval,
+                    temp_c=eff_temp,
+                    max_blocker_dbm=max_blk,
+                    enabled_targets=set(doc.requirements.enabled_targets),
+                    target_temp_scopes_c=doc.requirements.target_temp_scopes_c or None,
+                    coherence_result=slot.last_coherence,
+                    rf_delay_phase_limit_deg=doc.requirements.max_rf_delay_phase_deg,
+                    rf_delay_rtbw_hz=doc.requirements.rf_delay_rtbw_hz,
+                    require_evidenced_for_unqualified_pass=(slot.eval_mode == "guided"),
+                    include_diagnostics=True,
+                )
+                caches.keys["signoff"] = key
+                caches.revisions["signoff"] = rev
+                caches.errors.pop("signoff", None)
+
+        except Exception as exc:
+            caches.errors[domain] = str(exc)
+        return caches
+
+    def aggregated_warnings(self, slot_id: str) -> list[tuple[str, AuditWarning]]:
+        """Return deduplicated warnings strictly from the current slot revision (zero stale leak)."""
+        slot = self.slots[slot_id]
+        rev = slot.doc.content_revision
+        caches = slot.domain_caches
+        tagged: list[tuple[str, AuditWarning]] = []
+        if slot.last_record is not None:
+            for w in slot.last_record.warnings:
+                tagged.append(("Core", w))
+        for dom_label, dom_key, obj in (
+            ("Budget", "budget", caches.budget),
+            ("Spurs", "spurs", caches.spurs),
+            ("LPI", "lpi", caches.lpi),
+            ("Co-Site", "cosite", caches.cosite),
+            ("Monte Carlo", "mc", caches.mc),
+            ("Sign-Off", "signoff", caches.signoff_compliance),
+        ):
+            if obj is not None and caches.revisions.get(dom_key) == rev:
+                for w in getattr(obj, "warnings", ()):
+                    tagged.append((dom_label, w))
+        seen: set[tuple[str, str | None, str]] = set()
+        out: list[tuple[str, AuditWarning]] = []
+        for src, w in tagged:
+            sig = (w.code, w.stage_id, w.message)
+            if sig not in seen:
+                seen.add(sig)
+                out.append((src, w))
+        return out
+
+    def tunable_level_stage_options(self, slot_id: str) -> dict[str, str]:
+        """Return tunable stage IDs -> parameter names for Gain Leveler & Synthesis."""
+        chain = self.slots[slot_id].doc.chain
+        opts: dict[str, str] = {}
+        for s in chain.stages:
+            if s.bypassed:
+                continue
+            fields = {f[0] for f in eligible_sweep_fields(s)}
+            if isinstance(s, DSA):
+                opts[s.id] = "attenuation_db"
+            elif isinstance(s, LNA) and "gain_delta_db" in fields:
+                opts[s.id] = "gain_delta_db"
+            elif isinstance(s, LNA) and "gain_db" in fields:
+                opts[s.id] = "gain_db"
+        return opts
+
+    def compute_slot_kpi_summary(self, slot: OpenDesignSlot) -> dict[str, Any]:
+        """Return Spot (@ f_ref) and Band-Worst (Worst @ f_lim, T_lim) KPIs (zero physics math)."""
+        if slot.last_record is None or slot.last_cascade is None:
+            return {"available": False}
+        rec = slot.last_record
+        casc = slot.last_cascade
+        freqs = rec.evaluated_grid_hz
+        if not freqs:
+            return {"available": False}
+        idx = max(0, min(slot.freq_idx, len(freqs) - 1))
+        f_ref_mhz = freqs[idx] / 1e6
+        has_osc = bool(np.any(casc.oscillation_hazard_mask))
+
+        def _spot_and_worst(
+            arr: np.ndarray,
+            mode: Literal["max", "min"],
+            unit: str,
+            wc_key: str | None = None,
+        ) -> dict[str, Any]:
+            if has_osc or not np.all(np.isfinite(arr)):
+                return {"spot": "INVALID", "worst": "INVALID", "f_lim_mhz": None, "t_lim_c": None}
+            spot_v = float(arr[idx])
+            w_idx = int(np.argmax(arr) if mode == "max" else np.argmin(arr))
+            w_v = float(arr[w_idx])
+            f_lim = float(freqs[w_idx]) / 1e6
+            t_lim: float | None = None
+            if wc_key and casc.worst_corner_temp_c and wc_key in casc.worst_corner_temp_c:
+                t_arr = casc.worst_corner_temp_c[wc_key]
+                if len(t_arr) > w_idx:
+                    t_lim = float(t_arr[w_idx])
+            elif len(casc.evaluated_temp_corners_c) == 1:
+                t_lim = float(casc.evaluated_temp_corners_c[0])
+            return {
+                "spot": f"{spot_v:.2f} {unit}",
+                "worst": f"{w_v:.2f} {unit}",
+                "f_lim_mhz": f_lim,
+                "t_lim_c": t_lim,
+            }
+
+        hr_m = rec.metrics.get("ADC_CLIPPING_HEADROOM")
+        hr_val = hr_m.values[0] if (hr_m and hr_m.values and hr_m.values[0] is not None) else None
+        dc_w = float((slot.last_resolved_chain or slot.doc.chain).total_dc_power_w())
+        return {
+            "available": True,
+            "f_ref_mhz": f_ref_mhz,
+            "G_T": _spot_and_worst(casc.g_t_tot_db, "min", "dB", "G_T"),
+            "NF_IEEE": _spot_and_worst(casc.nf_ieee_db, "max", "dB", "NF_IEEE"),
+            "MDS": _spot_and_worst(casc.mds_rbw_dbm, "max", "dBm", "NF_IEEE"),
+            "SFDR3": _spot_and_worst(casc.sfdr3_thermal_db, "min", "dB", "SFDR3"),
+            "ADC_HR": {
+                "spot": f"{hr_val:+.2f} dB" if hr_val is not None else "N/A",
+                "worst": f"{hr_val:+.2f} dB" if hr_val is not None else "N/A",
+                "f_lim_mhz": hr_m.freqs_hz[0] / 1e6 if (hr_m and hr_m.freqs_hz) else None,
+                "t_lim_c": hr_m.evaluated_temps_c[0] if (hr_m and hr_m.evaluated_temps_c) else None,
+            },
+            "DC_W": {"spot": f"{dc_w:.2f} W", "worst": f"{dc_w:.2f} W"},
+        }
+
+    def build_slot_report_html(
+        self,
+        slot_id: str,
+        *,
+        ensure_signoff: bool = False,
+    ) -> tuple[str, str]:
+        """Single unified PDR/CDR HTML report generator for any OpenDesignSlot."""
+        slot = self.slots[slot_id]
+        if slot.last_record is None or slot.result_stale:
+            self.evaluate_slot_sync(slot_id)
+        if slot.last_record is None or slot.last_cascade is None:
+            raise ValueError(slot.last_error or "Cannot generate PDR/CDR report: active design has no valid evaluation.")
+        if ensure_signoff:
+            self.ensure_domain(slot_id, "signoff")
+
+        rec = slot.last_record
+        rep_chain = slot.last_resolved_chain or slot.doc.chain
+        rep_freqs = np.asarray(rec.evaluated_grid_hz, dtype=float)
+        rev = slot.doc.content_revision
+        caches = slot.domain_caches
+
+        def _fresh(dom: str, val: Any) -> Any:
+            return val if caches.revisions.get(dom) == rev else None
+
+        eff_lin = slot.doc.scenario.linearity_mode or slot.doc.scenario.conservatism.linearity_mode
+        cfg_eval = slot.doc.scenario.conservatism.model_copy(update={"linearity_mode": eff_lin})
+
+        html_doc = generate_pdr_cdr_report(
+            rep_chain,
+            rep_freqs,
+            spec=slot.doc.requirements.spec,
+            conservatism=cfg_eval,
+            temp_c=slot.doc.scenario.temp_c,
+            temp_corners_c=slot.doc.scenario.temp_corners_c,
+            linearity_mode=eff_lin,
+            p_avail_s_dbm=slot.doc.scenario.effective_p_avail_s_dbm,
+            cascade_result=slot.last_cascade,
+            budget_result=_fresh("budget", caches.budget),
+            mc_result=_fresh("mc", caches.mc),
+            tornado_result=_fresh("tornado", caches.tornado),
+            rail_rollup=_fresh("rail_rollup", caches.rail_rollup),
+            evb_diff=_fresh("evb_diff", caches.evb_diff),
+            spur_result=_fresh("spurs", caches.spurs),
+            lpi_result=_fresh("lpi", caches.lpi),
+            cosite_result=_fresh("cosite", caches.cosite),
+            coherence_result=slot.last_coherence,
+            channel_array=_fresh("coherence_extras", caches.channel_array),
+            adc_interface=slot.last_adc_res,
+            ladder_corner_c=slot.doc.reference_view.ladder_corner_c,
+            allow_alternate_phase3_scenarios=True,
+            max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
+            ref_freq_idx=slot.freq_idx,
+            shared_record=rec,
+            enabled_targets=slot.doc.requirements.enabled_targets,
+            compliance_result=_fresh("signoff", caches.signoff_compliance),
+        )
+        fname = safe_filename(slot.doc.name, f"_{rec.full_short_id}_pdr_cdr_report.html")
+        return html_doc, fname
+
+    def save_slot_to_workspace(
+        self,
+        slot_id: str,
+        ws_io: WorkspaceDirManager,
+        *,
+        filename: str | None = None,
+    ) -> tuple[Path, list[str]]:
+        """Atomically save a slot's DesignDocument inside ``ws_io`` and clear ``is_dirty``."""
+        slot = self.slots[slot_id]
+        raw_json, fname, unresolved = self.save_slot_json(slot_id)
+        rel = filename or slot.workspace_rel_path or fname
+        written = ws_io.atomic_write_text(rel, raw_json)
+        slot.workspace_rel_path = written.relative_to(ws_io.root).as_posix()
+        slot.source_filename = written.name
+        return written, unresolved
+
+    def save_comparison_to_workspace(
+        self,
+        ws_io: WorkspaceDirManager,
+        *,
+        filename: str | None = None,
+    ) -> Path:
+        """Atomically save the active ComparisonRecord inside ``ws_io``."""
+        j_txt, _c_txt, base = self.export_active_comparison()
+        rel = filename or f"{base}.comparison.json"
+        return ws_io.atomic_write_text(rel, j_txt)
+
+    def run_sweep_2d(
+        self,
+        slot_id: str,
+        axis_x: tuple[str, str],
+        vals_x: Sequence[float] | np.ndarray,
+        axis_y: tuple[str, str],
+        vals_y: Sequence[float] | np.ndarray,
+        *,
+        request_key: str,
+    ) -> Sweep2DResult:
+        """Run 2D Pareto sweep on the active slot and cache into ``SlotDomainCaches``."""
+        slot = self.slots[slot_id]
+        self.ensure_domain(slot_id, "budget")
+        assert slot.last_record is not None and slot.last_resolved_chain is not None
+        scen = slot.doc.scenario
+        reqs = slot.doc.requirements
+        eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
+        cfg_eval = scen.conservatism.model_copy(update={"linearity_mode": eff_lin})
+        t_single = (
+            float(scen.temp_corners_c[0])
+            if (scen.temp_corners_c is not None and len(scen.temp_corners_c) > 0)
+            else scen.temp_c
+        )
+        sw2 = sweep_2d(
+            slot.last_resolved_chain,
+            axis_x,
+            vals_x,
+            axis_y,
+            vals_y,
+            np.asarray(slot.last_record.evaluated_grid_hz, dtype=float),
+            max_blocker_dbm=float(scen.max_blocker_dbm),
+            linearity_mode=eff_lin,
+            temp_c=t_single,
+            spec=reqs.spec,
+            budget=slot.domain_caches.budget,
+            conservatism=cfg_eval,
+        )
+        slot.domain_caches.sweep_2d = sw2
+        slot.domain_caches.sweep_2d_request_key = request_key
+        slot.domain_caches.revisions["sweep_2d"] = slot.doc.content_revision
+        return sw2
+
+    def is_sweep_2d_current(self, slot_id: str, request_key: str) -> bool:
+        slot = self.slots.get(slot_id)
+        if slot is None or slot.domain_caches.sweep_2d is None:
+            return False
+        return (
+            slot.domain_caches.revisions.get("sweep_2d") == slot.doc.content_revision
+            and slot.domain_caches.sweep_2d_request_key == request_key
+        )

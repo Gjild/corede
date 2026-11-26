@@ -33,8 +33,11 @@ from corede.engine.cascade import ADCInterfaceResult, CascadeResult, LPIAuditRes
 from corede.engine.coherence import CoherenceResult
 from corede.engine.compare import EVBDiffResult
 from corede.engine.compliance import (
+    SUPPORTED_COMPLIANCE_METRICS,
     ComplianceResult,
+    ComplianceRow,
     ComplianceStatus,
+    _compute_mc_yield,
     evaluate_compliance,
     resolve_mc_spec_limits,
     validate_spec_limits,
@@ -522,6 +525,8 @@ def generate_pdr_cdr_report(
     ref_freq_idx: int | None = None,
     output_path: Path | str | None = None,
     shared_record: SharedEvaluationRecord | None = None,
+    enabled_targets: Sequence[str] | set[str] | None = None,
+    compliance_result: ComplianceResult | None = None,
 ) -> str:
     """Generate a 100% self-contained, offline print-to-PDF HTML5 PDR/CDR proof package."""
     freqs = np.asarray(freqs_hz, dtype=float)
@@ -761,15 +766,69 @@ def generate_pdr_cdr_report(
             )
 
     # Unified compliance evaluation shared with headless API and UI
-    if shared_record is not None:
+    if compliance_result is not None:
+        if shared_record is not None and compliance_result.overall_status != shared_record.overall_status:
+            compliance = compliance_result.model_copy(update={"overall_status": shared_record.overall_status})
+        else:
+            compliance = compliance_result
+    elif shared_record is not None:
+        gov_rows: list[ComplianceRow] = []
+        for r in shared_record.target_rows:
+            r_upd = r.model_copy(update={"role": "governing"})
+            if r_upd.limit is not None and r_upd.metric in SUPPORTED_COMPLIANCE_METRICS:
+                mspec = SUPPORTED_COMPLIANCE_METRICS[r_upd.metric]
+                y_pct, w3 = _compute_mc_yield(mc, mspec.mc_metric, r_upd.limit, mspec.direction)
+                if y_pct is not None or w3 is not None:
+                    r_upd = r_upd.model_copy(
+                        update={
+                            "yield_pct": y_pct if y_pct is not None else r_upd.yield_pct,
+                            "worst_3sigma": (w3 if (w3 is not None and math.isfinite(w3)) else r_upd.worst_3sigma),
+                        }
+                    )
+            gov_rows.append(r_upd)
+
+        gov_metrics = {r.metric for r in gov_rows}
+        if spec is not None or validated_overrides:
+            diag_comp = evaluate_compliance(
+                chain,
+                freqs,
+                spec=spec,
+                spec_limits=validated_overrides or None,
+                cascade_result=casc,
+                mc_result=mc,
+                rail_rollup=rollup,
+                spur_result=spur_result,
+                lpi_result=lpi_result,
+                conservatism=cfg,
+                temp_c=temp_c,
+                max_blocker_dbm=max_blocker_dbm,
+                enforce_spec_conditions=enforce_spec_conditions,
+                enabled_targets=gov_metrics,
+                include_diagnostics=True,
+                coherence_result=coherence_result,
+            )
+            diag_rows = list(diag_comp.diagnostic_rows)
+            cond_mismatches = list(diag_comp.condition_mismatches)
+            extrap_flag = diag_comp.extrapolated
+            extrap_stages_map = dict(diag_comp.extrapolated_stages)
+        else:
+            diag_rows = [r.model_copy(update={"role": "diagnostic"}) for r in shared_record.diagnostic_rows]
+            cond_mismatches = []
+            extrap_flag = False
+            extrap_stages_map = {}
+
         compliance = ComplianceResult(
-            rows=list(shared_record.target_rows),
+            rows=[*gov_rows, *diag_rows],
             overall_status=shared_record.overall_status,
+            extrapolated=extrap_flag,
+            extrapolated_stages=extrap_stages_map,
             evaluated_freq_span_hz=(float(np.min(freqs)), float(np.max(freqs))),
             evaluated_temp_corners_c=tuple(float(t) for t in casc.evaluated_temp_corners_c),
+            condition_mismatches=cond_mismatches,
             warnings=list(shared_record.warnings),
         )
     else:
+        eff_enabled = set(enabled_targets) if enabled_targets is not None else None
         compliance = evaluate_compliance(
             chain,
             freqs,
@@ -784,6 +843,9 @@ def generate_pdr_cdr_report(
             temp_c=temp_c,
             max_blocker_dbm=max_blocker_dbm,
             enforce_spec_conditions=enforce_spec_conditions,
+            enabled_targets=eff_enabled,
+            include_diagnostics=(eff_enabled is not None),
+            coherence_result=coherence_result,
         )
 
     ref_idx = (
@@ -804,10 +866,27 @@ def generate_pdr_cdr_report(
     )
     eff_adc_if = adc_interface
     if eff_adc_if is not None and eff_adc_if.eval_identity is not None:
+        adc_expected_id = expected_id
+        if (
+            len(eff_temps) > 1
+            and len(eff_adc_if.eval_identity.temp_corners_c) == 1
+            and eff_adc_if.eval_identity.temp_corners_c[0] in eff_temps
+        ):
+            adc_expected_id = build_evaluation_identity(
+                kind="cascade",
+                chain=chain,
+                freqs_hz=freqs,
+                temp_c=eff_adc_if.eval_identity.temp_corners_c[0],
+                temp_corners=eff_adc_if.eval_identity.temp_corners_c,
+                linearity_mode=cfg.linearity_mode,
+                conservatism=cfg,
+                p_avail_s_dbm=eff_p_avail,
+                extra=expected_id.extra,
+            )
         _check_identity_match(
             "adc_interface",
             eff_adc_if.eval_identity,
-            expected_id,
+            adc_expected_id,
             require_temps=False,
             require_conservatism=(eff_adc_if.eval_identity.conservatism_preset != "default"),
         )
@@ -999,9 +1078,9 @@ def generate_pdr_cdr_report(
             f'Evaluated grid extends beyond measured/S-parameter/table span for {html.escape(st_txt or "stage data")}. '
             f'Affected rows cannot receive unconditional PASS.</div>'
         )
-    if compliance.rows:
+    def _render_compliance_table(comp_rows: Sequence[ComplianceRow]) -> str:
         rows_c = []
-        for row in compliance.rows:
+        for row in comp_rows:
             lim_txt = f"{row.operator} {row.limit:.2f} {html.escape(row.unit)}" if row.limit is not None else "-"
             nom_txt = (
                 f"{row.nominal_value:.2f} {html.escape(row.unit)}"
@@ -1031,14 +1110,27 @@ def generate_pdr_cdr_report(
                 f"<td><small>{ev_txt}</small></td>"
                 f"<td>{_status_badge_html(row.status)}</td></tr>"
             )
-        parts.append(
+        return (
             "<table><thead><tr><th>Metric</th><th>Spec Limit</th><th>Conditions (Eval / Req)</th>"
             "<th>Nominal</th><th>Worst 3-Sigma</th><th>Nominal Margin</th><th>MC Yield</th>"
             "<th>Coverage &amp; Evidence</th><th>Status</th></tr></thead>"
             f"<tbody>{''.join(rows_c)}</tbody></table>"
         )
+
+    gov_comp_rows = compliance.governing_rows
+    diag_comp_rows = compliance.diagnostic_rows
+    if gov_comp_rows:
+        if diag_comp_rows:
+            parts.append("<h3>Governing Targets</h3>")
+        parts.append(_render_compliance_table(gov_comp_rows))
+    elif diag_comp_rows:
+        parts.append("<p><em>No governing targets enabled (overall status is UNEVALUATED). See advisory diagnostic audits below.</em></p>")
     else:
         parts.append("<p><em>No explicit spec or spec_limits provided; showing Monte Carlo statistical envelope below.</em></p>")
+
+    if diag_comp_rows:
+        parts.append('<h3 style="margin-top:12px;">Diagnostic Audits (Advisory — Not Governing Overall Verdict)</h3>')
+        parts.append(_render_compliance_table(diag_comp_rows))
     parts.append("</div>")
 
     # 3. Band-Indexed Budget Summary

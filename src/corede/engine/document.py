@@ -342,6 +342,23 @@ class ReferenceViewSelection(BaseModel):
     active_tab: str = "ladder"
 
 
+class AuditSettings(BaseModel):
+    """Persisted optional audit/sign-off settings (Co-Site, PLL, Rev A, EVB)."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    cosite_profile_name: str = "Tactical Co-Site EW (C2 + Jammer)"
+    cosite_coupling_db: float = -35.0
+    cosite_notch_enabled: bool = False
+    cosite_blanking_enabled: bool = False
+    pll_f_loop_khz: float = Field(default=100.0, gt=0.0)
+    ping_pong_lo: bool = False
+    reva_target_metric: Literal["NF_IEEE", "IIP3", "SFDR3", "G_T", "MDS"] = "NF_IEEE"
+    mc_trials: int = Field(default=200, ge=1)
+    evb_overlay_enabled: bool = False
+    evb_deembed_enabled: bool = False
+
+
 def _collect_all_stage_ids(chain: Chain) -> set[str]:
     ids: set[str] = set()
 
@@ -395,25 +412,32 @@ class DesignDocument(BaseModel):
     requirements: DesignRequirements
     scenario: EvaluationScenario
     reference_view: ReferenceViewSelection = Field(default_factory=ReferenceViewSelection)
+    audit_settings: AuditSettings | None = None
     artifacts: dict[str, EmbeddedArtifact] = Field(default_factory=dict)
     evidence_bindings: list[EvidenceBinding] = Field(default_factory=list)
 
     @property
+    def effective_audit_settings(self) -> AuditSettings:
+        """Return persisted AuditSettings or default settings when unset."""
+        return self.audit_settings or AuditSettings()
+
+    @property
     def content_revision(self) -> str:
         """Deterministic SHA-256 of design physics, requirements, scenario, and evidence."""
-        return canonical_digest(
-            {
-                "format_version": self.format_version,
-                "design_id": self.design_id,
-                "lineage_id": self.lineage_id,
-                "chain": self.chain,
-                "coherence": self.coherence,
-                "requirements": self.requirements,
-                "scenario": self.scenario,
-                "artifacts_sha": {k: v.sha256 for k, v in sorted(self.artifacts.items())},
-                "evidence_bindings": self.evidence_bindings,
-            }
-        )
+        payload: dict[str, Any] = {
+            "format_version": self.format_version,
+            "design_id": self.design_id,
+            "lineage_id": self.lineage_id,
+            "chain": self.chain,
+            "coherence": self.coherence,
+            "requirements": self.requirements,
+            "scenario": self.scenario,
+            "artifacts_sha": {k: v.sha256 for k, v in sorted(self.artifacts.items())},
+            "evidence_bindings": self.evidence_bindings,
+        }
+        if self.audit_settings is not None:
+            payload["audit_settings"] = self.audit_settings
+        return canonical_digest(payload)
 
 
 def fork_design(doc: DesignDocument, *, new_name: str | None = None) -> DesignDocument:
@@ -645,6 +669,18 @@ def _doc_from_workspace_parts(
         reference_view=ReferenceViewSelection(
             freq_idx=view.freq_idx,
             ladder_corner_c=view.ladder_corner_c,
+        ),
+        audit_settings=AuditSettings(
+            cosite_profile_name=settings.cosite_profile_name,
+            cosite_coupling_db=settings.cosite_coupling_db,
+            cosite_notch_enabled=settings.cosite_notch_enabled,
+            cosite_blanking_enabled=settings.cosite_blanking_enabled,
+            pll_f_loop_khz=settings.pll_f_loop_khz,
+            ping_pong_lo=settings.ping_pong_lo,
+            reva_target_metric=settings.reva_target_metric,
+            mc_trials=settings.mc_trials_active,
+            evb_overlay_enabled=settings.evb_overlay_enabled,
+            evb_deembed_enabled=settings.evb_deembed_enabled,
         ),
         artifacts=arts,
         evidence_bindings=binds,

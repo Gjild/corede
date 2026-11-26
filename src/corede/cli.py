@@ -51,6 +51,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_ui.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080).")
     p_ui.add_argument("--no-show", action="store_true", help="Do not open a browser window automatically.")
+    p_ui.add_argument(
+        "--workspace-dir",
+        type=Path,
+        default=None,
+        help="Optional local workspace directory for atomic RF-as-Code saves.",
+    )
 
     p_eval = sub.add_parser("eval", help="Run a headless evaluation on a design file, preset, or JSON sidecar.")
     p_eval.add_argument(
@@ -74,7 +80,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "ui":
         from corede.ui.app import main as ui_main
 
-        ui_main(host=args.host, port=args.port, show=not args.no_show)
+        ui_main(host=args.host, port=args.port, show=not args.no_show, workspace_dir=args.workspace_dir)
         return 0
 
     if args.command == "eval":

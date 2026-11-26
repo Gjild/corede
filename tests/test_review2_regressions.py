@@ -66,7 +66,7 @@ from corede.engine import (
 )
 from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_limits
 from corede.tools.import_s2p import build_cots_node_from_s2p, inspect_s2p
-from corede.ui.app import WorkbenchState
+from corede.ui.session import WorkbenchSession
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
@@ -202,7 +202,9 @@ def test_compliance_partial_vs_full_freq_and_temp_coverage() -> None:
 # 2. Shared Evaluation Identity & Cache/Export Invalidation
 # ---------------------------------------------------------------------------
 def test_workbench_temperature_and_linearity_sync_and_report_export() -> None:
-    """Review probe 2a: changing WorkbenchState.temp_c to 85C updates cascade, MC, Tornado & exports cleanly."""
+    """Review probe 2a: changing operating temp to 85C updates cascade, MC, Tornado & exports cleanly."""
+    from corede.engine.document import DesignDocument, DesignRequirements, EvaluationScenario
+
     freqs = np.array([0.9e9, 1.0e9, 1.1e9])
     amp = LNA(
         id="amp_t",
@@ -222,52 +224,44 @@ def test_workbench_temperature_and_linearity_sync_and_report_export() -> None:
         target_mds_dbm=-125.0,
     )
     chain = align_chain_to_spec(Chain(name="temp_bench", stages=[amp]), spec)
-    presets = {"bench": (chain, spec, freqs)}
-
-    state = WorkbenchState(
-        presets=presets,
-        preset_name="bench",
+    doc = DesignDocument(
+        name="temp_bench",
         chain=chain,
-        baseline_chain=chain,
-        spec=spec,
-        freqs_hz=freqs,
-        temp_c=25.0,
+        requirements=DesignRequirements(spec=spec, enabled_targets=["MDS"]),
+        scenario=EvaluationScenario(
+            freqs_hz=[float(f) for f in freqs],
+            grid_mode="fixed",
+            f_min_hz=float(freqs[0]),
+            f_max_hz=float(freqs[-1]),
+            rbw_hz=float(chain.rbw_hz),
+            rtbw_hz=float(chain.rtbw_hz),
+            snr_min_db=float(chain.snr_min_db),
+            temp_c=25.0,
+        ),
     )
-    state.recompute()
-    assert state.result is not None and state.mc_result is not None and state.tornado_result is not None
-    assert float(np.max(state.result.nf_ieee_db)) == pytest.approx(2.0, abs=1e-6)
-    assert state.mc_result.distributions["NF_IEEE"].nominal == pytest.approx(2.0, abs=1e-6)
+
+    session = WorkbenchSession()
+    slot = session.open_document(doc, evaluate=True)
+    caches = session.ensure_domain(slot.slot_id, "signoff")
+    assert slot.last_cascade is not None and caches.mc is not None and caches.tornado is not None
+    assert float(np.max(slot.last_cascade.nf_ieee_db)) == pytest.approx(2.0, abs=1e-6)
+    assert caches.mc.distributions["NF_IEEE"].nominal == pytest.approx(2.0, abs=1e-6)
 
     # Switch session temperature to 85C (+60C * 0.03 dB/C = +1.80 dB -> 3.80 dB)
-    old_mc_key = state.mc_cache_key
-    old_tor_key = state.tornado_cache_key
-    state.temp_c = 85.0
-    state.recompute()
-    assert state.mc_cache_key != old_mc_key
-    assert state.tornado_cache_key != old_tor_key
-    assert float(np.max(state.result.nf_ieee_db)) == pytest.approx(3.80, abs=1e-6)
-    assert state.mc_result.distributions["NF_IEEE"].nominal == pytest.approx(3.80, abs=1e-6)
-    assert state.mc_result.temp_corners_c == (85.0,)
+    old_mc_key = caches.keys["mc"]
+    old_tor_key = caches.keys["tornado"]
+    session.update_operating_corners(slot.slot_id, mode="nominal", temp_c=85.0)
+    session.evaluate_slot_sync(slot.slot_id)
+    caches = session.ensure_domain(slot.slot_id, "signoff")
+    assert caches.keys["mc"] != old_mc_key
+    assert caches.keys["tornado"] != old_tor_key
+    assert slot.last_cascade is not None and caches.mc is not None
+    assert float(np.max(slot.last_cascade.nf_ieee_db)) == pytest.approx(3.80, abs=1e-6)
+    assert caches.mc.distributions["NF_IEEE"].nominal == pytest.approx(3.80, abs=1e-6)
+    assert caches.mc.temp_corners_c == (85.0,)
 
-    # Exporting this state through the report API must succeed cleanly with zero stale-result exception
-    html_doc = generate_pdr_cdr_report(
-        state.chain,
-        state.freqs_hz,
-        spec=state.spec,
-        conservatism=state.conservatism,
-        temp_c=state.effective_temp_c(),
-        cascade_result=state.result,
-        budget_result=state.budget,
-        mc_result=state.mc_result,
-        tornado_result=state.tornado_result,
-        rail_rollup=state.rail_rollup,
-        spur_result=state.spur_result,
-        lpi_result=state.lpi_result,
-        cosite_result=state.cosite_result,
-        coherence_result=state.coherence_result,
-        allow_alternate_phase3_scenarios=True,
-        max_blocker_dbm=state.max_blocker_dbm,
-    )
+    # Exporting this state through the unified report API must succeed cleanly with zero stale-result exception
+    html_doc, _ = session.build_slot_report_html(slot.slot_id, ensure_signoff=True)
     assert "3.80 dB" in html_doc
     assert "Canonical Evaluation Identity" in html_doc
 
