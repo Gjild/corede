@@ -868,6 +868,12 @@ def generate_pdr_cdr_report(
     if eff_adc_if is not None and eff_adc_if.eval_identity is not None:
         adc_expected_id = expected_id
         if (
+            shared_record is not None
+            and shared_record.effective_conditions.get("blocker_eval_mode") == "agc_mitigated"
+            and "adc_headroom" in shared_record.sub_identities
+        ):
+            adc_expected_id = shared_record.sub_identities["adc_headroom"]
+        elif (
             len(eff_temps) > 1
             and len(eff_adc_if.eval_identity.temp_corners_c) == 1
             and eff_adc_if.eval_identity.temp_corners_c[0] in eff_temps
@@ -1056,6 +1062,17 @@ def generate_pdr_cdr_report(
         f"<td>{cfg.sigma_multiplier:.2f}x</td>"
         "</tr></tbody></table></div>"
     )
+    if (
+        shared_record is not None
+        and shared_record.effective_conditions.get("blocker_eval_mode") == "agc_mitigated"
+    ):
+        s_state = html.escape(str(shared_record.effective_conditions.get("sensitivity_state_name") or "base"))
+        b_state = html.escape(str(shared_record.effective_conditions.get("blocker_state_name") or "base"))
+        parts.append(
+            '<div class="callout-info"><b>Blocker Eval Mode:</b> <code>agc_mitigated</code> '
+            f'| <b>Sensitivity State:</b> <code>{s_state}</code> '
+            f'| <b>Blocker State:</b> <code>{b_state}</code></div>'
+        )
 
     # 2. Unified Requirements Compliance & Monte Carlo Yield Matrix
     parts.append('<div class="section">')

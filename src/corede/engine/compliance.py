@@ -96,6 +96,9 @@ SUPPORTED_COMPLIANCE_METRICS: dict[str, ComplianceMetricSpec] = {
         "MAX_DC_POWER", "max", "W", "W", mc_metric=None, temperature_sensitive=False
     ),
     "ELINT_MDS": ComplianceMetricSpec("ELINT_MDS", "max", "dBm", "dB", mc_metric=None),
+    "ADC_CLIPPING_HEADROOM": ComplianceMetricSpec(
+        "ADC_CLIPPING_HEADROOM", "min", "dB", "dB", mc_metric=None, temperature_sensitive=True
+    ),
     "GROUP_DELAY_RIPPLE": ComplianceMetricSpec("GROUP_DELAY_RIPPLE", "max", "ns", "ns", mc_metric=None),
     "RF_DELAY_PHASE": ComplianceMetricSpec(
         "RF_DELAY_PHASE", "max", "deg", "deg", mc_metric=None, requires_rtbw=True, temperature_sensitive=False
@@ -273,6 +276,8 @@ def evaluate_compliance(
     coherence_result: Any | None = None,
     rf_delay_phase_limit_deg: float | None = None,
     rf_delay_rtbw_hz: float | None = None,
+    adc_interface: Any | None = None,
+    min_adc_headroom_db: float | None = None,
     require_evidenced_for_unqualified_pass: bool = False,
     include_diagnostics: bool = False,
 ) -> ComplianceResult:
@@ -760,6 +765,8 @@ def evaluate_compliance(
             req_limits["GROUP_DELAY_RIPPLE"] = float(spec.max_group_delay_ripple_ns)
     if rf_delay_phase_limit_deg is not None:
         req_limits["RF_DELAY_PHASE"] = float(rf_delay_phase_limit_deg)
+    if min_adc_headroom_db is not None:
+        req_limits["ADC_CLIPPING_HEADROOM"] = float(min_adc_headroom_db)
 
     for k, v in validated_overrides.items():
         req_limits[k] = v
@@ -1012,6 +1019,44 @@ def evaluate_compliance(
             else:
                 val, f_lim, t_lim, r_temps, r_tfull = _scoped_extrema(metric, "mds_elint_dbm", "max")
                 rows.append(_make_row(metric, limit, val, limiting_freq_hz=f_lim, limiting_temp_c=t_lim, row_eval_temps=r_temps, row_temp_full=r_tfull, row_extrap=noise_extrap, row_unverified_source_stages=noise_unverified))
+        elif metric == "ADC_CLIPPING_HEADROOM":
+            if (
+                adc_interface is None
+                or not getattr(adc_interface, "headroom_available", False)
+                or not math.isfinite(float(getattr(adc_interface, "clipping_margin_hard_db", float("nan"))))
+            ):
+                reason = (
+                    getattr(adc_interface, "headroom_unavailable_reason", None)
+                    if adc_interface is not None
+                    else None
+                ) or "ADC interface clipping headroom was not evaluated."
+                rows.append(_make_row(metric, limit, None, force_unevaluated_reason=reason))
+            else:
+                hr_val = float(adc_interface.clipping_margin_hard_db)
+                hr_temp = getattr(adc_interface, "evaluated_temp_c", None)
+                hr_temps = (float(hr_temp),) if hr_temp is not None else eval_temps
+                t_scope_hr = (
+                    target_temp_scopes_c[metric]
+                    if (target_temp_scopes_c is not None and metric in target_temp_scopes_c)
+                    else req_t_span
+                )
+                hr_t_full = True if t_scope_hr is None else (
+                    bool(hr_temps) and min(hr_temps) <= t_scope_hr[0] + 1e-6 and max(hr_temps) >= t_scope_hr[1] - 1e-6
+                )
+                rows.append(
+                    _make_row(
+                        metric,
+                        limit,
+                        hr_val,
+                        limiting_temp_c=float(hr_temp) if hr_temp is not None else None,
+                        row_eval_temps=hr_temps,
+                        row_temp_full=hr_t_full,
+                        row_extrap=(
+                            getattr(adc_interface, "stimulus_evidence_status", "IN_COVERAGE") != "IN_COVERAGE"
+                            or getattr(adc_interface, "wideband_noise_evidence_status", "IN_COVERAGE") != "IN_COVERAGE"
+                        ),
+                    )
+                )
         elif metric == "GROUP_DELAY_RIPPLE":
             gd_slice = _in_band_slice(casc.group_delay_tot_s)
             if gd_slice is None or gd_slice.size < 2:

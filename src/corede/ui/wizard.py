@@ -76,6 +76,14 @@ class _WizardDraft:
     rf_delay_t_min_c: float = 25.0
     rf_delay_t_max_c: float = 25.0
 
+    # Optional Pulsed-ELINT matched-filter parameters
+    enable_pulsed_elint: bool = False
+    pulse_width_ns: float = 100.0
+    elint_pd: float = 0.9
+    elint_pfa: float = 1e-6
+    elint_n_pulses: int = 1
+    target_elint_mds_dbm: float = -85.0
+
     # Architecture step
     pin_common_adc: bool = False
     pinned_adc_fs_ghz: float = 4.0
@@ -119,6 +127,11 @@ def open_new_design_wizard(
             temp_min_c=float(draft.temp_nom_c),
             temp_nom_c=float(draft.temp_nom_c),
             temp_max_c=float(draft.temp_nom_c),
+            pulse_width_s=float(draft.pulse_width_ns) * 1e-9 if draft.enable_pulsed_elint else None,
+            pd=float(draft.elint_pd) if draft.enable_pulsed_elint else None,
+            pfa=float(draft.elint_pfa) if draft.enable_pulsed_elint else None,
+            n_pulses=int(draft.elint_n_pulses) if draft.enable_pulsed_elint else None,
+            target_elint_mds_dbm=float(draft.target_elint_mds_dbm) if draft.enable_pulsed_elint else None,
         )
 
     def _pinned_adc_or_none() -> ADC | None:
@@ -288,6 +301,24 @@ def open_new_design_wizard(
                         ui.select({"incoherent": "Incoherent IIP3", "coherent": "Coherent IIP3"}, value=draft.linearity_mode, label="Linearity", on_change=lambda e: setattr(draft, "linearity_mode", e.value)).props(
                             "outlined dense"
                         ).classes("w-36")
+
+                with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mt-2"):
+                    elint_row = ui.row().classes("w-full gap-2 flex-wrap mt-1")
+                    elint_row.set_visibility(draft.enable_pulsed_elint)
+                    ui.checkbox(
+                        "Pulsed-ELINT Matched-Filter Mode (tau_p, Pd, Pfa, N_p)",
+                        value=draft.enable_pulsed_elint,
+                        on_change=lambda e: (
+                            setattr(draft, "enable_pulsed_elint", bool(e.value)),
+                            elint_row.set_visibility(bool(e.value)),
+                        ),
+                    ).classes("text-xs font-bold text-slate-700")
+                    with elint_row:
+                        ui.number("Pulse Width (ns)", value=draft.pulse_width_ns, min=1.0, step=10.0, on_change=lambda e: setattr(draft, "pulse_width_ns", float(e.value or 100.0))).props("outlined dense").classes("w-32")
+                        ui.number("Pd", value=draft.elint_pd, min=0.1, max=0.999, step=0.05, on_change=lambda e: setattr(draft, "elint_pd", float(e.value or 0.9))).props("outlined dense").classes("w-24")
+                        ui.number("Pfa", value=draft.elint_pfa, min=1e-12, max=0.1, step=1e-6, on_change=lambda e: setattr(draft, "elint_pfa", float(e.value or 1e-6))).props("outlined dense").classes("w-28")
+                        ui.number("N Pulses", value=draft.elint_n_pulses, min=1, max=10000, step=1, on_change=lambda e: setattr(draft, "elint_n_pulses", int(e.value or 1))).props("outlined dense").classes("w-24")
+                        ui.number("Target ELINT MDS (dBm)", value=draft.target_elint_mds_dbm, max=0.0, step=1.0, on_change=lambda e: setattr(draft, "target_elint_mds_dbm", float(e.value or -85.0))).props("outlined dense").classes("w-40")
 
                 @ui.refreshable
                 def targets_box() -> None:
@@ -573,8 +604,19 @@ def open_new_design_wizard(
                             rf_delay_rtbw_hz=float(draft.rf_delay_rtbw_mhz) * 1e6 if draft.enable_rf_delay else None,
                             target_temp_scopes_c=scopes,
                             coherence=coh,
-                            evaluate=True,
+                            evaluate=not draft.enable_pulsed_elint,
                         )
+                        if draft.enable_pulsed_elint:
+                            session.set_pulsed_elint_params(
+                                slot.slot_id,
+                                enabled=True,
+                                pulse_width_s=float(draft.pulse_width_ns) * 1e-9,
+                                pd=float(draft.elint_pd),
+                                pfa=float(draft.elint_pfa),
+                                n_pulses=int(draft.elint_n_pulses),
+                                target_elint_mds_dbm=float(draft.target_elint_mds_dbm),
+                            )
+                            session.evaluate_slot_sync(slot.slot_id)
                         dialog.close()
                         on_created(slot)
                     except Exception as exc:

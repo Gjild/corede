@@ -22,7 +22,7 @@ Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1-#6 & Section 3.3.2.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -41,6 +41,7 @@ from corede.engine.models import (
     LNA,
     T0_K,
     T_REF_C,
+    AGCState,
     AuditWarning,
     Balun,
     Chain,
@@ -304,8 +305,10 @@ def validate_chain_topology(chain: Chain) -> list[str]:
                         f"Filter '{st.id}' has invalid passband f_low_hz ({st.f_low_hz:g}) >= f_high_hz ({st.f_high_hz:g})."
                     )
         if isinstance(st, Mixer) and not st.bypassed:
-            if st.lo_freq_hz <= 0.0:
+            if st.lo_mode == "fixed_lo" and st.lo_freq_hz <= 0.0:
                 errors.append(f"Mixer '{st.id}' must have positive lo_freq_hz.")
+            if st.lo_mode == "tuned_if" and (st.if_freq_hz is None or st.if_freq_hz <= 0.0):
+                errors.append(f"Mixer '{st.id}' in lo_mode='tuned_if' must have positive if_freq_hz.")
     if chain.adc is not None:
         _check_id(chain.adc.id, "ADC")
 
@@ -366,35 +369,89 @@ def split_domain_segments(
     return segments, mixers, mixer_indices
 
 
+def resolve_mixer_lo_freqs_hz(
+    freqs_in_hz: np.ndarray,
+    mixer: Mixer,
+) -> np.ndarray:
+    """Resolve per-point LO frequencies (Hz) for ``fixed_lo`` or ``tuned_if`` mixers."""
+    f_in = np.asarray(freqs_in_hz, dtype=float)
+    if mixer.lo_mode == "fixed_lo":
+        return np.full(f_in.shape, float(mixer.lo_freq_hz), dtype=float)
+    if mixer.if_freq_hz is None or mixer.if_freq_hz <= 0.0:
+        raise ValueError(f"Mixer '{mixer.id}' in lo_mode='tuned_if' requires positive if_freq_hz.")
+    f_if = float(mixer.if_freq_hz)
+    if mixer.mixing_mode == "diff":
+        f_lo = (f_in + f_if) if mixer.lo_side == "high" else (f_in - f_if)
+    else:
+        f_lo = f_if - f_in
+    if np.any(f_lo <= 0.0):
+        raise ValueError(
+            f"Mixer '{mixer.id}' (lo_mode='tuned_if', if_freq_hz={f_if:.3e}, lo_side={mixer.lo_side}, "
+            f"mode={mixer.mixing_mode}) produced non-positive LO frequency."
+        )
+    return f_lo
+
+
 def map_single_mixer_freqs(
     freqs_rf_hz: np.ndarray,
     mixer: Mixer,
     *,
     allow_nonpositive_image: bool = False,
+    lo_freqs_hz: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Map RF signal frequencies to IF and Image frequencies across a single Mixer.
 
     SPEC_v10 Section 3.3.1:
-    - diff + low-side LO:  f_IF = f_RF - f_LO, f_im = |2*f_LO - f_RF|
-    - diff + high-side LO: f_IF = f_LO - f_RF, f_im = 2*f_LO - f_RF
-    - sum up-converter:    f_IF = f_RF + f_LO, f_im = f_RF + 2*f_LO
+    - fixed_lo:
+      - diff + low-side LO:  f_IF = f_RF - f_LO, f_im = |2*f_LO - f_RF|
+      - diff + high-side LO: f_IF = f_LO - f_RF, f_im = 2*f_LO - f_RF
+      - sum up-converter:    f_IF = f_RF + f_LO, f_im = f_RF + 2*f_LO
+    - tuned_if (swept LO holding constant center IF f_IF,nom):
+      - diff + high-side LO: f_LO[i] = f_RF[i] + f_IF,nom, f_im[i] = f_RF[i] + 2*f_IF,nom
+      - diff + low-side LO:  f_LO[i] = f_RF[i] - f_IF,nom, f_im[i] = |f_RF[i] - 2*f_IF,nom|
+      - sum up-converter:    f_LO[i] = f_IF,nom - f_RF[i], f_im[i] = 2*f_IF,nom - f_RF[i]
     """
-    f_lo = mixer.lo_freq_hz
-    if mixer.mixing_mode == "diff":
-        if mixer.lo_side == "low":
-            f_if = freqs_rf_hz - f_lo
-            f_im = np.abs(2.0 * f_lo - freqs_rf_hz)
+    if lo_freqs_hz is not None:
+        f_lo: float | np.ndarray = np.asarray(lo_freqs_hz, dtype=float)
+        if mixer.mixing_mode == "diff":
+            if mixer.lo_side == "low":
+                f_if = freqs_rf_hz - f_lo
+                f_im = np.abs(2.0 * f_lo - freqs_rf_hz)
+            else:
+                f_if = f_lo - freqs_rf_hz
+                f_im = 2.0 * f_lo - freqs_rf_hz
         else:
-            f_if = f_lo - freqs_rf_hz
-            f_im = 2.0 * f_lo - freqs_rf_hz
+            f_if = freqs_rf_hz + f_lo
+            f_im = freqs_rf_hz + 2.0 * f_lo
+    elif mixer.lo_mode == "tuned_if":
+        _ = resolve_mixer_lo_freqs_hz(freqs_rf_hz, mixer)
+        assert mixer.if_freq_hz is not None
+        f_if_nom = float(mixer.if_freq_hz)
+        f_if = np.full(freqs_rf_hz.shape, f_if_nom, dtype=float)
+        if mixer.mixing_mode == "diff":
+            if mixer.lo_side == "high":
+                f_im = freqs_rf_hz + 2.0 * f_if_nom
+            else:
+                f_im = np.abs(freqs_rf_hz - 2.0 * f_if_nom)
+        else:
+            f_im = 2.0 * f_if_nom - freqs_rf_hz
     else:
-        f_if = freqs_rf_hz + f_lo
-        f_im = freqs_rf_hz + 2.0 * f_lo
+        f_lo_s = mixer.lo_freq_hz
+        if mixer.mixing_mode == "diff":
+            if mixer.lo_side == "low":
+                f_if = freqs_rf_hz - f_lo_s
+                f_im = np.abs(2.0 * f_lo_s - freqs_rf_hz)
+            else:
+                f_if = f_lo_s - freqs_rf_hz
+                f_im = 2.0 * f_lo_s - freqs_rf_hz
+        else:
+            f_if = freqs_rf_hz + f_lo_s
+            f_im = freqs_rf_hz + 2.0 * f_lo_s
 
     if np.any(f_if <= 0.0):
         raise ValueError(
-            f"Mixer '{mixer.id}' (lo_freq_hz={f_lo:.3e}, lo_side={mixer.lo_side}, "
-            f"mode={mixer.mixing_mode}) produced non-positive IF frequency."
+            f"Mixer '{mixer.id}' (lo_mode={mixer.lo_mode}, lo_freq_hz={mixer.lo_freq_hz:.3e}, "
+            f"lo_side={mixer.lo_side}, mode={mixer.mixing_mode}) produced non-positive IF frequency."
         )
     if not allow_nonpositive_image and np.any(f_im <= 0.0):
         raise ValueError(
@@ -406,9 +463,13 @@ def map_single_mixer_freqs(
 def _map_if_to_rf_pair(
     freqs_if_hz: np.ndarray,
     mixer: Mixer,
+    *,
+    lo_freqs_hz: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Inverse-map an IF frequency vector backward to (f_RF_sig, f_RF_im) across ``mixer``."""
-    f_lo = mixer.lo_freq_hz
+    f_lo: float | np.ndarray = (
+        float(mixer.lo_freq_hz) if lo_freqs_hz is None else np.asarray(lo_freqs_hz, dtype=float)
+    )
     if mixer.mixing_mode == "diff":
         if mixer.lo_side == "low":
             # Forward: f_IF = f_RF - f_LO -> f_RF_sig = f_LO + f_IF, f_RF_im = |f_LO - f_IF|
@@ -423,6 +484,46 @@ def _map_if_to_rf_pair(
         f_sig = freqs_if_hz - f_lo
         f_im = freqs_if_hz + f_lo
     return f_sig, f_im
+
+
+def _resolve_signal_bank_branches(
+    stages: Sequence[RFNode],
+    freqs_sig_hz: np.ndarray,
+) -> dict[str, list[str]]:
+    """Lock SwitchedBank branches to the active signal frequency per dwell for image-leaf eval."""
+    overrides: dict[str, list[str]] = {}
+    for st in stages:
+        if isinstance(st, SwitchedBank) and not st.bypassed and st.active_branch_id is None:
+            overrides[st.id] = [st.select_branch_for_freq(float(f)).branch_id for f in freqs_sig_hz]
+    return overrides
+
+
+def _eval_local_if_group_delay_s(
+    stages: Sequence[RFNode],
+    f_nom_hz: float,
+    *,
+    gamma_s: complex | np.ndarray,
+    gamma_l_fn: Callable[[np.ndarray], complex | np.ndarray],
+    z0_ohm: float,
+    temp_c: float | None,
+    conservatism: ConservatismConfig | None,
+) -> float:
+    """Evaluate local IF-domain group delay tau_g(f_IF,nom) via +/- df perturbation."""
+    if not stages:
+        return 0.0
+    df = min(max(1e3, 1e-4 * float(f_nom_hz)), 0.1 * float(f_nom_hz))
+    f_loc = np.array([float(f_nom_hz) - df, float(f_nom_hz), float(f_nom_hz) + df], dtype=float)
+    gl_loc = gamma_l_fn(f_loc)
+    ev_loc = evaluate_linear_segment(
+        stages,
+        f_loc,
+        gamma_s=gamma_s,
+        gamma_l=gl_loc,
+        z0_ohm=z0_ohm,
+        temp_c=temp_c,
+        conservatism=conservatism,
+    )
+    return float(ev_loc.group_delay_s[1])
 
 
 def _resolve_t_phys(stage: RFNode, temp_c: float | None) -> float:
@@ -819,6 +920,7 @@ def _eval_masked_image_segment(
     temp_c: float | None = None,
     conservatism: ConservatismConfig | None = None,
     leading_batch_shape: tuple[int, ...] = (),
+    bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
 ) -> SegmentEvalResult:
     """Evaluate an image-branch segment strictly on physically valid (> 0 Hz) frequencies.
 
@@ -836,6 +938,7 @@ def _eval_masked_image_segment(
             z0_ohm=z0_ohm,
             temp_c=temp_c,
             conservatism=conservatism,
+            bank_branch_overrides=bank_branch_overrides,
         )
 
     m_stages = len(stages)
@@ -892,6 +995,12 @@ def _eval_masked_image_segment(
     gl_v: complex | np.ndarray = gl_arr[..., valid_mask] if (gl_arr.ndim >= 1 and gl_arr.shape[-1] == n_freq) else gamma_l
     pa_arr = np.asarray(p_avail_s_w, dtype=float)
     pa_v: float | np.ndarray = pa_arr[..., valid_mask] if (pa_arr.ndim >= 1 and pa_arr.shape[-1] == n_freq) else p_avail_s_w
+    sliced_overrides: dict[str, list[str]] | None = None
+    if bank_branch_overrides is not None:
+        sliced_overrides = {
+            k: [v[i] for i, ok in enumerate(valid_mask) if ok]
+            for k, v in bank_branch_overrides.items()
+        }
 
     seg_v = evaluate_linear_segment(
         stages,
@@ -902,6 +1011,7 @@ def _eval_masked_image_segment(
         z0_ohm=z0_ohm,
         temp_c=temp_c,
         conservatism=conservatism,
+        bank_branch_overrides=sliced_overrides,
     )
     lead_shape = seg_v.g_a_tot.shape[:-1]
     batch_shape = (*lead_shape, n_freq)
@@ -1902,11 +2012,23 @@ def evaluate_cascade(
         t_ant_im = _resolve_ant_noise(chain, freqs_im, t_ant_im_k)
         s11_m, s22_m, s21_m_sq = _mixer_ports_and_gain(mixer, temp_c)
 
+        rf_bank_locks = (
+            _resolve_signal_bank_branches(rf_stages, freqs_rf)
+            if mixer.lo_mode == "tuned_if"
+            else None
+        )
         rf_sig = evaluate_linear_segment(
             rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
         rf_im = evaluate_linear_segment(
-            rf_stages, freqs_im, gamma_s=gamma_s_im, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
+            rf_stages,
+            freqs_im,
+            gamma_s=gamma_s_im,
+            gamma_l=s11_m,
+            p_avail_s_w=p_avail_s_w,
+            temp_c=temp_c,
+            conservatism=conservatism,
+            bank_branch_overrides=rf_bank_locks or None,
         )
         warnings.extend(rf_sig.warnings)
         warnings.extend(rf_im.warnings)
@@ -2088,7 +2210,20 @@ def evaluate_cascade(
             s21_m_sq,
         )
         s21_casc_complex = h_m * np.broadcast_to(if_res.s_casc[..., 1, 0], batch_shape)
-        group_delay_tot_s = tau_m + np.broadcast_to(if_res.group_delay_s, batch_shape)
+        if mixer.lo_mode == "tuned_if" and if_stages:
+            assert mixer.if_freq_hz is not None
+            tau_if_s = _eval_local_if_group_delay_s(
+                if_stages,
+                float(mixer.if_freq_hz),
+                gamma_s=s22_m,
+                gamma_l_fn=lambda f_loc: _resolve_final_load_gamma(chain, if_stages, f_loc, gamma_l, z0_if),
+                z0_ohm=z0_if,
+                temp_c=temp_c,
+                conservatism=conservatism,
+            )
+            group_delay_tot_s = tau_m + tau_if_s
+        else:
+            group_delay_tot_s = tau_m + np.broadcast_to(if_res.group_delay_s, batch_shape)
 
         rf_res = rf_sig
         rf_im_res = rf_im
@@ -2115,9 +2250,22 @@ def evaluate_cascade(
         if2_stages = segments[2].stages
 
         # Map signal path RF -> IF1 -> IF2 and Mixer-1 image + Mixer-2 image
+        f_lo1 = resolve_mixer_lo_freqs_hz(freqs_rf, mix1)
         freqs_if1, freqs_im1 = map_single_mixer_freqs(freqs_rf, mix1)
         freqs_if2, freqs_if1_im2 = map_single_mixer_freqs(freqs_if1, mix2, allow_nonpositive_image=True)
-        freqs_im2_sig, freqs_im2_im1 = _map_if_to_rf_pair(np.maximum(freqs_if1_im2, 1.0), mix1)
+        freqs_im2_sig, freqs_im2_im1 = _map_if_to_rf_pair(
+            np.maximum(freqs_if1_im2, 1.0), mix1, lo_freqs_hz=f_lo1
+        )
+        rf_bank_locks = (
+            (_resolve_signal_bank_branches(rf_stages, freqs_rf) or None)
+            if mix1.lo_mode == "tuned_if"
+            else None
+        )
+        if1_bank_locks = (
+            (_resolve_signal_bank_branches(if1_stages, freqs_if1) or None)
+            if (mix1.lo_mode == "tuned_if" or mix2.lo_mode == "tuned_if")
+            else None
+        )
 
         s11_m1, s22_m1, s21_m1_sq = _mixer_ports_and_gain(mix1, temp_c)
         s11_m2, s22_m2, s21_m2_sq = _mixer_ports_and_gain(mix2, temp_c)
@@ -2177,7 +2325,14 @@ def evaluate_cascade(
         # 2. Evaluate Image Paths across all remaining 2^2 - 1 = 3 RF leaves + IF1 image
         gamma_s_im1 = _resolve_ant_gamma(chain, freqs_im1, gamma_s)
         rf_im1 = evaluate_linear_segment(
-            rf_stages, freqs_im1, gamma_s=gamma_s_im1, gamma_l=s11_m1, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
+            rf_stages,
+            freqs_im1,
+            gamma_s=gamma_s_im1,
+            gamma_l=s11_m1,
+            p_avail_s_w=p_avail_s_w,
+            temp_c=temp_c,
+            conservatism=conservatism,
+            bank_branch_overrides=rf_bank_locks,
         )
         warnings.extend(rf_im1.warnings)
         gamma_s_m1_im = rf_im1.gamma_out_stage[-1] if rf_stages else np.broadcast_to(gamma_s_im1, rf_im1.g_a_tot.shape)
@@ -2196,6 +2351,7 @@ def evaluate_cascade(
             z0_ohm=z0_if1,
             temp_c=temp_c,
             conservatism=conservatism,
+            bank_branch_overrides=if1_bank_locks,
         )
         warnings.extend(if1_im2.warnings)
         gamma_s_m2_im = (
@@ -2221,6 +2377,7 @@ def evaluate_cascade(
             p_avail_s_w=p_avail_s_w,
             temp_c=temp_c,
             conservatism=conservatism,
+            bank_branch_overrides=rf_bank_locks,
         )
         rf_im2_im1 = _eval_masked_image_segment(
             rf_stages,
@@ -2231,6 +2388,7 @@ def evaluate_cascade(
             p_avail_s_w=p_avail_s_w,
             temp_c=temp_c,
             conservatism=conservatism,
+            bank_branch_overrides=rf_bank_locks,
         )
         warnings.extend(rf_im2_sig.warnings)
         warnings.extend(rf_im2_im1.warnings)
@@ -2548,10 +2706,36 @@ def evaluate_cascade(
             s21_m1_sq,
         )
         h_if1 = h_m1 * np.broadcast_to(if1_sig.s_casc[..., 1, 0], batch_shape)
-        tau_if1 = tau_m1 + np.broadcast_to(if1_sig.group_delay_s, batch_shape)
+        if mix1.lo_mode == "tuned_if" and if1_stages:
+            assert mix1.if_freq_hz is not None
+            tau_if1_s = _eval_local_if_group_delay_s(
+                if1_stages,
+                float(mix1.if_freq_hz),
+                gamma_s=s22_m1,
+                gamma_l_fn=lambda _f: s11_m2,
+                z0_ohm=z0_if1,
+                temp_c=temp_c,
+                conservatism=conservatism,
+            )
+            tau_if1 = tau_m1 + tau_if1_s
+        else:
+            tau_if1 = tau_m1 + np.broadcast_to(if1_sig.group_delay_s, batch_shape)
         h_m2, tau_m2 = _stitch_mixer_phase_and_delay(h_if1, tau_if1, mix2, freqs_if2, s21_m2_sq)
         s21_casc_complex = h_m2 * np.broadcast_to(if2_res.s_casc[..., 1, 0], batch_shape)
-        group_delay_tot_s = tau_m2 + np.broadcast_to(if2_res.group_delay_s, batch_shape)
+        if (mix1.lo_mode == "tuned_if" or mix2.lo_mode == "tuned_if") and if2_stages:
+            f_if2_nom = float(freqs_if2[0])
+            tau_if2_s = _eval_local_if_group_delay_s(
+                if2_stages,
+                f_if2_nom,
+                gamma_s=s22_m2,
+                gamma_l_fn=lambda f_loc: _resolve_final_load_gamma(chain, if2_stages, f_loc, gamma_l, z0_if2),
+                z0_ohm=z0_if2,
+                temp_c=temp_c,
+                conservatism=conservatism,
+            )
+            group_delay_tot_s = tau_m2 + tau_if2_s
+        else:
+            group_delay_tot_s = tau_m2 + np.broadcast_to(if2_res.group_delay_s, batch_shape)
 
         rf_res = rf_sig
         rf_im_res = rf_im1
@@ -2991,6 +3175,34 @@ def _resolve_adc_sfdr_envelope(
     return np.full(f_arr.shape, float(adc.sfdr_db), dtype=float)
 
 
+def _park_tuned_if_mixers(chain: Chain, f_ref_rf_hz: float) -> Chain:
+    """Park any tuned_if mixers at f_LO(f_ref) and lock SwitchedBanks to f_ref's branch."""
+    f_curr = float(f_ref_rf_hz)
+    new_stages: list[RFNode] = []
+    changed = False
+    for st in chain.stages:
+        if isinstance(st, SwitchedBank) and not st.bypassed and st.active_branch_id is None:
+            bid = st.select_branch_for_freq(f_curr).branch_id
+            new_stages.append(st.model_copy(update={"active_branch_id": bid}))
+            changed = True
+        elif isinstance(st, Mixer) and not st.bypassed:
+            if st.lo_mode == "tuned_if":
+                f_lo_parked = float(resolve_mixer_lo_freqs_hz(np.array([f_curr], dtype=float), st)[0])
+                new_stages.append(st.model_copy(update={"lo_mode": "fixed_lo", "lo_freq_hz": f_lo_parked}))
+                assert st.if_freq_hz is not None
+                f_curr = float(st.if_freq_hz)
+                changed = True
+            else:
+                f_if_arr, _ = map_single_mixer_freqs(
+                    np.array([f_curr], dtype=float), st, allow_nonpositive_image=True
+                )
+                f_curr = float(max(f_if_arr[0], 1.0))
+                new_stages.append(st)
+        else:
+            new_stages.append(st)
+    return chain.model_copy(update={"stages": new_stages}) if changed else chain
+
+
 def evaluate_adc_interface(
     chain: Chain,
     freqs_rf_hz: np.ndarray,
@@ -3232,6 +3444,16 @@ def evaluate_adc_interface(
     f_fold_lo = float(np.min(f_tuned_fold)) - 0.5 * chain.rtbw_hz
     f_fold_hi = float(np.max(f_tuned_fold)) + 0.5 * chain.rtbw_hz
 
+    has_tuned_if = any(m.lo_mode == "tuned_if" for m in mixers)
+    parked_chain_for_cw = chain
+    if n_mix > 0 and has_tuned_if:
+        f_ref_dwell = (
+            float(cw_blockers[0][0])
+            if (cw_blockers and float(np.min(freqs_rf)) <= float(cw_blockers[0][0]) <= float(np.max(freqs_rf)))
+            else float(freqs_rf[freqs_rf.size // 2])
+        )
+        parked_chain_for_cw = _park_tuned_if_mixers(chain, f_ref_dwell)
+
     for f_b, p_b_dbm in cw_blockers:
         if not (math.isfinite(f_b) and f_b > 0.0 and math.isfinite(p_b_dbm)):
             headroom_available = False
@@ -3263,13 +3485,17 @@ def evaluate_adc_interface(
                 if f_b < float(np.min(freqs_rf)) - 0.5 * chain.rtbw_hz or f_b > float(np.max(freqs_rf)) + 0.5 * chain.rtbw_hz:
                     cochannel_leakage_w += p_del_b_w
         else:
-            res_b = evaluate_cascade(
-                chain,
-                f_b_arr,
-                p_avail_s_dbm=p_b_dbm,
-                temp_c=eff_temp_c,
-                conservatism=conservatism,
-            )
+            try:
+                res_b = evaluate_cascade(
+                    parked_chain_for_cw,
+                    f_b_arr,
+                    p_avail_s_dbm=p_b_dbm,
+                    temp_c=eff_temp_c,
+                    conservatism=conservatism,
+                )
+            except ValueError:
+                # Out-of-band CW blocker maps to non-positive IF at parked LO (rejected)
+                continue
             stimulus_warnings.extend(res_b.warnings)
             f_adc_in = float(res_b.freqs_if_hz[0])
             f_in_arr = np.array([f_adc_in])
@@ -3358,7 +3584,11 @@ def evaluate_adc_interface(
             )
 
     nyquist_collisions: list[float] = []
-    f_adc_lo, f_adc_hi = float(np.min(res.freqs_if_hz)), float(np.max(res.freqs_if_hz))
+    if has_tuned_if:
+        f_adc_lo = max(0.0, float(np.min(res.freqs_if_hz)) - 0.5 * chain.rtbw_hz)
+        f_adc_hi = float(np.max(res.freqs_if_hz)) + 0.5 * chain.rtbw_hz
+    else:
+        f_adc_lo, f_adc_hi = float(np.min(res.freqs_if_hz)), float(np.max(res.freqs_if_hz))
     guard_hz = nyquist_guard_frac * 0.5 * adc.fs_hz
     k_nyq = 1
     while True:
@@ -3661,14 +3891,6 @@ def evaluate_compression_sweep(
     )
 
 
-class AGCState(BaseModel):
-    """Single discrete AGC/DSA/LNA-bypass configuration."""
-
-    name: str
-    dsa_attenuations_db: dict[str, float] = Field(default_factory=dict)
-    bypassed_stage_ids: list[str] = Field(default_factory=list)
-
-
 class AGCSweepResult(BaseModel):
     """Tracking vs. dwell-frozen AGC power-transfer sweep across P_in."""
 
@@ -3689,10 +3911,12 @@ class AGCSweepResult(BaseModel):
     warnings: list[AuditWarning] = Field(default_factory=list)
 
 
-def _apply_agc_state(chain: Chain, state: AGCState) -> Chain:
+def apply_agc_state(chain: Chain, state: AGCState) -> Chain:
+    """Return a copy of ``chain`` with ``state`` DSA attenuations and bypass flags applied."""
     ch = chain
     bypass_set = set(state.bypassed_stage_ids)
-    for st in chain.stages:
+
+    def _apply_to_node(st: RFNode) -> RFNode:
         updates: dict[str, Any] = {}
         if st.id in bypass_set and not st.bypassed:
             updates["bypassed"] = True
@@ -3700,9 +3924,28 @@ def _apply_agc_state(chain: Chain, state: AGCState) -> Chain:
             updates["bypassed"] = False
         if isinstance(st, DSA) and st.id in state.dsa_attenuations_db:
             updates["attenuation_db"] = float(state.dsa_attenuations_db[st.id])
-        if updates:
-            ch = replace_stage(ch, st.id, st.model_copy(update=updates))
+        if isinstance(st, SwitchedBank):
+            new_branches = []
+            branch_changed = False
+            for br in st.branches:
+                new_subs = [_apply_to_node(sub) for sub in br.stages]
+                if any(ns is not os for ns, os in zip(new_subs, br.stages)):
+                    branch_changed = True
+                    new_branches.append(br.model_copy(update={"stages": new_subs}))
+                else:
+                    new_branches.append(br)
+            if branch_changed:
+                updates["branches"] = new_branches
+        return st.model_copy(update=updates) if updates else st
+
+    for st in chain.stages:
+        updated = _apply_to_node(st)
+        if updated is not st:
+            ch = replace_stage(ch, st.id, updated)
     return ch
+
+
+_apply_agc_state = apply_agc_state
 
 
 def evaluate_agc_sweep(
@@ -3847,12 +4090,19 @@ def _reverse_path_loss_db(
     freq_hz: float,
     pcb_isolation_floor_db: float,
     temp_c: float | None,
+    *,
+    bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[float, bool, list[AuditWarning]]:
     """Evaluate reverse |S12|^2 attenuation strictly at ``freq_hz`` with OOB_S12_CLAMPED."""
     if len(stages) == 0:
         return 0.0, False, []
     f_arr = np.array([float(freq_hz)])
-    seg = evaluate_linear_segment(stages, f_arr, temp_c=temp_c)
+    seg = evaluate_linear_segment(
+        stages,
+        f_arr,
+        temp_c=temp_c,
+        bank_branch_overrides=bank_branch_overrides,
+    )
     s12_mag = float(np.abs(seg.s_casc[0, 0, 1]))
     s12_db = 20.0 * math.log10(max(s12_mag, 1e-15))
     extrap = any(w.code == "OOB_SPARAM_EXTRAPOLATED" for w in seg.warnings)
@@ -3885,6 +4135,7 @@ def evaluate_lpi_audit(
     default_adc_kickback_dbm: float | None = None,
     temp_c: float | None = None,
     conservatism: ConservatismConfig | None = None,
+    freqs_rf_hz: Sequence[float] | np.ndarray | None = None,
 ) -> LPIAuditResult:
     """Audit reverse-path LO, sub-harmonic, and ADC kickback leakage across all states.
 
@@ -3927,34 +4178,84 @@ def evaluate_lpi_audit(
         # 1. Mixer LO & Multiplier sub-harmonic emitters
         for m_i, (mix, m_idx) in enumerate(zip(mixes_s, mix_idxs_s)):
             upstream_rf = list(ch_state.stages[: mix_idxs_s[0]])
+            # Determine spot or swept LO frequency samples
+            if mix.lo_mode == "tuned_if":
+                if freqs_rf_hz is not None:
+                    f_arr = np.asarray(freqs_rf_hz, dtype=float)
+                    f_lo_rf_pts = [float(np.min(f_arr)), float(0.5 * (np.min(f_arr) + np.max(f_arr))), float(np.max(f_arr))]
+                else:
+                    # Infer span from upstream SwitchedBank branches if available, else fallback to scalar lo_freq_hz
+                    banks = [st for st in upstream_rf if isinstance(st, SwitchedBank) and not st.bypassed]
+                    if banks:
+                        b_lo = min(b.f_low_hz for bk in banks for b in bk.branches)
+                        b_hi = max(b.f_high_hz for bk in banks for b in bk.branches)
+                        f_lo_rf_pts = [b_lo, 0.5 * (b_lo + b_hi), b_hi]
+                    else:
+                        f_lo_rf_pts = []
+                # Include SwitchedBank branch edges within span
+                for st in upstream_rf:
+                    if isinstance(st, SwitchedBank) and not st.bypassed and f_lo_rf_pts:
+                        f_lo_s, f_hi_s = min(f_lo_rf_pts), max(f_lo_rf_pts)
+                        for br in st.branches:
+                            for edge in (br.f_low_hz, br.f_high_hz):
+                                if f_lo_s <= edge <= f_hi_s:
+                                    f_lo_rf_pts.append(float(edge))
+                if f_lo_rf_pts:
+                    rf_pts_arr = np.unique(np.asarray(f_lo_rf_pts, dtype=float))
+                    in_pts_arr = rf_pts_arr.copy()
+                    for prev_m in mixes_s[:m_i]:
+                        in_pts_arr, _ = map_single_mixer_freqs(in_pts_arr, prev_m, allow_nonpositive_image=True)
+                    lo_pts_arr = resolve_mixer_lo_freqs_hz(in_pts_arr, mix)
+                    lo_samples: list[tuple[float | None, float]] = [
+                        (float(r), float(l)) for r, l in zip(rf_pts_arr, lo_pts_arr)
+                    ]
+                else:
+                    lo_samples = [(None, float(mix.lo_freq_hz))]
+            else:
+                lo_samples = [(None, float(mix.lo_freq_hz))]
+
             # Spot frequencies: f_LO and optional LO multiplier sub-harmonics f_LO/N
-            emit_list: list[tuple[str, str, float, float]] = [
-                (
-                    f"{mix.id}_LO",
-                    "lo_fundamental",
-                    float(mix.lo_freq_hz),
-                    float(mix.lo_drive_nom_dbm - mix.lo_to_rf_iso_db),
-                )
-            ]
-            if mix.lo_multiplier is not None:
-                n_mult = mix.lo_multiplier.factor
+            emit_list: list[tuple[str, str, float | None, float, float]] = []
+            for f_rf_sample, f_lo_sample in lo_samples:
+                suffix = f"@{f_lo_sample/1e9:.2f}G" if (mix.lo_mode == "tuned_if" and len(lo_samples) > 1) else ""
                 emit_list.append(
                     (
-                        f"{mix.id}_LO_div{n_mult}",
-                        "lo_subharmonic",
-                        float(mix.lo_freq_hz) / float(n_mult),
-                        float(
-                            mix.lo_drive_nom_dbm
-                            - mix.lo_multiplier.subharmonic_rejection_dbc
-                            - mix.lo_to_rf_iso_db
-                        ),
+                        f"{mix.id}_LO{suffix}",
+                        "lo_fundamental",
+                        f_rf_sample,
+                        float(f_lo_sample),
+                        float(mix.lo_drive_nom_dbm - mix.lo_to_rf_iso_db),
                     )
                 )
+                if mix.lo_multiplier is not None:
+                    n_mult = mix.lo_multiplier.factor
+                    emit_list.append(
+                        (
+                            f"{mix.id}_LO_div{n_mult}{suffix}",
+                            "lo_subharmonic",
+                            f_rf_sample,
+                            float(f_lo_sample) / float(n_mult),
+                            float(
+                                mix.lo_drive_nom_dbm
+                                - mix.lo_multiplier.subharmonic_rejection_dbc
+                                - mix.lo_to_rf_iso_db
+                            ),
+                        )
+                    )
 
-            for emit_id, emit_kind, f_emit, p_src_dbm in emit_list:
+            for emit_id, emit_kind, f_rf_sample, f_emit, p_src_dbm in emit_list:
+                rf_locks = (
+                    _resolve_signal_bank_branches(upstream_rf, np.array([f_rf_sample], dtype=float))
+                    if f_rf_sample is not None
+                    else None
+                )
                 if m_i == 0:
                     s12_db, clamped, w_lpi = _reverse_path_loss_db(
-                        upstream_rf, f_emit, pcb_isolation_floor_db, temp_c
+                        upstream_rf,
+                        f_emit,
+                        pcb_isolation_floor_db,
+                        temp_c,
+                        bank_branch_overrides=rf_locks,
                     )
                 else:
                     # LO2 propagates backward through IF1 -> Mixer 1 (rf_to_if_iso_db) -> RF
@@ -3963,7 +4264,11 @@ def evaluate_lpi_audit(
                         if1_stages, f_emit, pcb_isolation_floor_db, temp_c
                     )
                     s12_rf_db, c_rf, w_rf = _reverse_path_loss_db(
-                        upstream_rf, f_emit, pcb_isolation_floor_db, temp_c
+                        upstream_rf,
+                        f_emit,
+                        pcb_isolation_floor_db,
+                        temp_c,
+                        bank_branch_overrides=rf_locks,
                     )
                     s12_db = max(
                         s12_if1_db - mixes_s[0].rf_to_if_iso_db + s12_rf_db,

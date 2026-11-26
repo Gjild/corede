@@ -21,7 +21,6 @@ from corede.engine.budget import (
 )
 from corede.engine.cascade import (
     ADCInterfaceResult,
-    AGCState,
     AGCSweepResult,
     CascadeResult,
     CompressionSweepResult,
@@ -29,6 +28,7 @@ from corede.engine.cascade import (
     LPIStateEmission,
     PulsedElintResult,
     TopologyClassification,
+    apply_agc_state,
     classify_chain_topology,
     compute_pulsed_elint_sensitivity,
     evaluate_adc_headroom_corners,
@@ -38,6 +38,7 @@ from corede.engine.cascade import (
     evaluate_compression_sweep,
     evaluate_lpi_audit,
     map_single_mixer_freqs,
+    resolve_mixer_lo_freqs_hz,
     split_domain_segments,
     validate_chain_topology,
 )
@@ -132,14 +133,17 @@ from corede.engine.compare import (
     sweep_point_findings,
 )
 from corede.engine.stage_evidence import (
+    ADCS1PPreview,
     BenchNFPreview,
     S2PAttachmentPreview,
     StageLocalEvalSpan,
+    apply_adc_s1p,
     apply_bench_nf_update,
     apply_part_replacement,
     apply_s2p_same_part,
     apply_scalar_datasheet_update,
     parse_nf_table_csv_bytes,
+    preview_adc_s1p,
     preview_bench_nf_update,
     preview_evidence_impact,
     preview_s2p_attachment,
@@ -183,6 +187,7 @@ from corede.engine.identity import (
     resolve_eval_temp_corners,
 )
 from corede.engine.models import (
+    AGCState,
     ADC,
     DSA,
     K_BOLTZMANN,
@@ -331,11 +336,15 @@ __all__ = [
     "SweepConstraintSpec",
     "allocate_stage_id",
     "apply_bench_nf_update",
+    "ADCS1PPreview",
+    "apply_adc_s1p",
+    "apply_agc_state",
     "apply_part_replacement",
     "apply_s2p_same_part",
     "apply_scalar_datasheet_update",
     "describe_sweep_constraints",
     "parse_nf_table_csv_bytes",
+    "preview_adc_s1p",
     "preview_bench_nf_update",
     "preview_evidence_impact",
     "preview_s2p_attachment",

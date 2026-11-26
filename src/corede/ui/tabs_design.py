@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from nicegui import ui
 
-from corede.engine import ComplianceStatus, RFNode, build_evaluation_identity
+from corede.engine import ComplianceStatus, Mixer, RFNode, SwitchedBank, build_evaluation_identity
 from corede.render import (
     StageTableRow,
     build_stage_table,
@@ -45,7 +45,15 @@ EDITABLE_STAGE_FIELDS: list[tuple[str, str, float, float, float]] = [
     ("vswr_out", "VSWR Out", 1.0, 5.0, 0.05),
     ("length_m", "Cable Length (m)", 0.0, 100.0, 0.5),
     ("lo_freq_hz", "LO Frequency (Hz)", 1e6, 40e9, 1e6),
+    ("if_freq_hz", "Nominal IF Freq (Hz)", 1e5, 40e9, 1e6),
+    ("lo_drive_nom_dbm", "Nominal LO Drive (dBm)", -10.0, 30.0, 1.0),
     ("r_irm_db", "Mixer IRM (dB)", 0.0, 60.0, 1.0),
+    ("impedance_ratio_nz", "Balun Ratio N_z", 0.25, 16.0, 0.25),
+    ("amp_imbalance_db", "Balun Amp Imbalance (dB)", 0.0, 6.0, 0.1),
+    ("phase_imbalance_deg", "Balun Phase Imbalance (deg)", 0.0, 45.0, 0.5),
+    ("c_junc_f", "Switch Junction Cap (F)", 0.0, 1e-10, 1e-15),
+    ("gain_tempco_db_per_c", "Gain Tempco (dB/°C)", -1.0, 1.0, 0.005),
+    ("nf_tempco_db_per_c", "NF Tempco (dB/°C)", -1.0, 1.0, 0.005),
     ("f_low_hz", "Passband f_low (Hz)", 1e5, 40e9, 1e6),
     ("f_high_hz", "Passband f_high (Hz)", 1e5, 40e9, 1e6),
     ("order", "Filter Order", 1.0, 15.0, 1.0),
@@ -113,6 +121,8 @@ def build_design_workspace(
         sl = session.active_slot
         if sl is None or not stage_id:
             return None
+        if stage_id == "__ant__":
+            return "__ant__" if sl.doc.chain.antenna is not None else None
         if stage_id == "__adc__":
             return "__adc__" if sl.doc.chain.adc is not None else None
         if any(s.id == stage_id for s in sl.doc.chain.stages):
@@ -168,6 +178,8 @@ def build_design_workspace(
             ("ADC Headroom", kpi["ADC_HR"]),
             ("DC Power", kpi["DC_W"]),
         ]
+        if "ELINT_MDS" in kpi:
+            cards.append(("Pulsed ELINT MDS", kpi["ELINT_MDS"]))
         with ui.row().classes("w-full gap-1.5 flex-wrap"):
             for title, data in cards:
                 f_lim = data.get("f_lim_mhz")
@@ -215,9 +227,15 @@ def build_design_workspace(
         with stage_cards_row:
             if chain.antenna is not None:
                 ant = chain.antenna
-                with ui.card().classes(
-                    "min-w-[112px] max-w-[140px] p-1.5 border border-slate-300 bg-slate-50 gap-0 shadow-none"
-                ).props('data-stage-id="__ant__"'):
+                sel_ant = "ring-2 ring-blue-600" if sl.selected_stage_id == "__ant__" else ""
+                with (
+                    ui.card()
+                    .classes(
+                        f"min-w-[112px] max-w-[140px] p-1.5 cursor-pointer border border-slate-300 bg-slate-50 gap-0 shadow-none {sel_ant}"
+                    )
+                    .props('data-stage-id="__ant__" tabindex="0"')
+                    .on("click", lambda: ctx.on_select_stage("__ant__", True))
+                ):
                     ui.label("ANTENNA").classes("text-[9px] font-bold text-slate-500")
                     ui.label(ant.name or ant.id).classes("text-xs font-bold text-slate-900 truncate")
                     ui.label(f"VSWR {ant.vswr:.2f} | {ant.t_ant_mode}").classes("text-[10px] text-slate-600")
@@ -278,6 +296,55 @@ def build_design_workspace(
             ui.label(f"Edit Stage: {sid}").classes("text-sm font-bold text-slate-900")
             ui.button(icon="close", on_click=lambda: ctx.on_select_stage(None, False)).props("flat dense round size=sm")
 
+        if sid == "__ant__" and sl.doc.chain.antenna is not None:
+            ant = sl.doc.chain.antenna
+            ui.label(f"{ant.name} ({ant.id})").classes("text-xs font-semibold text-slate-800 mb-2")
+            ui.select(
+                options=[
+                    "ieee_290k",
+                    "quiet_rural",
+                    "rural",
+                    "residential",
+                    "city",
+                    "urban",
+                    "galactic",
+                    "custom",
+                ],
+                value=ant.t_ant_mode,
+                label="T_ant Mode",
+                on_change=lambda e: (
+                    session.update_antenna(sl.slot_id, {"t_ant_mode": str(e.value)}),
+                    ctx.on_slot_mutated(sl.slot_id),
+                ),
+            ).props("outlined dense").classes("w-full mb-1.5")
+            if ant.t_ant_mode == "custom":
+                t_c_inp = ui.number(
+                    "Custom T_ant (K)",
+                    value=float(ant.t_ant_custom_k or 290.0),
+                    min=1.0,
+                    step=10.0,
+                ).props("outlined dense").classes("w-full mb-1.5")
+                t_c_inp.on(
+                    "blur",
+                    lambda _, w=t_c_inp: (
+                        session.update_antenna(sl.slot_id, {"t_ant_custom_k": float(w.value or 290.0)}),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                )
+            for fname, lbl, lo, hi, step in (
+                ("vswr", "VSWR", 1.0, 10.0, 0.05),
+                ("gain_db", "Antenna Gain (dBi)", -20.0, 40.0, 0.5),
+            ):
+                num_a = ui.number(lbl, value=float(getattr(ant, fname)), min=lo, max=hi, step=step).props("outlined dense").classes("w-full mb-1.5")
+                num_a.on(
+                    "blur",
+                    lambda _, w=num_a, f=fname: (
+                        session.update_antenna(sl.slot_id, {f: float(w.value)}) if w.value is not None else None,
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                )
+            return
+
         if sid == "__adc__" and sl.doc.chain.adc is not None:
             adc = sl.doc.chain.adc
             ui.label(f"{adc.name} ({adc.id})").classes("text-xs font-semibold text-purple-900 mb-2")
@@ -330,6 +397,71 @@ def build_design_workspace(
             on_changed=lambda: ctx.on_slot_mutated(sl.slot_id),
             on_compare_open=lambda: ctx.on_switch_workspace("optimize"),
         )
+        if isinstance(stage, Mixer):
+            ui.select(
+                options={"fixed_lo": "fixed_lo (Spot/Instantaneous Dwell)", "tuned_if": "tuned_if (Swept-LO Constant IF)"},
+                value=stage.lo_mode,
+                label="Mixer LO Mode",
+                on_change=lambda e: (
+                    session.update_stage_fields(
+                        sl.slot_id,
+                        stage.id,
+                        {
+                            "lo_mode": str(e.value),
+                            "if_freq_hz": (stage.if_freq_hz or 1.5e9) if str(e.value) == "tuned_if" else None,
+                        },
+                    ),
+                    ctx.on_slot_mutated(sl.slot_id),
+                ),
+            ).props("outlined dense").classes("w-full mb-1.5")
+            ui.select(
+                options={"low": "Low-Side LO", "high": "High-Side LO"},
+                value=stage.lo_side,
+                label="LO Side",
+                on_change=lambda e: (
+                    session.update_stage_fields(sl.slot_id, stage.id, {"lo_side": str(e.value)}),
+                    ctx.on_slot_mutated(sl.slot_id),
+                ),
+            ).props("outlined dense").classes("w-full mb-1.5")
+            ui.select(
+                options={"diff": "Difference (|f_RF - f_LO|)", "sum": "Sum (f_RF + f_LO)"},
+                value=stage.mixing_mode,
+                label="Mixing Mode",
+                on_change=lambda e: (
+                    session.update_stage_fields(sl.slot_id, stage.id, {"mixing_mode": str(e.value)}),
+                    ctx.on_slot_mutated(sl.slot_id),
+                ),
+            ).props("outlined dense").classes("w-full mb-1.5")
+        if isinstance(stage, SwitchedBank):
+            with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mb-1.5 gap-1"):
+                ui.label(f"SwitchedBank Branches ({len(stage.branches)})").classes("text-xs font-bold text-slate-800")
+                for b_idx, br in enumerate(stage.branches):
+                    with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                        ui.label(br.name).classes("text-[11px] font-semibold w-24 truncate")
+                        f_lo_in = ui.number(
+                            "f_low (MHz)",
+                            value=float(br.f_low_hz) / 1e6,
+                            min=0.001,
+                            step=10.0,
+                        ).props("outlined dense").classes("w-28")
+                        f_hi_in = ui.number(
+                            "f_high (MHz)",
+                            value=float(br.f_high_hz) / 1e6,
+                            min=0.001,
+                            step=10.0,
+                        ).props("outlined dense").classes("w-28")
+
+                        def _upd_branch(idx: int = b_idx, w_lo: Any = f_lo_in, w_hi: Any = f_hi_in) -> None:
+                            if w_lo.value is None or w_hi.value is None:
+                                return
+                            new_brs = [b.model_dump(mode="python") for b in stage.branches]
+                            new_brs[idx]["f_low_hz"] = float(w_lo.value) * 1e6
+                            new_brs[idx]["f_high_hz"] = float(w_hi.value) * 1e6
+                            session.update_stage_fields(sl.slot_id, stage.id, {"branches": new_brs})
+                            ctx.on_slot_mutated(sl.slot_id)
+
+                        f_lo_in.on("blur", lambda _, fn=_upd_branch: fn())
+                        f_hi_in.on("blur", lambda _, fn=_upd_branch: fn())
         for fname, lbl, lo, hi, step in EDITABLE_STAGE_FIELDS:
             if not hasattr(stage, fname):
                 continue

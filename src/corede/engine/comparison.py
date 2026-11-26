@@ -36,6 +36,7 @@ _METRIC_REDUCTION: dict[str, Literal["max", "min", "point"]] = {
     "G_T": "min",
     "NF_IEEE": "max",
     "MDS": "max",
+    "ELINT_MDS": "max",
     "SFDR3": "min",
     "ADC_CLIPPING_HEADROOM": "point",
     "CLOCK_SKEW_PHASE": "max",
@@ -177,11 +178,19 @@ def _condition_mismatch_reason(
     if ma.units != mb.units:
         return f"Units mismatch: '{ma.units}' vs '{mb.units}'."
     ca, cb = rec_a.effective_conditions, rec_b.effective_conditions
+    bm_a = ca.get("blocker_eval_mode", "same_state")
+    bm_b = cb.get("blocker_eval_mode", "same_state")
+    if metric in ("MDS", "SFDR3", "ELINT_MDS", "ADC_CLIPPING_HEADROOM") and bm_a != bm_b:
+        return f"Blocker eval mode mismatch: '{bm_a}' vs '{bm_b}'."
     if metric == "MDS":
         if not math.isclose(float(ca.get("rbw_hz", 0.0)), float(cb.get("rbw_hz", 0.0)), rel_tol=1e-9):
             return f"RBW mismatch: {ca.get('rbw_hz')} Hz vs {cb.get('rbw_hz')} Hz."
-        if not math.isclose(float(ca.get("snr_min_db", 0.0)), float(cb.get("snr_min_db", 0.0)), rel_tol=1e-9):
+        if not math.isclose(float(ca.get("snr_min_db", 0.0)), float(cb.get('snr_min_db', 0.0)), rel_tol=1e-9):
             return f"Reference SNR mismatch: {ca.get('snr_min_db')} dB vs {cb.get('snr_min_db')} dB."
+    elif metric == "ELINT_MDS":
+        for p_key in ("pulse_width_s", "pd", "pfa", "n_pulses"):
+            if ma.metadata.get(p_key) != mb.metadata.get(p_key):
+                return f"Pulsed-ELINT '{p_key}' mismatch: {ma.metadata.get(p_key)} vs {mb.metadata.get(p_key)}."
     elif metric == "SFDR3":
         if not math.isclose(float(ca.get("rbw_hz", 0.0)), float(cb.get("rbw_hz", 0.0)), rel_tol=1e-9):
             return f"RBW mismatch: {ca.get('rbw_hz')} Hz vs {cb.get('rbw_hz')} Hz."
@@ -417,6 +426,10 @@ def compare_as_evaluated(
     ):
         if ca.get(key) != cb.get(key):
             diffs.append(f"{label}: {ca.get(key)} vs {cb.get(key)}")
+    if ca.get("blocker_eval_mode", "same_state") != cb.get("blocker_eval_mode", "same_state"):
+        diffs.append(
+            f"Blocker eval mode: {ca.get('blocker_eval_mode', 'same_state')} vs {cb.get('blocker_eval_mode', 'same_state')}"
+        )
 
     metrics = {
         m: _compare_metric_pair(m, rec_a, rec_b, strict_conditions=True)

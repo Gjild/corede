@@ -907,14 +907,24 @@ def plot_sweep_1d(
     x = sweep_result.values
     f = ref_freq_idx
     label = x_label or sweep_result.param_path
+    has_margins = bool(sweep_result.constraint_margins_db) and (
+        sweep_result.closest_infeasible_idx is not None or sweep_result.adc_headroom_db is not None
+    )
+    n_rows = 3 if has_margins else 2
+
+    specs: list[list[dict[str, bool]]] = [[{"secondary_y": True}], [{"secondary_y": True}]]
+    sub_titles = ["NF_IEEE vs. IIP3 Trade-Off", "Thermal SFDR3 & Worst-Case P1dB Margin"]
+    if has_margins:
+        specs.append([{"secondary_y": False}])
+        sub_titles.append("Competing Constraint Margins (dB, >= 0 Feasible)")
 
     fig = make_subplots(
-        rows=2,
+        rows=n_rows,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.10,
-        specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
-        subplot_titles=("NF_IEEE vs. IIP3 Trade-Off", "Thermal SFDR3 & Worst-Case P1dB Margin"),
+        vertical_spacing=0.09 if has_margins else 0.10,
+        specs=specs,
+        subplot_titles=tuple(sub_titles),
     )
 
     fig.add_trace(
@@ -993,7 +1003,47 @@ def plot_sweep_1d(
     fig.update_yaxes(title_text="IIP3 (dBm)", row=1, col=1, secondary_y=True)
     fig.update_yaxes(title_text="SFDR3 (dB)", row=2, col=1, secondary_y=False)
     fig.update_yaxes(title_text="Min P1dB Margin (dB)", row=2, col=1, secondary_y=True)
-    fig.update_xaxes(title_text=label, row=2, col=1)
+    if has_margins:
+        margin_palette = ["#2563eb", "#059669", "#d97706", "#9333ea", "#dc2626"]
+        for m_idx, (cname, m_arr) in enumerate(sweep_result.constraint_margins_db.items()):
+            fig.add_trace(
+                go.Scatter(
+                    x=x,
+                    y=m_arr,
+                    name=f"{cname} Margin (dB)",
+                    line=dict(color=margin_palette[m_idx % len(margin_palette)], width=2.0),
+                ),
+                row=3,
+                col=1,
+                secondary_y=False,
+            )
+        fig.add_hline(y=0.0, line_dash="dash", line_color="#64748b", row=3, col=1)
+        if (
+            sweep_result.closest_infeasible_idx is not None
+            and 0 <= sweep_result.closest_infeasible_idx < x.size
+        ):
+            k_idx = sweep_result.closest_infeasible_idx
+            x_knee = float(x[k_idx])
+            y_knee = float(
+                np.nanmin([float(arr[k_idx]) for arr in sweep_result.constraint_margins_db.values()])
+            )
+            fig.add_vline(x=x_knee, line_dash="dashdot", line_color="#b45309", row=3, col=1)
+            fig.add_trace(
+                go.Scatter(
+                    x=[x_knee],
+                    y=[y_knee],
+                    mode="markers+text",
+                    text=["Closest Knee"],
+                    textposition="bottom right",
+                    name="Closest Infeasible Knee",
+                    marker=dict(symbol="diamond", size=11, color="#b45309"),
+                ),
+                row=3,
+                col=1,
+                secondary_y=False,
+            )
+        fig.update_yaxes(title_text="Margin (dB)", row=3, col=1, secondary_y=False)
+    fig.update_xaxes(title_text=label, row=n_rows, col=1)
     if working_value is not None and float(np.min(x)) <= working_value <= float(np.max(x)):
         fig.add_vline(x=working_value, line_dash="dot", line_color="#334155", row="all", col=1)
         fig.add_annotation(
@@ -1010,8 +1060,8 @@ def plot_sweep_1d(
     return _apply_standard_layout(
         fig,
         title=f"1D Parametric Trade Sweep: {label} @ {freq_mhz:.2f} MHz{feas_note}",
-        height=575,
-        margin_t=76,
+        height=740 if has_margins else 575,
+        margin_t=96 if has_margins else 76,
         legend_bottom=True,
     )
 

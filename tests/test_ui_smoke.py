@@ -153,3 +153,60 @@ def test_guided_e2e_s2p_compare_replay_and_html_report(tmp_path: Path) -> None:
     )
     assert "<!DOCTYPE html>" in html_doc
     assert "Smoke Superhet" in html_doc
+
+
+def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
+    """Exercise M2 WorkbenchSession controls: Pulsed-ELINT, AGC states, blocker mode, Stage Drawer & knee."""
+    sess = WorkbenchSession()
+    sug = rf.suggest_architectures(
+        rf.RequirementSpec(name="WB", f_min_hz=2.0e9, f_max_hz=8.0e9, rtbw_hz=500e6, rbw_hz=1e3)
+    )
+    sh = next(s for s in sug if any(isinstance(st, rf.Mixer) and st.lo_mode == "tuned_if" for st in s.chain.stages))
+    slot = sess.create_from_brief(
+        name="M2 UI Smoke",
+        f_min_hz=2.0e9,
+        f_max_hz=8.0e9,
+        rtbw_hz=500e6,
+        rbw_hz=1e3,
+        chain=sh.chain,
+        max_blocker_dbm=-20.0,
+        enabled_targets=["MDS", "SFDR3"],
+        target_mds_dbm=-125.0,
+        sfdr3_db=75.0,
+    )
+
+    sess.set_pulsed_elint_params(
+        slot.slot_id,
+        enabled=True,
+        pulse_width_s=100e-9,
+        pd=0.9,
+        pfa=1e-6,
+        n_pulses=1,
+        target_elint_mds_dbm=-85.0,
+    )
+    sess.evaluate_slot_sync(slot.slot_id)
+    kpi = sess.compute_slot_kpi_summary(sess.slots[slot.slot_id])
+    assert "ELINT_MDS" in kpi
+
+    dsa_ids = [s.id for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.DSA)]
+    states = [
+        rf.AGCState(name="sens", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
+        rf.AGCState(name="blk", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
+    ]
+    sess.set_agc_states(slot.slot_id, states, sensitivity_state_name="sens", blocker_state_name="blk")
+    sess.set_blocker_eval_mode(
+        slot.slot_id, "agc_mitigated", min_adc_headroom_db=6.0, update_min_adc_headroom=True
+    )
+    sess.evaluate_slot_sync(slot.slot_id)
+    caches = sess.ensure_domain(slot.slot_id, "agc")
+    assert caches.agc_tracking is not None
+    assert caches.agc_tracking.state_names == ["sens", "blk"]
+
+    # Stage Drawer completeness helpers: Mixer, Antenna, ADC .s1p
+    mix = next(s for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.Mixer))
+    sess.update_stage_fields(slot.slot_id, mix.id, {"lo_side": "high"})
+    if sess.slots[slot.slot_id].doc.chain.antenna is not None:
+        sess.update_antenna(slot.slot_id, {"t_ant_mode": "quiet_rural"})
+    sess.attach_adc_s1p(slot.slot_id, b"# GHz S MA R 50\n0.1 0.1 0\n2.0 0.12 -10\n", "adc_smoke.s1p")
+    assert sess.slots[slot.slot_id].doc.chain.adc is not None
+    assert sess.slots[slot.slot_id].doc.chain.adc.s1p_path == Path("adc_smoke.s1p")

@@ -354,6 +354,90 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                 label="Conservatism",
                 on_change=lambda e: _on_conservatism(str(e.value)),
             ).props("outlined dense").classes("w-36")
+            ui.select(
+                options={"same_state": "Same State", "agc_mitigated": "AGC Mitigated"},
+                value=scen.blocker_eval_mode,
+                label="Blocker Mode",
+                on_change=lambda e: (
+                    None
+                    if ctx.syncing_controls
+                    else (
+                        session.set_blocker_eval_mode(sl.slot_id, str(e.value)),  # type: ignore[arg-type]
+                        ctx.on_slot_mutated(sl.slot_id),
+                    )
+                ),
+            ).props("outlined dense").classes("w-36")
+            ui.number(
+                "Min ADC HR (dB)",
+                value=sl.doc.requirements.min_adc_headroom_db,
+                min=-20.0,
+                max=30.0,
+                step=0.5,
+                on_change=lambda e: (
+                    None
+                    if ctx.syncing_controls
+                    else (
+                        session.set_blocker_eval_mode(
+                            sl.slot_id,
+                            scen.blocker_eval_mode,
+                            min_adc_headroom_db=float(e.value) if e.value is not None else None,
+                            update_min_adc_headroom=True,
+                        ),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    )
+                ),
+            ).props("outlined dense clearable").classes("w-28")
+            spec_cur = sl.doc.requirements.spec
+            ui.checkbox(
+                "ELINT",
+                value=bool(spec_cur.is_pulsed_elint),
+                on_change=lambda e: (
+                    None
+                    if ctx.syncing_controls
+                    else (
+                        session.set_pulsed_elint_params(sl.slot_id, enabled=bool(e.value)),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    )
+                ),
+            ).classes("text-xs font-semibold text-slate-700")
+            if spec_cur.is_pulsed_elint:
+                ui.number(
+                    "tau_p (ns)",
+                    value=float(spec_cur.pulse_width_s or 100e-9) * 1e9,
+                    min=1.0,
+                    step=10.0,
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls or e.value is None
+                        else (
+                            session.set_pulsed_elint_params(
+                                sl.slot_id,
+                                enabled=True,
+                                pulse_width_s=float(e.value) * 1e-9,
+                                target_elint_mds_dbm=spec_cur.target_elint_mds_dbm,
+                            ),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
+                    ),
+                ).props("outlined dense").classes("w-24")
+                ui.number(
+                    "Target ELINT (dBm)",
+                    value=spec_cur.target_elint_mds_dbm,
+                    max=0.0,
+                    step=1.0,
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls
+                        else (
+                            session.set_pulsed_elint_params(
+                                sl.slot_id,
+                                enabled=True,
+                                target_elint_mds_dbm=float(e.value) if e.value is not None else None,
+                            ),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        )
+                    ),
+                ).props("outlined dense clearable").classes("w-32")
 
             with ui.row().classes("items-center gap-1.5 ml-auto"):
                 ui.label(f"Ref: {f_cur_mhz:.2f} MHz").classes("text-xs font-semibold text-slate-700")

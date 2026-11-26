@@ -23,6 +23,7 @@ from corede.engine import (
     LNA,
     LO,
     ADCInterfaceResult,
+    ADCS1PPreview,
     AGCState,
     AGCSweepResult,
     AOASNRSweepResult,
@@ -31,6 +32,7 @@ from corede.engine import (
     AuditWarning,
     BandSpec,
     BenchNFPreview,
+    apply_adc_s1p,
     CalTree,
     CascadeResult,
     Chain,
@@ -1427,6 +1429,146 @@ class WorkbenchSession:
             lambda doc: apply_scalar_datasheet_update(doc, stage_id, updates, clear_fields=clear_fields, note=note),
         )
 
+    def update_stage_fields(
+        self,
+        slot_id: str,
+        stage_id: str,
+        updates: Mapping[str, Any],
+    ) -> OpenDesignSlot:
+        """Update non-scalar / structural stage fields (e.g. Mixer.lo_mode, SwitchedBank.branches)."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            st = next((s for s in doc.chain.stages if s.id == stage_id), None)
+            if st is None:
+                raise KeyError(f"Unknown stage_id '{stage_id}'.")
+            merged = st.model_dump(mode="python")
+            merged.update(updates)
+            new_st = type(st).model_validate(merged)
+            return doc.model_copy(update={"chain": replace_stage_preserving_id(doc.chain, stage_id, new_st)})
+
+        return self.update_doc(slot_id, _upd)
+
+    def update_antenna(self, slot_id: str, updates: Mapping[str, Any]) -> OpenDesignSlot:
+        """Update Chain.antenna fields via Pydantic validation."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            if doc.chain.antenna is None:
+                raise ValueError("Design has no antenna configured.")
+            merged = doc.chain.antenna.model_dump(mode="python")
+            merged.update(updates)
+            new_ant = type(doc.chain.antenna).model_validate(merged)
+            return doc.model_copy(update={"chain": doc.chain.model_copy(update={"antenna": new_ant})})
+
+        return self.update_doc(slot_id, _upd)
+
+    def attach_adc_s1p(
+        self,
+        slot_id: str,
+        raw_bytes: bytes,
+        filename: str,
+    ) -> tuple[OpenDesignSlot, ADCS1PPreview]:
+        """Validate and embed a 1-port .s1p load file onto doc.chain.adc."""
+        preview_box: list[ADCS1PPreview] = []
+
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            new_doc, prev = apply_adc_s1p(doc, raw_bytes, filename)
+            preview_box.append(prev)
+            return new_doc
+
+        slot = self.update_doc(slot_id, _upd)
+        return slot, preview_box[0]
+
+    def set_agc_states(
+        self,
+        slot_id: str,
+        agc_states: Sequence[AGCState],
+        *,
+        sensitivity_state_name: str | None = None,
+        blocker_state_name: str | None = None,
+    ) -> OpenDesignSlot:
+        """Persist multi-state AGC definitions and role assignments on DesignDocument."""
+        states = list(agc_states)
+        names = {s.name for s in states}
+        eff_sens = sensitivity_state_name if (sensitivity_state_name in names) else (states[0].name if states else None)
+        eff_blk = blocker_state_name if (blocker_state_name in names) else (states[-1].name if states else None)
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(
+                update={
+                    "agc_states": states,
+                    "sensitivity_state_name": eff_sens,
+                    "blocker_state_name": eff_blk,
+                }
+            ),
+        )
+
+    def set_blocker_eval_mode(
+        self,
+        slot_id: str,
+        mode: Literal["same_state", "agc_mitigated"],
+        *,
+        min_adc_headroom_db: float | None = None,
+        update_min_adc_headroom: bool = False,
+    ) -> OpenDesignSlot:
+        """Set EvaluationScenario.blocker_eval_mode and optionally DesignRequirements.min_adc_headroom_db."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            new_scen = doc.scenario.model_copy(update={"blocker_eval_mode": mode})
+            new_reqs = (
+                doc.requirements.model_copy(update={"min_adc_headroom_db": min_adc_headroom_db})
+                if update_min_adc_headroom
+                else doc.requirements
+            )
+            return doc.model_copy(update={"scenario": new_scen, "requirements": new_reqs})
+
+        return self.update_doc(slot_id, _upd)
+
+    def set_pulsed_elint_params(
+        self,
+        slot_id: str,
+        *,
+        enabled: bool,
+        pulse_width_s: float | None = None,
+        pd: float | None = None,
+        pfa: float | None = None,
+        n_pulses: int | None = None,
+        target_elint_mds_dbm: float | None = None,
+    ) -> OpenDesignSlot:
+        """Enable, update, or clear Pulsed-ELINT spec parameters on DesignRequirements."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            if not enabled:
+                new_spec = doc.requirements.spec.model_copy(
+                    update={
+                        "pulse_width_s": None,
+                        "pd": None,
+                        "pfa": None,
+                        "n_pulses": None,
+                        "target_elint_mds_dbm": None,
+                    }
+                )
+                targets = [t for t in doc.requirements.enabled_targets if t != "ELINT_MDS"]
+            else:
+                new_spec = doc.requirements.spec.model_copy(
+                    update={
+                        "pulse_width_s": float(pulse_width_s) if pulse_width_s is not None else (doc.requirements.spec.pulse_width_s or 100e-9),
+                        "pd": float(pd) if pd is not None else (doc.requirements.spec.pd or 0.9),
+                        "pfa": float(pfa) if pfa is not None else (doc.requirements.spec.pfa or 1e-6),
+                        "n_pulses": int(n_pulses) if n_pulses is not None else (doc.requirements.spec.n_pulses or 1),
+                        "target_elint_mds_dbm": target_elint_mds_dbm,
+                    }
+                )
+                targets = list(doc.requirements.enabled_targets)
+                if target_elint_mds_dbm is not None and "ELINT_MDS" not in targets:
+                    targets.append("ELINT_MDS")
+                elif target_elint_mds_dbm is None:
+                    targets = [t for t in targets if t != "ELINT_MDS"]
+            return doc.model_copy(
+                update={
+                    "requirements": doc.requirements.model_copy(
+                        update={"spec": new_spec, "enabled_targets": targets}
+                    )
+                }
+            )
+
+        return self.update_doc(slot_id, _upd)
+
     def preview_stage_bench_nf(
         self,
         slot_id: str,
@@ -1576,6 +1718,7 @@ class WorkbenchSession:
             conservatism=cfg_eval,
             enabled_targets=enabled,
             target_freq_span_hz=t_span,
+            min_adc_headroom_db=reqs.min_adc_headroom_db,
         )
         assert isinstance(sw, Sweep1DResult)
         c_specs = describe_sweep_constraints(
@@ -1781,11 +1924,11 @@ class WorkbenchSession:
 
             elif domain == "agc":
                 f_ref = float(freqs[slot.freq_idx])
-                key = self._domain_key(slot, "agc", {"f_ref": f_ref})
+                key = self._domain_key(slot, "agc", {"f_ref": f_ref, "n_agc": len(doc.agc_states)})
                 if not force and caches.is_fresh("agc", key) and caches.agc_tracking is not None:
                     return caches
                 dsa_ids = [s.id for s in chain.stages if isinstance(s, DSA) and not s.bypassed]
-                agc_states = [
+                agc_states = list(doc.agc_states) or [
                     AGCState(name="high_gain", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
                     AGCState(name="mid_atten", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
                     AGCState(name="high_atten", dsa_attenuations_db={sid: 24.0 for sid in dsa_ids}),
@@ -1802,7 +1945,7 @@ class WorkbenchSession:
                 caches.errors.pop("agc", None)
 
             elif domain == "lpi":
-                key = self._domain_key(slot, "lpi", {"f_loop": audit.pll_f_loop_khz, "pp": audit.ping_pong_lo})
+                key = self._domain_key(slot, "lpi", {"f_loop": audit.pll_f_loop_khz, "pp": audit.ping_pong_lo, "n_agc": len(doc.agc_states)})
                 if not force and caches.is_fresh("lpi", key) and caches.lpi is not None:
                     return caches
                 lo_curr = self._build_active_lo(chain, audit)
@@ -1810,7 +1953,7 @@ class WorkbenchSession:
                 skew_ps = float(max(doc.coherence.per_channel_clock_skew_ps) if doc.coherence.per_channel_clock_skew_ps else 0.0)
                 chain_with_lo = self._attach_lo_to_chain(chain, lo_curr, skew_ps)
                 dsa_ids = [s.id for s in chain.stages if isinstance(s, DSA) and not s.bypassed]
-                agc_states = [
+                agc_states = list(doc.agc_states) or [
                     AGCState(name="high_gain", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
                     AGCState(name="mid_atten", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
                     AGCState(name="high_atten", dsa_attenuations_db={sid: 24.0 for sid in dsa_ids}),
@@ -1820,6 +1963,7 @@ class WorkbenchSession:
                     agc_states=agc_states,
                     pcb_isolation_floor_db=doc.requirements.spec.lpi_pcb_isolation_floor_db,
                     max_lpi_dbm=doc.requirements.spec.max_lpi_dbm,
+                    freqs_rf_hz=freqs,
                     temp_c=eff_temp,
                     conservatism=cfg_eval,
                 )
@@ -2117,7 +2261,7 @@ class WorkbenchSession:
         hr_m = rec.metrics.get("ADC_CLIPPING_HEADROOM")
         hr_val = hr_m.values[0] if (hr_m and hr_m.values and hr_m.values[0] is not None) else None
         dc_w = float((slot.last_resolved_chain or slot.doc.chain).total_dc_power_w())
-        return {
+        out: dict[str, Any] = {
             "available": True,
             "f_ref_mhz": f_ref_mhz,
             "G_T": _spot_and_worst(casc.g_t_tot_db, "min", "dB", "G_T"),
@@ -2132,6 +2276,9 @@ class WorkbenchSession:
             },
             "DC_W": {"spot": f"{dc_w:.2f} W", "worst": f"{dc_w:.2f} W"},
         }
+        if casc.mds_elint_dbm is not None:
+            out["ELINT_MDS"] = _spot_and_worst(casc.mds_elint_dbm, "max", "dBm", "NF_IEEE")
+        return out
 
     def build_slot_report_html(
         self,

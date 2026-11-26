@@ -14,7 +14,7 @@ Implements SPEC_v10 Section 3.7 (Phase 4):
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -35,11 +35,13 @@ from corede.engine.cascade import (
     _resolve_ant_gamma,
     _resolve_ant_noise,
     _resolve_final_load_gamma,
+    _resolve_signal_bank_branches,
     _resolve_t_phys,
     dbm_to_w,
     evaluate_cascade,
     lin_to_db,
     map_single_mixer_freqs,
+    resolve_mixer_lo_freqs_hz,
     split_domain_segments,
     w_to_dbm,
 )
@@ -354,6 +356,7 @@ def _build_perturbed_segment_stages(
     z0_ohm: float = 50.0,
     temp_c: float | None,
     conservatism: ConservatismConfig | None,
+    bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
 ) -> list[RFNode]:
     """Attach (n_trials, n_freq, 2, 2) perturbed S-matrices to stages without trial loops."""
     if freqs.size == 0:
@@ -366,7 +369,14 @@ def _build_perturbed_segment_stages(
             continue
 
         z_stage = z_curr
-        s_nom, _, _ = stage_to_sparams(st, freqs, z0_ohm=z_stage, temp_c=temp_c, conservatism=conservatism)
+        s_nom, _, _ = stage_to_sparams(
+            st,
+            freqs,
+            z0_ohm=z_stage,
+            temp_c=temp_c,
+            conservatism=conservatism,
+            bank_branch_overrides=bank_branch_overrides,
+        )
         if hasattr(st, "impedance_ratio_nz") and not st.bypassed:
             z_curr *= float(getattr(st, "impedance_ratio_nz"))
 
@@ -569,11 +579,23 @@ def _eval_mc_single_temp(
         freqs_if, freqs_im = map_single_mixer_freqs(freqs_rf, mix)
         z0_if = mix.if_z0_ohm
 
+        rf_bank_locks = (
+            (_resolve_signal_bank_branches(rf_stages, freqs_rf) or None)
+            if mix.lo_mode == "tuned_if"
+            else None
+        )
         rf_pert = _build_perturbed_segment_stages(
             rf_stages, freqs_rf, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism
         )
         rf_im_pert = _build_perturbed_segment_stages(
-            rf_stages, freqs_im, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism
+            rf_stages,
+            freqs_im,
+            draws,
+            n_trials,
+            z0_ohm=50.0,
+            temp_c=temp_c,
+            conservatism=conservatism,
+            bank_branch_overrides=rf_bank_locks,
         )
         if_pert = _build_perturbed_segment_stages(
             if_stages, freqs_if, draws, n_trials, z0_ohm=z0_if, temp_c=temp_c, conservatism=conservatism
@@ -682,9 +704,12 @@ def _eval_mc_single_temp(
         z0_if1 = mix1.if_z0_ohm
         z0_if2 = mix2.if_z0_ohm
 
+        f_lo1 = resolve_mixer_lo_freqs_hz(freqs_rf, mix1)
         freqs_if1, freqs_im1 = map_single_mixer_freqs(freqs_rf, mix1)
         freqs_if2, freqs_if1_im2 = map_single_mixer_freqs(freqs_if1, mix2, allow_nonpositive_image=True)
-        freqs_im2_sig, freqs_im2_im1 = _map_if_to_rf_pair(np.maximum(freqs_if1_im2, 1.0), mix1)
+        freqs_im2_sig, freqs_im2_im1 = _map_if_to_rf_pair(
+            np.maximum(freqs_if1_im2, 1.0), mix1, lo_freqs_hz=f_lo1
+        )
         if1_im2_valid = freqs_if1_im2 > 0.0
         f_if1_im2_safe = np.where(if1_im2_valid, freqs_if1_im2, 1.0)
         im2_sig_valid = if1_im2_valid & (freqs_im2_sig > 0.0)
@@ -692,12 +717,36 @@ def _eval_mc_single_temp(
         f_im2_sig_safe = np.where(im2_sig_valid, freqs_im2_sig, 1.0)
         f_im2_im1_safe = np.where(im2_im1_valid, freqs_im2_im1, 1.0)
 
+        rf_bank_locks = (
+            (_resolve_signal_bank_branches(rf_stages, freqs_rf) or None)
+            if mix1.lo_mode == "tuned_if"
+            else None
+        )
+        if1_bank_locks = (
+            (_resolve_signal_bank_branches(if1_stages, freqs_if1) or None)
+            if (mix1.lo_mode == "tuned_if" or mix2.lo_mode == "tuned_if")
+            else None
+        )
+
+        def _slice_locks(locks: dict[str, list[str]] | None, m: np.ndarray) -> dict[str, list[str]] | None:
+            if locks is None:
+                return None
+            return {k: [v[i] for i, ok in enumerate(m) if ok] for k, v in locks.items()}
+
         rf_pert = _build_perturbed_segment_stages(rf_stages, freqs_rf, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
-        rf_im1_pert = _build_perturbed_segment_stages(rf_stages, freqs_im1, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
-        rf_im2s_pert = _build_perturbed_segment_stages(rf_stages, f_im2_sig_safe[im2_sig_valid], draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
-        rf_im2i_pert = _build_perturbed_segment_stages(rf_stages, f_im2_im1_safe[im2_im1_valid], draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism)
+        rf_im1_pert = _build_perturbed_segment_stages(
+            rf_stages, freqs_im1, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism, bank_branch_overrides=rf_bank_locks
+        )
+        rf_im2s_pert = _build_perturbed_segment_stages(
+            rf_stages, f_im2_sig_safe[im2_sig_valid], draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism, bank_branch_overrides=_slice_locks(rf_bank_locks, im2_sig_valid)
+        )
+        rf_im2i_pert = _build_perturbed_segment_stages(
+            rf_stages, f_im2_im1_safe[im2_im1_valid], draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism, bank_branch_overrides=_slice_locks(rf_bank_locks, im2_im1_valid)
+        )
         if1_pert = _build_perturbed_segment_stages(if1_stages, freqs_if1, draws, n_trials, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism)
-        if1_im2_pert = _build_perturbed_segment_stages(if1_stages, f_if1_im2_safe[if1_im2_valid], draws, n_trials, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism)
+        if1_im2_pert = _build_perturbed_segment_stages(
+            if1_stages, f_if1_im2_safe[if1_im2_valid], draws, n_trials, z0_ohm=z0_if1, temp_c=temp_c, conservatism=conservatism, bank_branch_overrides=_slice_locks(if1_bank_locks, if1_im2_valid)
+        )
         if2_pert = _build_perturbed_segment_stages(if2_stages, freqs_if2, draws, n_trials, z0_ohm=z0_if2, temp_c=temp_c, conservatism=conservatism)
 
         s11_m1, s22_m1, s21_m1_sq_nom = _mixer_ports_and_gain(mix1, temp_c)

@@ -13,6 +13,7 @@ from nicegui import ui
 
 from corede.engine import LNA, RFNode, allocate_stage_id
 from corede.ui.evidence_dialog import (
+    open_adc_s1p_dialog,
     open_bench_nf_dialog,
     open_relink_artifact_dialog,
     open_s2p_or_replace_dialog,
@@ -293,8 +294,13 @@ def render_adc_drawer_actions(
     *,
     on_changed: Callable[[], None],
 ) -> None:
-    """Render terminal ADC removal action (preserving analog results)."""
-    with ui.row().classes("w-full gap-2 mb-2"):
+    """Render terminal ADC .s1p attachment and removal actions."""
+    with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
+        ui.button(
+            "Attach ADC .s1p",
+            icon="upload_file",
+            on_click=lambda: open_adc_s1p_dialog(session, slot_id, on_applied=on_changed),
+        ).props("dense outline color=primary")
         ui.button(
             "Remove ADC Endpoint",
             icon="delete_outline",

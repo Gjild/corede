@@ -16,6 +16,7 @@ from corede.engine.cascade import (
     ADCInterfaceResult,
     CascadeResult,
     _combine_worst_case_cascade,
+    apply_agc_state,
     classify_chain_topology,
     evaluate_adc_headroom_corners,
     evaluate_adc_interface,
@@ -48,8 +49,40 @@ from corede.engine.models import (
 )
 
 GUIDED_EVALUATED_TARGETS: frozenset[str] = frozenset(
-    {"MDS", "FIELD_SENSITIVITY", "SFDR3", "RF_DELAY_PHASE"}
+    {"MDS", "FIELD_SENSITIVITY", "ELINT_MDS", "SFDR3", "RF_DELAY_PHASE", "ADC_CLIPPING_HEADROOM"}
 )
+
+
+def _resolve_agc_eval_states(
+    doc: DesignDocument,
+    base_chain: Chain,
+    eff_scenario: EvaluationScenario,
+) -> tuple[Chain, str | None, Chain, str | None, list[AuditWarning]]:
+    """Resolve sensitivity and blocker chains for ``same_state`` vs ``agc_mitigated`` evaluation."""
+    if eff_scenario.blocker_eval_mode == "same_state":
+        return base_chain, None, base_chain, None, []
+    if not doc.agc_states:
+        w = AuditWarning(
+            code="AGC_MITIGATED_NO_STATES",
+            severity=WarningSeverity.WARNING,
+            message=(
+                "blocker_eval_mode='agc_mitigated' requested, but DesignDocument.agc_states is empty; "
+                "falling back to base chain for both sensitivity and blocker evaluation."
+            ),
+        )
+        return base_chain, None, base_chain, None, [w]
+    by_name = {st.name: st for st in doc.agc_states}
+    sens_name = doc.sensitivity_state_name or doc.agc_states[0].name
+    blk_name = doc.blocker_state_name or doc.agc_states[-1].name
+    sens_state = by_name[sens_name]
+    blk_state = by_name[blk_name]
+    return (
+        apply_agc_state(base_chain, sens_state),
+        sens_name,
+        apply_agc_state(base_chain, blk_state),
+        blk_name,
+        [],
+    )
 
 
 class MetricSeriesRecord(BaseModel):
@@ -274,12 +307,16 @@ def evaluate_design_with_details(
     cfg_eval = cfg.model_copy(update={"linearity_mode": eff_lin})
     eff_p_avail = eff_scenario.effective_p_avail_s_dbm
 
+    sens_chain, sens_state_name, blk_chain, blk_state_name, agc_warnings = _resolve_agc_eval_states(
+        doc, eval_chain, eff_scenario
+    )
+
     # Resolve temperature corners
     if eff_scenario.temp_corners_c is not None and len(eff_scenario.temp_corners_c) > 1:
         corners = tuple(float(t) for t in eff_scenario.temp_corners_c)
         c_list = [
             evaluate_cascade(
-                eval_chain,
+                sens_chain,
                 ev_grid,
                 p_avail_s_dbm=eff_p_avail,
                 linearity_mode=eff_lin,
@@ -294,7 +331,7 @@ def evaluate_design_with_details(
         ]
         casc_id = build_evaluation_identity(
             kind="cascade",
-            chain=eval_chain,
+            chain=sens_chain,
             freqs_hz=ev_grid,
             temp_corners=corners,
             linearity_mode=eff_lin,
@@ -309,7 +346,7 @@ def evaluate_design_with_details(
             else eff_scenario.temp_c
         )
         casc = evaluate_cascade(
-            eval_chain,
+            sens_chain,
             ev_grid,
             p_avail_s_dbm=eff_p_avail,
             linearity_mode=eff_lin,
@@ -334,10 +371,10 @@ def evaluate_design_with_details(
         if eff_scenario.headroom_cw_blockers
         else [(headroom_ref_f, float(eff_scenario.max_blocker_dbm))]
     )
-    if eval_chain.adc is not None:
+    if blk_chain.adc is not None:
         if eff_scenario.headroom_temp_c is not None:
             adc_res = evaluate_adc_interface(
-                eval_chain,
+                blk_chain,
                 ev_grid,
                 cw_blockers=cw_blockers,
                 barrage_psd_dbm_hz=eff_scenario.headroom_barrage_psd_dbm_hz,
@@ -348,7 +385,7 @@ def evaluate_design_with_details(
             adc_corners_used = [float(eff_scenario.headroom_temp_c)]
         elif len(casc.evaluated_temp_corners_c) > 1:
             _, adc_res, _ = evaluate_adc_headroom_corners(
-                eval_chain,
+                blk_chain,
                 ev_grid,
                 temp_corners_c=casc.evaluated_temp_corners_c,
                 cw_blockers=cw_blockers,
@@ -360,7 +397,7 @@ def evaluate_design_with_details(
         else:
             t_hr = float(casc.evaluated_temp_corners_c[0])
             adc_res = evaluate_adc_interface(
-                eval_chain,
+                blk_chain,
                 ev_grid,
                 cw_blockers=cw_blockers,
                 barrage_psd_dbm_hz=eff_scenario.headroom_barrage_psd_dbm_hz,
@@ -391,7 +428,7 @@ def evaluate_design_with_details(
         scope_note=scope_note,
     )
 
-    channel_array = doc.coherence.to_channel_array(eval_chain, array_id=f"{doc.design_id}_array")
+    channel_array = doc.coherence.to_channel_array(sens_chain, array_id=f"{doc.design_id}_array")
     if eff_scenario.coherence_temp_corners_c is not None and len(eff_scenario.coherence_temp_corners_c) > 0:
         eff_coh_corners: tuple[float, ...] = tuple(float(t) for t in eff_scenario.coherence_temp_corners_c)
     else:
@@ -412,7 +449,7 @@ def evaluate_design_with_details(
         ]
         coh_id = build_evaluation_identity(
             kind="coherence",
-            chain=eval_chain,
+            chain=sens_chain,
             freqs_hz=ev_grid,
             temp_corners=eff_coh_corners,
             conservatism=cfg_eval,
@@ -439,7 +476,7 @@ def evaluate_design_with_details(
     # Unified governing vs. diagnostic compliance
     enabled_list = list(eff_reqs.enabled_targets)
     comp = evaluate_compliance(
-        eval_chain,
+        sens_chain,
         ev_grid,
         spec=eff_reqs.spec,
         cascade_result=casc,
@@ -454,6 +491,8 @@ def evaluate_design_with_details(
         coherence_result=coh,
         rf_delay_phase_limit_deg=eff_reqs.max_rf_delay_phase_deg,
         rf_delay_rtbw_hz=eff_reqs.rf_delay_rtbw_hz,
+        adc_interface=adc_res,
+        min_adc_headroom_db=eff_reqs.min_adc_headroom_db,
         require_evidenced_for_unqualified_pass=(mode == "guided"),
         include_diagnostics=include_diagnostics,
     )
@@ -592,6 +631,31 @@ def evaluate_design_with_details(
         ),
     }
 
+    if eff_reqs.spec.is_pulsed_elint and casc.mds_elint_dbm is not None:
+        metrics["ELINT_MDS"] = MetricSeriesRecord(
+            metric="ELINT_MDS",
+            units="dBm",
+            reference_plane="antenna_port",
+            freqs_hz=freqs_list,
+            values=_sanitized_float_list(casc.mds_elint_dbm),
+            evaluated_temps_c=eval_temps_list,
+            evidence_status="EXTRAPOLATED" if noise_extrap else ("SOURCE_UNVERIFIED" if noise_unver else ("ESTIMATED" if est_nf else "IN_COVERAGE")),
+            evidence_qualification=_series_qualification(
+                has_invalid=has_osc,
+                extrapolated=noise_extrap,
+                unverified_source=noise_unver,
+                missing_evidence=[],
+                has_estimated=est_nf,
+            ),
+            sources_used={st.id: st.get_param_provenance("nf").source for st in sens_chain.stages},
+            metadata={
+                "pulse_width_s": float(eff_reqs.spec.pulse_width_s or 0.0),
+                "pd": float(eff_reqs.spec.pd or 0.9),
+                "pfa": float(eff_reqs.spec.pfa or 1e-6),
+                "n_pulses": int(eff_reqs.spec.n_pulses or 1),
+            },
+        )
+
     # ADC Clipping Headroom metric
     if eval_chain.adc is None or adc_res is None:
         metrics["ADC_CLIPPING_HEADROOM"] = MetricSeriesRecord(
@@ -703,7 +767,8 @@ def evaluate_design_with_details(
         },
     )
 
-    all_warnings = list(casc.warnings)
+    all_warnings = list(agc_warnings)
+    all_warnings.extend(casc.warnings)
     if adc_res is not None:
         all_warnings.extend(adc_res.warnings)
     all_warnings.extend(coh.warnings)
@@ -741,9 +806,15 @@ def evaluate_design_with_details(
         "headroom_ref_freq_hz": headroom_ref_f,
         "headroom_cw_blockers": cw_blockers,
         "headroom_barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
+        "blocker_eval_mode": eff_scenario.blocker_eval_mode,
         "assumption_sources": dict(eff_scenario.assumption_sources),
         "topology": topo_info.model_dump(mode="python"),
     }
+    if eff_scenario.blocker_eval_mode == "agc_mitigated":
+        eff_conds["sensitivity_state_name"] = sens_state_name
+        eff_conds["blocker_state_name"] = blk_state_name
+        eff_conds["sensitivity_chain_digest"] = canonical_digest(sens_chain.model_dump(mode="python"))
+        eff_conds["blocker_chain_digest"] = canonical_digest(blk_chain.model_dump(mode="python"))
 
     sub_ids: dict[str, EvaluationIdentity] = {}
     if casc.eval_identity is not None:
@@ -752,6 +823,41 @@ def evaluate_design_with_details(
         sub_ids["adc_headroom"] = adc_res.eval_identity
     if coh.eval_identity is not None:
         sub_ids["coherence"] = coh.eval_identity
+
+    req_id_payload: dict[str, Any] = {
+        "spec": eff_reqs.spec.model_dump(mode="python"),
+        "enabled_targets": sorted(eff_reqs.enabled_targets),
+        "target_temp_scopes_c": eff_reqs.target_temp_scopes_c,
+        "max_rf_delay_phase_deg": eff_reqs.max_rf_delay_phase_deg,
+        "rf_delay_rtbw_hz": eff_reqs.rf_delay_rtbw_hz,
+    }
+    if eff_reqs.min_adc_headroom_db is not None:
+        req_id_payload["min_adc_headroom_db"] = float(eff_reqs.min_adc_headroom_db)
+
+    scenario_id_payload: dict[str, Any] = {
+        "mode": mode,
+        "coherence": build_coherence_scenario_payload(
+            channel_array,
+            signal_power_dbm=doc.coherence.signal_power_dbm,
+            blocker_power_dbm=doc.coherence.blocker_power_dbm,
+            field_strength_uv_m=doc.coherence.field_strength_uv_m,
+        ),
+        "headroom": {
+            "ref_freq_hz": headroom_ref_f,
+            "cw_blockers": cw_blockers,
+            "barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
+            "corners_c": adc_corners_used,
+            "n_if_grid": eff_scenario.headroom_n_if_grid,
+        },
+        "requirements": req_id_payload,
+    }
+    if eff_scenario.blocker_eval_mode == "agc_mitigated":
+        scenario_id_payload["agc_mitigated"] = {
+            "sensitivity_state_name": sens_state_name,
+            "blocker_state_name": blk_state_name,
+            "sensitivity_chain_digest": eff_conds["sensitivity_chain_digest"],
+            "blocker_chain_digest": eff_conds["blocker_chain_digest"],
+        }
 
     shared_id = build_evaluation_identity(
         kind="shared_evaluation",
@@ -762,29 +868,7 @@ def evaluate_design_with_details(
         conservatism=cfg_eval,
         p_avail_s_dbm=eff_p_avail,
         scenario_label=doc.name,
-        scenario_payload={
-            "mode": mode,
-            "coherence": build_coherence_scenario_payload(
-                channel_array,
-                signal_power_dbm=doc.coherence.signal_power_dbm,
-                blocker_power_dbm=doc.coherence.blocker_power_dbm,
-                field_strength_uv_m=doc.coherence.field_strength_uv_m,
-            ),
-            "headroom": {
-                "ref_freq_hz": headroom_ref_f,
-                "cw_blockers": cw_blockers,
-                "barrage_psd_dbm_hz": eff_scenario.headroom_barrage_psd_dbm_hz,
-                "corners_c": adc_corners_used,
-                "n_if_grid": eff_scenario.headroom_n_if_grid,
-            },
-            "requirements": {
-                "spec": eff_reqs.spec.model_dump(mode="python"),
-                "enabled_targets": sorted(eff_reqs.enabled_targets),
-                "target_temp_scopes_c": eff_reqs.target_temp_scopes_c,
-                "max_rf_delay_phase_deg": eff_reqs.max_rf_delay_phase_deg,
-                "rf_delay_rtbw_hz": eff_reqs.rf_delay_rtbw_hz,
-            },
-        },
+        scenario_payload=scenario_id_payload,
         extra={
             "solver_version": get_solver_version(),
             "sub_full_fps": {k: v.full_fingerprint for k, v in sorted(sub_ids.items())},

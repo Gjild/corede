@@ -17,7 +17,7 @@ from typing import Annotated, Any, Literal, Self, Union
 
 import numpy as np
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
 # Physical constants (SI)
@@ -899,6 +899,8 @@ class Mixer(RFNode):
     nf_spec_type: Literal["ssb", "dsb"] = "ssb"
     lo_side: Literal["high", "low"] = "low"
     mixing_mode: Literal["diff", "sum"] = "diff"
+    lo_mode: Literal["fixed_lo", "tuned_if"] = "fixed_lo"
+    if_freq_hz: float | None = Field(default=None, gt=0.0)
     lo_freq_hz: float = Field(default=1e9, gt=0.0)
     r_irm_db: float = Field(default=0.0, ge=0.0)
     lo_drive_nom_dbm: float = 13.0
@@ -933,6 +935,8 @@ class Mixer(RFNode):
             raise ValueError("Mixer s11_rf_complex must satisfy |s11_rf| < 1.")
         if self.s22_if_complex is not None and abs(self.s22_if_complex) >= 1.0:
             raise ValueError("Mixer s22_if_complex must satisfy |s22_if| < 1.")
+        if self.lo_mode == "tuned_if" and self.if_freq_hz is None:
+            raise ValueError(f"Mixer '{self.id}' with lo_mode='tuned_if' requires positive if_freq_hz.")
         return self
 
     @property
@@ -1854,6 +1858,8 @@ def GenericMixer(
     nf_db: float = 7.5,
     nf_spec_type: Literal["ssb", "dsb"] = "ssb",
     lo_side: Literal["high", "low"] = "low",
+    lo_mode: Literal["fixed_lo", "tuned_if"] = "fixed_lo",
+    if_freq_hz: float | None = None,
     r_irm_db: float = 0.0,
     iip3_dbm: float = 20.0,
     iip2_dbm: float = 50.0,
@@ -1870,6 +1876,8 @@ def GenericMixer(
         fidelity=Fidelity.ESTIMATED,
         is_passive=is_passive,
         lo_freq_hz=lo_freq_hz,
+        lo_mode=lo_mode,
+        if_freq_hz=if_freq_hz,
         conversion_gain_db=conversion_gain_db,
         nf_db=nf_db,
         nf_spec_type=nf_spec_type,
@@ -2227,6 +2235,8 @@ def collect_required_check_points_hz(
     def _map_stage_freq_to_rf(f_local: float) -> float | None:
         f_cur = float(f_local)
         for m in reversed(mixers_before):
+            if m.lo_mode == "tuned_if":
+                return None
             if m.mixing_mode == "diff":
                 f_cur = m.lo_freq_hz + f_cur if m.lo_side == "low" else m.lo_freq_hz - f_cur
             else:
@@ -2325,6 +2335,26 @@ def generate_adaptive_freq_grid(
         idx = np.linspace(0, arr.size - 1, max_points, dtype=int)
         arr = np.unique(np.concatenate([arr[np.unique(idx)], req]))
     return arr
+
+
+class AGCState(BaseModel):
+    """Single discrete AGC/DSA/LNA-bypass configuration."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    name: str = Field(min_length=1)
+    dsa_attenuations_db: dict[str, float] = Field(default_factory=dict)
+    bypassed_stage_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("dsa_attenuations_db")
+    @classmethod
+    def _validate_dsa_attenuations(cls, v: dict[str, float]) -> dict[str, float]:
+        for sid, atten in v.items():
+            if not math.isfinite(atten) or atten < 0.0:
+                raise ValueError(
+                    f"AGCState DSA attenuation for stage '{sid}' must be finite and >= 0.0 dB, got {atten}."
+                )
+        return v
 
 
 def load_cots_yaml(yaml_path: Path) -> AnyRFNode:

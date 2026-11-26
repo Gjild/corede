@@ -377,12 +377,17 @@ def render_system_svg(
                 line3 = f"NF={st.nf_db:.1f} | IIP3={st.iip3_dbm:.0f}"
             elif isinstance(st, Mixer):
                 fill, stroke, header = ("#fff7ed" if not st.bypassed else "#f1f5f9"), "#c2410c", "#9a3412"
-                line1 = f"mixer ({st.lo_side}-LO){byp_tag}"
+                line1 = f"mixer ({st.lo_side}-LO, {st.lo_mode}){byp_tag}"
                 if ga_solved_db is not None and math.isfinite(ga_solved_db):
                     line2 = f"G_A={ga_solved_db:+.1f} dB"
                 else:
                     line2 = f"Gc={st.conversion_gain_db:+.1f} dB (nom)"
-                line3 = f"LO={st.lo_freq_hz / 1e9:.2f} GHz"
+                if st.lo_mode == "tuned_if" and st.if_freq_hz is not None:
+                    line3 = f"Tuned IF={st.if_freq_hz / 1e9:.2f} GHz"
+                    lo_lbl = "Swept LO"
+                else:
+                    line3 = f"LO={st.lo_freq_hz / 1e9:.2f} GHz"
+                    lo_lbl = f"f_LO={st.lo_freq_hz / 1e9:.2f} GHz"
                 lo_y = main_y + box_h + 38
                 _connect(curr_x + box_w // 2, lo_y, curr_x + box_w // 2, main_y + box_h + 3, color="#7c3aed", arrow="lo")
                 boxes.append(
@@ -397,7 +402,7 @@ def render_system_svg(
                         "dashed": False,
                         "header_fill": "#6d28d9",
                         "title": f"{st.id}_LO",
-                        "line1": f"f_LO={st.lo_freq_hz / 1e9:.2f} GHz",
+                        "line1": lo_lbl,
                         "line2": f"x{st.lo_multiplier.factor} Mult" if st.lo_multiplier else "Direct LO",
                         "line3": f"{st.lo_drive_nom_dbm:+.0f} dBm",
                     }

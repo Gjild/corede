@@ -16,16 +16,18 @@ Implements SPEC_v10 Section 3.4:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from corede.engine.cascade import (
+    _resolve_signal_bank_branches,
     dbm_to_w,
     evaluate_cascade,
     map_single_mixer_freqs,
+    resolve_mixer_lo_freqs_hz,
     split_domain_segments,
     w_to_dbm,
 )
@@ -159,11 +161,23 @@ def analyze_spurs(
     half_if_rej_db = np.full((n_freq,), np.inf, dtype=float)
 
     # Helper to evaluate passive filter rejection (dB positive loss difference) at spot frequencies
-    def _seg_gain_db(seg_idx: int, f_spots: np.ndarray, z0_seg: float) -> np.ndarray:
+    def _seg_gain_db(
+        seg_idx: int,
+        f_spots: np.ndarray,
+        z0_seg: float,
+        *,
+        bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
+    ) -> np.ndarray:
         seg = segments[seg_idx]
         if len(seg.stages) == 0:
             return np.zeros(f_spots.shape, dtype=float)
-        ev = evaluate_linear_segment(seg.stages, f_spots, z0_ohm=z0_seg, temp_c=temp_c)
+        ev = evaluate_linear_segment(
+            seg.stages,
+            f_spots,
+            z0_ohm=z0_seg,
+            temp_c=temp_c,
+            bank_branch_overrides=bank_branch_overrides,
+        )
         return 10.0 * np.log10(np.maximum(ev.g_t_tot, 1e-30))
 
     # -----------------------------------------------------------------------
@@ -201,17 +215,24 @@ def analyze_spurs(
                 )
             )
 
-        # Image and half-IF rejection across freqs_rf
+        # Image and half-IF rejection across freqs_rf (signal-locked SwitchedBank)
+        lo1_freqs = resolve_mixer_lo_freqs_hz(freqs_rf, m1)
         f_if1, f_im1 = map_single_mixer_freqs(freqs_rf, m1)
+        lo2_freqs = resolve_mixer_lo_freqs_hz(f_if1, mixers[1]) if n_mix == 2 else None
+        rf_bank_locks = (
+            (_resolve_signal_bank_branches(segments[0].stages, freqs_rf) or None)
+            if m1.lo_mode == "tuned_if"
+            else None
+        )
         rf_gain_sig_db = _seg_gain_db(0, freqs_rf, 50.0)
-        rf_gain_im1_db = _seg_gain_db(0, f_im1, 50.0)
+        rf_gain_im1_db = _seg_gain_db(0, f_im1, 50.0, bank_branch_overrides=rf_bank_locks)
         image_rej_db = np.maximum(0.0, (rf_gain_sig_db - rf_gain_im1_db) + m1.r_irm_db)
 
         # Half-IF spurious RF frequency (2*f_RF - 2*f_LO = f_IF -> f_half_if = f_LO +/- f_IF/2)
         if m1.mixing_mode == "diff":
-            f_half_if = (m1.lo_freq_hz - 0.5 * f_if1) if m1.lo_side == "high" else (m1.lo_freq_hz + 0.5 * f_if1)
+            f_half_if = (lo1_freqs - 0.5 * f_if1) if m1.lo_side == "high" else (lo1_freqs + 0.5 * f_if1)
             f_half_if_safe = np.maximum(f_half_if, 1.0)
-            rf_gain_hif_db = _seg_gain_db(0, f_half_if_safe, 50.0)
+            rf_gain_hif_db = _seg_gain_db(0, f_half_if_safe, 50.0, bank_branch_overrides=rf_bank_locks)
             table_22 = (m1.spur_table_dbc or {}).get((2, 2), _default_spur_rejection_dbc(2, 2))
             p_m1_hif = p_rf_dbm + rf_gain_hif_db
             backoff_22 = (2 - 1) * (m1.spur_ref_rf_dbm - p_m1_hif)
@@ -222,7 +243,8 @@ def analyze_spurs(
             if not mix.is_passive or len(segments[m_i + 1].stages) == 0:
                 continue
             f_if_chk = f_if1 if m_i == 0 else res.freqs_if_hz
-            f_sum_chk = freqs_rf + mix.lo_freq_hz if m_i == 0 else f_if1 + mix.lo_freq_hz
+            lo_chk = lo1_freqs if m_i == 0 else (lo2_freqs if lo2_freqs is not None else np.full_like(f_if1, mix.lo_freq_hz))
+            f_sum_chk = (freqs_rf + lo_chk) if m_i == 0 else (f_if1 + lo_chk)
             f_all_chk = np.unique(np.concatenate([f_if_chk, f_sum_chk]))
             ev_if = evaluate_linear_segment(
                 segments[m_i + 1].stages,
@@ -253,6 +275,7 @@ def analyze_spurs(
             f_if1_des = float(f_if1[f_idx])
             f_if_final_des = float(f_if_final_arr[f_idx])
             p_m1 = float(p_in_m1_dbm[f_idx])
+            f_lo1_i = float(lo1_freqs[f_idx])
 
             for m_ord in range(1, max_order + 1):
                 for n_ord in range(0, max_order - m_ord + 1):
@@ -267,7 +290,7 @@ def analyze_spurs(
                     for sign in (+1, -1):
                         if n_ord == 0 and sign == -1:
                             continue
-                        f_spur_if1 = abs(m_ord * float(f_rf) + sign * n_ord * m1.lo_freq_hz)
+                        f_spur_if1 = abs(m_ord * float(f_rf) + sign * n_ord * f_lo1_i)
                         if f_spur_if1 <= 0.0:
                             continue
                         if1_spur_gain_db = float(_seg_gain_db(1, np.array([f_spur_if1]), z0_if1)[0])
@@ -280,10 +303,11 @@ def analyze_spurs(
                         else:
                             # Mixer 2 re-mixes IF1 spur: check direct translation through Mix2
                             m2 = mixers[1]
+                            f_lo2_i = float(lo2_freqs[f_idx]) if lo2_freqs is not None else float(m2.lo_freq_hz)
                             f_spur_if2 = (
-                                abs(f_spur_if1 - m2.lo_freq_hz)
+                                abs(f_spur_if1 - f_lo2_i)
                                 if m2.mixing_mode == "diff"
-                                else f_spur_if1 + m2.lo_freq_hz
+                                else f_spur_if1 + f_lo2_i
                             )
                             z0_if2 = m2.if_z0_ohm
                             if2_sig_db = float(_seg_gain_db(2, np.array([f_if_final_des]), z0_if2)[0])
@@ -335,50 +359,55 @@ def analyze_spurs(
                     )
                 )
 
-            f_if2_des = float(np.median(res.freqs_if_hz))
-            for k1 in range(1, 5):
-                for k2 in range(1, 7 - k1):
-                    for sign in (+1, -1):
-                        f_cross = abs(k1 * m1.lo_freq_hz + sign * k2 * m2.lo_freq_hz)
-                        if f_cross <= 0.0:
-                            continue
-                        in_band = any(abs(f_cross - f2) <= half_rtbw for f2 in res.freqs_if_hz)
-                        if in_band:
-                            iso_dbc = m1.lo_to_if_iso_db + 18.0 * max(k1 + k2 - 2, 0) + 50.0
-                            f_fold = (
-                                _fold_to_nyquist1(f_cross, chain.adc.fs_hz)
-                                if chain.adc is not None
-                                else f_cross
-                            )
-                            spurs.append(
-                                SpurProduct(
-                                    source_id=f"{m1.id}_{m2.id}",
-                                    category="lo_cross",
-                                    is_fixed_spur=True,
-                                    m_order=k1,
-                                    n_order=k2,
-                                    rf_freq_hz=float(np.median(freqs_rf)),
-                                    spur_if_freq_hz=f_cross,
-                                    spur_folded_hz=f_fold,
-                                    rejection_dbc=iso_dbc,
-                                    in_rtbw=True,
-                                    estimated_table=True,
+            assert lo2_freqs is not None
+            for f_idx, f_rf in enumerate(freqs_rf):
+                f_lo1_i = float(lo1_freqs[f_idx])
+                f_lo2_i = float(lo2_freqs[f_idx])
+                f_if2_i = float(res.freqs_if_hz[f_idx])
+                for k1 in range(1, 5):
+                    for k2 in range(1, 7 - k1):
+                        for sign in (+1, -1):
+                            f_cross = abs(k1 * f_lo1_i + sign * k2 * f_lo2_i)
+                            if f_cross <= 0.0:
+                                continue
+                            if abs(f_cross - f_if2_i) <= half_rtbw:
+                                iso_dbc = m1.lo_to_if_iso_db + 18.0 * max(k1 + k2 - 2, 0) + 50.0
+                                f_fold = (
+                                    _fold_to_nyquist1(f_cross, chain.adc.fs_hz)
+                                    if chain.adc is not None
+                                    else f_cross
                                 )
-                            )
+                                spurs.append(
+                                    SpurProduct(
+                                        source_id=f"{m1.id}_{m2.id}",
+                                        category="lo_cross",
+                                        is_fixed_spur=True,
+                                        m_order=k1,
+                                        n_order=k2,
+                                        rf_freq_hz=float(f_rf),
+                                        spur_if_freq_hz=f_cross,
+                                        spur_folded_hz=f_fold,
+                                        rejection_dbc=iso_dbc,
+                                        in_rtbw=True,
+                                        estimated_table=True,
+                                    )
+                                )
 
         # LO Multiplier sub-harmonics and Fractional-N PLL IBS collisions
         for m_i, mix in enumerate(mixers):
+            lo_vec = lo1_freqs if m_i == 0 else (lo2_freqs if lo2_freqs is not None else np.full_like(freqs_rf, mix.lo_freq_hz))
             if mix.lo_multiplier is not None:
                 n_mult = mix.lo_multiplier.factor
                 for k_sub in range(1, n_mult):
-                    f_sub_lo = mix.lo_freq_hz * (float(k_sub) / float(n_mult))
                     for f_idx, f_rf in enumerate(freqs_rf):
+                        f_sub_lo = float(lo_vec[f_idx]) * (float(k_sub) / float(n_mult))
                         f_in_mix = float(f_rf) if m_i == 0 else float(f_if1[f_idx])
                         f_des_if = float(res.freqs_if_hz[f_idx])
+                        f_lo2_i = float(lo2_freqs[f_idx]) if (m_i == 0 and n_mix == 2 and lo2_freqs is not None) else 0.0
                         for sign in (+1, -1):
                             f_sp = abs(f_in_mix + sign * f_sub_lo)
                             if m_i == 0 and n_mix == 2:
-                                f_sp = abs(f_sp - mixers[1].lo_freq_hz)
+                                f_sp = abs(f_sp - f_lo2_i)
                             if abs(f_sp - f_des_if) <= half_rtbw:
                                 spurs.append(
                                     SpurProduct(
@@ -398,37 +427,41 @@ def analyze_spurs(
                                 )
 
             if mix.pll_is_fractional and mix.pll_ref_hz is not None:
-                n_int = round(mix.lo_freq_hz / mix.pll_ref_hz)
-                df_ibs = abs(mix.lo_freq_hz - n_int * mix.pll_ref_hz)
-                if df_ibs <= half_rtbw:
-                    warnings.append(
-                        AuditWarning(
-                            code="PLL_IBS_COLLISION",
-                            severity=WarningSeverity.WARNING,
-                            stage_id=mix.id,
-                            freq_hz=mix.lo_freq_hz,
-                            message=(
-                                f"Fractional-N PLL on '{mix.id}' (f_LO={mix.lo_freq_hz/1e6:.3f} MHz, "
-                                f"f_ref={mix.pll_ref_hz/1e6:.3f} MHz) hits integer boundary "
-                                f"(offset {df_ibs/1e3:.1f} kHz <= RTBW/2)."
-                            ),
+                seen_ibs: set[float] = set()
+                for f_idx, f_rf in enumerate(freqs_rf):
+                    f_lo_i = float(lo_vec[f_idx])
+                    n_int = round(f_lo_i / mix.pll_ref_hz)
+                    df_ibs = abs(f_lo_i - n_int * mix.pll_ref_hz)
+                    if df_ibs <= half_rtbw and round(f_lo_i, 3) not in seen_ibs:
+                        seen_ibs.add(round(f_lo_i, 3))
+                        warnings.append(
+                            AuditWarning(
+                                code="PLL_IBS_COLLISION",
+                                severity=WarningSeverity.WARNING,
+                                stage_id=mix.id,
+                                freq_hz=f_lo_i,
+                                message=(
+                                    f"Fractional-N PLL on '{mix.id}' (f_LO={f_lo_i/1e6:.3f} MHz, "
+                                    f"f_ref={mix.pll_ref_hz/1e6:.3f} MHz) hits integer boundary "
+                                    f"(offset {df_ibs/1e3:.1f} kHz <= RTBW/2)."
+                                ),
+                            )
                         )
-                    )
-                    spurs.append(
-                        SpurProduct(
-                            source_id=f"{mix.id}_pll",
-                            category="pll_ibs",
-                            is_fixed_spur=True,
-                            rf_freq_hz=float(freqs_rf[0]),
-                            spur_if_freq_hz=float(res.freqs_if_hz[0]) + df_ibs,
-                            spur_folded_hz=_fold_to_nyquist1(float(res.freqs_if_hz[0]) + df_ibs, chain.adc.fs_hz)
-                            if chain.adc
-                            else float(res.freqs_if_hz[0]) + df_ibs,
-                            level_dbfs=-70.0,
-                            rejection_dbc=70.0,
-                            in_rtbw=True,
+                        spurs.append(
+                            SpurProduct(
+                                source_id=f"{mix.id}_pll",
+                                category="pll_ibs",
+                                is_fixed_spur=True,
+                                rf_freq_hz=float(f_rf),
+                                spur_if_freq_hz=float(res.freqs_if_hz[f_idx]) + df_ibs,
+                                spur_folded_hz=_fold_to_nyquist1(float(res.freqs_if_hz[f_idx]) + df_ibs, chain.adc.fs_hz)
+                                if chain.adc
+                                else float(res.freqs_if_hz[f_idx]) + df_ibs,
+                                level_dbfs=-70.0,
+                                rejection_dbc=70.0,
+                                in_rtbw=True,
+                            )
                         )
-                    )
 
     # -----------------------------------------------------------------------
     # 2. ADC Folded Harmonics, Interleaving Spurs (Fixed & +20 dB/dec Skew), Dither

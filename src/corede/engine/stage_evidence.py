@@ -188,7 +188,12 @@ def resolve_stage_local_eval_span(doc: DesignDocument, stage_id: str) -> StageLo
         for m_i in range(seg_idx):
             freqs_cur, _ = map_single_mixer_freqs(freqs_cur, mixers[m_i], allow_nonpositive_image=True)
         domain_name = "IF1" if seg_idx == 1 else "IF2"
-        sig_span = (float(np.min(freqs_cur)), float(np.max(freqs_cur)))
+        if any(m.lo_mode == "tuned_if" for m in mixers[:seg_idx]):
+            f_center = float(np.median(freqs_cur))
+            half_bw = 0.5 * float(doc.requirements.spec.rtbw_hz)
+            sig_span = (max(1.0, f_center - half_bw), f_center + half_bw)
+        else:
+            sig_span = (float(np.min(freqs_cur)), float(np.max(freqs_cur)))
 
     wb_span: tuple[float, float] | None = None
     if doc.chain.adc is not None:
@@ -820,6 +825,111 @@ def preview_evidence_impact(before_doc: DesignDocument, after_doc: DesignDocumen
         embed_snapshots=False,
     )
     return cmp_rec
+
+
+class ADCS1PPreview(BaseModel):
+    """Inspection result for attaching a 1-port Touchstone (.s1p) ADC load file."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str
+    f_min_hz: float
+    f_max_hz: float
+    n_points: int
+    max_s11_mag: float
+    covers_adc_bw: bool
+    warnings: list[str] = Field(default_factory=list)
+
+
+def preview_adc_s1p(
+    doc: DesignDocument,
+    raw_bytes: bytes,
+    filename: str,
+) -> ADCS1PPreview:
+    """Validate and inspect a 1-port Touchstone .s1p file for ``doc.chain.adc``."""
+    if doc.chain.adc is None:
+        raise ValueError("DesignDocument.chain has no ADC attached.")
+    import skrf as rf
+
+    with tempfile.TemporaryDirectory(prefix="corede_s1p_") as td:
+        p = Path(td) / (Path(filename).name or "adc_load.s1p")
+        p.write_bytes(raw_bytes)
+        net = rf.Network(str(p))
+        if net.number_of_ports != 1:
+            raise ValueError(f"Expected 1-port Touchstone (.s1p), got {net.number_of_ports} ports.")
+        s = np.asarray(net.s, dtype=complex)
+        if not np.all(np.isfinite(s)):
+            raise ValueError(f"Touchstone .s1p '{filename}' contains non-finite S11 values.")
+        max_s11 = float(np.max(np.abs(s[:, 0, 0])))
+        if max_s11 > 1.0 + 1e-6:
+            raise ValueError(
+                f"Passive ADC .s1p '{filename}' violates |S11| <= 1 (max |S11| = {max_s11:.4f})."
+            )
+        f_hz = np.asarray(net.f, dtype=float)
+        f_min_hz = float(np.min(f_hz))
+        f_max_hz = float(np.max(f_hz))
+        adc_bw = float(doc.chain.adc.f_adc_bw_hz)
+        covers = f_min_hz <= 1e6 and f_max_hz >= adc_bw
+        warnings: list[str] = []
+        if f_max_hz < adc_bw:
+            warnings.append(
+                f"S1P max frequency ({f_max_hz / 1e6:.2f} MHz) is below ADC bandwidth ({adc_bw / 1e6:.2f} MHz); "
+                "OOB values will clamp."
+            )
+        return ADCS1PPreview(
+            filename=Path(filename).name or "adc_load.s1p",
+            f_min_hz=f_min_hz,
+            f_max_hz=f_max_hz,
+            n_points=int(f_hz.size),
+            max_s11_mag=max_s11,
+            covers_adc_bw=covers,
+            warnings=warnings,
+        )
+
+
+def apply_adc_s1p(
+    doc: DesignDocument,
+    raw_bytes: bytes,
+    filename: str,
+) -> tuple[DesignDocument, ADCS1PPreview]:
+    """Embed a verified 1-port .s1p artifact onto ``doc.chain.adc``."""
+    preview = preview_adc_s1p(doc, raw_bytes, filename)
+    adc = doc.chain.adc
+    assert adc is not None
+    art = EmbeddedArtifact.from_bytes(
+        raw_bytes,
+        artifact_id=f"art_{hashlib.sha256(raw_bytes).hexdigest()[:12]}",
+        original_filename=preview.filename,
+        extension=".s1p",
+    )
+    artifacts = dict(doc.artifacts)
+    artifacts[art.artifact_id] = art
+    bindings = _upsert_binding(
+        doc.evidence_bindings,
+        EvidenceBinding(
+            stage_id=adc.id,
+            param_group="s1p",
+            field_name="s1p_path",
+            artifact_id=art.artifact_id,
+            source="measured_s2p",
+            note=f"Embedded ADC S1P {preview.filename}",
+        ),
+    )
+    new_adc = adc.model_copy(
+        update={
+            "s1p_path": Path(preview.filename),
+            "fidelity": _monotone_fidelity(adc.fidelity, Fidelity.SPARAM),
+        }
+    )
+    new_chain = doc.chain.model_copy(update={"adc": new_adc})
+    new_doc = doc.model_copy(
+        update={
+            "chain": new_chain,
+            "artifacts": artifacts,
+            "evidence_bindings": bindings,
+        }
+    )
+    return new_doc, preview
 
 
 def relink_stage_artifact(

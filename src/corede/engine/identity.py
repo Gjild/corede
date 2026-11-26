@@ -268,6 +268,35 @@ def _normalized_conservatism_payload(
     )
 
 
+def _strip_v1_default_mixer_fields(node_dict: dict[str, Any]) -> None:
+    """Omit M2 default Mixer fields so v1 fixed_lo chains keep bit-identical digests."""
+    if node_dict.get("kind") == "mixer":
+        if node_dict.get("lo_mode", "fixed_lo") == "fixed_lo" and node_dict.get("if_freq_hz") is None:
+            node_dict.pop("lo_mode", None)
+            node_dict.pop("if_freq_hz", None)
+
+
+def normalize_v1_chain_dump(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a Chain.model_dump(mode='python') dict for v1 hash-lock compatibility."""
+
+    def _walk(node_dict: dict[str, Any] | None) -> None:
+        if not isinstance(node_dict, dict):
+            return
+        _strip_v1_default_mixer_fields(node_dict)
+        branches = node_dict.get("branches")
+        if isinstance(branches, list):
+            for br in branches:
+                if isinstance(br, dict) and isinstance(br.get("stages"), list):
+                    for sub in br["stages"]:
+                        _walk(sub)
+
+    _walk(data.get("antenna"))
+    for st in data.get("stages", []):
+        _walk(st)
+    _walk(data.get("adc"))
+    return data
+
+
 def _location_independent_chain_payload(
     chain: Chain,
     stamps_by_raw_path: dict[str, FileArtifactStamp],
@@ -287,6 +316,7 @@ def _location_independent_chain_payload(
     def _scrub_node(node_dict: dict[str, Any] | None) -> None:
         if not isinstance(node_dict, dict):
             return
+        _strip_v1_default_mixer_fields(node_dict)
         for attr in ("s2p_path", "s1p_path", "evb_deembedded_thru", "evb_source_path"):
             if attr in node_dict and node_dict[attr] is not None:
                 node_dict[attr] = _token_for(node_dict[attr])

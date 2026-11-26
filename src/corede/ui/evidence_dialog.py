@@ -520,3 +520,37 @@ def open_relink_artifact_dialog(
         with ui.row().classes("w-full justify-end"):
             ui.button("Cancel", on_click=dlg.close).props("flat dense")
     dlg.open()
+
+
+def open_adc_s1p_dialog(
+    session: WorkbenchSession,
+    slot_id: str,
+    *,
+    on_applied: Callable[[], None],
+) -> None:
+    """Open a dialog to attach a 1-port Touchstone (.s1p) ADC input reflection file."""
+    with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
+        ui.label("Attach ADC Load .s1p (1-Port Touchstone)").classes("text-base font-bold text-slate-900 mb-1")
+        ui.label("Embeds verified S11(f) into the DesignDocument via SHA-256 artifact storage.").classes(
+            "text-xs text-slate-600 mb-2"
+        )
+
+        async def _on_upload(event: Any) -> None:
+            try:
+                raw = await event.file.read()
+                _, prev = session.attach_adc_s1p(slot_id, raw, str(event.file.name or "adc_load.s1p"))
+                for w in prev.warnings:
+                    ui.notify(w, type="warning")
+                ui.notify(f"Attached {prev.filename} ({prev.n_points} pts, max |S11|={prev.max_s11_mag:.3f})", type="positive")
+            except Exception as exc:
+                ui.notify(f"ADC .s1p attach failed: {exc}", type="negative")
+                return
+            dlg.close()
+            on_applied()
+
+        ui.upload(label="Select .s1p file", auto_upload=True, on_upload=_on_upload).props('accept=".s1p"').classes(
+            "w-full mb-2"
+        )
+        with ui.row().classes("w-full justify-end"):
+            ui.button("Cancel", on_click=dlg.close).props("flat dense")
+    dlg.open()

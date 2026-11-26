@@ -10,7 +10,7 @@ Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1 and #2; Pozar (4th ed.) C
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 import hashlib
@@ -239,6 +239,8 @@ def switched_bank_sparams(
     z0_ohm: float = 50.0,
     temp_c: float | None = None,
     conservatism: ConservatismConfig | None = None,
+    *,
+    locked_branch_ids: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Evaluate SwitchedBank S-parameters with SPnT switches, C_junc, and leakage caveat.
 
@@ -247,59 +249,85 @@ def switched_bank_sparams(
     - Enforces off-path switch-isolation leakage floor (`SWITCHED_BANK_OFF_PATH_LEAKAGE`).
     - Supports optional SPnT common-junction shunt capacitance C_junc.
     - Supports optional adjacent-band 2-path parallel Y-matrix recombination near crossovers.
+    - Supports vectorized per-frequency ``locked_branch_ids`` for signal-locked image-leaf evaluation.
     """
     n_freq = freqs_hz.size
     warnings: list[AuditWarning] = []
-    s_sw = _scalar_passive_sparams(n_freq, loss_db=bank.switch_loss_db, vswr=bank.switch_vswr)
 
-    ordered_branches = sorted(bank.branches, key=lambda b: b.f_low_hz)
-    branch_s: dict[str, np.ndarray] = {}
-    for br in ordered_branches:
-        s_br = s_sw.copy()
-        for sub in br.stages:
-            s_sub, w_sub, _ = stage_to_sparams(
-                sub, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c, conservatism=conservatism
+    if locked_branch_ids is not None:
+        if len(locked_branch_ids) != n_freq:
+            raise ValueError(
+                f"SwitchedBank '{bank.id}' locked_branch_ids length ({len(locked_branch_ids)}) "
+                f"must equal freqs_hz length ({n_freq})."
             )
-            warnings.extend(w_sub)
-            s_br = redheffer_star(s_br, s_sub)
-        s_br = redheffer_star(s_br, s_sw)
-        branch_s[br.branch_id] = s_br
+        branch_map = {b.branch_id: b for b in bank.branches}
+        s_out = np.empty((n_freq, 2, 2), dtype=np.complex128)
+        unique_bids = list(dict.fromkeys(locked_branch_ids))
+        for bid in unique_bids:
+            if bid not in branch_map:
+                raise ValueError(f"SwitchedBank '{bank.id}' locked branch '{bid}' not found.")
+            mask = np.array([x == bid for x in locked_branch_ids], dtype=bool)
+            f_sub = freqs_hz[mask]
+            s_sw_sub = _scalar_passive_sparams(f_sub.size, loss_db=bank.switch_loss_db, vswr=bank.switch_vswr)
+            s_br = s_sw_sub.copy()
+            for sub in branch_map[bid].stages:
+                s_sub, w_sub, _ = stage_to_sparams(
+                    sub, f_sub, z0_ohm=z0_ohm, temp_c=temp_c, conservatism=conservatism
+                )
+                warnings.extend(w_sub)
+                s_br = redheffer_star(s_br, s_sub)
+            s_br = redheffer_star(s_br, s_sw_sub)
+            s_out[mask] = s_br
+    else:
+        s_sw = _scalar_passive_sparams(n_freq, loss_db=bank.switch_loss_db, vswr=bank.switch_vswr)
+        ordered_branches = sorted(bank.branches, key=lambda b: b.f_low_hz)
+        branch_s: dict[str, np.ndarray] = {}
+        for br in ordered_branches:
+            s_br = s_sw.copy()
+            for sub in br.stages:
+                s_sub, w_sub, _ = stage_to_sparams(
+                    sub, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c, conservatism=conservatism
+                )
+                warnings.extend(w_sub)
+                s_br = redheffer_star(s_br, s_sub)
+            s_br = redheffer_star(s_br, s_sw)
+            branch_s[br.branch_id] = s_br
 
-    # Select active branch per frequency
-    s_out = np.empty((n_freq, 2, 2), dtype=np.complex128)
-    selected_idx = np.empty((n_freq,), dtype=int)
-    for idx, f in enumerate(freqs_hz):
-        br = bank.select_branch_for_freq(float(f))
-        b_i = next(i for i, b in enumerate(ordered_branches) if b.branch_id == br.branch_id)
-        selected_idx[idx] = b_i
-        s_out[idx] = branch_s[br.branch_id][idx]
-
-    # Optional adjacent-band 2-path parallel recombination near crossover frequencies
-    if bank.recombine_adjacent and len(ordered_branches) >= 2 and bank.active_branch_id is None:
-        crossovers = bank.crossover_frequencies_hz()
+        # Select active branch per frequency
+        s_out = np.empty((n_freq, 2, 2), dtype=np.complex128)
+        selected_idx = np.empty((n_freq,), dtype=int)
         for idx, f in enumerate(freqs_hz):
-            near_cross = any(abs(f - fc) <= bank.crossover_guard_frac * fc for fc in crossovers)
-            if not near_cross:
-                continue
-            b_i = selected_idx[idx]
-            # Pick nearest neighbor branch
-            if b_i == 0:
-                adj_i = 1
-            elif b_i == len(ordered_branches) - 1:
-                adj_i = len(ordered_branches) - 2
-            else:
-                d_left = abs(f - ordered_branches[b_i - 1].f_high_hz)
-                d_right = abs(f - ordered_branches[b_i + 1].f_low_hz)
-                adj_i = b_i - 1 if d_left <= d_right else b_i + 1
-            s_a = branch_s[ordered_branches[b_i].branch_id][idx : idx + 1]
-            s_b = branch_s[ordered_branches[adj_i].branch_id][idx : idx + 1]
-            # Adjacent off-path branch attenuated by switch isolation
-            iso_lin = 10.0 ** (-bank.switch_isolation_db / 20.0)
-            s_b_att = s_b.copy()
-            s_b_att[..., 0, 1] *= iso_lin
-            s_b_att[..., 1, 0] *= iso_lin
-            y_tot = _s_to_y(s_a, z0_ohm) + _s_to_y(s_b_att, z0_ohm)
-            s_out[idx] = _y_to_s(y_tot, z0_ohm)[0]
+            br = bank.select_branch_for_freq(float(f))
+            b_i = next(i for i, b in enumerate(ordered_branches) if b.branch_id == br.branch_id)
+            selected_idx[idx] = b_i
+            s_out[idx] = branch_s[br.branch_id][idx]
+
+        # Optional adjacent-band 2-path parallel recombination near crossover frequencies
+        if bank.recombine_adjacent and len(ordered_branches) >= 2 and bank.active_branch_id is None:
+            crossovers = bank.crossover_frequencies_hz()
+            for idx, f in enumerate(freqs_hz):
+                near_cross = any(abs(f - fc) <= bank.crossover_guard_frac * fc for fc in crossovers)
+                if not near_cross:
+                    continue
+                b_i = selected_idx[idx]
+                # Pick nearest neighbor branch
+                if b_i == 0:
+                    adj_i = 1
+                elif b_i == len(ordered_branches) - 1:
+                    adj_i = len(ordered_branches) - 2
+                else:
+                    d_left = abs(f - ordered_branches[b_i - 1].f_high_hz)
+                    d_right = abs(f - ordered_branches[b_i + 1].f_low_hz)
+                    adj_i = b_i - 1 if d_left <= d_right else b_i + 1
+                s_a = branch_s[ordered_branches[b_i].branch_id][idx : idx + 1]
+                s_b = branch_s[ordered_branches[adj_i].branch_id][idx : idx + 1]
+                # Adjacent off-path branch attenuated by switch isolation
+                iso_lin = 10.0 ** (-bank.switch_isolation_db / 20.0)
+                s_b_att = s_b.copy()
+                s_b_att[..., 0, 1] *= iso_lin
+                s_b_att[..., 1, 0] *= iso_lin
+                y_tot = _s_to_y(s_a, z0_ohm) + _s_to_y(s_b_att, z0_ohm)
+                s_out[idx] = _y_to_s(y_tot, z0_ohm)[0]
 
     # Optional SPnT common-junction capacitance at bank input and output
     if bank.c_junc_f is not None and bank.c_junc_f > 0.0:
@@ -795,6 +823,8 @@ def stage_to_sparams(
     z0_ohm: float = 50.0,
     temp_c: float | None = None,
     conservatism: ConservatismConfig | None = None,
+    *,
+    bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[np.ndarray, list[AuditWarning], dict[str, float]]:
     """Resolve any RFNode to complex 2-port S-parameters over ``freqs_hz``.
 
@@ -1027,8 +1057,14 @@ def stage_to_sparams(
             s22_complex=s22_wc,
         )
     elif isinstance(stage, SwitchedBank):
+        locked_ids = bank_branch_overrides.get(stage.id) if bank_branch_overrides is not None else None
         s, bank_warns = switched_bank_sparams(
-            stage, freqs_hz, z0_ohm=z0_ohm, temp_c=temp_c, conservatism=conservatism
+            stage,
+            freqs_hz,
+            z0_ohm=z0_ohm,
+            temp_c=temp_c,
+            conservatism=conservatism,
+            locked_branch_ids=locked_ids,
         )
         warnings.extend(bank_warns)
     elif isinstance(stage, (Multiplier, Divider, Splitter, LOBuffer)):
@@ -1093,6 +1129,7 @@ def evaluate_linear_segment(
     z0_ohm: float = 50.0,
     temp_c: float | None = None,
     conservatism: ConservatismConfig | None = None,
+    bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
 ) -> SegmentEvalResult:
     """Evaluate a single-frequency-domain linear RF segment using forward power waves.
 
@@ -1194,7 +1231,12 @@ def evaluate_linear_segment(
         z_ref_stage[idx] = z_curr
         # Evaluate stage S-matrix in its local port impedance (balun scales downstream Z_ref)
         s_k, w_k, stab_k = stage_to_sparams(
-            stage, freqs, z0_ohm=z_curr, temp_c=temp_c, conservatism=conservatism
+            stage,
+            freqs,
+            z0_ohm=z_curr,
+            temp_c=temp_c,
+            conservatism=conservatism,
+            bank_branch_overrides=bank_branch_overrides,
         )
         raw_s_list.append(s_k)
         all_warnings.extend(w_k)
@@ -1370,7 +1412,7 @@ def evaluate_linear_segment(
     for k in range(1, m_stages):
         s_casc = redheffer_star(s_casc, s_stages[k])
 
-    if freqs.size >= 2:
+    if freqs.size >= 2 and np.all(np.abs(np.diff(freqs)) > 0.0):
         phase = np.unwrap(np.angle(s_casc[..., 1, 0]), axis=-1)
         group_delay_s = -np.gradient(phase, freqs, axis=-1) / (2.0 * np.pi)
     else:

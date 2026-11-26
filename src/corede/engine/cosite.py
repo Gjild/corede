@@ -37,6 +37,7 @@ from corede.engine.cascade import (
     dbm_to_w,
     evaluate_cascade,
     lin_to_db,
+    resolve_mixer_lo_freqs_hz,
     split_domain_segments,
     w_to_dbm,
 )
@@ -330,6 +331,7 @@ def kernel_superhet_mixer(
     lo_source: LO,
     *,
     rbw_hz: float = 0.0,
+    lo_freqs_hz: float | np.ndarray | None = None,
 ) -> np.ndarray:
     """Superheterodyne dual-sideband reciprocal-mixing kernel K_mix(f_IF; f_b) [Hz^-1].
 
@@ -340,7 +342,7 @@ def kernel_superhet_mixer(
     """
     f_if = np.asarray(f_if_hz, dtype=float)
     f_b = np.asarray(f_b_hz, dtype=float)
-    f_sig, f_im = _map_if_to_rf_pair(f_if, mixer)
+    f_sig, f_im = _map_if_to_rf_pair(f_if, mixer, lo_freqs_hz=lo_freqs_hz)
     mult_n = mixer.lo_multiplier.factor if mixer.lo_multiplier is not None else 1
 
     half_rbw = 0.5 * max(float(rbw_hz), 0.0)
@@ -724,7 +726,12 @@ def evaluate_reciprocal_mixing(
         p_cw_m1 = p_cw_ant * gt_cw_m1
         gt_sig_m1 = _plane_gt(rf_stages, freqs_rf)
 
-        f_if1_arr, f_im1_arr = _map_if_to_rf_pair(casc.freqs_if1_hz if casc.freqs_if1_hz is not None else casc.freqs_if_hz, m1)
+        lo1_freqs = resolve_mixer_lo_freqs_hz(freqs_rf, m1)
+        f_if1_arr, f_im1_arr = _map_if_to_rf_pair(
+            casc.freqs_if1_hz if casc.freqs_if1_hz is not None else casc.freqs_if_hz,
+            m1,
+            lo_freqs_hz=lo1_freqs,
+        )
         del f_if1_arr  # freqs_rf is signal RF
 
         for idx, f_rf in enumerate(freqs_rf):
@@ -802,7 +809,7 @@ def evaluate_reciprocal_mixing(
                 assert lo2 is not None
                 f_if2 = float(casc.freqs_if_hz[idx])
                 mult2 = m2.lo_multiplier.factor if m2.lo_multiplier is not None else 1
-                f_cw_if1, _ = _map_single_rf_to_if1(f_cw_arr, m1)
+                f_cw_if1, _ = _map_single_rf_to_if1(f_cw_arr, m1, lo_freq_hz=float(lo1_freqs[idx]))
                 valid_if1 = f_cw_if1 > 0.0
                 if np.any(valid_if1):
                     casc_cw = evaluate_cascade(chain, f_cw_arr[valid_if1], temp_c=temp_c, conservatism=conservatism)
@@ -906,8 +913,13 @@ def evaluate_reciprocal_mixing(
     )
 
 
-def _map_single_rf_to_if1(freqs_rf: np.ndarray, mixer: Mixer) -> tuple[np.ndarray, np.ndarray]:
-    f_lo = float(mixer.lo_freq_hz)
+def _map_single_rf_to_if1(
+    freqs_rf: np.ndarray,
+    mixer: Mixer,
+    *,
+    lo_freq_hz: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    f_lo = float(mixer.lo_freq_hz) if lo_freq_hz is None else float(lo_freq_hz)
     if mixer.mixing_mode == "diff":
         f_if = (f_lo - freqs_rf) if mixer.lo_side == "high" else (freqs_rf - f_lo)
     else:

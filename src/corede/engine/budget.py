@@ -1049,9 +1049,22 @@ def suggest_architectures(
             )
         )
 
+    is_wideband = (spec.f_max_hz / spec.f_min_hz > 1.5) and ((spec.f_max_hz - spec.f_min_hz) > 1.5 * spec.rtbw_hz)
+    band_hints: list[str] = []
+    if spec.f_min_hz < 300e6 < spec.f_max_hz:
+        band_hints.append(
+            "Band-partitioning hint: brief crosses 300 MHz (ITU-R P.372 external-noise regime); "
+            "consider splitting VHF/UHF (<300 MHz) from microwave front-ends if external noise dominates."
+        )
+    if spec.f_min_hz < 6e9 < spec.f_max_hz:
+        band_hints.append(
+            "Band-partitioning hint: brief crosses 6 GHz (Direct-RF boundary); "
+            "consider splitting Direct-RF (<6 GHz) from superheterodyne microwave (>6 GHz) if SWaP allows."
+        )
+
     # 2. Single-Superheterodyne
     if_center_sh = max(500e6, min(1.5e9, 0.25 * spec.f_max_hz + 350e6))
-    lo1_sh = spec.f_max_hz + if_center_sh
+    lo1_sh = (0.5 * (spec.f_min_hz + spec.f_max_hz) + if_center_sh) if is_wideband else (spec.f_max_hz + if_center_sh)
     adc_sh = adc or ADC(
         id="adc1",
         name="1.5 GSPS IF ADC",
@@ -1064,6 +1077,8 @@ def suggest_architectures(
         sfdr_db=78.0,
         dc_power_w=2.0,
     )
+    if_lo_bpf_sh = max(50e6, if_center_sh - 0.6 * spec.rtbw_hz)
+    if_hi_bpf_sh = (if_center_sh + 0.6 * spec.rtbw_hz) if is_wideband else (lo1_sh - spec.f_min_hz + 0.6 * spec.rtbw_hz)
     sh_chain = Chain(
         name=f"{spec.name} (Single-Superhet)",
         antenna=ant,
@@ -1079,6 +1094,8 @@ def suggest_architectures(
                 "mix1",
                 lo_freq_hz=lo1_sh,
                 lo_side="high",
+                lo_mode="tuned_if" if is_wideband else "fixed_lo",
+                if_freq_hz=if_center_sh if is_wideband else None,
                 conversion_gain_db=-7.5,
                 nf_db=8.0,
                 nf_spec_type="ssb",
@@ -1088,8 +1105,8 @@ def suggest_architectures(
             ),
             ButterworthFilter(
                 "if_bpf",
-                f_low_hz=max(50e6, if_center_sh - 0.6 * spec.rtbw_hz),
-                f_high_hz=lo1_sh - spec.f_min_hz + 0.6 * spec.rtbw_hz,
+                f_low_hz=if_lo_bpf_sh,
+                f_high_hz=if_hi_bpf_sh,
                 order=5,
                 insertion_loss_db=1.5,
             ),
@@ -1098,8 +1115,12 @@ def suggest_architectures(
             GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
         ],
     )
-    if_lo_sh = min(abs(lo1_sh - spec.f_max_hz), abs(lo1_sh - spec.f_min_hz))
-    if_hi_sh = max(abs(lo1_sh - spec.f_max_hz), abs(lo1_sh - spec.f_min_hz))
+    if is_wideband:
+        if_lo_sh = max(1e6, if_center_sh - 0.5 * spec.rtbw_hz)
+        if_hi_sh = if_center_sh + 0.5 * spec.rtbw_hz
+    else:
+        if_lo_sh = min(abs(lo1_sh - spec.f_max_hz), abs(lo1_sh - spec.f_min_hz))
+        if_hi_sh = max(abs(lo1_sh - spec.f_max_hz), abs(lo1_sh - spec.f_min_hz))
     sh_nyq = _check_starter_nyquist_collisions(if_lo_sh, if_hi_sh, adc_sh.fs_hz)
     sh_notes = (
         [
@@ -1112,19 +1133,25 @@ def suggest_architectures(
             f"(fs={adc_sh.fs_hz / 1e9:.3g} GHz)."
         ]
     )
+    sh_notes.extend(band_hints)
+    sh_lo_desc = (
+        f"Swept-LO tuned_if (IF={if_center_sh / 1e6:.1f} MHz)"
+        if is_wideband
+        else f"High-Side LO={lo1_sh / 1e9:.3f} GHz"
+    )
     suggestions.append(
         SuggestedArchitecture(
             architecture_kind="single_superhet",
-            title="Single-Superheterodyne (High-Side LO)",
+            title="Single-Superheterodyne (Swept-LO Tuned IF)" if is_wideband else "Single-Superheterodyne (High-Side LO)",
             rationale=(
-                f"High-side LO ({lo1_sh / 1e9:.2f} GHz) avoids in-band RF/image overlap across "
+                f"{sh_lo_desc} avoids in-band RF/image overlap across "
                 f"{len(breaks)} preselector sub-octave branch(es)."
             ),
             chain=sh_chain,
             suboctave_breaks_hz=breaks,
             candidate_if1_hz=if_center_sh,
             conversion_path=(
-                f"Single-Superheterodyne (High-Side LO={lo1_sh / 1e9:.3f} GHz -> "
+                f"Single-Superheterodyne ({sh_lo_desc} -> "
                 f"IF {if_lo_sh / 1e6:.1f}–{if_hi_sh / 1e6:.1f} MHz -> ADC)"
             ),
             adc_assumption_summary=_format_adc_assumption_summary(adc_sh),
@@ -1146,7 +1173,7 @@ def suggest_architectures(
         # 3. Dual-Superheterodyne (up/high IF1 -> clean IF2)
         if1_nom = 6.0e9
         if2_nom = 350e6
-        lo1_dual = spec.f_max_hz + if1_nom  # e.g. 24 GHz for 18 GHz top
+        lo1_dual = (0.5 * (spec.f_min_hz + spec.f_max_hz) + if1_nom) if is_wideband else (spec.f_max_hz + if1_nom)
         lo2_dual = if1_nom - if2_nom
         adc_dual = adc or ADC(
             id="adc1",
@@ -1163,6 +1190,8 @@ def suggest_architectures(
             timing_skew_rms_s=150e-15,
             dc_power_w=1.8,
         )
+        if1_hi_bpf = (if1_nom + 0.5 * spec.rtbw_hz) if is_wideband else (lo1_dual - spec.f_min_hz + 0.5 * spec.rtbw_hz)
+        if2_hi_bpf = (if2_nom + 0.8 * spec.rtbw_hz) if is_wideband else ((lo1_dual - spec.f_min_hz - lo2_dual) + 0.8 * spec.rtbw_hz)
         dual_chain = Chain(
             name=f"{spec.name} (Dual-Superhet)",
             antenna=ant,
@@ -1178,6 +1207,8 @@ def suggest_architectures(
                     "mix1",
                     lo_freq_hz=lo1_dual,
                     lo_side="high",
+                    lo_mode="tuned_if" if is_wideband else "fixed_lo",
+                    if_freq_hz=if1_nom if is_wideband else None,
                     conversion_gain_db=-7.5,
                     nf_db=8.0,
                     nf_spec_type="ssb",
@@ -1188,7 +1219,7 @@ def suggest_architectures(
                 ButterworthFilter(
                     "if1_bpf",
                     f_low_hz=max(1.0e9, if1_nom - 0.5 * spec.rtbw_hz),
-                    f_high_hz=lo1_dual - spec.f_min_hz + 0.5 * spec.rtbw_hz,
+                    f_high_hz=if1_hi_bpf,
                     order=5,
                     insertion_loss_db=1.8,
                 ),
@@ -1207,7 +1238,7 @@ def suggest_architectures(
                 ButterworthFilter(
                     "if2_bpf",
                     f_low_hz=max(50e6, if2_nom - 0.8 * spec.rtbw_hz),
-                    f_high_hz=(lo1_dual - spec.f_min_hz - lo2_dual) + 0.8 * spec.rtbw_hz,
+                    f_high_hz=if2_hi_bpf,
                     order=5,
                     insertion_loss_db=1.4,
                 ),
@@ -1216,15 +1247,25 @@ def suggest_architectures(
                 GenericBalun("bal1", impedance_ratio_nz=2.0, insertion_loss_db=0.8),
             ],
         )
-        if2_lo = max(1e6, abs(abs(lo1_dual - spec.f_max_hz) - lo2_dual))
-        if2_hi = max(if2_lo + 1e6, abs(abs(lo1_dual - spec.f_min_hz) - lo2_dual))
+        if is_wideband:
+            if2_lo = max(1e6, if2_nom - 0.5 * spec.rtbw_hz)
+            if2_hi = if2_nom + 0.5 * spec.rtbw_hz
+        else:
+            if2_lo = max(1e6, abs(abs(lo1_dual - spec.f_max_hz) - lo2_dual))
+            if2_hi = max(if2_lo + 1e6, abs(abs(lo1_dual - spec.f_min_hz) - lo2_dual))
         dual_nyq = _check_starter_nyquist_collisions(if2_lo, if2_hi, adc_dual.fs_hz)
+        dual_notes = (
+            [f"IF2 hits Nyquist near {', '.join(f'{h / 1e6:.1f} MHz' for h in dual_nyq)}."]
+            if dual_nyq
+            else [f"IF2 avoids Nyquist boundaries (fs={adc_dual.fs_hz / 1e9:.3g} GHz)."]
+        )
+        dual_notes.extend(band_hints)
         suggestions.append(
             SuggestedArchitecture(
                 architecture_kind="dual_superhet",
-                title="Dual-Superheterodyne (High IF1 -> Clean IF2)",
+                title="Dual-Superheterodyne (Swept-LO IF1 -> Clean IF2)" if is_wideband else "Dual-Superheterodyne (High IF1 -> Clean IF2)",
                 rationale=(
-                    f"Microwave Dual-Superhet with LO1={lo1_dual / 1e9:.1f} GHz (x2 multiplier), "
+                    f"Microwave Dual-Superhet with {'swept-LO1 (tuned_if IF1=' + f'{if1_nom/1e9:.1f} GHz)' if is_wideband else f'LO1={lo1_dual/1e9:.1f} GHz'} (x2 multiplier), "
                     f"IF1 roofing filter, and IF2 digitization at fs={adc_dual.fs_hz / 1e9:.2f} GHz."
                 ),
                 chain=dual_chain,
@@ -1232,17 +1273,13 @@ def suggest_architectures(
                 candidate_if1_hz=if1_nom,
                 candidate_if2_hz=if2_nom,
                 conversion_path=(
-                    f"Dual-Superheterodyne (LO1={lo1_dual / 1e9:.2f} GHz -> IF1 -> "
+                    f"Dual-Superheterodyne ({'Swept LO1 -> IF1=' + f'{if1_nom/1e9:.2f} GHz' if is_wideband else f'LO1={lo1_dual/1e9:.2f} GHz -> IF1'} -> "
                     f"LO2={lo2_dual / 1e9:.2f} GHz -> IF2 -> ADC)"
                 ),
                 adc_assumption_summary=_format_adc_assumption_summary(adc_dual),
                 clock_assumption_summary="Shared 2-channel LO1/LO2 & ADC clock assumed.",
                 nyquist_collisions_hz=dual_nyq,
-                applicability_notes=(
-                    [f"IF2 hits Nyquist near {', '.join(f'{h / 1e6:.1f} MHz' for h in dual_nyq)}."]
-                    if dual_nyq
-                    else [f"IF2 avoids Nyquist boundaries (fs={adc_dual.fs_hz / 1e9:.3g} GHz)."]
-                ),
+                applicability_notes=dual_notes,
                 applicable_checks=[
                     "mixer_image_rejection",
                     "dual_if_folding",

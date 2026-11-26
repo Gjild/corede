@@ -161,6 +161,10 @@ class Sweep1DResult(BaseModel):
     min_p1db_margin_db: np.ndarray
     dc_power_w: np.ndarray
     feasible_mask: np.ndarray | None = None
+    adc_headroom_db: np.ndarray | None = None
+    constraint_margins_db: dict[str, np.ndarray] = Field(default_factory=dict)
+    closest_infeasible_idx: int | None = None
+    min_constraint_violation_summary: str | None = None
 
 
 class Sweep2DResult(BaseModel):
@@ -185,6 +189,10 @@ class Sweep2DResult(BaseModel):
     min_p1db_margin_db: np.ndarray
     dc_power_w: np.ndarray
     feasible_mask: np.ndarray | None = None
+    adc_headroom_db: np.ndarray | None = None
+    constraint_margins_db: dict[str, np.ndarray] = Field(default_factory=dict)
+    closest_infeasible_idx: int | None = None
+    min_constraint_violation_summary: str | None = None
     pareto_mask: np.ndarray
 
 
@@ -1213,6 +1221,8 @@ def sweep_2d(
     band_id: str | None = None,
     enabled_targets: set[str] | None = None,
     target_freq_span_hz: tuple[float, float] | None = None,
+    min_adc_headroom_db: float | None = None,
+    evaluate_adc_headroom: bool = False,
     **eval_kwargs: Any,
 ) -> Sweep2DResult:
     """Evaluate a 2D Pareto parametric grid using native Pydantic .model_copy(update=...)."""
@@ -1342,6 +1352,8 @@ def sweep(
     band_id: str | None = None,
     enabled_targets: set[str] | None = None,
     target_freq_span_hz: tuple[float, float] | None = None,
+    min_adc_headroom_db: float | None = None,
+    evaluate_adc_headroom: bool = False,
     **eval_kwargs: Any,
 ) -> Sweep1DResult | Sweep2DResult:
     """Evaluate a 1D or 2D parametric trade sweep using native Pydantic .model_copy(update=...).
@@ -1392,6 +1404,15 @@ def sweep(
     sfdr2_thermal_db = np.empty((n_vals, n_freq), dtype=float)
     min_p1db_margin_db = np.empty((n_vals, n_freq), dtype=float)
     dc_power_w = np.empty((n_vals,), dtype=float)
+    want_hr = (
+        chain.adc is not None
+        and (
+            evaluate_adc_headroom
+            or min_adc_headroom_db is not None
+            or (enabled_targets is not None and "ADC_CLIPPING_HEADROOM" in enabled_targets)
+        )
+    )
+    adc_headroom_db = np.full((n_vals,), np.nan, dtype=float) if want_hr else None
 
     for idx, val in enumerate(vals):
         mutated_chain, eff_temp = _apply_param_override(chain, param_path, float(val), temp_c)
@@ -1414,6 +1435,18 @@ def sweep(
         sfdr3_thermal_db[idx] = res.sfdr3_thermal_db
         sfdr2_thermal_db[idx] = res.sfdr2_thermal_db
         dc_power_w[idx] = _chain_dc_power_w(mutated_chain)
+        if adc_headroom_db is not None:
+            from corede.engine.cascade import evaluate_adc_interface
+
+            f_ref_hr = float(freqs[freqs.size // 2])
+            adc_if = evaluate_adc_interface(
+                mutated_chain,
+                freqs,
+                cw_blockers=[(f_ref_hr, float(max_blocker_dbm))],
+                temp_c=eff_temp,
+            )
+            if adc_if.headroom_available and np.isfinite(adc_if.clipping_margin_hard_db):
+                adc_headroom_db[idx] = float(adc_if.clipping_margin_hard_db)
 
         # Worst-case stage delivered P1dB margin across stages at each frequency
         if res.stage_p1db_margin_db is not None and res.stage_p1db_margin_db.size > 0:
@@ -1456,6 +1489,40 @@ def sweep(
         target_freq_span_hz=target_freq_span_hz,
         per_point_iip3_missing=[r.iip3_missing_stages for r in results],
     )
+    if feasible_mask is not None and adc_headroom_db is not None and min_adc_headroom_db is not None:
+        hr_ok = np.isfinite(adc_headroom_db) & (adc_headroom_db >= float(min_adc_headroom_db))
+        feasible_mask = feasible_mask & hr_ok[:, None]
+
+    constraint_margins_db: dict[str, np.ndarray] = {}
+    if spec is not None:
+        active = set(enabled_targets) if enabled_targets is not None else None
+        if spec.target_mds_dbm is not None and (active is None or "MDS" in active):
+            constraint_margins_db["MDS"] = float(spec.target_mds_dbm) - np.max(mds_rbw_dbm, axis=1)
+        if active is None or "SFDR3" in active:
+            constraint_margins_db["SFDR3"] = np.min(sfdr3_thermal_db, axis=1) - float(spec.sfdr3_db)
+        if active is None or "SFDR2" in active:
+            constraint_margins_db["SFDR2"] = np.min(sfdr2_thermal_db, axis=1) - float(spec.sfdr2_db)
+    if min_adc_headroom_db is not None and adc_headroom_db is not None:
+        constraint_margins_db["ADC_CLIPPING_HEADROOM"] = adc_headroom_db - float(min_adc_headroom_db)
+
+    closest_infeasible_idx: int | None = None
+    min_constraint_violation_summary: str | None = None
+    if feasible_mask is not None and not np.any(np.all(feasible_mask, axis=1)) and constraint_margins_db:
+        stacked = np.stack(list(constraint_margins_db.values()), axis=0)
+        valid_cols = np.any(np.isfinite(stacked), axis=0)
+        if np.any(valid_cols):
+            worst_margin_per_pt = np.full((n_vals,), -np.inf, dtype=float)
+            worst_margin_per_pt[valid_cols] = np.nanmin(stacked[:, valid_cols], axis=0)
+            k_idx = int(np.argmax(worst_margin_per_pt))
+            closest_infeasible_idx = k_idx
+            parts_s = [
+                f"{cname} {float(arr[k_idx]):+.2f} dB"
+                for cname, arr in constraint_margins_db.items()
+            ]
+            min_constraint_violation_summary = (
+                f"0/{n_vals} feasible. Closest knee at {path_label}={float(vals[k_idx]):.4g}: "
+                + ", ".join(parts_s)
+            )
 
     return Sweep1DResult(
         param_path=path_label,
@@ -1474,6 +1541,10 @@ def sweep(
         min_p1db_margin_db=min_p1db_margin_db,
         dc_power_w=dc_power_w,
         feasible_mask=feasible_mask,
+        adc_headroom_db=adc_headroom_db,
+        constraint_margins_db=constraint_margins_db,
+        closest_infeasible_idx=closest_infeasible_idx,
+        min_constraint_violation_summary=min_constraint_violation_summary,
     )
 
 

@@ -247,6 +247,17 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
                 if sweep_cfg["mode"] == "1d" and session.is_guided_sweep_current(sl.slot_id) and sl.last_sweep_result is not None:
                     sw = sl.last_sweep_result
+                    if sw.closest_infeasible_idx is not None and sw.min_constraint_violation_summary:
+                        with ui.row().classes("w-full items-center justify-between gap-2 bg-amber-50 border border-amber-300 rounded p-2 mb-2"):
+                            ui.label(sw.min_constraint_violation_summary).classes("text-xs font-semibold text-amber-950")
+                            ui.button(
+                                "Preview Closest Knee",
+                                icon="my_location",
+                                on_click=lambda k=int(sw.closest_infeasible_idx): (
+                                    sweep_cfg.__setitem__("point_idx", k),
+                                    _preview_1d_point(),
+                                ),
+                            ).props("unelevated color=amber-9 dense size=sm no-caps")
                     with ui.row().classes("w-full items-center gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2 mb-2"):
                         ui.label(f"Sweep {sl.last_sweep_axis}: {sw.values.size} pts").classes("text-xs font-semibold")
                         ui.number("Point Idx", value=sweep_cfg["point_idx"], min=0, max=max(0, sw.values.size - 1), step=1, on_change=lambda e: sweep_cfg.__setitem__("point_idx", int(e.value or 0))).props("outlined dense").classes("w-24")

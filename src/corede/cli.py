@@ -11,7 +11,7 @@ import sys
 import numpy as np
 
 
-def _print_shared_summary(record) -> None:
+def _print_shared_summary(record, *, verbose: bool = False) -> None:
     """Print canonical resolved evaluation summary from a SharedEvaluationRecord."""
     def _extrema_str(metric: str, mode: str, unit: str) -> str:
         m = record.metrics.get(metric)
@@ -34,6 +34,39 @@ def _print_shared_summary(record) -> None:
         f"ADC Headroom: {_extrema_str('ADC_CLIPPING_HEADROOM', 'min', 'dB')} | "
         f"Compliance: {record.overall_status.value}"
     )
+    if verbose:
+        conds = record.effective_conditions
+        print(
+            "Effective Corners: "
+            f"T_casc={conds.get('temp_corners_cascade_c')} | "
+            f"T_hr={conds.get('temp_corners_headroom_c')} | "
+            f"T_coh={conds.get('temp_corners_coherence_c')} | "
+            f"blocker_eval_mode={conds.get('blocker_eval_mode', 'same_state')}"
+        )
+        if conds.get("blocker_eval_mode") == "agc_mitigated":
+            print(
+                f"AGC States: sens={conds.get('sensitivity_state_name')} | "
+                f"blocker={conds.get('blocker_state_name')}"
+            )
+        if record.target_rows:
+            print("Governing Targets:")
+            for r in record.target_rows:
+                val_s = f"{r.nominal_value:.3g} {r.unit}" if r.nominal_value is not None else "n/a"
+                lim_s = f"{r.limit:.3g}" if r.limit is not None else "n/a"
+                mgn_s = f"{r.nominal_margin:+.2f}" if r.nominal_margin is not None else "n/a"
+                print(f"  [{r.status.value}] {r.metric}: {val_s} (limit {lim_s}, margin {mgn_s})")
+        if record.diagnostic_rows:
+            print("Diagnostic Metrics:")
+            for r in record.diagnostic_rows:
+                val_s = f"{r.nominal_value:.3g} {r.unit}" if r.nominal_value is not None else "n/a"
+                print(f"  [{r.status.value}] {r.metric}: {val_s}")
+        print("Metric Evidence Qualifications:")
+        for m_name, m_rec in record.metrics.items():
+            print(f"  {m_name}: {m_rec.evidence_qualification} ({m_rec.evidence_status})")
+        if record.warnings:
+            print(f"Audit Warnings ({len(record.warnings)}):")
+            for w in record.warnings:
+                print(f"  [{w.severity.value}] {w.code}: {w.message}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -68,7 +101,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_eval.add_argument("--sidecar", type=Path, default=None, help="Path to a legacy chain or workspace JSON sidecar.")
     p_eval.add_argument("--results", type=Path, default=None, help="Optional path to write machine-readable JSON results.")
     p_eval.add_argument("--csv", type=Path, default=None, help="Optional path to write tabular CSV results.")
+    p_eval.add_argument("--verbose", action="store_true", help="Print corners, compliance tables, evidence, and warnings.")
     p_eval.add_argument("--list-presets", action="store_true", help="List available preset names and exit.")
+
+    p_cmp = sub.add_parser("compare", help="Compare two .corede.json designs.")
+    p_cmp.add_argument("--a", type=Path, required=True, help="Path to Design A (.corede.json).")
+    p_cmp.add_argument("--b", type=Path, required=True, help="Path to Design B (.corede.json).")
+    p_cmp.add_argument(
+        "--mode",
+        choices=("common_scenario", "as_evaluated"),
+        default="common_scenario",
+        help="Comparison mode (default: common_scenario).",
+    )
+    p_cmp.add_argument("--scenario-from", choices=("a", "b"), default="a", help="Scenario source for common_scenario.")
+    p_cmp.add_argument("--targets-from", choices=("a", "b"), default="a", help="Targets source for common_scenario.")
+    p_cmp.add_argument("--out", type=Path, default=None, help="Optional path to write .comparison.json.")
+    p_cmp.add_argument("--csv", type=Path, default=None, help="Optional path to write comparison CSV.")
+    p_cmp.add_argument("--decision", choices=("select_a", "select_b", "defer"), default=None, help="Optional DecisionNote decision.")
+    p_cmp.add_argument("--rationale", default=None, help="Decision rationale (required if --decision is set).")
+    p_cmp.add_argument("--decisive-metric", default=None, help="Decisive metric name for DecisionNote.")
+    p_cmp.add_argument(
+        "--coverage-limitation",
+        action="append",
+        default=[],
+        help="Repeatable coverage limitation note for DecisionNote.",
+    )
+
+    p_rep = sub.add_parser("replay", help="Replay and verify a .comparison.json artifact.")
+    p_rep.add_argument("file", type=Path, help="Path to .comparison.json artifact.")
+    p_rep.add_argument("--strict", action="store_true", help="Require 100% reconciliation with zero discrepancies.")
+
+    p_rpt = sub.add_parser("report", help="Generate a standalone PDR/CDR HTML report for a .corede.json design.")
+    p_rpt.add_argument("--design", type=Path, required=True, help="Path to .corede.json DesignDocument.")
+    p_rpt.add_argument("--out", type=Path, required=True, help="Output HTML file path.")
+    p_rpt.add_argument("--include-audits", action="store_true", help="Run spurs, AGC, LPI, and Monte Carlo audits.")
 
     p_imp = sub.add_parser("import-s2p", help="Run the Touchstone .s2p COTS YAML importer.")
     p_imp.add_argument("import_args", nargs=argparse.REMAINDER, help="Arguments forwarded to corede.tools.import_s2p.")
@@ -110,7 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.design is not None:
                 doc = load_design_document(args.design)
                 record = evaluate_design(doc, mode="guided")
-                _print_shared_summary(record)
+                _print_shared_summary(record, verbose=args.verbose)
                 if args.results is not None:
                     export_evaluation_json(record, args.results)
                 if args.csv is not None:
@@ -128,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"Missing required external evidence file(s): {', '.join(conv.unresolved_assets)}"
                         )
                     record = evaluate_design(conv.active, mode="legacy")
-                    _print_shared_summary(record)
+                    _print_shared_summary(record, verbose=args.verbose)
                     if args.results is not None:
                         export_evaluation_json(record, args.results)
                     if args.csv is not None:
@@ -143,7 +209,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         file=sys.stderr,
                     )
                 record = evaluate_design(doc, mode="legacy")
-                _print_shared_summary(record)
+                _print_shared_summary(record, verbose=args.verbose)
                 if args.results is not None:
                     export_evaluation_json(record, args.results)
                 if args.csv is not None:
@@ -170,7 +236,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ),
                 )
                 record = evaluate_design(doc, mode="legacy")
-                _print_shared_summary(record)
+                _print_shared_summary(record, verbose=args.verbose)
                 if args.results is not None:
                     export_evaluation_json(record, args.results)
                 if args.csv is not None:
@@ -191,6 +257,197 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
             print(f"Error evaluating design: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "compare":
+        from corede.engine import (
+            DecisionNote,
+            compare_as_evaluated,
+            compare_common_scenario_with_details,
+            evaluate_design,
+            export_comparison_csv,
+            export_comparison_json,
+            load_design_document,
+        )
+
+        try:
+            doc_a = load_design_document(args.a)
+            doc_b = load_design_document(args.b)
+            decision_note: DecisionNote | None = None
+            if args.decision is not None:
+                if not args.rationale:
+                    print("--rationale is required when --decision is specified.", file=sys.stderr)
+                    return 2
+                decision_note = DecisionNote(
+                    decision=args.decision,
+                    rationale=args.rationale,
+                    decisive_metric=args.decisive_metric,
+                    coverage_limitations=list(args.coverage_limitation),
+                )
+            if args.mode == "common_scenario":
+                common_scen = doc_a.scenario if args.scenario_from == "a" else doc_b.scenario
+                gov_targets = doc_a.requirements if args.targets_from == "a" else doc_b.requirements
+                cmp_rec, *_ = compare_common_scenario_with_details(
+                    doc_a,
+                    doc_b,
+                    common_scenario=common_scen,
+                    governing_targets=gov_targets,
+                    decision_note=decision_note,
+                    embed_snapshots=True,
+                )
+            else:
+                rec_a = evaluate_design(doc_a, mode="guided")
+                rec_b = evaluate_design(doc_b, mode="guided")
+                cmp_rec = compare_as_evaluated(rec_a, rec_b, decision_note=decision_note)
+
+            print(
+                f"Compare [{cmp_rec.mode}] | A={cmp_rec.design_a_name} ({cmp_rec.full_evaluation_id_a[:12]}) "
+                f"vs B={cmp_rec.design_b_name} ({cmp_rec.full_evaluation_id_b[:12]}) | "
+                f"Replay={cmp_rec.replay_capability}"
+            )
+            for m_name, mc in cmp_rec.metrics.items():
+                if mc.delta_available and mc.worst_delta is not None:
+                    print(
+                        f"  {m_name}: A={mc.worst_a:.2f} {mc.units_value} | "
+                        f"B={mc.worst_b:.2f} {mc.units_value} | Delta(B-A)={mc.worst_delta:+.2f} {mc.units_delta}"
+                    )
+                else:
+                    print(f"  {m_name}: Delta unavailable ({mc.unavailable_reason})")
+            if args.out is not None:
+                export_comparison_json(cmp_rec, args.out)
+            if args.csv is not None:
+                export_comparison_csv(cmp_rec, args.csv)
+            return 0
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+            print(f"Error comparing designs: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "replay":
+        from corede.engine import load_comparison_json, replay_comparison
+
+        try:
+            cmp_rec = load_comparison_json(args.file)
+            if cmp_rec.replay_capability == "inspection_only" or cmp_rec.snapshot_a is None or cmp_rec.snapshot_b is None:
+                print(
+                    f"Comparison '{args.file}' is inspection_only or missing embedded snapshots.",
+                    file=sys.stderr,
+                )
+                return 2
+            res = replay_comparison(cmp_rec)
+            print(
+                f"Replay Reconciled={res.reconciled} | SolverMatch={not res.solver_version_changed} | "
+                f"Discrepancies={len(res.discrepancies)}"
+            )
+            for d in res.discrepancies:
+                print(f"  - {d}")
+            if not res.reconciled or (args.strict and res.discrepancies):
+                return 1
+            return 0
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+            print(f"Error replaying comparison: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "report":
+        from corede.engine import (
+            AGCState,
+            ArtifactMaterializer,
+            DSA,
+            evaluate_agc_sweep,
+            evaluate_design_with_details,
+            evaluate_lpi_audit,
+            analyze_spurs,
+            load_design_document,
+            run_monte_carlo,
+        )
+        from corede.render.report import generate_pdr_cdr_report
+
+        try:
+            doc = load_design_document(args.design)
+            record, casc, coh, adc_res, comp = evaluate_design_with_details(doc, mode="guided")
+            freqs = np.asarray(record.evaluated_grid_hz, dtype=float)
+            eff_chain = ArtifactMaterializer().resolve_chain_artifacts(
+                doc.chain, doc.artifacts, doc.evidence_bindings
+            ).model_copy(
+                update={
+                    "rbw_hz": float(doc.scenario.rbw_hz),
+                    "rtbw_hz": float(doc.scenario.rtbw_hz),
+                    "snr_min_db": float(doc.scenario.snr_min_db),
+                }
+            )
+            report_chain = eff_chain
+            if doc.scenario.blocker_eval_mode == "agc_mitigated" and doc.agc_states:
+                from corede.engine import apply_agc_state
+
+                s_name = doc.sensitivity_state_name or doc.agc_states[0].name
+                s_obj = next(st for st in doc.agc_states if st.name == s_name)
+                report_chain = apply_agc_state(eff_chain, s_obj)
+            spur_res = None
+            lpi_res = None
+            mc_res = None
+            if args.include_audits:
+                audit = doc.effective_audit_settings
+                spur_res = analyze_spurs(
+                    eff_chain,
+                    freqs,
+                    p_rf_dbm=float(doc.scenario.max_blocker_dbm),
+                    temp_c=float(casc.evaluated_temp_corners_c[0]),
+                )
+                dsa_ids = [s.id for s in eff_chain.stages if isinstance(s, DSA) and not s.bypassed]
+                agc_states = list(doc.agc_states) or [
+                    AGCState(name="high_gain", dsa_attenuations_db={sid: 0.0 for sid in dsa_ids}),
+                    AGCState(name="mid_atten", dsa_attenuations_db={sid: 12.0 for sid in dsa_ids}),
+                    AGCState(name="high_atten", dsa_attenuations_db={sid: 24.0 for sid in dsa_ids}),
+                ]
+                lpi_res = evaluate_lpi_audit(
+                    eff_chain,
+                    agc_states=agc_states,
+                    pcb_isolation_floor_db=float(doc.requirements.spec.lpi_pcb_isolation_floor_db),
+                    max_lpi_dbm=float(doc.requirements.spec.max_lpi_dbm),
+                    freqs_rf_hz=freqs,
+                    temp_c=float(casc.evaluated_temp_corners_c[0]),
+                    conservatism=doc.scenario.conservatism,
+                )
+                from corede.engine import resolve_mc_spec_limits
+
+                mc_res = run_monte_carlo(
+                    eff_chain,
+                    freqs,
+                    n_trials=int(audit.mc_trials),
+                    conservatism=doc.scenario.conservatism,
+                    temp_corners=tuple(casc.evaluated_temp_corners_c),
+                    spec_limits=resolve_mc_spec_limits(doc.requirements.spec),
+                    include_samples=True,
+                    max_blocker_dbm=float(doc.scenario.max_blocker_dbm),
+                )
+            cfg = doc.scenario.conservatism.model_copy(
+                update={"linearity_mode": doc.scenario.linearity_mode or doc.scenario.conservatism.linearity_mode}
+            )
+            generate_pdr_cdr_report(
+                report_chain,
+                freqs,
+                title=f"PDR / CDR RF Receiver Proof Package — {doc.name}",
+                spec=doc.requirements.spec,
+                conservatism=cfg,
+                temp_corners_c=tuple(casc.evaluated_temp_corners_c),
+                linearity_mode=cfg.linearity_mode,
+                p_avail_s_dbm=float(doc.scenario.effective_p_avail_s_dbm),
+                cascade_result=casc,
+                spur_result=spur_res,
+                lpi_result=lpi_res,
+                mc_result=mc_res,
+                coherence_result=coh,
+                channel_array=doc.coherence.to_channel_array(eff_chain, array_id=f"{doc.design_id}_array"),
+                adc_interface=adc_res,
+                max_blocker_dbm=float(doc.scenario.max_blocker_dbm),
+                output_path=args.out,
+                shared_record=record,
+                enabled_targets=set(doc.requirements.enabled_targets),
+                compliance_result=comp,
+            )
+            print(f"Wrote PDR/CDR HTML report: {args.out} (Eval ID: {record.full_short_id})")
+            return 0
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+            print(f"Error generating report: {exc}", file=sys.stderr)
             return 2
 
     if args.command == "import-s2p":

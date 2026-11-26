@@ -20,8 +20,9 @@ from corede.engine.evidence import (
     EvidenceBinding,
     embed_chain_artifacts,
 )
-from corede.engine.identity import canonical_digest
+from corede.engine.identity import canonical_digest, normalize_v1_chain_dump
 from corede.engine.models import (
+    AGCState,
     CalTree,
     Chain,
     ChannelArray,
@@ -270,6 +271,7 @@ class DesignRequirements(BaseModel):
     target_temp_scopes_c: dict[str, tuple[float, float]] = Field(default_factory=dict)
     max_rf_delay_phase_deg: float | None = Field(default=None, gt=0.0)
     rf_delay_rtbw_hz: float | None = Field(default=None, gt=0.0)
+    min_adc_headroom_db: float | None = None
 
     @model_validator(mode="after")
     def _validate_scopes(self) -> DesignRequirements:
@@ -306,6 +308,7 @@ class EvaluationScenario(BaseModel):
     headroom_barrage_psd_dbm_hz: float | None = None
     headroom_temp_c: float | None = None
     headroom_n_if_grid: int = Field(default=128, ge=32)
+    blocker_eval_mode: Literal["same_state", "agc_mitigated"] = "same_state"
     assumption_sources: dict[str, str] = Field(default_factory=dict)
 
     @property
@@ -413,8 +416,41 @@ class DesignDocument(BaseModel):
     scenario: EvaluationScenario
     reference_view: ReferenceViewSelection = Field(default_factory=ReferenceViewSelection)
     audit_settings: AuditSettings | None = None
+    agc_states: list[AGCState] = Field(default_factory=list)
+    sensitivity_state_name: str | None = None
+    blocker_state_name: str | None = None
     artifacts: dict[str, EmbeddedArtifact] = Field(default_factory=dict)
     evidence_bindings: list[EvidenceBinding] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_agc_states(self) -> DesignDocument:
+        seen_names: set[str] = set()
+        all_stage_ids: set[str] = set()
+        for st in self.chain.stages:
+            all_stage_ids.add(st.id)
+            if isinstance(st, SwitchedBank):
+                for br in st.branches:
+                    for sub in br.stages:
+                        all_stage_ids.add(sub.id)
+        for state in self.agc_states:
+            if state.name in seen_names:
+                raise ValueError(f"Duplicate AGCState name '{state.name}'.")
+            seen_names.add(state.name)
+            for sid in state.dsa_attenuations_db:
+                if sid not in all_stage_ids:
+                    raise ValueError(f"AGCState '{state.name}' references unknown DSA stage id '{sid}'.")
+            for sid in state.bypassed_stage_ids:
+                if sid not in all_stage_ids:
+                    raise ValueError(f"AGCState '{state.name}' references unknown bypassed stage id '{sid}'.")
+        if self.sensitivity_state_name is not None and self.sensitivity_state_name not in seen_names:
+            raise ValueError(
+                f"sensitivity_state_name '{self.sensitivity_state_name}' not found in agc_states."
+            )
+        if self.blocker_state_name is not None and self.blocker_state_name not in seen_names:
+            raise ValueError(
+                f"blocker_state_name '{self.blocker_state_name}' not found in agc_states."
+            )
+        return self
 
     @property
     def effective_audit_settings(self) -> AuditSettings:
@@ -424,19 +460,32 @@ class DesignDocument(BaseModel):
     @property
     def content_revision(self) -> str:
         """Deterministic SHA-256 of design physics, requirements, scenario, and evidence."""
+        chain_dump = normalize_v1_chain_dump(self.chain.model_dump(mode="python"))
+        req_dump = self.requirements.model_dump(mode="python")
+        if req_dump.get("min_adc_headroom_db") is None:
+            req_dump.pop("min_adc_headroom_db", None)
+        scen_dump = self.scenario.model_dump(mode="python")
+        if scen_dump.get("blocker_eval_mode") == "same_state":
+            scen_dump.pop("blocker_eval_mode", None)
         payload: dict[str, Any] = {
             "format_version": self.format_version,
             "design_id": self.design_id,
             "lineage_id": self.lineage_id,
-            "chain": self.chain,
+            "chain": chain_dump,
             "coherence": self.coherence,
-            "requirements": self.requirements,
-            "scenario": self.scenario,
+            "requirements": req_dump,
+            "scenario": scen_dump,
             "artifacts_sha": {k: v.sha256 for k, v in sorted(self.artifacts.items())},
             "evidence_bindings": self.evidence_bindings,
         }
         if self.audit_settings is not None:
             payload["audit_settings"] = self.audit_settings
+        if self.agc_states:
+            payload["agc_states"] = self.agc_states
+        if self.sensitivity_state_name is not None:
+            payload["sensitivity_state_name"] = self.sensitivity_state_name
+        if self.blocker_state_name is not None:
+            payload["blocker_state_name"] = self.blocker_state_name
         return canonical_digest(payload)
 
 

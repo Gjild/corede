@@ -33,7 +33,7 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from corede.engine.budget import field_strength_to_available_mds_dbm
-from corede.engine.cascade import dbm_to_w, evaluate_cascade, split_domain_segments, w_to_dbm
+from corede.engine.cascade import dbm_to_w, evaluate_cascade, map_single_mixer_freqs, split_domain_segments, w_to_dbm
 from corede.engine.cosite import evaluate_reciprocal_mixing, integrate_log_offset
 from corede.engine.identity import (
     EvaluationIdentity,
@@ -439,10 +439,7 @@ def _filter_skirt_phase_sensitivity_deg(
     seg_freqs: list[np.ndarray] = [freqs_rf]
     curr_f = freqs_rf
     for mix in mixers:
-        if mix.mixing_mode == "diff":
-            curr_f = (mix.lo_freq_hz - curr_f) if mix.lo_side == "high" else (curr_f - mix.lo_freq_hz)
-        else:
-            curr_f = curr_f + mix.lo_freq_hz
+        curr_f, _ = map_single_mixer_freqs(curr_f, mix, allow_nonpositive_image=True)
         seg_freqs.append(np.maximum(curr_f, 1.0))
 
     for seg, f_seg in zip(segments, seg_freqs):

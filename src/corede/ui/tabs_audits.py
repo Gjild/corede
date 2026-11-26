@@ -12,6 +12,7 @@ import numpy as np
 from nicegui import ui
 
 from corede.designs.presets.cosite_coherence import get_cosite_profiles
+from corede.engine import AGCState, DSA
 from corede.render import (
     plot_agc_sweep,
     plot_cosite_desense_breakdown,
@@ -71,10 +72,104 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 sl = session.active_slot
                 if sl is None:
                     return
-                ui.label(
-                    f"Evaluating tracking vs. dwell-frozen AGC sweep at f_ref = "
-                    f"{(sl.last_record.evaluated_grid_hz[sl.freq_idx] / 1e6) if (sl.last_record and sl.last_record.evaluated_grid_hz) else 0.0:.2f} MHz."
-                ).classes("text-xs text-slate-600 mb-1")
+                doc = sl.doc
+                dsa_ids = [s.id for s in doc.chain.stages if isinstance(s, DSA) and not s.bypassed]
+                with ui.row().classes("w-full items-center gap-2 flex-wrap mb-1"):
+                    ui.label(
+                        f"Evaluating tracking vs. dwell-frozen AGC sweep at f_ref = "
+                        f"{(sl.last_record.evaluated_grid_hz[sl.freq_idx] / 1e6) if (sl.last_record and sl.last_record.evaluated_grid_hz) else 0.0:.2f} MHz."
+                    ).classes("text-xs text-slate-600")
+                    if doc.agc_states:
+                        ui.badge(f"Persisted AGC States ({len(doc.agc_states)})", color="positive").props("outline dense")
+                    else:
+                        ui.badge("Synthetic Fallback [0, 12, 24 dB]", color="warning").props("outline dense")
+
+                with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mb-2 gap-1"):
+                    ui.label("Persisted AGC States (Consumed by AGC Sweep, LPI & agc_mitigated Blocker Eval)").classes(
+                        "text-xs font-bold text-slate-800"
+                    )
+                    state_names = [s.name for s in doc.agc_states]
+                    if state_names:
+                        with ui.row().classes("w-full items-center gap-2 flex-wrap mb-1"):
+                            ui.select(
+                                options=state_names,
+                                value=doc.sensitivity_state_name if doc.sensitivity_state_name in state_names else state_names[0],
+                                label="Sensitivity State",
+                                on_change=lambda e: (
+                                    session.set_agc_states(
+                                        sl.slot_id,
+                                        doc.agc_states,
+                                        sensitivity_state_name=str(e.value),
+                                        blocker_state_name=doc.blocker_state_name,
+                                    ),
+                                    ctx.on_slot_mutated(sl.slot_id),
+                                ),
+                            ).props("outlined dense").classes("w-44")
+                            ui.select(
+                                options=state_names,
+                                value=doc.blocker_state_name if doc.blocker_state_name in state_names else state_names[-1],
+                                label="Blocker State",
+                                on_change=lambda e: (
+                                    session.set_agc_states(
+                                        sl.slot_id,
+                                        doc.agc_states,
+                                        sensitivity_state_name=doc.sensitivity_state_name,
+                                        blocker_state_name=str(e.value),
+                                    ),
+                                    ctx.on_slot_mutated(sl.slot_id),
+                                ),
+                            ).props("outlined dense").classes("w-44")
+                    for idx_s, st_agc in enumerate(doc.agc_states):
+                        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                            ui.badge(st_agc.name, color="blue-grey").props("dense")
+                            for d_id in dsa_ids:
+                                d_val = float(st_agc.dsa_attenuations_db.get(d_id, 0.0))
+                                num_d = ui.number(f"{d_id} (dB)", value=d_val, min=0.0, max=63.0, step=0.5).props("outlined dense").classes("w-24")
+
+                                def _upd_dsa(val: Any, s_idx: int = idx_s, d_key: str = d_id) -> None:
+                                    if val is None:
+                                        return
+                                    new_states = [s.model_copy(deep=True) for s in doc.agc_states]
+                                    new_d = dict(new_states[s_idx].dsa_attenuations_db)
+                                    new_d[d_key] = float(val)
+                                    new_states[s_idx] = new_states[s_idx].model_copy(update={"dsa_attenuations_db": new_d})
+                                    session.set_agc_states(
+                                        sl.slot_id,
+                                        new_states,
+                                        sensitivity_state_name=doc.sensitivity_state_name,
+                                        blocker_state_name=doc.blocker_state_name,
+                                    )
+                                    ctx.on_slot_mutated(sl.slot_id)
+
+                                num_d.on("blur", lambda _, w=num_d, fn=_upd_dsa: fn(w.value))
+                            ui.button(
+                                icon="delete",
+                                color="negative",
+                                on_click=lambda _, s_idx=idx_s: (
+                                    session.set_agc_states(
+                                        sl.slot_id,
+                                        [s for i, s in enumerate(doc.agc_states) if i != s_idx],
+                                    ),
+                                    ctx.on_slot_mutated(sl.slot_id),
+                                ),
+                            ).props("flat dense round size=sm")
+
+                    def _add_agc_state() -> None:
+                        existing = {s.name for s in doc.agc_states}
+                        idx_n = len(doc.agc_states) + 1
+                        name = f"state_{idx_n}"
+                        while name in existing:
+                            idx_n += 1
+                            name = f"state_{idx_n}"
+                        atten = 0.0 if not doc.agc_states else 12.0 * len(doc.agc_states)
+                        new_states = list(doc.agc_states) + [
+                            AGCState(name=name, dsa_attenuations_db={sid: atten for sid in dsa_ids})
+                        ]
+                        session.set_agc_states(sl.slot_id, new_states)
+                        ctx.on_slot_mutated(sl.slot_id)
+
+                    with ui.row().classes("w-full gap-2 mt-1"):
+                        ui.button("Add AGC State", icon="add", on_click=_add_agc_state).props("outline dense size=sm no-caps")
 
             agc_summary()
             agc_plot = ui.plotly(plot_empty_state("AGC Dynamic Range Sweep", "Open AGC sub-tab to evaluate.")).classes("w-full")
