@@ -1020,3 +1020,356 @@ def test_rt03_disjoint_allocation_intervals_preserved_on_priority_edit_with_exac
 
     asyncio.run(_run())
     assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_rt2_01_clear_save_reopen_restore_preserves_stale_basis_across_all_evidence_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RT2-01: Clear -> save -> reopen -> restore -> save preserves stale basis for Power, Window, and Joint."""
+    suite = _make_br_fixture_suite(simultaneous=True)
+    stale_suite = suite.model_copy(
+        update={
+            "verification_inputs": rf.VerificationInputs(
+                chassis_power_entries=[
+                    rf.ChassisPowerEntry(
+                        entry_id="pe_rt2",
+                        scope_kind="owner",
+                        boundary_id="b_chassis",
+                        owner_id="inst_a",
+                        config_id="cfg_1",
+                        condition_ids=["cond_nom"],
+                        bound_kind="upper",
+                        power_w=20.0,
+                        origin="measured",
+                        source_ref="Measured before LNA change",
+                        basis_revision="stale_pwr_rt2",
+                    )
+                ],
+                window_observations=[
+                    rf.WindowObservation(
+                        observation_id="wo_rt2",
+                        instance_id="inst_a",
+                        interface_id="if_a",
+                        config_id="cfg_1",
+                        plane_id="p_ant",
+                        condition_ids=["cond_nom"],
+                        criterion="centered_flatness",
+                        observed_window_hz=20.0e6,
+                        support_mode="usable_rf_intervals",
+                        intervals_hz=[rf.FreqIntervalHz(f_min_hz=1.9e9, f_max_hz=4.1e9)],
+                        covers_full_path=True,
+                        origin="measured",
+                        source_ref="Bench window log",
+                        basis_revision="stale_win_rt2",
+                    )
+                ],
+                joint_acquisition_declarations=[
+                    rf.JointAcquisitionDeclaration(
+                        declaration_id="ja_rt2",
+                        case_id="c_sim",
+                        config_id="cfg_1",
+                        path_pairs=[("inst_a", "if_a"), ("inst_b", "if_b")],
+                        condition_ids=["cond_sim"],
+                        outcome="supported",
+                        origin="engineering_judgment",
+                        source_ref="Bench joint check",
+                        basis_revision="stale_jnt_rt2",
+                    )
+                ],
+            )
+        }
+    )
+    suite_path = tmp_path / "rt2_01_clear_restore.corede-suite.json"
+    rf.save_system_suite(stale_suite, suite_path)
+
+    # Phase A: Open in browser, clear citations on all 3, save, persist to disk
+    sess1 = WorkbenchSession()
+    exceptions1: list[BaseException] = []
+
+    async def _run_clear() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess1)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions1.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("rt2_01_clear_restore.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("pe_rt2", retries=15)
+
+                    ssl = sess1.active_suite_slot
+                    assert ssl is not None
+
+                    # 1. Power: clear citation -> save -> prior stale basis MUST remain!
+                    _click_btn_in_row(user, "pe_rt2", "Edit")
+                    await user.should_see("Save Power Entry", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Ref").set_value("")
+                    # Also verify Submit as new observation while incomplete is rejected without wiping basis
+                    resub_chk = next(
+                        c for c in user.find(kind=ui.checkbox).elements if "Submit as new observation" in (c.text or "")
+                    )
+                    resub_chk.set_value(True)
+                    _click_btn(user, "Save Power Entry")
+                    await user.should_see("Cannot submit as a new observation while required fields are missing", retries=10)
+                    resub_chk.set_value(False)
+                    _click_btn(user, "Save Power Entry")
+                    await asyncio.sleep(0.2)
+                    assert ssl.suite.verification_inputs.chassis_power_entries[0].basis_revision == "stale_pwr_rt2"
+                    assert ssl.suite.verification_inputs.chassis_power_entries[0].source_ref == ""
+
+                    # 2. Window: clear citation -> save -> prior stale basis MUST remain!
+                    _click_btn_in_row(user, "wo_rt2", "Edit")
+                    await user.should_see("Save Observation", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation").set_value("")
+                    _click_btn(user, "Save Observation")
+                    await asyncio.sleep(0.2)
+                    assert ssl.suite.verification_inputs.window_observations[0].basis_revision == "stale_win_rt2"
+
+                    # 3. Joint: clear citation -> save -> prior stale basis MUST remain!
+                    _click_btn_in_row(user, "ja_rt2", "Edit")
+                    await user.should_see("Save Joint Declaration", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Evidence Ref").set_value("")
+                    _click_btn(user, "Save Joint Declaration")
+                    await asyncio.sleep(0.2)
+                    assert ssl.suite.verification_inputs.joint_acquisition_declarations[0].basis_revision == "stale_jnt_rt2"
+
+                    sess1.save_suite_to_workspace(ssl.slot_id, WorkspaceDirManager(tmp_path))
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run_clear())
+    assert exceptions1 == []
+
+    # Phase B: Reopen in a fresh UI session, restore citations -> MUST remain Stale & UNEVALUATED!
+    sess2 = WorkbenchSession()
+    exceptions2: list[BaseException] = []
+
+    async def _run_restore() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess2)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions2.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("rt2_01_clear_restore.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("Stale · Needs Citation", retries=15)
+
+                    ssl2 = sess2.active_suite_slot
+                    assert ssl2 is not None
+
+                    _click_btn_in_row(user, "pe_rt2", "Edit")
+                    await user.should_see("Save Power Entry", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Ref").set_value("Measured before LNA change")
+                    _click_btn(user, "Save Power Entry")
+                    await asyncio.sleep(0.2)
+
+                    _click_btn_in_row(user, "wo_rt2", "Edit")
+                    await user.should_see("Save Observation", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation").set_value("Bench window log")
+                    _click_btn(user, "Save Observation")
+                    await asyncio.sleep(0.2)
+
+                    _click_btn_in_row(user, "ja_rt2", "Edit")
+                    await user.should_see("Save Joint Declaration", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Evidence Ref").set_value("Bench joint check")
+                    _click_btn(user, "Save Joint Declaration")
+                    await asyncio.sleep(0.2)
+
+                    assert ssl2.suite.verification_inputs.chassis_power_entries[0].basis_revision == "stale_pwr_rt2"
+                    assert ssl2.suite.verification_inputs.chassis_power_entries[0].revalidation_note is None
+                    assert ssl2.suite.verification_inputs.window_observations[0].basis_revision == "stale_win_rt2"
+                    assert ssl2.suite.verification_inputs.joint_acquisition_declarations[0].basis_revision == "stale_jnt_rt2"
+
+                    sess2.evaluate_suite_slot_sync(ssl2.slot_id)
+                    assert ssl2.last_record is not None
+                    assert next(r for r in ssl2.last_record.governing_rows if r.row_id == "req_pwr").status == rf.ComplianceStatus.UNEVALUATED
+                    assert next(r for r in ssl2.last_record.governing_rows if r.method == "instantaneous_window").status == rf.ComplianceStatus.UNEVALUATED
+                    assert next(r for r in ssl2.last_record.governing_rows if r.method == "joint_acquisition").status == rf.ComplianceStatus.UNEVALUATED
+                    assert all(o["freshness"] == "stale" and o["revalidation_note"] is None for o in ssl2.last_record.observation_ledger)
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run_restore())
+    assert exceptions2 == []
+
+
+def test_rt2_02_window_citation_edit_preserves_partial_path_and_scope_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RT2-02: Citation-only edit preserves covers_full_path=False, acquisition_setting, group & condition_match."""
+    suite = _make_br_fixture_suite(simultaneous=False)
+    w_rev_part = rf.compute_window_basis_revision(
+        suite,
+        instance_id="inst_a",
+        interface_id="if_a",
+        config_id="cfg_1",
+        plane_id="p_ant",
+        criterion="centered_flatness",
+        acquisition_setting="preselector_only",
+        condition_ids=["cond_nom"],
+    )
+    w_rev_full = rf.compute_window_basis_revision(
+        suite,
+        instance_id="inst_a",
+        interface_id="if_a",
+        config_id="cfg_1",
+        plane_id="p_ant",
+        criterion="centered_flatness",
+        acquisition_setting="full_rx",
+        condition_ids=["cond_nom"],
+    )
+    win_suite = suite.model_copy(
+        update={
+            "verification_inputs": rf.VerificationInputs(
+                window_observations=[
+                    rf.WindowObservation(
+                        observation_id="wo_partial",
+                        instance_id="inst_a",
+                        interface_id="if_a",
+                        config_id="cfg_1",
+                        plane_id="p_ant",
+                        condition_ids=["cond_nom"],
+                        condition_match={"temp_c": 25.0},
+                        acquisition_setting="preselector_only",
+                        criterion="centered_flatness",
+                        observed_window_hz=20.0e6,
+                        support_mode="usable_rf_intervals",
+                        intervals_hz=[rf.FreqIntervalHz(f_min_hz=1.9e9, f_max_hz=4.1e9)],
+                        jointly_usable_group="grp_pre",
+                        covers_full_path=False,
+                        origin="measured",
+                        source_ref="Preselector VNA sweep",
+                        basis_revision=w_rev_part,
+                    ),
+                    rf.WindowObservation(
+                        observation_id="wo_full",
+                        instance_id="inst_a",
+                        interface_id="if_a",
+                        config_id="cfg_1",
+                        plane_id="p_ant",
+                        condition_ids=["cond_nom"],
+                        acquisition_setting="full_rx",
+                        criterion="centered_flatness",
+                        observed_window_hz=20.0e6,
+                        support_mode="usable_rf_intervals",
+                        intervals_hz=[rf.FreqIntervalHz(f_min_hz=1.9e9, f_max_hz=4.1e9)],
+                        covers_full_path=True,
+                        origin="measured",
+                        source_ref="Full-path bench sweep",
+                        basis_revision=w_rev_full,
+                    ),
+                ]
+            )
+        }
+    )
+    suite_path = tmp_path / "rt2_02_partial_win.corede-suite.json"
+    rf.save_system_suite(win_suite, suite_path)
+
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("rt2_02_partial_win.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("Partial Path", retries=15)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+
+                    # 1. Citation-only edit on wo_partial MUST preserve covers_full_path=False & all scope fields
+                    _click_btn_in_row(user, "wo_partial", "Edit")
+                    await user.should_see("Save Observation", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation").set_value("Preselector VNA sweep, page 1")
+                    _click_btn(user, "Save Observation")
+                    await asyncio.sleep(0.25)
+
+                    wo_p = next(w for w in ssl.suite.verification_inputs.window_observations if w.observation_id == "wo_partial")
+                    assert wo_p.covers_full_path is False
+                    assert wo_p.acquisition_setting == "preselector_only"
+                    assert wo_p.jointly_usable_group == "grp_pre"
+                    assert wo_p.condition_match == {"temp_c": 25.0}
+                    assert wo_p.source_ref == "Preselector VNA sweep, page 1"
+
+                    # 2. Attempting to broaden covers_full_path=True without checking Submit as new observation is blocked
+                    _click_btn_in_row(user, "wo_partial", "Edit")
+                    await user.should_see("Save Observation", retries=10)
+                    cov_chk = next(
+                        c for c in user.find(kind=ui.checkbox).elements if "Covers full acquisition path" in (c.text or "")
+                    )
+                    cov_chk.set_value(True)
+                    _click_btn(user, "Save Observation")
+                    await user.should_see("Broadening a partial-path observation to full-path requires", retries=10)
+                    assert next(w for w in ssl.suite.verification_inputs.window_observations if w.observation_id == "wo_partial").covers_full_path is False
+                    _click_btn(user, "Cancel", index=-1)
+                    await asyncio.sleep(0.1)
+
+                    # 3. Citation-only edit on wo_full preserves covers_full_path=True & PASS
+                    _click_btn_in_row(user, "wo_full", "Edit")
+                    await user.should_see("Save Observation", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation").set_value("Full-path bench sweep, page 2")
+                    _click_btn(user, "Save Observation")
+                    await asyncio.sleep(0.25)
+                    wo_f = next(w for w in ssl.suite.verification_inputs.window_observations if w.observation_id == "wo_full")
+                    assert wo_f.covers_full_path is True
+                    assert wo_f.acquisition_setting == "full_rx"
+
+                    # Remove wo_full to confirm wo_partial alone keeps instantaneous_window UNEVALUATED
+                    sess.delete_suite_window_observation(ssl.slot_id, "wo_full")
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert ssl.last_record is not None
+                    assert (
+                        next(r for r in ssl.last_record.governing_rows if r.method == "instantaneous_window").status
+                        == rf.ComplianceStatus.UNEVALUATED
+                    )
+                    # Also verify saved suite re-evaluated from disk agrees
+                    saved_p = sess.save_suite_to_workspace(ssl.slot_id, WorkspaceDirManager(tmp_path))
+                    disk_rec = rf.evaluate_suite(rf.load_system_suite(saved_p))
+                    assert (
+                        next(r for r in disk_rec.governing_rows if r.method == "instantaneous_window").status
+                        == rf.ComplianceStatus.UNEVALUATED
+                    )
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"

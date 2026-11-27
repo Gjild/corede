@@ -7,7 +7,7 @@ incomplete drafts may be saved for repair but never govern until completed with 
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 import uuid
 
@@ -32,6 +32,31 @@ _ORIGIN_OPTIONS: dict[str, str] = {
     "engineering_judgment": "Engineering Judgment",
     "synthetic": "Synthetic (test-only)",
 }
+
+
+def _resolve_edit_basis(
+    existing: Any | None,
+    *,
+    is_complete: bool,
+    resubmit_new: bool,
+    missing: Sequence[str],
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Return (basis_revision, revalidation_note, recorded_at, auto_compute_basis) for evidence edits."""
+    has_prior = existing is not None and getattr(existing, "basis_revision", None) is not None
+    if has_prior and not resubmit_new:
+        return (
+            existing.basis_revision,
+            existing.revalidation_note,
+            existing.recorded_at,
+            False,
+        )
+    if has_prior and resubmit_new:
+        if not is_complete:
+            raise ValueError(
+                f"Cannot submit as a new observation while required fields are missing: {', '.join(missing)}."
+            )
+        return None, None, None, True
+    return None, None, None, is_complete
 
 
 def build_suite_evidence_panel(
@@ -331,45 +356,42 @@ def build_suite_evidence_panel(
                         missing.append("covered owners")
 
                     is_complete = len(missing) == 0
-                    if not is_complete:
-                        save_basis = None
-                        save_reval = None
-                        save_rec_at = None
-                        auto_basis = False
-                    elif has_prior_basis and not p_box["resubmit_new"]:
-                        save_basis = existing.basis_revision  # type: ignore[union-attr]
-                        save_reval = existing.revalidation_note  # type: ignore[union-attr]
-                        save_rec_at = existing.recorded_at  # type: ignore[union-attr]
-                        auto_basis = False
-                    else:
-                        save_basis = None
-                        save_reval = None
-                        save_rec_at = None
-                        auto_basis = True
                     try:
-                        entry = ChassisPowerEntry(
-                            entry_id=str(p_box["entry_id"]).strip(),
-                            scope_kind=p_box["scope_kind"],
-                            boundary_id=boundary_id,
-                            owner_id=p_box["owner_id"] if p_box["scope_kind"] == "owner" else None,
-                            covered_owner_ids=cov_owners,
-                            config_id=p_box["config_id"],
-                            condition_ids=cids,
-                            applies_to_envelope=bool(p_box["applies_env"]),
-                            bound_kind=bk,  # type: ignore[arg-type]
-                            power_w=(pwr_v if bk in ("upper", "lower", "nominal", "exact") else None),
-                            lower_w=(lo_v if bk == "interval" else None),
-                            upper_w=(hi_v if bk == "interval" else None),
-                            uncertainty_plus_minus_w=(unc_v if unc_v is not None and unc_v > 0.0 else None),
-                            uncertainty_admissible_as_bound=bool(p_box["unc_admissible"]),
-                            exact_admitted=bool(p_box["exact_admitted"]),
-                            is_zero_draw_declaration=bool(p_box["zero_draw"]),
-                            origin=orig,  # type: ignore[arg-type]
-                            source_ref=src,
-                            basis_revision=save_basis,
-                            revalidation_note=save_reval,
-                            recorded_at=save_rec_at,
+                        save_basis, save_reval, save_rec_at, auto_basis = _resolve_edit_basis(
+                            existing,
+                            is_complete=is_complete,
+                            resubmit_new=bool(p_box["resubmit_new"]),
+                            missing=missing,
                         )
+                        power_update = {
+                            "entry_id": str(p_box["entry_id"]).strip(),
+                            "scope_kind": p_box["scope_kind"],
+                            "boundary_id": existing.boundary_id if existing is not None else boundary_id,
+                            "owner_id": p_box["owner_id"] if p_box["scope_kind"] == "owner" else None,
+                            "covered_owner_ids": cov_owners,
+                            "config_id": p_box["config_id"],
+                            "condition_ids": cids,
+                            "applies_to_envelope": bool(p_box["applies_env"]),
+                            "bound_kind": bk,
+                            "power_w": (pwr_v if bk in ("upper", "lower", "nominal", "exact") else None),
+                            "lower_w": (lo_v if bk == "interval" else None),
+                            "upper_w": (hi_v if bk == "interval" else None),
+                            "uncertainty_plus_minus_w": (unc_v if unc_v is not None and unc_v > 0.0 else None),
+                            "uncertainty_admissible_as_bound": bool(p_box["unc_admissible"]),
+                            "exact_admitted": bool(p_box["exact_admitted"]),
+                            "is_zero_draw_declaration": bool(p_box["zero_draw"]),
+                            "origin": orig,
+                            "source_ref": src,
+                            "basis_revision": save_basis,
+                            "revalidation_note": save_reval,
+                            "recorded_at": save_rec_at,
+                        }
+                        if existing is not None:
+                            entry = ChassisPowerEntry.model_validate(
+                                {**existing.model_dump(mode="python"), **power_update}
+                            )
+                        else:
+                            entry = ChassisPowerEntry(**power_update)
                         session.upsert_suite_power_entry(s_slot.slot_id, entry, auto_compute_basis=auto_basis)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
@@ -404,8 +426,8 @@ def build_suite_evidence_panel(
                     condition_ids=pe.condition_ids,
                 )
                 is_incomplete = pe.bound_kind == "unasserted" or pe.basis_revision is None
-                missing_citation = (not is_incomplete) and (not pe.source_ref.strip())
-                is_stale = (not is_incomplete) and (pe.basis_revision != exp_rev)
+                missing_citation = not pe.source_ref.strip()
+                is_stale = (pe.basis_revision is not None) and (pe.basis_revision != exp_rev)
                 if pe.bound_kind == "unasserted":
                     val_txt = "unasserted"
                 elif pe.bound_kind == "interval":
@@ -414,10 +436,12 @@ def build_suite_evidence_panel(
                     val_txt = f"{pe.power_w:g} W"
                 if pe.uncertainty_plus_minus_w:
                     val_txt += f" ± {pe.uncertainty_plus_minus_w:g} W"
-                if is_incomplete:
-                    badge_lbl, badge_col = "Incomplete Draft", "grey"
+                if is_stale and is_incomplete:
+                    badge_lbl, badge_col = "Stale · Incomplete", "orange"
                 elif is_stale and missing_citation:
                     badge_lbl, badge_col = "Stale · Needs Citation", "orange"
+                elif is_incomplete:
+                    badge_lbl, badge_col = "Incomplete Draft", "grey"
                 elif is_stale:
                     badge_lbl, badge_col = "Stale", "orange"
                 elif missing_citation:
@@ -495,6 +519,9 @@ def build_suite_evidence_panel(
                 "obs_win_mhz": (existing.observed_window_hz / 1e6) if existing and existing.observed_window_hz else None,
                 "origin": existing.origin if existing else "unknown",
                 "source_ref": existing.source_ref if existing else "",
+                "acquisition_setting": existing.acquisition_setting if existing else "default",
+                "jointly_usable_group": (existing.jointly_usable_group or "") if existing else "",
+                "covers_full_path": bool(existing.covers_full_path) if existing is not None else False,
                 "resubmit_new": False,
             }
             with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
@@ -534,6 +561,16 @@ def build_suite_evidence_panel(
                 with ui.row().classes("w-full gap-2 mb-2"):
                     ui.select(options=_ORIGIN_OPTIONS, value=w_box["origin"], label="Origin", on_change=lambda e: w_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("w-48")
                     ui.input("Source Citation", value=w_box["source_ref"], on_change=lambda e: w_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                with ui.row().classes("w-full gap-2 mb-2 items-center flex-wrap"):
+                    ui.input("Acquisition Setting", value=w_box["acquisition_setting"], on_change=lambda e: w_box.__setitem__("acquisition_setting", str(e.value or "default"))).props("outlined dense").classes("flex-1")
+                    ui.input("Jointly Usable Group (optional)", value=w_box["jointly_usable_group"], on_change=lambda e: w_box.__setitem__("jointly_usable_group", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                ui.checkbox(
+                    "Covers full acquisition path (required for governing window credit)",
+                    value=w_box["covers_full_path"],
+                    on_change=lambda e: w_box.__setitem__("covers_full_path", bool(e.value)),
+                ).classes("text-xs mb-1")
+                if existing is not None and existing.condition_match:
+                    ui.label(f"Preserved condition_match: {existing.condition_match}").classes("text-[11px] text-slate-600 mb-1")
                 if has_prior_basis:
                     ui.checkbox(
                         "Submit as new observation on current hardware/scope (resets basis)",
@@ -575,7 +612,7 @@ def build_suite_evidence_panel(
                         missing.append("criterion")
                     if not ivs and not w_box["centers_hz"]:
                         missing.append("frequency interval/centers")
-                    if win_v is None:
+                    if win_v is None and (w_box["support_mode"] == "verified_centers" or existing is None):
                         missing.append("window width")
                     if not cids:
                         missing.append("condition(s)")
@@ -584,41 +621,54 @@ def build_suite_evidence_panel(
                     if not src:
                         missing.append("source citation")
                     is_complete = len(missing) == 0
-                    if not is_complete:
-                        save_basis = None
-                        save_reval = None
-                        save_rec_at = None
-                        auto_basis = False
-                    elif has_prior_basis and not w_box["resubmit_new"]:
-                        save_basis = existing.basis_revision  # type: ignore[union-attr]
-                        save_reval = existing.revalidation_note  # type: ignore[union-attr]
-                        save_rec_at = existing.recorded_at  # type: ignore[union-attr]
-                        auto_basis = False
-                    else:
-                        save_basis = None
-                        save_reval = None
-                        save_rec_at = None
-                        auto_basis = True
+
+                    broadened = (
+                        existing is not None
+                        and (not existing.covers_full_path)
+                        and bool(w_box["covers_full_path"])
+                    )
+                    if broadened and (not w_box["resubmit_new"] or not src):
+                        err_lbl.set_text(
+                            "Broadening a partial-path observation to full-path requires checking "
+                            "'Submit as new observation on current hardware/scope' and citing full-path evidence."
+                        )
+                        err_lbl.classes(remove="hidden")
+                        return
 
                     try:
-                        obs = WindowObservation(
-                            observation_id=str(w_box["observation_id"]).strip(),
-                            instance_id=w_box["instance_id"],
-                            interface_id=w_box["interface_id"],
-                            config_id=w_box["config_id"],
-                            plane_id=w_box["plane_id"],
-                            condition_ids=cids,
-                            criterion=crit,
-                            observed_window_hz=(win_v * 1e6 if win_v is not None else None),
-                            support_mode=w_box["support_mode"],
-                            intervals_hz=ivs,
-                            centers_hz=list(w_box["centers_hz"]),
-                            origin=orig,  # type: ignore[arg-type]
-                            source_ref=src,
-                            basis_revision=save_basis,
-                            revalidation_note=save_reval,
-                            recorded_at=save_rec_at,
+                        save_basis, save_reval, save_rec_at, auto_basis = _resolve_edit_basis(
+                            existing,
+                            is_complete=is_complete,
+                            resubmit_new=bool(w_box["resubmit_new"]),
+                            missing=missing,
                         )
+                        win_update = {
+                            "observation_id": str(w_box["observation_id"]).strip(),
+                            "instance_id": w_box["instance_id"],
+                            "interface_id": w_box["interface_id"],
+                            "config_id": w_box["config_id"],
+                            "plane_id": w_box["plane_id"],
+                            "condition_ids": cids,
+                            "acquisition_setting": str(w_box["acquisition_setting"]).strip() or "default",
+                            "criterion": crit,
+                            "observed_window_hz": (win_v * 1e6 if win_v is not None else None),
+                            "support_mode": w_box["support_mode"],
+                            "intervals_hz": ivs,
+                            "centers_hz": list(w_box["centers_hz"]),
+                            "jointly_usable_group": str(w_box["jointly_usable_group"]).strip() or None,
+                            "covers_full_path": bool(w_box["covers_full_path"]),
+                            "origin": orig,
+                            "source_ref": src,
+                            "basis_revision": save_basis,
+                            "revalidation_note": save_reval,
+                            "recorded_at": save_rec_at,
+                        }
+                        if existing is not None:
+                            obs = WindowObservation.model_validate(
+                                {**existing.model_dump(mode="python"), **win_update}
+                            )
+                        else:
+                            obs = WindowObservation(**win_update)
                         session.upsert_suite_window_observation(s_slot.slot_id, obs, auto_compute_basis=auto_basis)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
@@ -654,12 +704,14 @@ def build_suite_evidence_panel(
                     condition_ids=wo.condition_ids,
                 )
                 is_incomplete = wo.basis_revision is None or not wo.criterion.strip() or (not wo.intervals_hz and not wo.centers_hz)
-                missing_citation = (not is_incomplete) and (not wo.source_ref.strip())
-                is_stale = (not is_incomplete) and (wo.basis_revision != exp_rev)
-                if is_incomplete:
-                    badge_lbl, badge_col = "Incomplete Draft", "grey"
+                missing_citation = not wo.source_ref.strip()
+                is_stale = (wo.basis_revision is not None) and (wo.basis_revision != exp_rev)
+                if is_stale and is_incomplete:
+                    badge_lbl, badge_col = "Stale · Incomplete", "orange"
                 elif is_stale and missing_citation:
                     badge_lbl, badge_col = "Stale · Needs Citation", "orange"
+                elif is_incomplete:
+                    badge_lbl, badge_col = "Incomplete Draft", "grey"
                 elif is_stale:
                     badge_lbl, badge_col = "Stale", "orange"
                 elif missing_citation:
@@ -669,8 +721,11 @@ def build_suite_evidence_panel(
                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         ui.badge(badge_lbl, color=badge_col).props("dense")
+                        if not wo.covers_full_path:
+                            ui.badge("Partial Path", color="warning").props("outline dense")
                         ui.label(
-                            f"{wo.observation_id} · {wo.instance_id}/{wo.interface_id} ({wo.support_mode}, {wo.origin})"
+                            f"{wo.observation_id} · {wo.instance_id}/{wo.interface_id} ({wo.support_mode}, "
+                            f"{'full-path' if wo.covers_full_path else 'partial-path'}, setting={wo.acquisition_setting}, {wo.origin})"
                         ).classes("text-xs text-slate-800")
                         if not is_incomplete and missing_citation:
                             ui.label("(cannot govern without source citation)").classes("text-[11px] text-amber-800")
@@ -809,36 +864,33 @@ def build_suite_evidence_panel(
                     if not src:
                         missing.append("source citation")
                     is_complete = len(missing) == 0
-                    if not is_complete:
-                        save_basis = None
-                        save_reval = None
-                        save_rec_at = None
-                        auto_basis = False
-                    elif has_prior_basis and not j_box["resubmit_new"]:
-                        save_basis = existing.basis_revision  # type: ignore[union-attr]
-                        save_reval = existing.revalidation_note  # type: ignore[union-attr]
-                        save_rec_at = existing.recorded_at  # type: ignore[union-attr]
-                        auto_basis = False
-                    else:
-                        save_basis = None
-                        save_reval = None
-                        save_rec_at = None
-                        auto_basis = True
                     try:
-                        decl = JointAcquisitionDeclaration(
-                            declaration_id=str(j_box["declaration_id"]).strip(),
-                            case_id=str(j_box["case_id"]),
-                            config_id=str(j_box["config_id"]),
-                            path_pairs=[(a, b) for a, b in pairs],
-                            shared_resource_ids=list(j_box["shared_resource_ids"]),
-                            condition_ids=cids,
-                            outcome=out_v,  # type: ignore[arg-type]
-                            origin=orig,  # type: ignore[arg-type]
-                            source_ref=src,
-                            basis_revision=save_basis,
-                            revalidation_note=save_reval,
-                            recorded_at=save_rec_at,
+                        save_basis, save_reval, save_rec_at, auto_basis = _resolve_edit_basis(
+                            existing,
+                            is_complete=is_complete,
+                            resubmit_new=bool(j_box["resubmit_new"]),
+                            missing=missing,
                         )
+                        joint_update = {
+                            "declaration_id": str(j_box["declaration_id"]).strip(),
+                            "case_id": str(j_box["case_id"]),
+                            "config_id": str(j_box["config_id"]),
+                            "path_pairs": [(a, b) for a, b in pairs],
+                            "shared_resource_ids": list(j_box["shared_resource_ids"]),
+                            "condition_ids": cids,
+                            "outcome": out_v,
+                            "origin": orig,
+                            "source_ref": src,
+                            "basis_revision": save_basis,
+                            "revalidation_note": save_reval,
+                            "recorded_at": save_rec_at,
+                        }
+                        if existing is not None:
+                            decl = JointAcquisitionDeclaration.model_validate(
+                                {**existing.model_dump(mode="python"), **joint_update}
+                            )
+                        else:
+                            decl = JointAcquisitionDeclaration(**joint_update)
                         session.upsert_suite_joint_declaration(s_slot.slot_id, decl, auto_compute_basis=auto_basis)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
@@ -876,12 +928,14 @@ def build_suite_evidence_panel(
                         condition_ids=jd.condition_ids,
                     )
                     is_incomplete = jd.outcome == "unasserted" or jd.basis_revision is None
-                    missing_citation = (not is_incomplete) and (not jd.source_ref.strip())
-                    is_stale = (not is_incomplete) and (jd.basis_revision != exp_rev)
-                    if is_incomplete:
-                        badge_lbl, badge_col = "Incomplete Draft", "grey"
+                    missing_citation = not jd.source_ref.strip()
+                    is_stale = (jd.basis_revision is not None) and (jd.basis_revision != exp_rev)
+                    if is_stale and is_incomplete:
+                        badge_lbl, badge_col = "Stale · Incomplete", "orange"
                     elif is_stale and missing_citation:
                         badge_lbl, badge_col = "Stale · Needs Citation", "orange"
+                    elif is_incomplete:
+                        badge_lbl, badge_col = "Incomplete Draft", "grey"
                     elif is_stale:
                         badge_lbl, badge_col = "Stale", "orange"
                     elif missing_citation:

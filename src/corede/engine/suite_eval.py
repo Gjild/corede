@@ -2242,32 +2242,46 @@ def evaluate_suite(
             not o.intervals_hz and not o.centers_hz
         )
         missing_citation = not o.source_ref.strip()
-        is_stale = (not is_incomplete) and (o.basis_revision != exp_rev)
-        freshness = (
-            "incomplete"
-            if is_incomplete
-            else ("stale" if is_stale else ("unverified_provenance" if missing_citation else "fresh"))
-        )
-        used_rows = [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs]
-        if is_incomplete:
-            rej_reason = "Incomplete draft (missing criterion, intervals/centers, or basis confirmation)"
+        is_stale = (o.basis_revision is not None) and (o.basis_revision != exp_rev)
+        if is_stale and is_incomplete:
+            freshness = "stale"
+        elif is_incomplete:
+            freshness = "incomplete"
         elif is_stale:
-            rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+            freshness = "stale"
         elif missing_citation:
-            rej_reason = "Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)"
-        elif o.origin in ("unknown", "synthetic"):
-            rej_reason = f"Origin '{o.origin}' is inadmissible for governing use"
+            freshness = "unverified_provenance"
+        else:
+            freshness = "fresh"
+        used_rows = [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs]
+        reasons_parts: list[str] = []
+        if is_stale:
+            reasons_parts.append("Basis revision mismatch (stale — requires revalidation)")
+        if is_incomplete:
+            reasons_parts.append("Incomplete draft (missing criterion, intervals/centers, or basis confirmation)")
+        if missing_citation:
+            reasons_parts.append("Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)")
+        if o.origin in ("unknown", "synthetic"):
+            reasons_parts.append(f"Origin '{o.origin}' is inadmissible for governing use")
+        if not o.covers_full_path:
+            reasons_parts.append("Partial-path observation (covers_full_path=False — cannot establish full acquisition window)")
+        if reasons_parts:
+            rej_reason: str | None = "; ".join(reasons_parts)
         elif not used_rows:
             rej_reason = "Not referenced by any evaluated requirement scope"
         else:
             rej_reason = None
+        path_scope_lbl = "full-path" if o.covers_full_path else "partial-path"
         obs_ledger.append(
             {
                 "id": o.observation_id,
                 "kind": "window",
                 "origin": o.origin,
                 "source_ref": o.source_ref,
-                "scope_summary": f"{o.instance_id}/{o.interface_id} @ {o.plane_id} ({o.support_mode})",
+                "covers_full_path": o.covers_full_path,
+                "acquisition_setting": o.acquisition_setting,
+                "condition_ids": list(o.condition_ids),
+                "scope_summary": f"{o.instance_id}/{o.interface_id} @ {o.plane_id} ({o.support_mode}, {path_scope_lbl}, setting={o.acquisition_setting})",
                 "freshness": freshness,
                 "basis_revision": o.basis_revision,
                 "expected_basis_revision": exp_rev,
@@ -2288,21 +2302,27 @@ def evaluate_suite(
         )
         is_incomplete = p.bound_kind == "unasserted" or p.basis_revision is None
         missing_citation = not p.source_ref.strip()
-        is_stale = (not is_incomplete) and (p.basis_revision != exp_rev)
-        freshness = (
-            "incomplete"
-            if is_incomplete
-            else ("stale" if is_stale else ("unverified_provenance" if missing_citation else "fresh"))
-        )
-        used_rows = [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs]
-        if is_incomplete:
-            rej_reason = "Incomplete draft (unasserted bound or missing scope/provenance)"
-        elif is_stale:
-            rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        is_stale = (p.basis_revision is not None) and (p.basis_revision != exp_rev)
+        if is_stale:
+            freshness = "stale"
+        elif is_incomplete:
+            freshness = "incomplete"
         elif missing_citation:
-            rej_reason = "Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)"
-        elif p.origin in ("unknown", "synthetic"):
-            rej_reason = f"Origin '{p.origin}' is inadmissible for governing use"
+            freshness = "unverified_provenance"
+        else:
+            freshness = "fresh"
+        used_rows = [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs]
+        reasons_parts = []
+        if is_stale:
+            reasons_parts.append("Basis revision mismatch (stale — requires revalidation)")
+        if is_incomplete:
+            reasons_parts.append("Incomplete draft (unasserted bound or missing scope/provenance)")
+        if missing_citation:
+            reasons_parts.append("Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)")
+        if p.origin in ("unknown", "synthetic"):
+            reasons_parts.append(f"Origin '{p.origin}' is inadmissible for governing use")
+        if reasons_parts:
+            rej_reason = "; ".join(reasons_parts)
         elif not used_rows:
             rej_reason = "Not referenced by any evaluated requirement scope"
         else:
@@ -2333,21 +2353,27 @@ def evaluate_suite(
         )
         is_incomplete = j.outcome == "unasserted" or j.basis_revision is None
         missing_citation = not j.source_ref.strip()
-        is_stale = (not is_incomplete) and (j.basis_revision != exp_rev)
-        freshness = (
-            "incomplete"
-            if is_incomplete
-            else ("stale" if is_stale else ("unverified_provenance" if missing_citation else "fresh"))
-        )
-        used_rows = [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs]
-        if is_incomplete:
-            rej_reason = "Incomplete draft (unasserted outcome or missing paths/conditions/provenance)"
-        elif is_stale:
-            rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        is_stale = (j.basis_revision is not None) and (j.basis_revision != exp_rev)
+        if is_stale:
+            freshness = "stale"
+        elif is_incomplete:
+            freshness = "incomplete"
         elif missing_citation:
-            rej_reason = "Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)"
-        elif j.origin in ("unknown", "synthetic"):
-            rej_reason = f"Origin '{j.origin}' is inadmissible for governing use"
+            freshness = "unverified_provenance"
+        else:
+            freshness = "fresh"
+        used_rows = [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs]
+        reasons_parts = []
+        if is_stale:
+            reasons_parts.append("Basis revision mismatch (stale — requires revalidation)")
+        if is_incomplete:
+            reasons_parts.append("Incomplete draft (unasserted outcome or missing paths/conditions/provenance)")
+        if missing_citation:
+            reasons_parts.append("Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)")
+        if j.origin in ("unknown", "synthetic"):
+            reasons_parts.append(f"Origin '{j.origin}' is inadmissible for governing use")
+        if reasons_parts:
+            rej_reason = "; ".join(reasons_parts)
         elif not used_rows:
             rej_reason = "Not referenced by any evaluated requirement scope"
         else:
