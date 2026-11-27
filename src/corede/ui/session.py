@@ -85,8 +85,12 @@ from corede.engine import (
     SharedEvaluationRecord,
     SpurPlanResult,
     StageGroupMeta,
+    SuiteComparisonRecord,
+    SuiteDecisionNote,
     SuiteEvaluationRecord,
     SuiteExportContext,
+    SuiteReplayBundle,
+    SuiteReplayVerificationResult,
     SupplyRailRollup,
     Sweep1DResult,
     Sweep2DResult,
@@ -111,6 +115,7 @@ from corede.engine import (
     bypass_stage,
     compare_as_evaluated,
     compare_common_scenario_with_details,
+    compare_suites,
     compute_authoring_checkpoint,
     compute_budget,
     compute_joint_acquisition_basis_revision,
@@ -119,6 +124,7 @@ from corede.engine import (
     compute_window_basis_revision,
     create_generic_adc,
     create_generic_stage,
+    create_suite_replay_bundle,
     delete_stage,
     describe_sweep_constraints,
     diff_before_after_evb,
@@ -136,6 +142,8 @@ from corede.engine import (
     export_comparison_json,
     export_evaluation_csv,
     export_evaluation_json,
+    export_suite_comparison_json,
+    export_suite_replay_json,
     export_suite_result_json,
     fork_design,
     fork_system_suite,
@@ -147,6 +155,9 @@ from corede.engine import (
     load_comparison_json,
     load_design_document,
     load_evaluation_json,
+    load_suite_comparison_json,
+    load_suite_replay_json,
+    load_suite_result_json,
     load_system_suite,
     move_stage,
     parse_strict_json,
@@ -156,6 +167,7 @@ from corede.engine import (
     preview_s2p_attachment,
     relink_stage_artifact,
     replay_comparison,
+    replay_suite_bundle,
     replace_stage_preserving_id,
     resize_coherence_channels as _engine_resize_coherence_channels,
     resolve_mc_spec_limits,
@@ -359,6 +371,44 @@ class ImportedResultEntry:
 
 
 @dataclass
+class ImportedSuiteResultEntry:
+    """A saved SuiteEvaluationRecord (.suite-result.json) loaded for read-only inspection."""
+
+    entry_id: str
+    label: str
+    filename: str | None
+    record: SuiteEvaluationRecord
+    inspection_only: bool = True
+
+
+@dataclass
+class ImportedSuiteComparisonEntry:
+    """A live or imported SuiteComparisonRecord (.suite-comparison.json) for A/B review."""
+
+    entry_id: str
+    label: str
+    filename: str | None
+    comparison: SuiteComparisonRecord
+    source_slot_a_id: str | None = None
+    source_slot_b_id: str | None = None
+    snapshot_a: SystemSuite | None = None
+    snapshot_b: SystemSuite | None = None
+    inspection_only: bool = False
+
+
+@dataclass
+class ImportedSuiteReplayEntry:
+    """A saved SuiteReplayBundle (.suite-replay.json) loaded for read-only strict replay."""
+
+    entry_id: str
+    label: str
+    filename: str | None
+    bundle: SuiteReplayBundle
+    last_verification: SuiteReplayVerificationResult | None = None
+    inspection_only: bool = True
+
+
+@dataclass
 class CompareSessionState:
     """State for the two-mode Compare workbench tab."""
 
@@ -442,6 +492,12 @@ class WorkbenchSession:
         self.suite_slots: dict[str, OpenSuiteSlot] = {}
         self.active_suite_slot_id: str | None = None
         self.imported_results: dict[str, ImportedResultEntry] = {}
+        self.imported_suite_results: dict[str, ImportedSuiteResultEntry] = {}
+        self.active_imported_suite_result_id: str | None = None
+        self.suite_comparisons: dict[str, ImportedSuiteComparisonEntry] = {}
+        self.active_suite_comparison_id: str | None = None
+        self.imported_suite_replays: dict[str, ImportedSuiteReplayEntry] = {}
+        self.active_suite_replay_id: str | None = None
         self.compare: CompareSessionState = CompareSessionState()
 
     @property
@@ -3295,6 +3351,15 @@ class WorkbenchSession:
             m_slot.suite_drill_context = drill_ctx
             s_slot.drilled_member_slot_id = m_slot.slot_id
         s_slot.drilled_definition_id = definition_id
+        if target_freq_hz is not None and m_slot.last_record is not None and m_slot.last_record.evaluated_grid_hz:
+            grid = [float(f) for f in m_slot.last_record.evaluated_grid_hz]
+            best_idx = min(range(len(grid)), key=lambda i: abs(grid[i] - float(target_freq_hz)))
+            m_slot.doc = m_slot.doc.model_copy(
+                update={"reference_view": m_slot.doc.reference_view.model_copy(update={"freq_idx": best_idx})}
+            )
+            if m_slot.suite_drill_context is not None:
+                m_slot.suite_drill_context["sliced_freq_hz"] = grid[best_idx]
+                m_slot.suite_drill_context["exact_freq_match"] = abs(grid[best_idx] - float(target_freq_hz)) <= 1.0
         return m_slot
 
     def create_new_suite(self, suite: SystemSuite, *, evaluate: bool = True) -> OpenSuiteSlot:
@@ -4010,6 +4075,18 @@ class WorkbenchSession:
         if not isinstance(parsed, dict):
             raise ValueError("Uploaded file must contain a JSON object.")
 
+        if parsed.get("format") == "corede.suite_result":
+            rec = load_suite_result_json(raw_text)
+            return {"kind": "suite_result", "record": rec, "filename": filename}
+
+        if parsed.get("format") == "corede.suite_comparison":
+            cmp_rec = load_suite_comparison_json(raw_text)
+            return {"kind": "suite_comparison", "comparison": cmp_rec, "filename": filename}
+
+        if parsed.get("format") == "corede.suite_replay":
+            bundle = load_suite_replay_json(raw_text)
+            return {"kind": "suite_replay", "bundle": bundle, "filename": filename}
+
         if parsed.get("format") == "corede.suite":
             suite = load_system_suite(raw_text)
             checkpoint = compute_authoring_checkpoint(suite)
@@ -4067,7 +4144,9 @@ class WorkbenchSession:
             }
 
         raise ValueError(
-            "Unrecognized JSON format: expected .corede-suite.json, .corede.json, evaluation result, or legacy sidecar."
+            "Unrecognized JSON format. Supported browser formats: .corede-suite.json, .corede.json, "
+            ".suite-result.json, .suite-comparison.json, .suite-replay.json, .comparison.json, .results.json, "
+            "or legacy chain/workspace sidecar."
         )
 
     def commit_prepared_open(
@@ -4079,6 +4158,48 @@ class WorkbenchSession:
         """Install a prepared off-loop open payload onto the session state."""
         kind = prepared["kind"]
         filename = prepared.get("filename")
+
+        if kind == "suite_result":
+            rec = prepared["record"]
+            entry_id = f"sres_{uuid.uuid4().hex[:8]}"
+            entry = ImportedSuiteResultEntry(
+                entry_id=entry_id,
+                label=f"{rec.suite_name} [{rec.suite_run_id[:10]}]",
+                filename=filename,
+                record=rec,
+                inspection_only=True,
+            )
+            self.imported_suite_results[entry_id] = entry
+            self.active_imported_suite_result_id = entry_id
+            return {"kind": "suite_result", "entry": entry}
+
+        if kind == "suite_comparison":
+            cmp_rec = prepared["comparison"]
+            entry_id = f"scmp_{uuid.uuid4().hex[:8]}"
+            entry = ImportedSuiteComparisonEntry(
+                entry_id=entry_id,
+                label=f"{cmp_rec.suite_a_name} vs {cmp_rec.suite_b_name}",
+                filename=filename,
+                comparison=cmp_rec,
+                inspection_only=True,
+            )
+            self.suite_comparisons[entry_id] = entry
+            self.active_suite_comparison_id = entry_id
+            return {"kind": "suite_comparison", "entry": entry}
+
+        if kind == "suite_replay":
+            bundle = prepared["bundle"]
+            entry_id = f"srep_{uuid.uuid4().hex[:8]}"
+            entry = ImportedSuiteReplayEntry(
+                entry_id=entry_id,
+                label=f"Replay: {bundle.expected_comparison.suite_a_name} vs {bundle.expected_comparison.suite_b_name}",
+                filename=filename,
+                bundle=bundle,
+                inspection_only=True,
+            )
+            self.imported_suite_replays[entry_id] = entry
+            self.active_suite_replay_id = entry_id
+            return {"kind": "suite_replay", "entry": entry}
 
         if kind == "suite":
             sl = self.open_suite(
@@ -4692,3 +4813,208 @@ class WorkbenchSession:
                 "lo_side": lo_side,
             },
         )
+
+    # ------------------------------------------------------------------
+    # Phase 4 — Suite Fork, Common-Brief Comparison, Decision, Replay & Adoption Impact
+    # ------------------------------------------------------------------
+    def fork_suite_slot(
+        self,
+        suite_slot_id: str,
+        *,
+        new_name: str | None = None,
+        evaluate: bool = True,
+    ) -> OpenSuiteSlot:
+        """Fork an open SystemSuite into a new OpenSuiteSlot with preserved lineage & IDs."""
+        src = self.suite_slots[suite_slot_id]
+        forked = fork_system_suite(src.suite, new_name=new_name or f"{src.suite.name} (Fork)")
+        return self.open_suite(forked, saved_checkpoint=None, evaluate=evaluate)
+
+    @staticmethod
+    def diff_suite_briefs(suite_a: SystemSuite, suite_b: SystemSuite) -> list[str]:
+        """Return human-readable differences between two SystemSuite briefs."""
+        diffs: list[str] = []
+        ba, bb = suite_a.brief, suite_b.brief
+        if ba.engineering_question != bb.engineering_question:
+            diffs.append("Engineering question changed.")
+        ca = {c.case_id: c for c in ba.cases}
+        cb = {c.case_id: c for c in bb.cases}
+        for cid in sorted(set(ca) - set(cb)):
+            diffs.append(f"Case removed in B: {cid}")
+        for cid in sorted(set(cb) - set(ca)):
+            diffs.append(f"Case added in B: {cid}")
+        for cid in sorted(set(ca) & set(cb)):
+            if ca[cid] != cb[cid]:
+                diffs.append(f"Case modified: {cid}")
+        sa = {s.service_id: s for s in ba.services}
+        sb = {s.service_id: s for s in bb.services}
+        for sid in sorted(set(sa) - set(sb)):
+            diffs.append(f"Service removed in B: {sid}")
+        for sid in sorted(set(sb) - set(sa)):
+            diffs.append(f"Service added in B: {sid}")
+        for sid in sorted(set(sa) & set(sb)):
+            if sa[sid] != sb[sid]:
+                diffs.append(f"Service modified: {sid}")
+        ra = {r.requirement_id: r for r in ba.requirements}
+        rb = {r.requirement_id: r for r in bb.requirements}
+        for rid in sorted(set(ra) - set(rb)):
+            diffs.append(f"Requirement removed in B: {rid}")
+        for rid in sorted(set(rb) - set(ra)):
+            diffs.append(f"Requirement added in B: {rid}")
+        for rid in sorted(set(ra) & set(rb)):
+            if ra[rid] != rb[rid]:
+                diffs.append(f"Requirement modified: {rid}")
+        return diffs
+
+    def run_suite_comparison(
+        self,
+        suite_a: SystemSuite,
+        suite_b: SystemSuite,
+        *,
+        brief_from: Literal["a", "b"] = "a",
+        slot_a_id: str | None = None,
+        slot_b_id: str | None = None,
+    ) -> ImportedSuiteComparisonEntry:
+        """Compare two SystemSuite candidates against a frozen brief and store the captured result."""
+        cmp_rec = compare_suites(suite_a, suite_b, brief_from=brief_from)
+        entry_id = f"scmp_{uuid.uuid4().hex[:8]}"
+        entry = ImportedSuiteComparisonEntry(
+            entry_id=entry_id,
+            label=f"{suite_a.name} vs {suite_b.name}",
+            filename=None,
+            comparison=cmp_rec,
+            source_slot_a_id=slot_a_id,
+            source_slot_b_id=slot_b_id,
+            snapshot_a=suite_a.model_copy(deep=True),
+            snapshot_b=suite_b.model_copy(deep=True),
+            inspection_only=False,
+        )
+        self.suite_comparisons[entry_id] = entry
+        self.active_suite_comparison_id = entry_id
+        return entry
+
+    def record_suite_comparison_decision(
+        self,
+        comparison_id: str,
+        *,
+        decision: Literal["select_a", "select_b", "defer"],
+        rationale: str,
+        decisive_requirement: str | None = None,
+        coverage_limitations: Sequence[str] = (),
+    ) -> ImportedSuiteComparisonEntry:
+        """Attach an immutable SuiteDecisionNote to a captured suite comparison."""
+        entry = self.suite_comparisons[comparison_id]
+        if entry.inspection_only:
+            raise ValueError("Cannot modify an imported read-only comparison.")
+        note = SuiteDecisionNote(
+            decision=decision,
+            rationale=rationale.strip(),
+            decisive_requirement=(decisive_requirement or "").strip() or None,
+            coverage_limitations=[str(x).strip() for x in coverage_limitations if str(x).strip()],
+            recorded_at_iso=datetime.now(timezone.utc).isoformat(),
+        )
+        entry.comparison = entry.comparison.model_copy(update={"decision_note": note})
+        return entry
+
+    def describe_changes_since_comparison(self, comparison_id: str) -> dict[str, Any]:
+        """Check whether live source suite slots have changed since a captured comparison."""
+        entry = self.suite_comparisons[comparison_id]
+        a_changed = False
+        b_changed = False
+        summary: list[str] = []
+        if entry.source_slot_a_id and entry.source_slot_a_id in self.suite_slots:
+            cur_cp_a = compute_authoring_checkpoint(self.suite_slots[entry.source_slot_a_id].suite)
+            if cur_cp_a != entry.comparison.record_a.authoring_checkpoint:
+                a_changed = True
+                summary.append(
+                    f"Candidate A modified since capture ({entry.comparison.record_a.authoring_checkpoint[:8]} -> {cur_cp_a[:8]})."
+                )
+        if entry.source_slot_b_id and entry.source_slot_b_id in self.suite_slots:
+            cur_cp_b = compute_authoring_checkpoint(self.suite_slots[entry.source_slot_b_id].suite)
+            if cur_cp_b != entry.comparison.record_b.authoring_checkpoint:
+                b_changed = True
+                summary.append(
+                    f"Candidate B modified since capture ({entry.comparison.record_b.authoring_checkpoint[:8]} -> {cur_cp_b[:8]})."
+                )
+        return {"a_changed": a_changed, "b_changed": b_changed, "summary": summary}
+
+    def build_suite_comparison_json(self, comparison_id: str) -> tuple[str, str]:
+        """Serialize a SuiteComparisonRecord to .suite-comparison.json."""
+        entry = self.suite_comparisons[comparison_id]
+        txt = export_suite_comparison_json(entry.comparison)
+        fname = safe_filename(f"{entry.comparison.suite_a_name}_vs_{entry.comparison.suite_b_name}", ".suite-comparison.json")
+        return txt, fname
+
+    def build_suite_replay_bundle_json(self, comparison_id: str) -> tuple[str, str]:
+        """Build and serialize a strict SuiteReplayBundle (.suite-replay.json) from captured snapshots."""
+        entry = self.suite_comparisons[comparison_id]
+        if entry.snapshot_a is None or entry.snapshot_b is None:
+            raise ValueError("Source candidate snapshots are unavailable for this comparison.")
+        bundle = create_suite_replay_bundle(entry.comparison, entry.snapshot_a, entry.snapshot_b)
+        txt = export_suite_replay_json(bundle)
+        fname = safe_filename(f"{entry.comparison.suite_a_name}_vs_{entry.comparison.suite_b_name}", ".suite-replay.json")
+        return txt, fname
+
+    def build_suite_report_html_from_record(
+        self,
+        record: SuiteEvaluationRecord,
+        *,
+        decision_note: SuiteDecisionNote | None = None,
+        comparison_summary: dict[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        """Generate offline HTML strictly from any SuiteEvaluationRecord (live or read-only)."""
+        stale_msg = (
+            record.export_context.stale_reason
+            if record.export_context is not None and record.export_context.is_stale
+            else None
+        )
+        html_doc = generate_suite_report(
+            record,
+            stale_notice=stale_msg,
+            decision_note=decision_note,
+            comparison_summary=comparison_summary,
+        )
+        suffix = "_stale_suite_review.html" if stale_msg else "_suite_review.html"
+        fname = safe_filename(record.suite_name, suffix)
+        return html_doc, fname
+
+    def run_strict_suite_replay(self, replay_id: str) -> SuiteReplayVerificationResult:
+        """Execute strict replay verification on an imported SuiteReplayBundle."""
+        entry = self.imported_suite_replays[replay_id]
+        ver = replay_suite_bundle(entry.bundle)
+        entry.last_verification = ver
+        return ver
+
+    def preview_member_adoption_suite_impact(self, slot_id: str) -> dict[str, Any] | None:
+        """Summarize suite instances & observations requiring reevaluation/revalidation on preview adoption."""
+        sl = self.slots.get(slot_id)
+        if sl is None or not sl.parent_suite_slot_id or not sl.parent_definition_id:
+            return None
+        ssl = self.suite_slots.get(sl.parent_suite_slot_id)
+        if ssl is None:
+            return None
+        suite = ssl.suite
+        did = sl.parent_definition_id
+        aff_insts = [i.instance_id for i in suite.instances if i.definition_id == did]
+        aff_set = set(aff_insts)
+        pwr_ids = [
+            e.entry_id
+            for e in suite.verification_inputs.chassis_power_entries
+            if e.owner_id in aff_set or e.scope_kind == "whole_boundary"
+        ]
+        win_ids = [
+            w.observation_id
+            for w in suite.verification_inputs.window_observations
+            if w.instance_id in aff_set
+        ]
+        jnt_ids = [
+            j.declaration_id
+            for j in suite.verification_inputs.joint_acquisition_declarations
+            if any(pid in aff_set for pid in j.path_ids)
+        ]
+        return {
+            "definition_id": did,
+            "affected_instance_ids": aff_insts,
+            "power_entry_ids": pwr_ids,
+            "window_observation_ids": win_ids,
+            "joint_declaration_ids": jnt_ids,
+        }

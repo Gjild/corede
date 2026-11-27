@@ -295,29 +295,53 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             ui.label(f"Finding Details: {sel_row.scope_label} ({sel_row.row_id})").classes(
                                 "text-xs font-bold text-slate-900"
                             )
-                            with ui.row().classes("gap-1.5"):
+                            with ui.row().classes("gap-1.5 flex-wrap"):
                                 def_for_inst = None
                                 if sel_row.instance_id:
                                     inst_obj = next((i for i in cur_slot.suite.instances if i.instance_id == sel_row.instance_id), None)
                                     def_for_inst = inst_obj.definition_id if inst_obj else None
                                 elif cur_slot.suite.designs:
                                     def_for_inst = cur_slot.suite.designs[0].definition_id
+                                lim_stage_id = next(
+                                    (ip.get("stage_id") for ip in (sel_row.details.get("inadmissible_pairs") or []) if ip.get("stage_id")),
+                                    None,
+                                )
                                 if def_for_inst:
+                                    def _focus_rx(sub_t: str = "design") -> None:
+                                        ctx.on_focus_suite_object(
+                                            "receivers",
+                                            {
+                                                "definition_id": def_for_inst,
+                                                "case_id": sel_row.case_id,
+                                                "service_id": sel_row.service_id,
+                                                "instance_id": sel_row.instance_id,
+                                                "stage_id": lim_stage_id,
+                                                "freq_hz": sel_row.limiting_freq_hz,
+                                                "temp_c": sel_row.limiting_temp_c,
+                                                "sub_tab": sub_t,
+                                            },
+                                        )
+
                                     ui.button(
                                         "Open in Receivers",
                                         icon="open_in_new",
-                                        on_click=lambda d_id=def_for_inst, sr=sel_row: ctx.on_focus_suite_object(
-                                            "receivers",
-                                            {
-                                                "definition_id": d_id,
-                                                "case_id": sr.case_id,
-                                                "service_id": sr.service_id,
-                                                "instance_id": sr.instance_id,
-                                                "freq_hz": sr.limiting_freq_hz,
-                                                "temp_c": sr.limiting_temp_c,
-                                            },
-                                        ),
+                                        on_click=lambda: _focus_rx("design"),
                                     ).props("outline dense size=sm no-caps color=primary")
+                                    ui.button(
+                                        "Run Sweep / Leveler",
+                                        icon="tune",
+                                        on_click=lambda: _focus_rx("optimize"),
+                                    ).props("flat dense size=sm no-caps color=indigo")
+                                    ui.button(
+                                        "Frequency Plan",
+                                        icon="alt_route",
+                                        on_click=lambda: _focus_rx("freq_plan"),
+                                    ).props("flat dense size=sm no-caps color=indigo")
+                                    ui.button(
+                                        "RF Integrity Audit",
+                                        icon="shield",
+                                        on_click=lambda: _focus_rx("audits"),
+                                    ).props("flat dense size=sm no-caps color=indigo")
                                 ui.button(
                                     "Inspect in System",
                                     icon="alt_route",

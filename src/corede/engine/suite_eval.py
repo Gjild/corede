@@ -2213,6 +2213,13 @@ def evaluate_suite(
             acquisition_setting=o.acquisition_setting,
             condition_ids=o.condition_ids,
         )
+        freshness = "fresh" if o.basis_revision == exp_rev else "stale"
+        used_rows = [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs]
+        rej_reason = (
+            "Basis revision mismatch (stale — requires revalidation)"
+            if freshness == "stale"
+            else ("Not referenced by any evaluated requirement scope" if not used_rows else None)
+        )
         obs_ledger.append(
             {
                 "id": o.observation_id,
@@ -2220,10 +2227,11 @@ def evaluate_suite(
                 "origin": o.origin,
                 "source_ref": o.source_ref,
                 "scope_summary": f"{o.instance_id}/{o.interface_id} @ {o.plane_id} ({o.support_mode})",
-                "freshness": "fresh" if o.basis_revision == exp_rev else "stale",
+                "freshness": freshness,
                 "basis_revision": o.basis_revision,
                 "expected_basis_revision": exp_rev,
-                "used_by_rows": [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs],
+                "used_by_rows": used_rows,
+                "rejection_reason": rej_reason,
             }
         )
     for p in sorted(snap.verification_inputs.chassis_power_entries, key=lambda x: x.entry_id):
@@ -2236,6 +2244,13 @@ def evaluate_suite(
             covered_owner_ids=p.covered_owner_ids,
             condition_ids=p.condition_ids,
         )
+        freshness = "fresh" if p.basis_revision == exp_rev else "stale"
+        used_rows = [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs]
+        rej_reason = (
+            "Basis revision mismatch (stale — requires revalidation)"
+            if freshness == "stale"
+            else ("Not referenced by any evaluated requirement scope" if not used_rows else None)
+        )
         obs_ledger.append(
             {
                 "id": p.entry_id,
@@ -2243,10 +2258,11 @@ def evaluate_suite(
                 "origin": p.origin,
                 "source_ref": p.source_ref,
                 "scope_summary": f"{p.owner_id or p.scope_kind} ({p.bound_kind}, cfg={p.config_id})",
-                "freshness": "fresh" if p.basis_revision == exp_rev else "stale",
+                "freshness": freshness,
                 "basis_revision": p.basis_revision,
                 "expected_basis_revision": exp_rev,
-                "used_by_rows": [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs],
+                "used_by_rows": used_rows,
+                "rejection_reason": rej_reason,
             }
         )
     for j in sorted(snap.verification_inputs.joint_acquisition_declarations, key=lambda x: x.declaration_id):
@@ -2258,6 +2274,13 @@ def evaluate_suite(
             shared_resource_ids=j.shared_resource_ids,
             condition_ids=j.condition_ids,
         )
+        freshness = "fresh" if j.basis_revision == exp_rev else "stale"
+        used_rows = [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs]
+        rej_reason = (
+            "Basis revision mismatch (stale — requires revalidation)"
+            if freshness == "stale"
+            else ("Not referenced by any evaluated requirement scope" if not used_rows else None)
+        )
         obs_ledger.append(
             {
                 "id": j.declaration_id,
@@ -2265,10 +2288,11 @@ def evaluate_suite(
                 "origin": j.origin,
                 "source_ref": j.source_ref,
                 "scope_summary": f"{j.case_id} ({j.outcome}, cfg={j.config_id})",
-                "freshness": "fresh" if j.basis_revision == exp_rev else "stale",
+                "freshness": freshness,
                 "basis_revision": j.basis_revision,
                 "expected_basis_revision": exp_rev,
-                "used_by_rows": [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs],
+                "used_by_rows": used_rows,
+                "rejection_reason": rej_reason,
             }
         )
 

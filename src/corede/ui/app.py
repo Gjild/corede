@@ -283,8 +283,10 @@ def index() -> None:
         case_id: str | None = None,
         service_id: str | None = None,
         instance_id: str | None = None,
+        stage_id: str | None = None,
         target_freq_hz: float | None = None,
         target_temp_c: float | None = None,
+        sub_tab: str = "design",
     ) -> None:
         m_slot = session.drill_into_suite_member(
             suite_slot_id,
@@ -292,6 +294,7 @@ def index() -> None:
             case_id=case_id,
             service_id=service_id,
             instance_id=instance_id,
+            stage_id=stage_id,
             target_freq_hz=target_freq_hz,
             target_temp_c=target_temp_c,
             evaluate=False,
@@ -299,10 +302,11 @@ def index() -> None:
         _schedule_slot_eval(m_slot.slot_id)
         ctx.ui_mode = "suite"
         ctx.suite_tab = "receivers"
-        ctx.receiver_tab = "design"
+        target_ws = sub_tab if sub_tab in ("design", "freq_plan", "optimize", "audits", "coherence", "signoff") else "design"
+        ctx.receiver_tab = target_ws  # type: ignore[assignment]
         ctx.on_switch_suite_tab("receivers")
-        ctx.on_switch_workspace("design")
-        _refresh_all(rebuild_drawer=True)
+        ctx.on_switch_workspace(target_ws)
+        _refresh_all(rebuild_drawer=(stage_id is not None))
 
     def _on_slot_mutated(slot_id: str) -> None:
         sl = session.slots.get(slot_id)
@@ -375,6 +379,12 @@ def index() -> None:
         elif kind == "evaluation_result":
             ctx.on_switch_workspace("optimize")
             ui.notify(f"Imported result '{res['entry'].label}' for inspection.", type="info")
+        elif kind in ("suite_result", "suite_comparison", "suite_replay"):
+            ctx.ui_mode = "suite"
+            ctx.suite_tab = "review"
+            ctx.on_switch_suite_tab("review")
+            _refresh_all(rebuild_drawer=False)
+            ui.notify(f"Loaded read-only {kind.replace('_', ' ')}: '{res['entry'].label}'.", type="info")
 
     def _open_file_dialog() -> None:
         with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
@@ -933,8 +943,10 @@ def index() -> None:
                     case_id=meta.get("case_id"),
                     service_id=meta.get("service_id"),
                     instance_id=meta.get("instance_id"),
+                    stage_id=meta.get("stage_id"),
                     target_freq_hz=meta.get("freq_hz"),
                     target_temp_c=meta.get("temp_c"),
+                    sub_tab=str(meta.get("sub_tab") or "design"),
                 )
                 return
             _switch_suite_tab(target)

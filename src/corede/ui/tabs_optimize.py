@@ -280,6 +280,13 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         if session.is_preview_current(sl.slot_id):
                             assert sl.pending_preview is not None
                             ui.badge(sl.pending_preview["description"], color="info").props("outline dense")
+                            imp = session.preview_member_adoption_suite_impact(sl.slot_id)
+                            if imp is not None:
+                                ui.label(
+                                    f"Suite Impact: re-evaluates {len(imp['affected_instance_ids'])} instance(s); "
+                                    f"revalidation needed for {len(imp['power_entry_ids'])} power, "
+                                    f"{len(imp['window_observation_ids'])} window, {len(imp['joint_declaration_ids'])} joint obs."
+                                ).classes("text-[11px] text-amber-900")
                             ui.button("Adopt Preview", icon="check", on_click=_adopt_preview).props("unelevated color=positive dense size=sm no-caps")
 
             sweep_controls_ref["refresh"] = sweep_controls.refresh
@@ -322,6 +329,13 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     with ui.card().classes("w-full bg-emerald-50 border border-emerald-200 p-2.5"):
                         ui.label(sl.pending_preview["title"]).classes("text-xs font-bold text-emerald-950")
                         ui.label(sl.pending_preview["description"]).classes("text-xs text-emerald-900")
+                        imp = session.preview_member_adoption_suite_impact(sl.slot_id)
+                        if imp is not None:
+                            ui.label(
+                                f"Suite Scope Impact: Adopting updates {imp['definition_id']} across {len(imp['affected_instance_ids'])} instance(s), "
+                                f"triggers full suite reevaluation, and may require revalidating {len(imp['power_entry_ids'])} power / "
+                                f"{len(imp['window_observation_ids'])} window / {len(imp['joint_declaration_ids'])} joint observations."
+                            ).classes("text-[11px] text-amber-900 mt-1")
                         ui.button("Adopt Candidate Chain", icon="check", on_click=_adopt_preview).props("unelevated color=positive dense size=sm no-caps mt-1")
 
             leveler_panel_ref["refresh"] = leveler_panel.refresh

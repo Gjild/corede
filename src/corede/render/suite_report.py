@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 from pathlib import Path
+from typing import Any
 
 from corede.engine.compliance import ComplianceStatus
 from corede.engine.suite_eval import SuiteComplianceRow, SuiteEvaluationRecord
@@ -34,6 +35,12 @@ def _fmt_row_table(rows: list[SuiteComplianceRow]) -> str:
     trs: list[str] = []
     for r in rows:
         val_s = f"{r.value:.4g} {r.unit or ''}".strip() if r.value is not None else "n/a"
+        if r.method == "chassis_power" and r.value is not None:
+            vk = r.details.get("value_kind")
+            if vk == "lower_subtotal_incomplete":
+                val_s += " (lower subtotal)"
+            elif vk == "nominal_estimate":
+                val_s += " (nominal est.)"
         lim_s = f"{r.limit:.4g} {r.unit or ''}".strip() if r.limit is not None else "n/a"
         mgn_s = f"{r.signed_margin:+.4g}" if r.signed_margin is not None else "n/a"
         coord_s = (
@@ -68,14 +75,165 @@ def _fmt_row_table(rows: list[SuiteComplianceRow]) -> str:
     )
 
 
+def _fmt_interval_list(items: list[Any]) -> str:
+    if not items:
+        return "none"
+    parts: list[str] = []
+    for it in items:
+        if isinstance(it, dict):
+            f_lo = it.get("f_lo_hz", it.get("f_min_hz", 0.0))
+            f_hi = it.get("f_hi_hz", it.get("f_max_hz", 0.0))
+            parts.append(f"[{float(f_lo) / 1e6:g}, {float(f_hi) / 1e6:g}] MHz")
+        elif isinstance(it, (tuple, list)) and len(it) >= 2:
+            parts.append(f"[{float(it[0]) / 1e6:g}, {float(it[1]) / 1e6:g}] MHz")
+        else:
+            parts.append(str(it))
+    return ", ".join(parts)
+
+
+def _fmt_coverage_table(record: SuiteEvaluationRecord) -> str:
+    if not record.routing_by_service:
+        return "<p class='muted'>No service routing recorded.</p>"
+    trs: list[str] = []
+    for svc_id, rt in sorted(record.routing_by_service.items()):
+        spans_s = ", ".join(
+            f"{'[' if sp.get('include_lo', True) else '('}{float(sp.get('f_lo_hz', 0.0)) / 1e6:g}, "
+            f"{float(sp.get('f_hi_hz', 0.0)) / 1e6:g}{']' if sp.get('include_hi', True) else ')'} MHz → "
+            f"{sp.get('instance_id') or 'unowned'}/{sp.get('interface_id') or '-'}"
+            for sp in rt.selected_spans
+        ) or "none"
+        gaps_s = _fmt_interval_list(list(rt.uncovered_spans))
+        unres_s = _fmt_interval_list(list(rt.unresolved_spans))
+        seams_s = ", ".join(
+            f"{float(s.get('seam_freq_hz', 0.0) if isinstance(s, dict) else getattr(s, 'seam_freq_hz', 0.0)) / 1e6:g} MHz"
+            for s in rt.seams
+        ) or "none"
+        trs.append(
+            f"<tr>"
+            f"<td><code>{html.escape(svc_id)}</code></td>"
+            f"<td>{html.escape(spans_s)}</td>"
+            f"<td>{html.escape(gaps_s)}</td>"
+            f"<td>{html.escape(unres_s)}</td>"
+            f"<td>{html.escape(seams_s)}</td>"
+            f"</tr>"
+        )
+    return (
+        "<table><thead><tr>"
+        "<th>Service</th><th>Owned Spans (Endpoint Closure)</th><th>Uncovered Gaps</th>"
+        "<th>Unresolved Spans</th><th>Physical Seams</th>"
+        "</tr></thead><tbody>"
+        + "\n".join(trs)
+        + "</tbody></table>"
+    )
+
+
+def _fmt_window_support_table(record: SuiteEvaluationRecord) -> str:
+    win_rows = [
+        r for r in (*record.governing_rows, *record.diagnostic_rows, *record.exploratory_rows)
+        if r.method == "window_support"
+    ]
+    if not win_rows:
+        return "<p class='muted'>No instantaneous window support rows evaluated.</p>"
+    trs: list[str] = []
+    for r in win_rows:
+        by_cond = r.details.get("window_intervals_by_condition") or {}
+        if isinstance(by_cond, dict) and by_cond:
+            cond_s = "; ".join(f"{k}: {v}" for k, v in sorted(by_cond.items()))
+        else:
+            cond_s = r.details.get("evaluated_scope_summary") or r.reason
+        trs.append(
+            f"<tr>"
+            f"<td><code>{html.escape(r.row_id)}</code></td>"
+            f"<td>{html.escape(r.service_id or '—')}</td>"
+            f"<td>{_badge(r.status)}</td>"
+            f"<td>{html.escape(str(cond_s))}</td>"
+            f"</tr>"
+        )
+    return (
+        "<table><thead><tr>"
+        "<th>Requirement</th><th>Service</th><th>Status</th><th>Per-Condition Window Support</th>"
+        "</tr></thead><tbody>"
+        + "\n".join(trs)
+        + "</tbody></table>"
+    )
+
+
+def _fmt_power_owner_breakdown(record: SuiteEvaluationRecord) -> str:
+    blocks: list[str] = []
+    for p in record.power_summaries:
+        flags: list[str] = []
+        if p.missing_upper_owners:
+            flags.append(f"Missing upper bound owners: {', '.join(p.missing_upper_owners)}")
+        if p.has_conflict:
+            flags.append("Conflicting entries detected")
+        if p.zero_draw_declared:
+            flags.append("Zero-draw explicitly declared")
+        if p.owner_breakdown:
+            ob_trs = "".join(
+                f"<tr><td><code>{html.escape(str(ob.get('owner_id', '—')))}</code></td>"
+                f"<td>{html.escape(str(ob.get('mode', '—')))}</td>"
+                f"<td>{html.escape(str(ob.get('bound_kind', '—')))}</td>"
+                f"<td>{html.escape(str(ob.get('lower_w', 'n/a')))}</td>"
+                f"<td>{html.escape(str(ob.get('upper_w', 'n/a')))}</td>"
+                f"<td>{html.escape(str(ob.get('nominal_w', 'n/a')))}</td></tr>"
+                for ob in p.owner_breakdown
+            )
+            blocks.append(
+                f"<div style='margin-top:8px;'><strong>{html.escape(p.case_id)} / {html.escape(p.condition_id)} / {html.escape(p.boundary_id)}</strong>"
+                + (f" — <span class='muted'>{html.escape('; '.join(flags))}</span>" if flags else "")
+                + "<table><thead><tr><th>Owner</th><th>Mode</th><th>Bound Kind</th><th>Lower (W)</th><th>Upper (W)</th><th>Nominal (W)</th></tr></thead>"
+                + f"<tbody>{ob_trs}</tbody></table></div>"
+            )
+        elif flags:
+            blocks.append(
+                f"<p class='muted'><strong>{html.escape(p.case_id)}/{html.escape(p.condition_id)}:</strong> {html.escape('; '.join(flags))}</p>"
+            )
+    return "\n".join(blocks)
+
+
+def _fmt_observation_ledger(record: SuiteEvaluationRecord) -> str:
+    if not record.observation_ledger:
+        return "<p class='muted'>No suite verification observations recorded.</p>"
+    trs: list[str] = []
+    for obs in record.observation_ledger:
+        used = ", ".join(str(x) for x in (obs.get("used_by_rows") or [])) or "none"
+        rej = str(obs.get("rejection_reason") or "—")
+        trs.append(
+            f"<tr>"
+            f"<td><code>{html.escape(str(obs.get('id', '')))}</code></td>"
+            f"<td>{html.escape(str(obs.get('kind', '')))}</td>"
+            f"<td>{html.escape(str(obs.get('origin', '')))}</td>"
+            f"<td>{html.escape(str(obs.get('source_ref', '') or '—'))}</td>"
+            f"<td>{html.escape(str(obs.get('scope_summary', '')))}</td>"
+            f"<td>{html.escape(str(obs.get('freshness', '')))}</td>"
+            f"<td>{html.escape(used)}</td>"
+            f"<td>{html.escape(rej)}</td>"
+            f"</tr>"
+        )
+    return (
+        "<table><thead><tr>"
+        "<th>Observation ID</th><th>Kind</th><th>Origin</th><th>Source Ref</th>"
+        "<th>Effective Scope</th><th>Freshness</th><th>Used By Rows</th><th>Exclusion / Note</th>"
+        "</tr></thead><tbody>"
+        + "\n".join(trs)
+        + "</tbody></table>"
+    )
+
+
 def generate_suite_report(
     record: SuiteEvaluationRecord,
     *,
     output_path: Path | str | None = None,
     stale_notice: str | None = None,
+    decision_note: Any | None = None,
+    comparison_summary: dict[str, Any] | None = None,
 ) -> str:
     """Render a standalone print-ready HTML review package strictly from ``record``."""
     svg_html = render_suite_svg(record)
+
+    effective_stale = stale_notice
+    if effective_stale is None and record.export_context is not None and record.export_context.is_stale:
+        effective_stale = record.export_context.stale_reason or "Exported from a stale evaluation record."
 
     seam_rows = ""
     if record.seam_summaries:
@@ -119,13 +277,13 @@ def generate_suite_report(
             "<table><thead><tr><th>Case</th><th>Condition</th><th>Boundary</th><th>Status</th>"
             "<th>Lower Bound</th><th>Upper Bound</th><th>Nominal Est</th><th>Limit</th><th>Reason</th>"
             "</tr></thead><tbody>" + "\n".join(p_trs) + "</tbody></table>"
-        )
+        ) + _fmt_power_owner_breakdown(record)
     else:
         power_rows = "<p class='muted'>No chassis power scopes evaluated.</p>"
 
     stale_banner = (
-        f'<div class="callout-warn"><strong>Stale Export Notice:</strong> {html.escape(stale_notice)}</div>'
-        if stale_notice
+        f'<div class="callout-warn"><strong>Stale Export Notice:</strong> {html.escape(effective_stale)}</div>'
+        if effective_stale
         else ""
     )
     q_html = (
@@ -133,6 +291,25 @@ def generate_suite_report(
         if record.engineering_question
         else ""
     )
+
+    decision_html = ""
+    if decision_note is not None:
+        lims = ", ".join(getattr(decision_note, "coverage_limitations", []) or []) or "none"
+        decision_html = (
+            '<div class="callout-info">'
+            f"<strong>Recorded Trade Decision:</strong> <code>{html.escape(str(decision_note.decision))}</code>"
+            + (f" (Decisive: {html.escape(str(decision_note.decisive_requirement))})" if getattr(decision_note, "decisive_requirement", None) else "")
+            + f"<br/><strong>Rationale:</strong> {html.escape(str(decision_note.rationale))}"
+            + f"<br/><strong>Coverage Limitations:</strong> {html.escape(lims)}"
+            + (f"<br/><span class='muted'>Recorded: {html.escape(str(decision_note.recorded_at_iso))}</span>" if getattr(decision_note, "recorded_at_iso", None) else "")
+            + "</div>"
+        )
+    if comparison_summary:
+        decision_html += (
+            f"<p class='muted'>Comparison Context: Frozen Brief <code>{html.escape(str(comparison_summary.get('frozen_brief_id', '')))}</code> · "
+            f"Run A <code>{html.escape(str(comparison_summary.get('run_id_a', '')))}</code> vs "
+            f"Run B <code>{html.escape(str(comparison_summary.get('run_id_b', '')))}</code></p>"
+        )
 
     member_refs = "".join(
         f"<li><code>{html.escape(iid)}</code>: {', '.join(html.escape(e) for e in eids)}</li>"
@@ -195,6 +372,7 @@ def generate_suite_report(
   .badge-warn {{ background: #fef3c7; color: #92400e; }}
   .badge-neutral {{ background: #e2e8f0; color: #334155; }}
   .callout-warn {{ background: #fffbeb; border: 1px solid #f59e0b; border-radius: 6px; padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: #78350f; }}
+  .callout-info {{ background: #eff6ff; border: 1px solid #3b82f6; border-radius: 6px; padding: 8px 12px; margin-bottom: 12px; font-size: 12px; color: #1e3a8a; }}
   .muted {{ color: #64748b; font-size: 12px; }}
 </style>
 </head>
@@ -212,6 +390,7 @@ def generate_suite_report(
     </div>
   </div>
   {stale_banner}
+  {decision_html}
   <div class="section">
     <h2>1. Decision Context &amp; Architecture</h2>
     {q_html}
@@ -222,23 +401,35 @@ def generate_suite_report(
     {_fmt_row_table(record.governing_rows)}
   </div>
   <div class="section">
-    <h2>3. Static Handoff Seams</h2>
+    <h2>3. Exact Coverage &amp; Endpoint Ownership</h2>
+    {_fmt_coverage_table(record)}
+  </div>
+  <div class="section">
+    <h2>4. Per-Condition Window Support Summary</h2>
+    {_fmt_window_support_table(record)}
+  </div>
+  <div class="section">
+    <h2>5. Static Handoff Seams</h2>
     {seam_rows}
   </div>
   <div class="section">
-    <h2>4. Steady-State Chassis Power</h2>
+    <h2>6. Steady-State Chassis Power &amp; Owner Breakdown</h2>
     {power_rows}
   </div>
   <div class="section">
-    <h2>5. Resolved Member Conditions &amp; Physical Planes</h2>
+    <h2>7. Evidence &amp; Observation Provenance Ledger</h2>
+    {_fmt_observation_ledger(record)}
+  </div>
+  <div class="section">
+    <h2>8. Resolved Member Conditions &amp; Physical Planes</h2>
     {cond_table}
   </div>
   <div class="section">
-    <h2>6. Diagnostic &amp; Exploratory Rows</h2>
+    <h2>9. Diagnostic &amp; Exploratory Rows</h2>
     {_fmt_row_table(record.diagnostic_rows + record.exploratory_rows)}
   </div>
   <div class="section">
-    <h2>7. Member Evaluation References</h2>
+    <h2>10. Member Evaluation References</h2>
     <ul>{member_refs or '<li class="muted">None.</li>'}</ul>
   </div>
 </div>

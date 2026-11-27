@@ -160,6 +160,20 @@ def build_design_workspace(
                     ui.badge(f"Governing: {st_val.value}", color=col).props("dense")
                     ui.badge(f"Eval {sl.last_record.full_short_id}", color="blue-grey").props("outline dense")
                 ui.badge(f"Rev {sl.doc.content_revision[:8]}", color="slate").props("outline dense")
+                if sl.suite_drill_context and sl.suite_drill_context.get("target_freq_hz") is not None:
+                    tf_mhz = float(sl.suite_drill_context["target_freq_hz"]) / 1e6
+                    sf_mhz = (
+                        float(sl.suite_drill_context["sliced_freq_hz"]) / 1e6
+                        if sl.suite_drill_context.get("sliced_freq_hz") is not None
+                        else tf_mhz
+                    )
+                    exact_m = bool(sl.suite_drill_context.get("exact_freq_match", True))
+                    slice_lbl = (
+                        f"Sliced @ {sf_mhz:g} MHz"
+                        if exact_m
+                        else f"Sliced @ {sf_mhz:g} MHz (closest to {tf_mhz:g} MHz)"
+                    )
+                    ui.badge(slice_lbl, color="indigo").props("outline dense")
                 if sl.is_dirty:
                     ui.badge("Unsaved", color="amber-8").props("outline dense")
                 if sl.last_error:
