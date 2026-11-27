@@ -58,17 +58,28 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             ctx.on_slot_mutated(sl.slot_id)
 
         def _upd_n_channels(n_ch_val: int) -> None:
-            n_ch = max(1, min(int(n_ch_val), coh.n_antennas))
-            skew_vec = [0.0] * (n_ch - 1) + [skew_ps] if n_ch >= 2 else [skew_ps]
-            rf_vec = [0.0] * (n_ch - 1) + [rf_del_ns * 1e-9] if n_ch >= 2 else [rf_del_ns * 1e-9]
-            _upd_coh(
-                n_channels=n_ch,
-                per_channel_clock_skew_ps=skew_vec,
-                per_channel_rf_delay_s=rf_vec,
-                per_channel_if1_delay_s=None,
-                per_channel_if2_delay_s=None,
-                per_channel_dsa_step_delta_db=None,
-            )
+            if ctx.syncing_controls:
+                return
+            session.resize_coherence_channels(sl.slot_id, int(n_ch_val))
+            ctx.on_slot_mutated(sl.slot_id)
+
+        def _upd_scalar_spread_preserving(field_name: str, val: float) -> None:
+            if ctx.syncing_controls:
+                return
+            def _apply(doc: Any) -> Any:
+                cur_vec = list(getattr(doc.coherence, field_name) or [])
+                n_ch = doc.coherence.n_channels
+                if len(cur_vec) == n_ch and n_ch >= 2:
+                    new_vec = cur_vec[:-1] + [val]
+                elif len(cur_vec) == n_ch and n_ch == 1:
+                    new_vec = [val]
+                else:
+                    new_vec = ([0.0] * (n_ch - 1) + [val]) if n_ch >= 2 else [val]
+                return doc.model_copy(
+                    update={"coherence": doc.coherence.model_copy(update={field_name: new_vec})}
+                )
+            session.update_doc(sl.slot_id, _apply)
+            ctx.on_slot_mutated(sl.slot_id)
 
         with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-1"):
             with ui.row().classes("items-center gap-2"):
@@ -101,8 +112,8 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 min=0.0,
                 max=500.0,
                 step=1.0,
-                on_change=lambda e: _upd_coh(
-                    per_channel_clock_skew_ps=([0.0] * (coh.n_channels - 1) + [float(e.value or 0.0)] if coh.n_channels >= 2 else [float(e.value or 0.0)])
+                on_change=lambda e: _upd_scalar_spread_preserving(
+                    "per_channel_clock_skew_ps", float(e.value or 0.0)
                 ) if e.value is not None else None,
             ).props("outlined dense").classes("w-28")
             ui.number("Skew Tempco (ps/°C)", value=float(coh.clock_skew_tempco_ps_per_c), min=-20.0, max=20.0, step=0.1, on_change=lambda e: _upd_coh(clock_skew_tempco_ps_per_c=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-32")
@@ -112,8 +123,8 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 min=0.0,
                 max=100.0,
                 step=0.25,
-                on_change=lambda e: _upd_coh(
-                    per_channel_rf_delay_s=([0.0] * (coh.n_channels - 1) + [float(e.value or 0.0) * 1e-9] if coh.n_channels >= 2 else [float(e.value or 0.0) * 1e-9])
+                on_change=lambda e: _upd_scalar_spread_preserving(
+                    "per_channel_rf_delay_s", float(e.value or 0.0) * 1e-9
                 ) if e.value is not None else None,
             ).props("outlined dense").classes("w-28")
             ui.number("TDOA Sync (ns)", value=float(coh.tdoa_clock_sync_ns), min=0.0, step=1.0, on_change=lambda e: _upd_coh(tdoa_clock_sync_ns=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-28")

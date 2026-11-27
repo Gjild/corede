@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 
 from corede.engine.suite_models import (
     Allocation,
@@ -19,6 +20,7 @@ from corede.engine.suite_models import (
     SampleGridSpec,
     Service,
     SystemInterface,
+    SystemSuite,
 )
 
 
@@ -620,3 +622,252 @@ def evaluate_tuner_assignment(
         status="PASS",
         reason="All simultaneous services have complete ownership on disjoint receiver instances.",
     )
+
+
+class RoutingValidationIssue(BaseModel):
+    """Structured routing validation finding (blocking tie or non-blocking coverage gap)."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    service_id: str
+    kind: Literal["priority_tie", "uncovered", "unresolved"]
+    f_lo_hz: float
+    f_hi_hz: float
+    allocation_ids: list[str] = Field(default_factory=list)
+    priority: int | None = None
+    message: str
+
+
+class RoutingServiceDiff(BaseModel):
+    """Before/after routing comparison and validation findings for a single service."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    service_id: str
+    before_selected: list[dict[str, Any]] = Field(default_factory=list)
+    after_selected: list[dict[str, Any]] = Field(default_factory=list)
+    before_uncovered: list[dict[str, Any]] = Field(default_factory=list)
+    after_uncovered: list[dict[str, Any]] = Field(default_factory=list)
+    before_unresolved: list[dict[str, Any]] = Field(default_factory=list)
+    after_unresolved: list[dict[str, Any]] = Field(default_factory=list)
+    before_seams: list[dict[str, Any]] = Field(default_factory=list)
+    after_seams: list[dict[str, Any]] = Field(default_factory=list)
+    issues: list[RoutingValidationIssue] = Field(default_factory=list)
+
+
+class RoutingDiffPreview(BaseModel):
+    """Pre-commit routing diff and validation preview across affected services."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    valid: bool
+    blocking_issues: list[RoutingValidationIssue] = Field(default_factory=list)
+    services: list[RoutingServiceDiff] = Field(default_factory=list)
+
+
+def _selected_to_dicts(rt: ServiceRoutingResult) -> list[dict[str, Any]]:
+    return [
+        {
+            "instance_id": sp.instance_id,
+            "interface_id": sp.interface_id,
+            "f_lo_hz": sp.f_lo_hz,
+            "f_hi_hz": sp.f_hi_hz,
+            "include_lo": sp.include_lo,
+            "include_hi": sp.include_hi,
+            "allocation_ids": list(sp.allocation_ids),
+        }
+        for sp in rt.selected_spans
+    ]
+
+
+def _atoms_to_dicts(atoms: Sequence[RouteAtom]) -> list[dict[str, Any]]:
+    return [
+        {"kind": a.kind, "f_lo_hz": a.f_lo_hz, "f_hi_hz": a.f_hi_hz, "reason": a.reason}
+        for a in atoms
+    ]
+
+
+def _seams_to_dicts(seams: Sequence[DetectedSeam]) -> list[dict[str, Any]]:
+    return [
+        {
+            "seam_freq_hz": sm.seam_freq_hz,
+            "from_instance_id": sm.from_instance_id,
+            "from_interface_id": sm.from_interface_id,
+            "to_instance_id": sm.to_instance_id,
+            "to_interface_id": sm.to_interface_id,
+        }
+        for sm in seams
+    ]
+
+
+def _collect_priority_ties_for_service(
+    service: Service,
+    allocations: Sequence[Allocation],
+    config: OperatingConfiguration | None,
+    interfaces: Mapping[str, SystemInterface],
+) -> list[RoutingValidationIssue]:
+    """Detect all winning-priority ties for a service without raising."""
+    union_ivs = normalize_intervals_union(service.required_intervals_hz)
+    primaries = [a for a in allocations if a.service_id == service.service_id and a.role == "primary"]
+    ties: list[RoutingValidationIssue] = []
+
+    def _check_atom(kind: Literal["point", "open_span"], f_lo: float, f_hi: float) -> None:
+        covering = [
+            a
+            for a in primaries
+            if (_alloc_covers_point(a, f_lo) if kind == "point" else _alloc_covers_open_span(a, f_lo, f_hi))
+        ]
+        if not covering:
+            return
+        eligible: list[Allocation] = []
+        unresolved: list[tuple[Allocation, str]] = []
+        for a in covering:
+            cls, reason = _classify_allocation_eligibility(a, config, interfaces)
+            if cls == "eligible":
+                eligible.append(a)
+            elif cls == "unresolved":
+                unresolved.append((a, reason or "unresolved"))
+        if not eligible:
+            return
+        max_elig = max(a.priority for a in eligible)
+        if any(a.priority >= max_elig for a, _ in unresolved):
+            return
+        winners = [a for a in eligible if a.priority == max_elig]
+        distinct_routes = {(w.instance_id, w.interface_id) for w in winners}
+        if len(distinct_routes) > 1:
+            ids = sorted(w.allocation_id for w in winners)
+            coord_txt = (
+                f"{f_lo / 1e6:.6f} MHz"
+                if f_lo == f_hi
+                else f"[{f_lo / 1e6:.6f}, {f_hi / 1e6:.6f}] MHz"
+            )
+            ties.append(
+                RoutingValidationIssue(
+                    service_id=service.service_id,
+                    kind="priority_tie",
+                    f_lo_hz=f_lo,
+                    f_hi_hz=f_hi,
+                    allocation_ids=ids,
+                    priority=int(max_elig),
+                    message=(
+                        f"Winning primary priority tie (priority={int(max_elig)}) on service '{service.service_id}' "
+                        f"at {coord_txt} between allocations: {', '.join(ids)}."
+                    ),
+                )
+            )
+
+    for u_lo, u_hi in union_ivs:
+        if u_lo == u_hi:
+            _check_atom("point", u_lo, u_hi)
+            continue
+        pts: set[float] = {u_lo, u_hi}
+        for a in primaries:
+            for iv in a.eligible_intervals_hz:
+                if u_lo <= iv.f_min_hz <= u_hi:
+                    pts.add(iv.f_min_hz)
+                if u_lo <= iv.f_max_hz <= u_hi:
+                    pts.add(iv.f_max_hz)
+        sorted_pts = sorted(pts)
+        for idx, pt in enumerate(sorted_pts):
+            _check_atom("point", pt, pt)
+            if idx + 1 < len(sorted_pts) and pt < sorted_pts[idx + 1]:
+                _check_atom("open_span", pt, sorted_pts[idx + 1])
+    return ties
+
+
+def preview_routing_edit(
+    current_suite: SystemSuite,
+    candidate_suite: SystemSuite,
+    *,
+    service_ids: Sequence[str] | None = None,
+) -> RoutingDiffPreview:
+    """Compute before/after routing diffs and catch priority ties as structured blocking issues."""
+    wanted = set(service_ids) if service_ids is not None else None
+    cur_cfg_map = {c.config_id: c for c in current_suite.configurations}
+    cur_assign = {ca.case_id: ca.config_id for ca in current_suite.case_assignments}
+    cur_ifaces = {x.interface_id: x for x in current_suite.interfaces}
+
+    cand_cfg_map = {c.config_id: c for c in candidate_suite.configurations}
+    cand_assign = {ca.case_id: ca.config_id for ca in candidate_suite.case_assignments}
+    cand_ifaces = {x.interface_id: x for x in candidate_suite.interfaces}
+    cur_svcs = {s.service_id: s for s in current_suite.brief.services}
+
+    blocking: list[RoutingValidationIssue] = []
+    diffs: list[RoutingServiceDiff] = []
+
+    for svc in candidate_suite.brief.services:
+        if wanted is not None and svc.service_id not in wanted:
+            continue
+
+        b_sel: list[dict[str, Any]] = []
+        b_unc: list[dict[str, Any]] = []
+        b_unr: list[dict[str, Any]] = []
+        b_seams: list[dict[str, Any]] = []
+        c_svc = cur_svcs.get(svc.service_id)
+        if c_svc is not None:
+            c_cfg_id = cur_assign.get(c_svc.case_id)
+            c_cfg = cur_cfg_map.get(c_cfg_id) if c_cfg_id is not None else None
+            try:
+                rt_before = resolve_service_routing(c_svc, current_suite.allocations, c_cfg, cur_ifaces)
+                b_sel = _selected_to_dicts(rt_before)
+                b_unc = _atoms_to_dicts(rt_before.uncovered_spans)
+                b_unr = _atoms_to_dicts(rt_before.unresolved_spans)
+                b_seams = _seams_to_dicts(rt_before.seams)
+            except ValueError:
+                pass
+
+        n_cfg_id = cand_assign.get(svc.case_id)
+        n_cfg = cand_cfg_map.get(n_cfg_id) if n_cfg_id is not None else None
+        svc_issues: list[RoutingValidationIssue] = []
+        a_sel: list[dict[str, Any]] = []
+        a_unc: list[dict[str, Any]] = []
+        a_unr: list[dict[str, Any]] = []
+        a_seams: list[dict[str, Any]] = []
+
+        ties = _collect_priority_ties_for_service(svc, candidate_suite.allocations, n_cfg, cand_ifaces)
+        if ties:
+            svc_issues.extend(ties)
+            blocking.extend(ties)
+        else:
+            rt_after = resolve_service_routing(svc, candidate_suite.allocations, n_cfg, cand_ifaces)
+            a_sel = _selected_to_dicts(rt_after)
+            a_unc = _atoms_to_dicts(rt_after.uncovered_spans)
+            a_unr = _atoms_to_dicts(rt_after.unresolved_spans)
+            a_seams = _seams_to_dicts(rt_after.seams)
+            for ua in rt_after.uncovered_spans:
+                svc_issues.append(
+                    RoutingValidationIssue(
+                        service_id=svc.service_id,
+                        kind="uncovered",
+                        f_lo_hz=ua.f_lo_hz,
+                        f_hi_hz=ua.f_hi_hz,
+                        message=f"Uncovered {ua.kind} [{ua.f_lo_hz / 1e6:.6f}, {ua.f_hi_hz / 1e6:.6f}] MHz ({ua.reason or 'gap'}).",
+                    )
+                )
+            for ura in rt_after.unresolved_spans:
+                svc_issues.append(
+                    RoutingValidationIssue(
+                        service_id=svc.service_id,
+                        kind="unresolved",
+                        f_lo_hz=ura.f_lo_hz,
+                        f_hi_hz=ura.f_hi_hz,
+                        message=f"Unresolved {ura.kind} [{ura.f_lo_hz / 1e6:.6f}, {ura.f_hi_hz / 1e6:.6f}] MHz ({ura.reason or 'unresolved'}).",
+                    )
+                )
+
+        diffs.append(
+            RoutingServiceDiff(
+                service_id=svc.service_id,
+                before_selected=b_sel,
+                after_selected=a_sel,
+                before_uncovered=b_unc,
+                after_uncovered=a_unc,
+                before_unresolved=b_unr,
+                after_unresolved=a_unr,
+                before_seams=b_seams,
+                after_seams=a_seams,
+                issues=svc_issues,
+            )
+        )
+
+    return RoutingDiffPreview(valid=(len(blocking) == 0), blocking_issues=blocking, services=diffs)

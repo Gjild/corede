@@ -176,12 +176,37 @@ class SuitePowerScopeSummary(BaseModel):
     limit_w: float
     expected_owners: list[str] = Field(default_factory=list)
     unresolved_owners: list[str] = Field(default_factory=list)
+    missing_upper_owners: list[str] = Field(default_factory=list)
+    has_conflict: bool = False
+    zero_draw_declared: bool = False
+    value_kind: Literal[
+        "complete_upper_bound",
+        "lower_bound_violation",
+        "lower_subtotal_incomplete",
+        "nominal_estimate",
+        "interval_open",
+        "conflict",
+        "unavailable",
+    ] = "unavailable"
+    owner_breakdown: list[dict[str, Any]] = Field(default_factory=list)
     lower_bound_w: float | None = None
     upper_bound_w: float | None = None
     nominal_estimate_w: float | None = None
     status: ComplianceStatus
     reason: str = ""
     evidence_refs: list[str] = Field(default_factory=list)
+
+
+class SuiteExportContext(BaseModel):
+    """Export-time freshness and stale context metadata (outside numerical run ID)."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    export_state: Literal["fresh", "stale_edited", "stale_eval_pending", "stale_eval_failed"]
+    is_stale: bool
+    stale_reason: str | None = None
+    current_authoring_checkpoint: str | None = None
+    last_eval_error: str | None = None
 
 
 class SuiteRoutingSummary(BaseModel):
@@ -228,6 +253,7 @@ class SuiteEvaluationRecord(BaseModel):
     member_eval_ids: dict[str, list[str]] = Field(default_factory=dict)
     observation_digests: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    export_context: SuiteExportContext | None = None
 
 
 def _condition_attrs_match(
@@ -927,33 +953,85 @@ def _evaluate_chassis_power_req(
                 notes.append(f"Whole-boundary lower ({wb_lo:.3f} W) conflicts with ledger upper ({led_hi:.3f} W).")
 
             eff_nom = wb_nom if wb_nom is not None else led_nom
+            missing_owners = [o for o in expected_owners if o not in own_hi] if not wb_complete else []
+            zero_draw_declared = bool(
+                any(
+                    e.is_zero_draw_declaration
+                    for e in suite.verification_inputs.chassis_power_entries
+                    if e.entry_id in refs
+                )
+                or (eff_hi is not None and eff_hi == 0.0 and st == ComplianceStatus.PASS)
+            )
 
             if conflict:
                 st = ComplianceStatus.UNEVALUATED
                 rsn = "; ".join(sorted(set(notes)))
+                v_kind: Literal[
+                    "complete_upper_bound",
+                    "lower_bound_violation",
+                    "lower_subtotal_incomplete",
+                    "nominal_estimate",
+                    "interval_open",
+                    "conflict",
+                    "unavailable",
+                ] = "conflict"
             elif eff_lo is not None and eff_lo > req.max_power_w:
                 st = ComplianceStatus.FAIL
                 rsn = f"Chassis lower bound {eff_lo:.3f} W exceeds limit {req.max_power_w:.3f} W."
+                v_kind = "lower_bound_violation"
             elif eff_hi is not None and eff_hi <= req.max_power_w:
                 st = ComplianceStatus.PASS
                 rsn = f"Complete chassis upper bound {eff_hi:.3f} W <= limit {req.max_power_w:.3f} W."
+                v_kind = "complete_upper_bound"
             elif eff_nom is not None and not unresolved_owners:
                 st = ComplianceStatus.PROVISIONAL_ESTIMATED
+                v_kind = "nominal_estimate"
                 if eff_nom > req.max_power_w:
                     rsn = f"Complete nominal estimate {eff_nom:.3f} W exceeds limit {req.max_power_w:.3f} W (provisional)."
                 else:
                     rsn = f"Complete nominal estimate {eff_nom:.3f} W <= limit {req.max_power_w:.3f} W (provisional)."
             elif eff_hi is not None and eff_hi > req.max_power_w:
                 st = ComplianceStatus.UNEVALUATED
+                v_kind = "interval_open"
                 rsn = (
                     f"Chassis upper bound {eff_hi:.3f} W exceeds limit {req.max_power_w:.3f} W, "
                     "but lower bound does not prove violation."
                 )
             else:
-                missing_owners = [o for o in expected_owners if o not in own_hi]
                 detail_miss = f"Missing upper bounds for: {', '.join(missing_owners)}." if missing_owners else ""
                 rsn = "; ".join(x for x in [*sorted(set(notes)), detail_miss] if x) or "Incomplete chassis power bounds."
                 st = ComplianceStatus.UNEVALUATED
+                v_kind = "lower_subtotal_incomplete" if eff_lo is not None else "unavailable"
+
+            cfg_obj = next((c for c in suite.configurations if c.config_id == cfg_id), None)
+            owner_breakdown: list[dict[str, Any]] = []
+            for oid in expected_owners:
+                mode_val = (
+                    cfg_obj.instance_modes.get(oid)
+                    if cfg_obj and oid in cfg_obj.instance_modes
+                    else (cfg_obj.resource_modes.get(oid) if cfg_obj and oid in cfg_obj.resource_modes else None)
+                )
+                owner_breakdown.append(
+                    {
+                        "owner_id": oid,
+                        "membership": "included",
+                        "mode": mode_val or "unknown",
+                        "lower_w": own_lo.get(oid),
+                        "upper_w": own_hi.get(oid),
+                        "nominal_w": own_nom.get(oid),
+                    }
+                )
+            for oid in unresolved_owners:
+                owner_breakdown.append(
+                    {
+                        "owner_id": oid,
+                        "membership": "unresolved",
+                        "mode": "unknown",
+                        "lower_w": None,
+                        "upper_w": None,
+                        "nominal_w": None,
+                    }
+                )
 
             summaries.append(
                 SuitePowerScopeSummary(
@@ -965,6 +1043,11 @@ def _evaluate_chassis_power_req(
                     limit_w=req.max_power_w,
                     expected_owners=expected_owners,
                     unresolved_owners=unresolved_owners,
+                    missing_upper_owners=missing_owners,
+                    has_conflict=conflict,
+                    zero_draw_declared=zero_draw_declared,
+                    value_kind=v_kind,
+                    owner_breakdown=owner_breakdown,
                     lower_bound_w=eff_lo,
                     upper_bound_w=eff_hi,
                     nominal_estimate_w=eff_nom,
@@ -981,8 +1064,8 @@ def _evaluate_chassis_power_req(
                 else (eff_hi if eff_hi is not None else (eff_nom if eff_nom is not None else eff_lo))
             )
             if rep_val is not None:
-                mgn = req.max_power_w - rep_val
-                if worst_margin is None or mgn < worst_margin:
+                mgn = (req.max_power_w - rep_val) if st != ComplianceStatus.UNEVALUATED else None
+                if worst_val is None or (mgn is not None and (worst_margin is None or mgn < worst_margin)):
                     worst_margin = mgn
                     worst_val = rep_val
                     lim_case = case_id
@@ -999,6 +1082,7 @@ def _evaluate_chassis_power_req(
     else:
         open_s = next((s for s in summaries if s.status == ComplianceStatus.UNEVALUATED), None)
         reason = open_s.reason if open_s else "Chassis power evaluation incomplete."
+        worst_margin = None
 
     return overall, reason, worst_val, worst_margin, lim_case, lim_cond, summaries, sorted(set(all_refs))
 
@@ -1341,9 +1425,18 @@ def evaluate_suite(
                         value=p_val,
                         limit=req.max_power_w,
                         unit="W",
-                        signed_margin=p_mgn,
+                        signed_margin=(None if p_st == ComplianceStatus.UNEVALUATED else p_mgn),
                         limiting_condition_id=p_lcond,
                         evidence_refs=p_refs,
+                        details={
+                            "value_kind": (p_sums[0].value_kind if len(p_sums) == 1 else "multi_scope"),
+                            "lower_bound_w": (p_sums[0].lower_bound_w if len(p_sums) == 1 else None),
+                            "upper_bound_w": (p_sums[0].upper_bound_w if len(p_sums) == 1 else None),
+                            "nominal_estimate_w": (p_sums[0].nominal_estimate_w if len(p_sums) == 1 else None),
+                            "missing_upper_owners": sorted({o for s in p_sums for o in s.missing_upper_owners}),
+                            "unresolved_owners": sorted({o for s in p_sums for o in s.unresolved_owners}),
+                            "has_conflict": any(s.has_conflict for s in p_sums),
+                        },
                     ),
                     group_role,  # type: ignore[arg-type]
                 )

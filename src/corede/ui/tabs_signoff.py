@@ -208,13 +208,68 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     </q-td>
                     """,
                 )
+                def _open_promote_dialog(metric_name: str) -> None:
+                    req = sl.doc.requirements
+                    spec = req.spec
+                    scen = sl.doc.scenario
+                    def_lim_map = {
+                        "MDS": spec.target_mds_dbm if spec.target_mds_dbm is not None else -120.0,
+                        "SFDR3": spec.sfdr3_db,
+                        "MAX_DC_POWER": spec.max_dc_power_w if spec.max_dc_power_w is not None else 10.0,
+                        "GROUP_DELAY_RIPPLE": spec.max_group_delay_ripple_ns if spec.max_group_delay_ripple_ns is not None else 2.0,
+                        "RF_DELAY_PHASE": req.max_rf_delay_phase_deg if req.max_rf_delay_phase_deg is not None else 3.0,
+                        "ADC_CLIPPING_HEADROOM": req.min_adc_headroom_db if req.min_adc_headroom_db is not None else 3.0,
+                    }
+                    cur_scope = req.target_temp_scopes_c.get(metric_name)
+                    if cur_scope is None:
+                        t_list = scen.temp_corners_c or (float(scen.temp_c if scen.temp_c is not None else 25.0),)
+                        cur_scope = (float(min(t_list)), float(max(t_list)))
+
+                    with ui.dialog() as pdlg, ui.card().classes("w-96 p-4"):
+                        ui.label(f"Promote '{metric_name}' to Governing Target").classes("text-sm font-bold text-slate-900 mb-1")
+                        ui.label(
+                            "Confirm the governing limit and temperature scope before promoting from Diagnostic Audits."
+                        ).classes("text-xs text-slate-600 mb-2")
+                        lim_in = ui.number(
+                            "Limit",
+                            value=float(def_lim_map.get(metric_name, 0.0)),
+                            step=0.5,
+                        ).props("outlined dense").classes("w-full mb-2")
+                        with ui.row().classes("w-full gap-2 mb-2"):
+                            tmin_in = ui.number("T_min (°C)", value=float(cur_scope[0]), step=5.0).props("outlined dense").classes("flex-1")
+                            tmax_in = ui.number("T_max (°C)", value=float(cur_scope[1]), step=5.0).props("outlined dense").classes("flex-1")
+                        rtbw_in = None
+                        if metric_name == "RF_DELAY_PHASE":
+                            rtbw_in = ui.number(
+                                "Ref RTBW (MHz)",
+                                value=float((req.rf_delay_rtbw_hz or scen.rtbw_hz) / 1e6),
+                                min=0.001,
+                                step=1.0,
+                            ).props("outlined dense").classes("w-full mb-2")
+
+                        def _confirm_promote() -> None:
+                            if lim_in.value is None or tmin_in.value is None or tmax_in.value is None:
+                                ui.notify("Limit and temperature scope are required.", type="warning")
+                                return
+                            session.promote_diagnostic_target(
+                                sl.slot_id,
+                                metric_name,
+                                limit=float(lim_in.value),
+                                temp_scope_c=(float(tmin_in.value), float(tmax_in.value)),
+                                rtbw_hz=(float(rtbw_in.value) * 1e6 if rtbw_in is not None and rtbw_in.value is not None else None),
+                            )
+                            pdlg.close()
+                            ctx.on_slot_mutated(sl.slot_id)
+                            ui.notify(f"Promoted {metric_name} to Governing Targets.", type="positive")
+
+                        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                            ui.button("Cancel", on_click=pdlg.close).props("flat dense")
+                            ui.button("Confirm & Promote", on_click=_confirm_promote).props("unelevated color=primary dense")
+                    pdlg.open()
+
                 d_tbl.on(
                     "promote",
-                    lambda e: (
-                        session.promote_diagnostic_target(sl.slot_id, str(e.args)),
-                        ctx.on_slot_mutated(sl.slot_id),
-                        ui.notify(f"Promoted {e.args} to Governing Targets.", type="positive"),
-                    ),
+                    lambda e: _open_promote_dialog(str(e.args)),
                 )
 
         if caches.rail_rollup is not None:

@@ -67,11 +67,13 @@ from corede.engine import (
     ReplayVerificationResult,
     RequirementSpec,
     RFNode,
+    RoutingDiffPreview,
     S2PAttachmentPreview,
     ScanBudgetResult,
     SharedEvaluationRecord,
     SpurPlanResult,
     SuiteEvaluationRecord,
+    SuiteExportContext,
     SupplyRailRollup,
     Sweep1DResult,
     Sweep2DResult,
@@ -128,10 +130,12 @@ from corede.engine import (
     parse_strict_json,
     preview_bench_nf_update,
     preview_evidence_impact,
+    preview_routing_edit,
     preview_s2p_attachment,
     relink_stage_artifact,
     replay_comparison,
     replace_stage_preserving_id,
+    resize_coherence_channels as _engine_resize_coherence_channels,
     resolve_mc_spec_limits,
     run_monte_carlo,
     run_oat_tornado,
@@ -919,6 +923,27 @@ class WorkbenchSession:
             slot.incomplete_edit_errors = list(topo_errs)
             raise ValueError(" ".join(topo_errs))
         slot.incomplete_edit_errors = []
+        is_linked_member = bool(
+            slot.parent_suite_slot_id
+            and slot.parent_definition_id
+            and slot.parent_suite_slot_id in self.suite_slots
+        )
+        if is_linked_member:
+            # Single authoritative history in parent OpenSuiteSlot (no divergent member undo stack)
+            slot.undo_stack.clear()
+            slot.redo_stack.clear()
+            self.edit_suite_member_definition(
+                slot.parent_suite_slot_id,  # type: ignore[arg-type]
+                slot.parent_definition_id,  # type: ignore[arg-type]
+                lambda _d: next_doc,
+                remember_undo=remember_undo,
+            )
+            slot.doc = next_doc
+            if next_doc.chain.adc is not None:
+                slot.last_adc = next_doc.chain.adc
+            self.mark_stale(slot_id)
+            return slot
+
         if remember_undo:
             slot.undo_stack.append(slot.doc)
             if len(slot.undo_stack) > UNDO_HISTORY_LIMIT:
@@ -928,12 +953,6 @@ class WorkbenchSession:
         if next_doc.chain.adc is not None:
             slot.last_adc = next_doc.chain.adc
         self.mark_stale(slot_id)
-        if slot.parent_suite_slot_id and slot.parent_definition_id and slot.parent_suite_slot_id in self.suite_slots:
-            self.edit_suite_member_definition(
-                slot.parent_suite_slot_id,
-                slot.parent_definition_id,
-                lambda _d: next_doc,
-            )
         return slot
 
     def undo(self, slot_id: str) -> bool:
@@ -1031,40 +1050,88 @@ class WorkbenchSession:
             cosite_blanking_enabled=bool(p.blanking_state.enabled),
         )
 
-    def promote_diagnostic_target(self, slot_id: str, metric: str) -> OpenDesignSlot:
-        """Promote a diagnostic audit metric into Governing Targets."""
+    def promote_diagnostic_target(
+        self,
+        slot_id: str,
+        metric: str,
+        *,
+        limit: float | None = None,
+        temp_scope_c: tuple[float, float] | None = None,
+        rtbw_hz: float | None = None,
+    ) -> OpenDesignSlot:
+        """Promote a diagnostic audit metric into Governing Targets with explicit optional limit/scope."""
         def _upd(doc: DesignDocument) -> DesignDocument:
             enabled = list(doc.requirements.enabled_targets)
             if metric not in enabled:
                 enabled.append(metric)
             scopes = dict(doc.requirements.target_temp_scopes_c)
-            if metric not in scopes:
+            if temp_scope_c is not None:
+                scopes[metric] = (float(min(temp_scope_c)), float(max(temp_scope_c)))
+            elif metric not in scopes:
                 scenario = doc.scenario
                 corners = resolve_eval_temp_corners(
                     scenario.temp_c, scenario.conservatism, scenario.temp_corners_c or None,
                 )
                 scopes[metric] = (float(min(corners)), float(max(corners)))
             spec_upd: dict[str, Any] = {}
-            if metric == "MDS" and doc.requirements.spec.target_mds_dbm is None:
-                spec_upd["target_mds_dbm"] = -120.0
-            elif metric == "MAX_DC_POWER" and doc.requirements.spec.max_dc_power_w is None:
-                spec_upd["max_dc_power_w"] = 10.0
-            elif metric == "GROUP_DELAY_RIPPLE" and doc.requirements.spec.max_group_delay_ripple_ns is None:
-                spec_upd["max_group_delay_ripple_ns"] = 2.0
+            if metric == "MDS":
+                if limit is not None:
+                    spec_upd["target_mds_dbm"] = float(limit)
+                elif doc.requirements.spec.target_mds_dbm is None:
+                    spec_upd["target_mds_dbm"] = -120.0
+            elif metric == "SFDR3" and limit is not None:
+                spec_upd["sfdr3_db"] = float(limit)
+            elif metric == "MAX_DC_POWER":
+                if limit is not None:
+                    spec_upd["max_dc_power_w"] = float(limit)
+                elif doc.requirements.spec.max_dc_power_w is None:
+                    spec_upd["max_dc_power_w"] = 10.0
+            elif metric == "GROUP_DELAY_RIPPLE":
+                if limit is not None:
+                    spec_upd["max_group_delay_ripple_ns"] = float(limit)
+                elif doc.requirements.spec.max_group_delay_ripple_ns is None:
+                    spec_upd["max_group_delay_ripple_ns"] = 2.0
             new_spec = doc.requirements.spec.model_copy(update=spec_upd) if spec_upd else doc.requirements.spec
             req_upd: dict[str, Any] = {
                 "spec": new_spec,
                 "enabled_targets": enabled,
                 "target_temp_scopes_c": scopes,
             }
-            if metric == "RF_DELAY_PHASE" and doc.requirements.max_rf_delay_phase_deg is None:
-                req_upd["max_rf_delay_phase_deg"] = 3.0
-                req_upd["rf_delay_rtbw_hz"] = float(doc.scenario.rtbw_hz)
+            if metric == "RF_DELAY_PHASE":
+                if limit is not None:
+                    req_upd["max_rf_delay_phase_deg"] = float(limit)
+                elif doc.requirements.max_rf_delay_phase_deg is None:
+                    req_upd["max_rf_delay_phase_deg"] = 3.0
+                if rtbw_hz is not None:
+                    req_upd["rf_delay_rtbw_hz"] = float(rtbw_hz)
+                elif doc.requirements.rf_delay_rtbw_hz is None:
+                    req_upd["rf_delay_rtbw_hz"] = float(doc.scenario.rtbw_hz)
+            elif metric == "ADC_CLIPPING_HEADROOM" and limit is not None:
+                req_upd["min_adc_headroom_db"] = float(limit)
             return doc.model_copy(
                 update={"requirements": doc.requirements.model_copy(update=req_upd)}
             )
 
         return self.update_doc(slot_id, _upd)
+
+    def resize_coherence_channels(
+        self,
+        slot_id: str,
+        new_n_channels: int,
+        *,
+        remove_indices: Sequence[int] | None = None,
+    ) -> OpenDesignSlot:
+        """Resize CoherenceSetup channels while preserving all authored per-channel vectors."""
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(
+                update={
+                    "coherence": _engine_resize_coherence_channels(
+                        doc.coherence, new_n_channels, remove_indices=remove_indices
+                    )
+                }
+            ),
+        )
 
     def demote_governing_target(self, slot_id: str, metric: str) -> OpenDesignSlot:
         """Demote a governing target back to Diagnostic Audits."""
@@ -2714,6 +2781,7 @@ class WorkbenchSession:
         workspace_rel_path: str | None = None,
         evaluate: bool = False,
         precomputed_record: SuiteEvaluationRecord | None = None,
+        last_error: str | None = None,
     ) -> OpenSuiteSlot:
         slot_id = f"suite_{uuid.uuid4().hex[:8]}"
         first_case = suite.brief.cases[0].case_id if suite.brief.cases else None
@@ -2725,6 +2793,7 @@ class WorkbenchSession:
             workspace_rel_path=workspace_rel_path,
             active_case_id=first_case,
             last_record=precomputed_record,
+            last_error=last_error,
             result_stale=(precomputed_record is None),
         )
         self.suite_slots[slot_id] = slot
@@ -2766,6 +2835,7 @@ class WorkbenchSession:
             input_key=self.current_suite_input_key(sl),
         )
         sl.active_evaluation = ticket
+        sl.result_stale = True
         sl.last_error = None
         return ticket
 
@@ -2826,7 +2896,67 @@ class WorkbenchSession:
             d_obj = next((d for d in sl.suite.designs if d.definition_id == sl.drilled_definition_id), None)
             if m_slot is not None and d_obj is not None:
                 m_slot.doc = d_obj.design
+                m_slot.undo_stack.clear()
+                m_slot.redo_stack.clear()
+                if m_slot.selected_stage_id is not None:
+                    valid_ids = set()
+                    if d_obj.design.chain.antenna is not None:
+                        valid_ids.add(d_obj.design.chain.antenna.id)
+                    for st in d_obj.design.chain.stages:
+                        valid_ids.add(st.id)
+                    if d_obj.design.chain.adc is not None:
+                        valid_ids.add(d_obj.design.chain.adc.id)
+                    if m_slot.selected_stage_id not in valid_ids:
+                        m_slot.selected_stage_id = None
+                m_slot.suite_drill_context = self._build_drill_context(sl, sl.drilled_definition_id)
                 self.mark_stale(m_slot.slot_id)
+
+    def authoritative_suite_for_context(self, active_workspace: str) -> OpenSuiteSlot | None:
+        """Return the authoritative OpenSuiteSlot for undo/save when in suite or drilled member context."""
+        if active_workspace == "suite":
+            return self.active_suite_slot
+        sl = self.active_slot
+        if sl is not None and sl.parent_suite_slot_id and sl.parent_suite_slot_id in self.suite_slots:
+            return self.suite_slots[sl.parent_suite_slot_id]
+        return None
+
+    def can_undo_context(self, active_workspace: str) -> bool:
+        s_slot = self.authoritative_suite_for_context(active_workspace)
+        if s_slot is not None:
+            return bool(s_slot.undo_stack)
+        sl = self.active_slot
+        return bool(sl and sl.undo_stack)
+
+    def can_redo_context(self, active_workspace: str) -> bool:
+        s_slot = self.authoritative_suite_for_context(active_workspace)
+        if s_slot is not None:
+            return bool(s_slot.redo_stack)
+        sl = self.active_slot
+        return bool(sl and sl.redo_stack)
+
+    def undo_context(self, active_workspace: str) -> tuple[bool, str | None, str | None]:
+        """Undo in the authoritative suite or standalone slot. Returns (changed, suite_slot_id, design_slot_id)."""
+        s_slot = self.authoritative_suite_for_context(active_workspace)
+        if s_slot is not None:
+            changed = self.undo_suite(s_slot.slot_id)
+            return changed, (s_slot.slot_id if changed else None), s_slot.drilled_member_slot_id
+        sl = self.active_slot
+        if sl is None:
+            return False, None, None
+        changed = self.undo(sl.slot_id)
+        return changed, None, (sl.slot_id if changed else None)
+
+    def redo_context(self, active_workspace: str) -> tuple[bool, str | None, str | None]:
+        """Redo in the authoritative suite or standalone slot. Returns (changed, suite_slot_id, design_slot_id)."""
+        s_slot = self.authoritative_suite_for_context(active_workspace)
+        if s_slot is not None:
+            changed = self.redo_suite(s_slot.slot_id)
+            return changed, (s_slot.slot_id if changed else None), s_slot.drilled_member_slot_id
+        sl = self.active_slot
+        if sl is None:
+            return False, None, None
+        changed = self.redo(sl.slot_id)
+        return changed, None, (sl.slot_id if changed else None)
 
     def undo_suite(self, slot_id: str) -> bool:
         sl = self.suite_slots[slot_id]
@@ -2860,6 +2990,7 @@ class WorkbenchSession:
         *,
         repair_attachments: Mapping[str, InternalAttachment] | None = None,
         unresolved_reason: str = "Referenced stage was removed in member editor.",
+        remember_undo: bool = True,
     ) -> OpenSuiteSlot:
         """Atomically edit an embedded definition and repair/mark affected interface attachments."""
         def _apply(suite: SystemSuite) -> SystemSuite:
@@ -2923,7 +3054,7 @@ class WorkbenchSession:
 
             return suite.model_copy(update={"designs": defs, "interfaces": new_ifaces})
 
-        return self.update_suite(suite_slot_id, _apply, remember_undo=True)
+        return self.update_suite(suite_slot_id, _apply, remember_undo=remember_undo)
 
     def clone_definition_and_reassign_instance(
         self,
@@ -3010,6 +3141,9 @@ class WorkbenchSession:
         if s_slot.drilled_member_slot_id and s_slot.drilled_member_slot_id in self.slots:
             m_slot = self.slots[s_slot.drilled_member_slot_id]
             m_slot.doc = def_obj.design
+            m_slot.undo_stack.clear()
+            m_slot.redo_stack.clear()
+            m_slot.selected_stage_id = None
             m_slot.parent_definition_id = definition_id
             m_slot.parent_suite_slot_id = suite_slot_id
             m_slot.suite_drill_context = drill_ctx
@@ -3095,19 +3229,113 @@ class WorkbenchSession:
             )
         return written
 
+    def preview_suite_routing_edit(
+        self,
+        slot_id: str,
+        candidate_suite: SystemSuite,
+        *,
+        service_ids: Sequence[str] | None = None,
+    ) -> RoutingDiffPreview:
+        """Preview routing changes and priority ties before committing a suite edit."""
+        sl = self.suite_slots[slot_id]
+        return preview_routing_edit(sl.suite, candidate_suite, service_ids=service_ids)
+
+    def rename_suite(self, slot_id: str, new_name: str) -> OpenSuiteSlot:
+        cleaned = str(new_name).strip()
+        if not cleaned:
+            raise ValueError("Suite name cannot be empty.")
+        return self.update_suite(slot_id, lambda s: s.model_copy(update={"name": cleaned}))
+
+    def suite_save_target_info(
+        self,
+        slot_id: str,
+        ws_io: WorkspaceDirManager,
+        *,
+        rel_path: str | None = None,
+    ) -> tuple[str, bool, bool]:
+        """Return (target_rel_path, target_exists, is_unlinked_upload_collision)."""
+        sl = self.suite_slots[slot_id]
+        _, fname, _ = self.prepare_suite_save(slot_id)
+        target_rel = rel_path or sl.workspace_rel_path or fname
+        resolved = ws_io.resolve_safe_path(target_rel)
+        exists = resolved.exists()
+        is_unlinked_collision = rel_path is None and sl.workspace_rel_path is None and exists
+        return target_rel, exists, is_unlinked_collision
+
+    def export_suite_member_copy(self, suite_slot_id: str, definition_id: str) -> tuple[str, str]:
+        """Serialize an embedded ReceiverDefinition as a standalone .corede.json copy."""
+        sl = self.suite_slots[suite_slot_id]
+        def_obj = next((d for d in sl.suite.designs if d.definition_id == definition_id), None)
+        if def_obj is None:
+            raise KeyError(f"Unknown definition_id '{definition_id}'.")
+        raw_json, _ = serialize_design_document(def_obj.design)
+        return raw_json, _safe_corede_filename(def_obj.design.name)
+
+    def describe_suite_export_context(self, slot_id: str) -> SuiteExportContext:
+        """Compute explicit freshness/stale export context for a suite slot's last_record."""
+        sl = self.suite_slots[slot_id]
+        cur_cp = compute_authoring_checkpoint(sl.suite)
+        if sl.is_evaluating:
+            return SuiteExportContext(
+                export_state="stale_eval_pending",
+                is_stale=True,
+                stale_reason="A suite evaluation is currently in flight; this export reflects the previous reviewed snapshot.",
+                current_authoring_checkpoint=cur_cp,
+                last_eval_error=sl.last_error,
+            )
+        if sl.last_error and sl.result_stale:
+            return SuiteExportContext(
+                export_state="stale_eval_failed",
+                is_stale=True,
+                stale_reason=f"Latest reevaluation failed ({sl.last_error}); this export reflects the previous reviewed snapshot.",
+                current_authoring_checkpoint=cur_cp,
+                last_eval_error=sl.last_error,
+            )
+        if sl.last_record is None:
+            return SuiteExportContext(
+                export_state="stale_edited",
+                is_stale=True,
+                stale_reason="No evaluated suite record exists.",
+                current_authoring_checkpoint=cur_cp,
+                last_eval_error=sl.last_error,
+            )
+        if sl.result_stale or sl.last_record.authoring_checkpoint != cur_cp:
+            return SuiteExportContext(
+                export_state="stale_edited",
+                is_stale=True,
+                stale_reason="The suite editor has been modified since this record was evaluated; values and labels reflect the captured snapshot.",
+                current_authoring_checkpoint=cur_cp,
+                last_eval_error=sl.last_error,
+            )
+        return SuiteExportContext(
+            export_state="fresh",
+            is_stale=False,
+            stale_reason=None,
+            current_authoring_checkpoint=cur_cp,
+            last_eval_error=None,
+        )
+
+    def build_suite_result_json(self, slot_id: str) -> tuple[str, str]:
+        """Serialize the suite slot's last evaluated record with explicit export_context."""
+        sl = self.suite_slots[slot_id]
+        if sl.last_record is None:
+            raise ValueError("No evaluated suite record is available to export.")
+        exp_ctx = self.describe_suite_export_context(slot_id)
+        json_txt = export_suite_result_json(sl.last_record, export_context=exp_ctx)
+        suffix = "_stale.suite-result.json" if exp_ctx.is_stale else ".suite-result.json"
+        fname = safe_filename(sl.last_record.suite_name, suffix)
+        return json_txt, fname
+
     def build_suite_report_html(self, slot_id: str) -> tuple[str, str]:
         """Render offline HTML from the suite slot's last evaluated record (with stale notice if dirty/stale)."""
         sl = self.suite_slots[slot_id]
         if sl.last_record is None:
             raise ValueError("No evaluated suite record is available to export.")
-        stale_msg: str | None = None
-        if sl.result_stale or sl.last_record.authoring_checkpoint != compute_authoring_checkpoint(sl.suite):
-            stale_msg = (
-                "The suite editor has been modified since this record was evaluated. "
-                "Values and labels below reflect the recorded evaluation snapshot."
-            )
+        exp_ctx = self.describe_suite_export_context(slot_id)
+        stale_msg = exp_ctx.stale_reason if exp_ctx.is_stale else None
         html_doc = generate_suite_report(sl.last_record, stale_notice=stale_msg)
-        fname = safe_filename(sl.last_record.suite_name, "_suite_review.html")
+        suffix = "_stale_suite_review.html" if exp_ctx.is_stale else "_suite_review.html"
+        fname = safe_filename(sl.last_record.suite_name, suffix)
         return html_doc, fname
 
     def prepare_open_json_payload(
@@ -3124,12 +3352,18 @@ class WorkbenchSession:
         if parsed.get("format") == "corede.suite":
             suite = load_system_suite(raw_text)
             checkpoint = compute_authoring_checkpoint(suite)
-            rec = evaluate_suite(suite)
+            rec: SuiteEvaluationRecord | None = None
+            eval_error: str | None = None
+            try:
+                rec = evaluate_suite(suite)
+            except Exception as exc:
+                eval_error = str(exc)
             return {
                 "kind": "suite",
                 "suite": suite,
                 "saved_checkpoint": checkpoint,
                 "record": rec,
+                "eval_error": eval_error,
                 "filename": filename,
             }
 
@@ -3192,7 +3426,8 @@ class WorkbenchSession:
                 source_filename=filename,
                 workspace_rel_path=ws_rel_path,
                 evaluate=False,
-                precomputed_record=prepared["record"],
+                precomputed_record=prepared.get("record"),
+                last_error=prepared.get("eval_error"),
             )
             return {"kind": "suite", "slot": sl}
 

@@ -28,6 +28,8 @@ class WorkbenchUIContext:
     active_workspace: str = "design"
     syncing_controls: bool = False
     refresh_hooks: list[Callable[[], None]] = field(default_factory=list)
+    suite_status_refreshers: list[Callable[[], None]] = field(default_factory=list)
+    suite_result_refreshers: list[Callable[[], None]] = field(default_factory=list)
     workspace_refreshers: dict[str, Callable[[], None]] = field(default_factory=dict)
     in_flight_domains: set[tuple[str, str]] = field(default_factory=set)
 
@@ -40,9 +42,15 @@ class WorkbenchUIContext:
     on_open_file_dialog: Callable[[], None] = lambda: None
     on_open_workspace_picker: Callable[[], None] = lambda: None
     on_save_active_slot: Callable[[], None] = lambda: None
+    on_save_suite_as: Callable[[], None] = lambda: None
+    on_rename_suite_slot: Callable[[], None] = lambda: None
+    on_export_member_copy: Callable[[], None] = lambda: None
     on_download_copy: Callable[[], None] = lambda: None
     on_fork_active_slot: Callable[[], None] = lambda: None
     on_confirm_close_slot: Callable[[str], None] = lambda sid: None
+    on_confirm_close_suite_slot: Callable[[str], None] = lambda sid: None
+    on_undo: Callable[[], None] = lambda: None
+    on_redo: Callable[[], None] = lambda: None
     on_select_stage: Callable[[str | None, bool], None] = lambda sid, rev: None
     on_switch_workspace: Callable[[str], None] = lambda ws: None
     on_download_report: Callable[[], None] = lambda: None
@@ -78,20 +86,12 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             ui.notify(f"Preset error: {exc}", type="negative")
 
     def _do_undo() -> None:
-        sl = session.active_slot
-        if sl is None:
-            return
-        if session.undo(sl.slot_id):
-            ctx.on_slot_mutated(sl.slot_id)
-            ui.notify("Undid last edit.", type="info")
+        if ctx.on_undo is not None:
+            ctx.on_undo()
 
     def _do_redo() -> None:
-        sl = session.active_slot
-        if sl is None:
-            return
-        if session.redo(sl.slot_id):
-            ctx.on_slot_mutated(sl.slot_id)
-            ui.notify("Redid edit.", type="info")
+        if ctx.on_redo is not None:
+            ctx.on_redo()
 
     # ------------------------------------------------------------------
     # Top Compact Header
@@ -131,15 +131,20 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                 "flat color=white dense size=sm no-caps"
             )
             save_lbl = "Save (Ctrl+S)" if ctx.workspace_io is not None else "Save .corede.json"
-            ui.button(save_lbl, icon="save", on_click=ctx.on_save_active_slot).props(
+            save_btn = ui.button(save_lbl, icon="save", on_click=ctx.on_save_active_slot).props(
                 "unelevated color=positive dense size=sm no-caps"
             )
             with ui.button(icon="more_vert").props("flat color=white dense size=sm"):
                 with ui.menu():
+                    if ctx.workspace_io is not None:
+                        ui.menu_item("Save SystemSuite As...", on_click=ctx.on_save_suite_as)
+                    ui.menu_item("Rename SystemSuite", on_click=ctx.on_rename_suite_slot)
+                    ui.menu_item("Export Member Copy (.corede.json)", on_click=ctx.on_export_member_copy)
+                    ui.separator()
                     ui.menu_item("Save as New Design (Fork)", on_click=ctx.on_fork_active_slot)
                     if ctx.workspace_io is not None:
-                        ui.menu_item("Download Copy (.corede.json)", on_click=ctx.on_download_copy)
-                    ui.menu_item("Download PDR/CDR HTML Report", on_click=ctx.on_download_report)
+                        ui.menu_item("Download Standalone Copy (.corede.json)", on_click=ctx.on_download_copy)
+                    ui.menu_item("Download Standalone PDR/CDR HTML Report", on_click=ctx.on_download_report)
 
     # ------------------------------------------------------------------
     # Open Documents Strip & Unified Operating Scenario & Corners Bar
@@ -147,8 +152,19 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
     @ui.refreshable
     def open_docs_bar() -> None:
         sl_active = session.active_slot
-        undo_btn.set_enabled(bool(sl_active and sl_active.undo_stack))
-        redo_btn.set_enabled(bool(sl_active and sl_active.redo_stack))
+        undo_btn.set_enabled(session.can_undo_context(ctx.active_workspace))
+        redo_btn.set_enabled(session.can_redo_context(ctx.active_workspace))
+        auth_suite = session.authoritative_suite_for_context(ctx.active_workspace)
+        if auth_suite is not None:
+            save_btn.set_text(
+                "Save SystemSuite (Ctrl+S)" if ctx.workspace_io is not None else "Save .corede-suite.json"
+            )
+            dest = auth_suite.workspace_rel_path or auth_suite.source_filename or "unsaved draft"
+            save_btn.tooltip(f"Save SystemSuite '{auth_suite.suite.name}' -> {dest}")
+        else:
+            save_btn.set_text("Save (Ctrl+S)" if ctx.workspace_io is not None else "Save .corede.json")
+            dest = (sl_active.workspace_rel_path or sl_active.source_filename or "unsaved design") if sl_active else ""
+            save_btn.tooltip(f"Save standalone design -> {dest}" if dest else "Save active design")
 
         with ui.row().classes(
             "w-full items-center gap-1.5 px-2 py-1 bg-white border border-slate-200 rounded shadow-xs flex-wrap"
@@ -183,7 +199,8 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                     is_s_act = ssid == session.active_suite_slot_id
                     s_lbl = f"{ssl.suite.name}{' •' if ssl.is_dirty else ''}"
                     s_cls = "bg-indigo-600 text-white" if is_s_act else "bg-indigo-50 text-indigo-900 hover:bg-indigo-100"
-                    with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {s_cls}"):
+                    dest_tip = ssl.workspace_rel_path or ssl.source_filename or "Unsaved suite draft"
+                    with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {s_cls}").tooltip(dest_tip):
                         ui.button(
                             s_lbl,
                             on_click=lambda s=ssid: ctx.on_activate_suite_slot(s),
@@ -192,6 +209,12 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                         )
                         if ssl.is_evaluating:
                             ui.spinner(size="xs", color="white" if is_s_act else "primary")
+                        elif ssl.result_stale:
+                            ui.icon("schedule", size="xs").tooltip("Suite evaluation stale / pending")
+                        ui.button(
+                            icon="close",
+                            on_click=lambda s=ssid: ctx.on_confirm_close_suite_slot(s),
+                        ).props("flat dense round size=xs").classes("text-white/80" if is_s_act else "text-indigo-700")
 
             if sl_active is not None and sl_active.parent_suite_slot_id and sl_active.parent_definition_id:
                 ps_slot = session.suite_slots.get(sl_active.parent_suite_slot_id)

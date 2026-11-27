@@ -13,7 +13,7 @@ from corede.engine.document import _normalize_v1_design_payload, json_restore, j
 from corede.engine.exports import _sanitize_json_numbers
 from corede.engine.suite_codec import parse_strict_json
 from corede.engine.suite_compare import SuiteComparisonRecord, SuiteReplayBundle
-from corede.engine.suite_eval import SuiteEvaluationRecord
+from corede.engine.suite_eval import SuiteEvaluationRecord, SuiteExportContext
 
 
 def _read_json_source(source: str | Path) -> str:
@@ -25,9 +25,18 @@ def _read_json_source(source: str | Path) -> str:
     return s
 
 
-def export_suite_result_json(record: SuiteEvaluationRecord, path: Path | str | None = None) -> str:
+def export_suite_result_json(
+    record: SuiteEvaluationRecord,
+    path: Path | str | None = None,
+    *,
+    export_context: SuiteExportContext | None = None,
+) -> str:
     """Serialize a SuiteEvaluationRecord to strict sorted JSON."""
-    raw = _sanitize_json_numbers(json_safe(record.model_dump(mode="python")))
+    rec_to_dump = record.model_copy(update={"export_context": export_context}) if export_context is not None else record
+    dumped = rec_to_dump.model_dump(mode="python")
+    if dumped.get("export_context") is None:
+        dumped.pop("export_context", None)
+    raw = _sanitize_json_numbers(json_safe(dumped))
     text = json.dumps(raw, indent=2, sort_keys=True, allow_nan=False)
     if path is not None:
         p = Path(path)

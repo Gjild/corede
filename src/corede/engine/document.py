@@ -9,7 +9,7 @@ from enum import Enum
 import json
 import math
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 import uuid
 
 import numpy as np
@@ -27,6 +27,7 @@ from corede.engine.models import (
     Chain,
     ChannelArray,
     ConservatismConfig,
+    LOBranch,
     LOTree,
     RequirementSpec,
     RFNode,
@@ -815,4 +816,86 @@ def import_legacy_workspace(source: str | Path) -> LegacyWorkspaceConversion:
         baseline=base_doc,
         drafts=draft_docs,
         unresolved_assets=sorted(set(all_unresolved)),
+    )
+
+
+def _resize_vector(
+    vec: list[float] | None,
+    new_n: int,
+    *,
+    remove_set: set[int] | None = None,
+) -> list[float] | None:
+    if vec is None:
+        return None
+    if remove_set:
+        kept = [float(v) for idx, v in enumerate(vec) if idx not in remove_set]
+    else:
+        kept = [float(v) for v in vec]
+    if len(kept) < new_n:
+        kept.extend([0.0] * (new_n - len(kept)))
+    elif len(kept) > new_n:
+        kept = kept[:new_n]
+    return kept
+
+
+def _resize_lo_tree_preserving(
+    tree: LOTree | None,
+    new_n: int,
+    *,
+    remove_set: set[int] | None = None,
+) -> LOTree | None:
+    if tree is None:
+        return None
+    upd_splitter = tree.splitter.model_copy(update={"n_ways": max(2, new_n)}) if tree.splitter is not None else None
+    src_branches = list(tree.branches)
+    if remove_set:
+        kept = [br for idx, br in enumerate(src_branches) if idx not in remove_set]
+    else:
+        kept = list(src_branches)
+    if len(kept) > new_n:
+        kept = kept[:new_n]
+    while len(kept) < new_n:
+        i = len(kept)
+        if src_branches:
+            tpl = src_branches[-1]
+            cloned_stages = [st.model_copy(update={"id": f"{st.id}_ch{i + 1}"}) for st in tpl.stages]
+            kept.append(
+                tpl.model_copy(
+                    update={
+                        "channel_id": f"ch{i + 1}",
+                        "stages": cloned_stages,
+                        "path_delay_s": float(tpl.path_delay_s),
+                    }
+                )
+            )
+        else:
+            kept.append(LOBranch(channel_id=f"ch{i + 1}", stages=[], path_delay_s=0.15e-9))
+    return tree.model_copy(update={"splitter": upd_splitter, "branches": kept})
+
+
+def resize_coherence_channels(
+    coh: CoherenceSetup,
+    new_n_channels: int,
+    *,
+    remove_indices: Sequence[int] | None = None,
+) -> CoherenceSetup:
+    """Resize CoherenceSetup channel count while preserving all authored per-channel vectors & LO trees."""
+    n_ch = int(new_n_channels)
+    if n_ch < 1 or n_ch > coh.n_antennas:
+        raise ValueError(f"n_channels must satisfy 1 <= n_channels <= n_antennas ({coh.n_antennas}), got {n_ch}.")
+    remove_set = set(int(i) for i in remove_indices) if remove_indices is not None else None
+    return coh.model_copy(
+        update={
+            "n_channels": n_ch,
+            "per_channel_rf_delay_s": _resize_vector(coh.per_channel_rf_delay_s, n_ch, remove_set=remove_set),
+            "per_channel_if1_delay_s": _resize_vector(coh.per_channel_if1_delay_s, n_ch, remove_set=remove_set),
+            "per_channel_if2_delay_s": _resize_vector(coh.per_channel_if2_delay_s, n_ch, remove_set=remove_set),
+            "per_channel_clock_skew_ps": _resize_vector(coh.per_channel_clock_skew_ps, n_ch, remove_set=remove_set),
+            "per_channel_dsa_step_delta_db": _resize_vector(
+                coh.per_channel_dsa_step_delta_db, n_ch, remove_set=remove_set
+            ),
+            "lo1_tree": _resize_lo_tree_preserving(coh.lo1_tree, n_ch, remove_set=remove_set),
+            "lo2_tree": _resize_lo_tree_preserving(coh.lo2_tree, n_ch, remove_set=remove_set),
+            "adc_clk_tree": _resize_lo_tree_preserving(coh.adc_clk_tree, n_ch, remove_set=remove_set),
+        }
     )

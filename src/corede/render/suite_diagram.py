@@ -28,15 +28,24 @@ def _status_color(st: ComplianceStatus) -> tuple[str, str]:
 def render_suite_svg(record: SuiteEvaluationRecord) -> str:
     """Render a deterministic SVG showing services, selected receiver paths, seams, and verdict."""
     services = list(record.routing_by_service.values())
-    n_rows = max(1, len(services))
     width = 920
-    row_h = 96
-    height = 110 + n_rows * row_h + 60
+    per_row = 4
+    box_w = 204
+    box_gap = 14
     fill_ov, stroke_ov = _status_color(record.overall_status)
+
+    # Pre-compute dynamic height per service row (no 4-span truncation)
+    row_heights: list[int] = []
+    for rt in services:
+        n_spans = len(rt.selected_spans)
+        n_sub_rows = max(1, (n_spans + per_row - 1) // per_row)
+        row_heights.append(48 + n_sub_rows * 48)
+    total_rows_h = sum(row_heights) if row_heights else 96
+    height = 100 + total_rows_h + 44
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-        f'width="{width}" height="{height}" style="font-family:system-ui,sans-serif;background:#ffffff;">',
+        f'style="width:100%;max-width:{width}px;height:auto;display:block;font-family:system-ui,sans-serif;background:#ffffff;">',
         f'<rect x="12" y="12" width="{width - 24}" height="52" rx="8" fill="#0f172a"/>',
         f'<text x="28" y="36" fill="#f8fafc" font-size="15" font-weight="700">'
         f'{html.escape(record.suite_name)} ({html.escape(record.suite_id)})</text>',
@@ -47,22 +56,47 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
         f'{html.escape(record.overall_status.value)}</text>',
     ]
 
+    cur_y = 82
     for idx, rt in enumerate(services):
-        y = 82 + idx * row_h
+        rh = row_heights[idx]
+        y = cur_y
+        cur_y += rh
         lines.append(
-            f'<rect x="20" y="{y}" width="{width - 40}" height="{row_h - 14}" rx="6" '
+            f'<rect x="20" y="{y}" width="{width - 40}" height="{rh - 12}" rx="6" '
             f'fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>'
         )
         lines.append(
             f'<text x="34" y="{y + 22}" fill="#0f172a" font-size="13" font-weight="700">'
             f'Service: {html.escape(rt.service_id)} (Case: {html.escape(rt.case_id)})</text>'
         )
+
+        # Render gaps, unresolved, and seams independently (never elif)
+        status_bits: list[tuple[str, str]] = []
+        if rt.uncovered_spans:
+            status_bits.append((f"Gaps: {len(rt.uncovered_spans)}", "#dc2626"))
+        if rt.unresolved_spans:
+            status_bits.append((f"Unresolved: {len(rt.unresolved_spans)}", "#d97706"))
+        if rt.seams:
+            status_bits.append((f"Seams: {len(rt.seams)}", "#0369a1"))
+        if status_bits:
+            sx = width - 36
+            for txt, col in reversed(status_bits):
+                approx_w = len(txt) * 7 + 8
+                sx -= approx_w
+                lines.append(
+                    f'<text x="{sx}" y="{y + 22}" fill="{col}" font-size="11" font-weight="600">'
+                    f'{html.escape(txt)}</text>'
+                )
+
         spans = rt.selected_spans
         if spans:
-            box_w = min(220, max(120, int((width - 100) / max(1, len(spans)))))
-            for s_idx, sp in enumerate(spans[:4]):
-                bx = 34 + s_idx * (box_w + 16)
-                by = y + 32
+            for s_idx, sp in enumerate(spans):
+                sub_r = s_idx // per_row
+                sub_c = s_idx % per_row
+                bx = 34 + sub_c * (box_w + box_gap)
+                by = y + 32 + sub_r * 46
+                lo_b = "[" if sp.get("include_lo", True) else "("
+                hi_b = "]" if sp.get("include_hi", True) else ")"
                 lines.append(
                     f'<rect x="{bx}" y="{by}" width="{box_w}" height="38" rx="5" '
                     f'fill="#eff6ff" stroke="#3b82f6" stroke-width="1.2"/>'
@@ -73,31 +107,19 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
                 )
                 lines.append(
                     f'<text x="{bx + 8}" y="{by + 31}" fill="#334155" font-size="10">'
-                    f'{sp["f_lo_hz"]/1e6:.2f}–{sp["f_hi_hz"]/1e6:.2f} MHz</text>'
+                    f'{lo_b}{sp["f_lo_hz"]/1e6:.2f}–{sp["f_hi_hz"]/1e6:.2f}{hi_b} MHz</text>'
                 )
         else:
             lines.append(
                 f'<text x="34" y="{y + 52}" fill="#dc2626" font-size="11">No owned primary spans</text>'
             )
 
-        if rt.uncovered_spans:
-            lines.append(
-                f'<text x="{width - 210}" y="{y + 22}" fill="#dc2626" font-size="11" font-weight="600">'
-                f'Uncovered gaps: {len(rt.uncovered_spans)}</text>'
-            )
-        elif rt.seams:
-            lines.append(
-                f'<text x="{width - 210}" y="{y + 22}" fill="#0369a1" font-size="11" font-weight="600">'
-                f'Physical seams: {len(rt.seams)}</text>'
-            )
-
-    # Power summary footer
-    fy = 82 + n_rows * row_h + 6
+    fy = cur_y + 4
     p_txt = (
         f"Chassis Power Scopes: {len(record.power_summaries)} | "
         f"Governing Rows: {len(record.governing_rows)} | "
         f"Diagnostic Rows: {len(record.diagnostic_rows)}"
     )
-    lines.append(f'<text x="24" y="{fy + 22}" fill="#334155" font-size="11">{html.escape(p_txt)}</text>')
+    lines.append(f'<text x="24" y="{fy + 16}" fill="#334155" font-size="11">{html.escape(p_txt)}</text>')
     lines.append("</svg>")
     return "\n".join(lines)

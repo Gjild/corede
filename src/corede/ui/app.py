@@ -228,6 +228,11 @@ def index() -> None:
             return
         ticket = session.begin_suite_evaluation(suite_slot_id)
         suite_snap = s_slot.suite
+        # Immediately reflect pending/stale status before spawning background work
+        ctx.refresh_chrome()
+        if ctx.active_workspace == "suite" and session.active_suite_slot_id == suite_slot_id:
+            for fn in ctx.suite_status_refreshers:
+                fn()
 
         async def _worker() -> None:
             rec = None
@@ -242,10 +247,13 @@ def index() -> None:
                 committed = session.commit_suite_evaluation(ticket, rec, error=err)
                 if not committed:
                     return
+                ctx.refresh_chrome()
                 if ctx.active_workspace == "suite" and session.active_suite_slot_id == suite_slot_id:
-                    _refresh_all(rebuild_drawer=False)
-                else:
-                    ctx.refresh_chrome()
+                    if ctx.suite_result_refreshers:
+                        for fn in ctx.suite_result_refreshers:
+                            fn()
+                    else:
+                        _refresh_all(rebuild_drawer=False)
 
         background_tasks.create(_worker(), name=f"suite-eval-{suite_slot_id}")
 
@@ -296,7 +304,14 @@ def index() -> None:
         if kind == "suite":
             ssl = res["slot"]
             _activate_suite_slot(ssl.slot_id)
-            ui.notify(f"Opened suite '{ssl.suite.name}'.", type="positive")
+            if ssl.last_error:
+                ui.notify(
+                    f"Opened suite '{ssl.suite.name}' in repair mode: {ssl.last_error}",
+                    type="warning",
+                    timeout=8000,
+                )
+            else:
+                ui.notify(f"Opened suite '{ssl.suite.name}'.", type="positive")
         elif kind in ("design", "legacy_sidecar"):
             sl: OpenDesignSlot = res["slot"]
             _activate_slot(sl.slot_id, False)
@@ -371,34 +386,110 @@ def index() -> None:
                 ui.button("Close", on_click=dlg.close).props("flat dense")
         dlg.open()
 
-    def _save_active_slot() -> None:
-        if ctx.active_workspace == "suite" and session.active_suite_slot is not None:
-            ssl = session.active_suite_slot
-            try:
-                if ctx.workspace_io is not None:
-                    async def _do_async_save(sid: str = ssl.slot_id) -> None:
-                        try:
-                            written = await session.save_suite_to_workspace_async(sid, ctx.workspace_io)  # type: ignore[arg-type]
-                            if getattr(page_client, "is_deleted", False):
-                                return
+    def _execute_suite_save(suite_slot_id: str, *, rel_path: str | None = None) -> None:
+        ssl = session.suite_slots.get(suite_slot_id)
+        if ssl is None:
+            return
+        try:
+            if ctx.workspace_io is not None:
+                async def _do_async_save(sid: str = ssl.slot_id, rp: str | None = rel_path) -> None:
+                    try:
+                        written = await session.save_suite_to_workspace_async(
+                            sid, ctx.workspace_io, rel_path=rp  # type: ignore[arg-type]
+                        )
+                        if getattr(page_client, "is_deleted", False):
+                            return
+                        with page_client:
+                            ctx.refresh_chrome()
+                            for fn in ctx.suite_status_refreshers:
+                                fn()
+                            ui.notify(f"Saved suite '{ssl.suite.name}' to {written.name}", type="positive")
+                    except Exception as exc:
+                        if not getattr(page_client, "is_deleted", False):
                             with page_client:
-                                ctx.refresh_chrome()
-                                _refresh_active_workspace()
-                                ui.notify(f"Saved suite '{ssl.suite.name}' to {written.name}", type="positive")
-                        except Exception as exc:
-                            if not getattr(page_client, "is_deleted", False):
-                                with page_client:
-                                    ui.notify(f"Suite save error: {exc}", type="negative")
+                                ui.notify(f"Suite save error: {exc}", type="negative")
 
-                    background_tasks.create(_do_async_save(), name=f"suite-save-{ssl.slot_id}")
-                else:
-                    raw_json, fname, prep_cp = session.prepare_suite_save(ssl.slot_id)
-                    session.mark_suite_saved(ssl.slot_id, prep_cp, filename=fname)
-                    ui.download(raw_json.encode("utf-8"), filename=fname)
-                    ctx.refresh_chrome()
-                    ui.notify(f"Downloaded {fname}.", type="positive")
-            except Exception as exc:
-                ui.notify(f"Suite save error: {exc}", type="negative")
+                background_tasks.create(_do_async_save(), name=f"suite-save-{ssl.slot_id}")
+            else:
+                raw_json, fname, prep_cp = session.prepare_suite_save(ssl.slot_id)
+                session.mark_suite_saved(ssl.slot_id, prep_cp, filename=fname)
+                ui.download(raw_json.encode("utf-8"), filename=fname)
+                ctx.refresh_chrome()
+                ui.notify(f"Downloaded {fname}.", type="positive")
+        except Exception as exc:
+            ui.notify(f"Suite save error: {exc}", type="negative")
+
+    def _save_suite_as() -> None:
+        ssl = session.authoritative_suite_for_context(ctx.active_workspace)
+        if ssl is None or ctx.workspace_io is None:
+            return
+        _, default_fname, _ = session.prepare_suite_save(ssl.slot_id)
+        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
+            ui.label("Save SystemSuite As...").classes("text-base font-bold text-slate-900 mb-2")
+            fname_in = ui.input("Workspace Filename", value=ssl.workspace_rel_path or default_fname).props("outlined dense").classes("w-full mb-3")
+
+            def _do_save_as() -> None:
+                rel = str(fname_in.value or "").strip()
+                if not rel:
+                    ui.notify("Filename cannot be empty.", type="warning")
+                    return
+                if not rel.endswith(".corede-suite.json"):
+                    rel = f"{rel}.corede-suite.json"
+                dlg.close()
+                _execute_suite_save(ssl.slot_id, rel_path=rel)
+
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                ui.button("Save", icon="save", on_click=_do_save_as).props("unelevated color=positive dense")
+        dlg.open()
+
+    def _save_active_slot() -> None:
+        ssl = session.authoritative_suite_for_context(ctx.active_workspace)
+        if ssl is not None:
+            def _proceed_after_error_check() -> None:
+                if ctx.workspace_io is not None:
+                    try:
+                        target_rel, _, is_collision = session.suite_save_target_info(ssl.slot_id, ctx.workspace_io)
+                    except Exception as exc:
+                        ui.notify(f"Suite save error: {exc}", type="negative")
+                        return
+                    if is_collision:
+                        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
+                            ui.label(f"Overwrite '{target_rel}'?").classes("text-sm font-bold text-slate-900 mb-1")
+                            ui.label(
+                                "This uploaded suite is not linked to a workspace file, and a file with that name already exists."
+                            ).classes("text-xs text-slate-600 mb-3")
+                            with ui.row().classes("w-full justify-end gap-2"):
+                                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                                ui.button(
+                                    "Save As...",
+                                    on_click=lambda: (dlg.close(), _save_suite_as()),
+                                ).props("outline dense")
+                                ui.button(
+                                    "Overwrite",
+                                    color="warning",
+                                    on_click=lambda: (dlg.close(), _execute_suite_save(ssl.slot_id)),
+                                ).props("unelevated dense")
+                        dlg.open()
+                        return
+                _execute_suite_save(ssl.slot_id)
+
+            if ssl.last_error:
+                with ui.dialog() as edlg, ui.card().classes("w-96 p-4"):
+                    ui.label("Save Draft with Evaluation Error?").classes("text-sm font-bold text-amber-900 mb-1")
+                    ui.label(
+                        f"Current evaluation failed ({ssl.last_error}). The saved draft will reopen in editable repair mode."
+                    ).classes("text-xs text-slate-700 mb-3")
+                    with ui.row().classes("w-full justify-end gap-2"):
+                        ui.button("Cancel", on_click=edlg.close).props("flat dense")
+                        ui.button(
+                            "Save Draft Anyway",
+                            color="warning",
+                            on_click=lambda: (edlg.close(), _proceed_after_error_check()),
+                        ).props("unelevated dense")
+                edlg.open()
+                return
+            _proceed_after_error_check()
             return
         sl = session.active_slot
         if sl is None:
@@ -471,6 +562,86 @@ def index() -> None:
                 ).props("unelevated dense")
         dlg.open()
 
+    def _confirm_close_suite_slot(suite_slot_id: str) -> None:
+        ssl = session.suite_slots.get(suite_slot_id)
+        if ssl is None:
+            return
+        if not ssl.is_dirty:
+            session.close_suite_slot(suite_slot_id)
+            if ctx.active_workspace == "suite" and session.active_suite_slot is None:
+                ctx.on_switch_workspace("design")
+            _refresh_all(rebuild_drawer=True)
+            return
+        with ui.dialog() as dlg, ui.card().classes("w-80 p-4"):
+            ui.label(f"Close unsaved suite '{ssl.suite.name}'?").classes("text-sm font-bold mb-2")
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                ui.button(
+                    "Discard & Close",
+                    color="negative",
+                    on_click=lambda: (
+                        session.close_suite_slot(suite_slot_id),
+                        dlg.close(),
+                        ctx.on_switch_workspace("design") if session.active_suite_slot is None else None,
+                        _refresh_all(rebuild_drawer=True),
+                    ),
+                ).props("unelevated dense")
+        dlg.open()
+
+    def _rename_suite_slot() -> None:
+        ssl = session.authoritative_suite_for_context(ctx.active_workspace)
+        if ssl is None:
+            ui.notify("Open a SystemSuite to rename it.", type="info")
+            return
+        with ui.dialog() as dlg, ui.card().classes("w-80 p-4"):
+            ui.label("Rename SystemSuite").classes("text-sm font-bold mb-2")
+            name_in = ui.input("Suite Name", value=ssl.suite.name).props("outlined dense").classes("w-full mb-3")
+
+            def _do_rename() -> None:
+                try:
+                    session.rename_suite(ssl.slot_id, str(name_in.value or ""))
+                    dlg.close()
+                    _schedule_suite_eval(ssl.slot_id)
+                    _refresh_all(rebuild_drawer=False)
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                ui.button("Rename", on_click=_do_rename).props("unelevated color=primary dense")
+        dlg.open()
+
+    def _export_member_copy() -> None:
+        sl = session.active_slot
+        if sl is not None and sl.parent_suite_slot_id and sl.parent_definition_id:
+            raw_json, fname = session.export_suite_member_copy(sl.parent_suite_slot_id, sl.parent_definition_id)
+            ui.download(raw_json.encode("utf-8"), filename=fname)
+            ui.notify(f"Exported member copy {fname}.", type="positive")
+            return
+        _download_copy()
+
+    def _do_undo() -> None:
+        changed, s_sid, d_sid = session.undo_context(ctx.active_workspace)
+        if not changed:
+            return
+        if s_sid:
+            _schedule_suite_eval(s_sid)
+        if d_sid and d_sid in session.slots:
+            _schedule_slot_eval(d_sid)
+        _refresh_all(rebuild_drawer=True)
+        ui.notify("Undid last edit.", type="info")
+
+    def _do_redo() -> None:
+        changed, s_sid, d_sid = session.redo_context(ctx.active_workspace)
+        if not changed:
+            return
+        if s_sid:
+            _schedule_suite_eval(s_sid)
+        if d_sid and d_sid in session.slots:
+            _schedule_slot_eval(d_sid)
+        _refresh_all(rebuild_drawer=True)
+        ui.notify("Redid edit.", type="info")
+
     def _download_report() -> None:
         sl = session.active_slot
         if sl is None:
@@ -490,9 +661,15 @@ def index() -> None:
     ctx.on_open_file_dialog = _open_file_dialog
     ctx.on_open_workspace_picker = _open_workspace_picker
     ctx.on_save_active_slot = _save_active_slot
+    ctx.on_save_suite_as = _save_suite_as
+    ctx.on_rename_suite_slot = _rename_suite_slot
+    ctx.on_export_member_copy = _export_member_copy
     ctx.on_download_copy = _download_copy
     ctx.on_fork_active_slot = _fork_active_slot
     ctx.on_confirm_close_slot = _confirm_close_slot
+    ctx.on_confirm_close_suite_slot = _confirm_close_suite_slot
+    ctx.on_undo = _do_undo
+    ctx.on_redo = _do_redo
     ctx.on_select_stage = _select_stage
     ctx.on_download_report = _download_report
     ctx.on_schedule_suite_eval = _schedule_suite_eval
