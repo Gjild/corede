@@ -538,21 +538,9 @@ def open_new_receiver_in_suite_dialog(
                     ref_snr_db=float(box["snr_db"]),
                 )
                 sugs = suggest_architectures(spec)
-                b_res = compute_budget(
-                    [
-                        BandSpec(
-                            id="svc",
-                            name=spec.name,
-                            f_min_hz=spec.f_min_hz,
-                            f_max_hz=spec.f_max_hz,
-                            rtbw_hz=spec.rtbw_hz,
-                            rbw_hz=spec.rbw_hz,
-                            ref_snr_db=spec.ref_snr_db,
-                        )
-                    ]
-                )
+                b_res = compute_budget(spec)
                 box["suggestions"] = sugs
-                box["budget_band"] = b_res.bands[0]
+                box["budget_band"] = next(iter(b_res.bands.values()))
                 box["spec"] = spec
                 box["error"] = None
             except Exception as exc:
@@ -577,8 +565,12 @@ def open_new_receiver_in_suite_dialog(
                         return
                     bb = box.get("budget_band")
                     if bb is not None:
+                        import numpy as _np
+
+                        max_nf_s = f"{float(_np.min(bb.max_nf_db)):.1f} dB" if _np.all(_np.isfinite(bb.max_nf_db)) else "INFEASIBLE"
+                        min_iip3_s = f"{float(_np.max(bb.min_iip3_dbm)):.1f} dBm" if _np.all(_np.isfinite(bb.min_iip3_dbm)) else "INFEASIBLE"
                         ui.label(
-                            f"Top-Down Budget: Max NF={bb.max_rx_nf_db:.1f} dB · Feasible Gain=[{bb.feasible_gain_min_db:.1f}, {bb.feasible_gain_max_db:.1f}] dB"
+                            f"Top-Down Budget: Max NF={max_nf_s} · Min IIP3={min_iip3_s}"
                         ).classes("text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded p-1.5 mb-2")
                     sugs = box.get("suggestions") or []
                     for idx, sug in enumerate(sugs):

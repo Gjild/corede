@@ -58,10 +58,9 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 with ui.column().classes("w-full p-2 gap-1"):
                     f_lo = min(iv.f_min_hz for iv in active_svc.required_intervals_hz)
                     f_hi = max(iv.f_max_hz for iv in active_svc.required_intervals_hz)
-                    from corede.engine import BandSpec
+                    from corede.engine import RequirementSpec
 
-                    b_spec = BandSpec(
-                        id=active_svc.service_id,
+                    b_spec = RequirementSpec(
                         name=active_svc.label,
                         f_min_hz=f_lo,
                         f_max_hz=f_hi,
@@ -70,15 +69,17 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ref_snr_db=float(active_svc.ref_snr_db if active_svc.ref_snr_db is not None else 10.0),
                     )
                     try:
-                        b_res = compute_budget([b_spec])
-                        bb = b_res.bands[0]
+                        b_res = compute_budget(b_spec)
+                        bb = next(iter(b_res.bands.values()))
+                        max_nf_s = f"{float(np.min(bb.max_nf_db)):.1f} dB" if np.all(np.isfinite(bb.max_nf_db)) else "INFEASIBLE"
+                        min_iip3_s = f"{float(np.max(bb.min_iip3_dbm)):.1f} dBm" if np.all(np.isfinite(bb.min_iip3_dbm)) else "INFEASIBLE"
                         ui.label(
-                            f"Band {f_lo/1e6:g}–{f_hi/1e6:g} MHz · Max NF={bb.max_rx_nf_db:.1f} dB · "
-                            f"Feasible ADC Gain=[{bb.feasible_gain_min_db:.1f}, {bb.feasible_gain_max_db:.1f}] dB · "
+                            f"Band {f_lo/1e6:g}–{f_hi/1e6:g} MHz · Max NF={max_nf_s} · "
+                            f"Min IIP3={min_iip3_s} · "
                             f"Ext-Noise Limited={bb.external_noise_limited}"
                         ).classes("text-xs text-slate-800")
-                        for w in bb.warnings:
-                            ui.label(f"Budget Note: {w}").classes("text-xs text-amber-800")
+                        for w in b_res.warnings:
+                            ui.label(f"Budget Note: {w.message}").classes("text-xs text-amber-800")
                     except Exception as exc:
                         ui.label(f"Budget preview unavailable: {exc}").classes("text-xs text-slate-500")
 
