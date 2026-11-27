@@ -361,3 +361,194 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
         margin={"l": 50, "r": 20, "t": 45, "b": 45},
     )
     return fig
+
+
+def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -> go.Figure:
+    """Render 3 frequency-aligned coverage tracks: Allocated Centers, Instantaneous Window, Sampled Performance."""
+    fig = go.Figure()
+    rt = record.routing_by_service.get(service_id)
+    if rt is None:
+        fig.add_annotation(
+            text=f"No routing summary recorded for service '{service_id}'.",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+        )
+        fig.update_layout(template="plotly_white", uirevision="constant")
+        return fig
+
+    # Track 3 (top, y=3): Allocated Centers
+    for idx, sp in enumerate(rt.selected_spans):
+        lo_m = float(sp["f_lo_hz"]) / 1e6
+        hi_m = float(sp["f_hi_hz"]) / 1e6
+        lo_b = "[" if sp.get("include_lo", True) else "("
+        hi_b = "]" if sp.get("include_hi", True) else ")"
+        fig.add_trace(
+            go.Scatter(
+                x=[lo_m, hi_m],
+                y=[3.0, 3.0],
+                mode="lines+markers",
+                name=f"Allocated: {sp['instance_id']}/{sp['interface_id']}" if idx == 0 else None,
+                showlegend=(idx == 0),
+                legendgroup="alloc",
+                line={"color": "#2563eb", "width": 8},
+                marker={"symbol": "square", "size": 7, "color": "#1d4ed8"},
+                text=[
+                    f"{sp['instance_id']}/{sp['interface_id']} {lo_b}{lo_m:.3f}–{hi_m:.3f}{hi_b} MHz",
+                    f"{sp['instance_id']}/{sp['interface_id']} {lo_b}{lo_m:.3f}–{hi_m:.3f}{hi_b} MHz",
+                ],
+                hoverinfo="x+text",
+            )
+        )
+    for idx, ua in enumerate(rt.uncovered_spans):
+        lo_m = float(ua["f_lo_hz"]) / 1e6
+        hi_m = float(ua["f_hi_hz"]) / 1e6
+        fig.add_trace(
+            go.Scatter(
+                x=[lo_m, hi_m] if lo_m < hi_m else [lo_m],
+                y=[3.0, 3.0] if lo_m < hi_m else [3.0],
+                mode="lines+markers" if lo_m < hi_m else "markers",
+                name="Uncovered Gap" if idx == 0 else None,
+                showlegend=(idx == 0),
+                legendgroup="gap",
+                line={"color": "#dc2626", "width": 8},
+                marker={"symbol": "x", "size": 9, "color": "#dc2626"},
+                text=[f"Gap: {lo_m:.3f}–{hi_m:.3f} MHz ({ua.get('reason', '')})"] * (2 if lo_m < hi_m else 1),
+                hoverinfo="x+text",
+            )
+        )
+    for idx, ura in enumerate(rt.unresolved_spans):
+        lo_m = float(ura["f_lo_hz"]) / 1e6
+        hi_m = float(ura["f_hi_hz"]) / 1e6
+        fig.add_trace(
+            go.Scatter(
+                x=[lo_m, hi_m] if lo_m < hi_m else [lo_m],
+                y=[3.0, 3.0] if lo_m < hi_m else [3.0],
+                mode="lines+markers" if lo_m < hi_m else "markers",
+                name="Unresolved Ownership" if idx == 0 else None,
+                showlegend=(idx == 0),
+                legendgroup="unres",
+                line={"color": "#f59e0b", "width": 8},
+                marker={"symbol": "diamond", "size": 8, "color": "#d97706"},
+                text=[f"Unresolved: {lo_m:.3f}–{hi_m:.3f} MHz ({ura.get('reason', '')})"] * (2 if lo_m < hi_m else 1),
+                hoverinfo="x+text",
+            )
+        )
+    if rt.seams:
+        fig.add_trace(
+            go.Scatter(
+                x=[float(sm["seam_freq_hz"]) / 1e6 for sm in rt.seams],
+                y=[3.18 for _ in rt.seams],
+                mode="markers",
+                name="Physical Seam",
+                marker={"symbol": "triangle-down", "size": 10, "color": "#0284c7"},
+                text=[
+                    f"Seam @ {float(sm['seam_freq_hz']) / 1e6:.6f} MHz: "
+                    f"{sm['from_instance_id']}/{sm['from_interface_id']} -> {sm['to_instance_id']}/{sm['to_interface_id']}"
+                    for sm in rt.seams
+                ],
+                hoverinfo="x+text",
+            )
+        )
+
+    # Track 2 (middle, y=2): Instantaneous Window Support
+    all_rows = [*record.governing_rows, *record.diagnostic_rows, *record.exploratory_rows]
+    win_row = next(
+        (r for r in all_rows if r.method == "instantaneous_window" and r.service_id == service_id),
+        None,
+    )
+    if win_row is not None and isinstance(win_row.details.get("conditions"), dict):
+        shown_sup = False
+        shown_exc = False
+        shown_pen = False
+        for cid, cdet in win_row.details["conditions"].items():
+            for bucket, y_off, col, lbl, flag_name in (
+                ("supported", 0.08, "#16a34a", "Window Supported", "sup"),
+                ("excluded", -0.08, "#dc2626", "Window Excluded", "exc"),
+                ("pending", 0.0, "#f59e0b", "Window Pending", "pen"),
+            ):
+                for lo_hz, hi_hz in cdet.get(bucket, []):
+                    lo_m, hi_m = float(lo_hz) / 1e6, float(hi_hz) / 1e6
+                    show_leg = (
+                        (flag_name == "sup" and not shown_sup)
+                        or (flag_name == "exc" and not shown_exc)
+                        or (flag_name == "pen" and not shown_pen)
+                    )
+                    if flag_name == "sup":
+                        shown_sup = True
+                    elif flag_name == "exc":
+                        shown_exc = True
+                    else:
+                        shown_pen = True
+                    fig.add_trace(
+                        go.Scatter(
+                            x=[lo_m, hi_m] if lo_m < hi_m else [lo_m],
+                            y=[2.0 + y_off, 2.0 + y_off] if lo_m < hi_m else [2.0 + y_off],
+                            mode="lines+markers" if lo_m < hi_m else "markers",
+                            name=lbl if show_leg else None,
+                            showlegend=show_leg,
+                            legendgroup=f"win_{bucket}",
+                            line={"color": col, "width": 7},
+                            marker={"size": 6, "color": col},
+                            text=[f"{lbl} ({cid}): {lo_m:.3f}–{hi_m:.3f} MHz"] * (2 if lo_m < hi_m else 1),
+                            hoverinfo="x+text",
+                        )
+                    )
+    else:
+        fig.add_annotation(
+            x=sum(x[0] + x[1] for x in rt.normalized_union_hz) / (2e6 * max(1, len(rt.normalized_union_hz)))
+            if rt.normalized_union_hz
+            else 0.0,
+            y=2.0,
+            text="No centered instantaneous window configured",
+            showarrow=False,
+            font={"size": 11, "color": "#64748b"},
+        )
+
+    # Track 1 (bottom, y=1): Sampled Performance Coordinates
+    svc_traces = [t for t in record.sample_traces if t.service_id == service_id]
+    pts_by_status: dict[str, tuple[list[float], list[str]]] = {}
+    for tr in svc_traces:
+        for pt in tr.points:
+            key = "admissible" if (pt.status == "admissible" and pt.plane_mapped) else (
+                "invalid" if pt.status == "invalid" else ("unmapped_plane" if not pt.plane_mapped else "open")
+            )
+            xs, txts = pts_by_status.setdefault(key, ([], []))
+            xs.append(pt.freq_hz / 1e6)
+            txts.append(f"{tr.metric} @ {tr.temp_c:+.0f}C: {pt.status} ({pt.reason or 'ok'})")
+    style_map = {
+        "admissible": ("Sampled Admissible", "#16a34a", "circle"),
+        "invalid": ("Sampled Invalid", "#dc2626", "x"),
+        "unmapped_plane": ("Sampled Unmapped Plane", "#f59e0b", "triangle-up"),
+        "open": ("Sampled Open/Missing", "#64748b", "circle-open"),
+    }
+    for key, (xs, txts) in pts_by_status.items():
+        lbl, col, sym = style_map[key]
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=[1.0 for _ in xs],
+                mode="markers",
+                name=lbl,
+                marker={"symbol": sym, "size": 9, "color": col},
+                text=txts,
+                hoverinfo="x+text",
+            )
+        )
+
+    fig.update_layout(
+        title=f"{service_id} — Aligned 3-Layer Frequency Coverage",
+        xaxis_title="Frequency (MHz)",
+        yaxis={
+            "tickvals": [1.0, 2.0, 3.0],
+            "ticktext": ["Sampled Evidence", "Window Support", "Allocated Centers"],
+            "range": [0.5, 3.5],
+        },
+        uirevision="constant",
+        template="plotly_white",
+        margin={"l": 130, "r": 20, "t": 45, "b": 45},
+        height=320,
+    )
+    return fig

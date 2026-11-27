@@ -164,7 +164,7 @@ def test_nicegui_suite_async_open_drilldown_and_superseded_run(
                 user = User(client)
                 try:
                     await user.open("/")
-                    await user.should_see("SystemSuite Overview")
+                    await user.should_see("New SystemSuite")
                     user.find(kind=ui.button, content="Workspace Files").click()
                     await user.should_see("ui_smoke.corede-suite.json (suite)")
                     open_btn = next(

@@ -7,7 +7,9 @@ document serialization, and comparison strictly to ``corede.engine``.
 from __future__ import annotations
 
 from collections.abc import Callable
+import csv
 from dataclasses import dataclass, field
+import io
 import json
 import math
 from datetime import datetime, timezone
@@ -39,6 +41,7 @@ from corede.engine import (
     Chain,
     ChainDiffResult,
     ChannelArray,
+    ChassisPowerEntry,
     CoherenceResult,
     CoherenceSetup,
     ComparisonRecord,
@@ -51,9 +54,12 @@ from corede.engine import (
     DesignRequirements,
     EvaluationScenario,
     EVBDiffResult,
+    FreqIntervalHz,
     GenericCoupler,
     GenericLO,
+    Handoff,
     InternalAttachment,
+    JointAcquisitionDeclaration,
     LegacyWorkspaceConversion,
     LOBranch,
     LOTree,
@@ -86,6 +92,7 @@ from corede.engine import (
     TDOABudgetResult,
     TornadoResult,
     UnresolvedAttachment,
+    WindowObservation,
     allocate_stage_id,
     analyze_spurs,
     apply_bench_nf_update,
@@ -93,12 +100,16 @@ from corede.engine import (
     apply_part_replacement,
     apply_s2p_same_part,
     apply_scalar_datasheet_update,
+    attach_asset_to_suite_definition,
     bypass_stage,
     compare_as_evaluated,
     compare_common_scenario_with_details,
     compute_authoring_checkpoint,
     compute_budget,
+    compute_joint_acquisition_basis_revision,
+    compute_power_basis_revision,
     compute_supply_rail_rollup,
+    compute_window_basis_revision,
     create_generic_stage,
     delete_stage,
     describe_sweep_constraints,
@@ -119,6 +130,7 @@ from corede.engine import (
     export_suite_result_json,
     fork_design,
     fork_system_suite,
+    import_design_into_suite,
     import_legacy_chain_sidecar,
     import_legacy_workspace,
     insert_stage,
@@ -385,6 +397,7 @@ class OpenSuiteSlot:
     last_record: SuiteEvaluationRecord | None = None
     last_error: str | None = None
     active_case_id: str | None = None
+    active_service_id: str | None = None
     drilled_definition_id: str | None = None
     drilled_member_slot_id: str | None = None
 
@@ -2785,6 +2798,10 @@ class WorkbenchSession:
     ) -> OpenSuiteSlot:
         slot_id = f"suite_{uuid.uuid4().hex[:8]}"
         first_case = suite.brief.cases[0].case_id if suite.brief.cases else None
+        first_svc = next(
+            (s.service_id for s in suite.brief.services if first_case is None or s.case_id == first_case),
+            suite.brief.services[0].service_id if suite.brief.services else None,
+        )
         slot = OpenSuiteSlot(
             slot_id=slot_id,
             suite=suite,
@@ -2792,6 +2809,7 @@ class WorkbenchSession:
             source_filename=source_filename,
             workspace_rel_path=workspace_rel_path,
             active_case_id=first_case,
+            active_service_id=first_svc,
             last_record=precomputed_record,
             last_error=last_error,
             result_stale=(precomputed_record is None),
@@ -2913,7 +2931,7 @@ class WorkbenchSession:
 
     def authoritative_suite_for_context(self, active_workspace: str) -> OpenSuiteSlot | None:
         """Return the authoritative OpenSuiteSlot for undo/save when in suite or drilled member context."""
-        if active_workspace == "suite":
+        if active_workspace in ("suite", "suite_brief", "suite_system", "suite_receivers", "suite_evaluate", "suite_review"):
             return self.active_suite_slot
         sl = self.active_slot
         if sl is not None and sl.parent_suite_slot_id and sl.parent_suite_slot_id in self.suite_slots:
@@ -3083,12 +3101,24 @@ class WorkbenchSession:
 
         return self.update_suite(suite_slot_id, _apply, remember_undo=True)
 
-    def _build_drill_context(self, s_slot: OpenSuiteSlot, definition_id: str) -> dict[str, Any]:
+    def _build_drill_context(
+        self,
+        s_slot: OpenSuiteSlot,
+        definition_id: str,
+        *,
+        case_id: str | None = None,
+        service_id: str | None = None,
+        instance_id: str | None = None,
+        target_freq_hz: float | None = None,
+        target_temp_c: float | None = None,
+    ) -> dict[str, Any]:
         suite = s_slot.suite
+        def_obj = next((d for d in suite.designs if d.definition_id == definition_id), None)
         insts = [i for i in suite.instances if i.definition_id == definition_id]
         inst_ids = {i.instance_id for i in insts}
+        eff_case_id = case_id or s_slot.active_case_id
         active_case = next(
-            (c for c in suite.brief.cases if c.case_id == s_slot.active_case_id),
+            (c for c in suite.brief.cases if c.case_id == eff_case_id),
             suite.brief.cases[0] if suite.brief.cases else None,
         )
         svcs = [
@@ -3097,6 +3127,26 @@ class WorkbenchSession:
             if (active_case is None or s.case_id == active_case.case_id)
             and any(a.service_id == s.service_id and a.instance_id in inst_ids for a in suite.allocations)
         ]
+        if not svcs and active_case is not None:
+            svcs = [s for s in suite.brief.services if s.case_id == active_case.case_id]
+        eff_svc_id = service_id or s_slot.active_service_id
+        active_svc = next((s for s in svcs if s.service_id == eff_svc_id), svcs[0] if svcs else None)
+        sel_inst = next((i for i in insts if i.instance_id == instance_id), insts[0] if insts else None)
+        req_plane_id = active_svc.required_plane_id if active_svc is not None else None
+        native_plane_id = sel_inst.native_plane_id if sel_inst is not None else None
+        plane_mapped = False
+        if sel_inst is not None and active_svc is not None:
+            matching_allocs = [
+                a
+                for a in suite.allocations
+                if a.service_id == active_svc.service_id and a.instance_id == sel_inst.instance_id
+            ]
+            ifaces_by_id = {x.interface_id: x for x in suite.interfaces}
+            for al in matching_allocs:
+                ifc = ifaces_by_id.get(al.interface_id)
+                if ifc is not None and ifc.direct_plane_correspondence.get(sel_inst.native_plane_id) == active_svc.required_plane_id:
+                    plane_mapped = True
+                    break
         planes = sorted({s.required_plane_id for s in svcs}) or sorted({i.native_plane_id for i in insts})
         eff_conds = []
         if s_slot.last_record is not None:
@@ -3105,15 +3155,27 @@ class WorkbenchSession:
                     eff_conds.append(v)
         return {
             "suite_name": suite.name,
+            "suite_run_id": s_slot.last_record.suite_run_id if s_slot.last_record is not None else None,
             "definition_id": definition_id,
+            "definition_label": def_obj.label if def_obj is not None else definition_id,
             "affected_instances": [i.instance_id for i in insts],
+            "selected_instance_id": sel_inst.instance_id if sel_inst is not None else None,
             "case_id": active_case.case_id if active_case else None,
             "case_label": active_case.label if active_case else None,
+            "case_role": active_case.role if active_case else None,
+            "service_id": active_svc.service_id if active_svc else None,
+            "service_label": active_svc.label if active_svc else None,
             "temp_corners_c": list(active_case.sampled_temp_corners_c) if active_case else [],
+            "required_plane_id": req_plane_id,
+            "native_plane_id": native_plane_id,
+            "plane_mapped": plane_mapped,
             "planes": planes,
+            "target_freq_hz": target_freq_hz,
+            "target_temp_c": target_temp_c,
             "services": [
                 {
                     "service_id": s.service_id,
+                    "label": s.label,
                     "rbw_hz": s.rbw_hz,
                     "rtbw_hz": s.rtbw_hz,
                     "ref_snr_db": s.ref_snr_db,
@@ -3130,6 +3192,12 @@ class WorkbenchSession:
         suite_slot_id: str,
         definition_id: str,
         *,
+        case_id: str | None = None,
+        service_id: str | None = None,
+        instance_id: str | None = None,
+        stage_id: str | None = None,
+        target_freq_hz: float | None = None,
+        target_temp_c: float | None = None,
         evaluate: bool = False,
     ) -> OpenDesignSlot:
         """Open an embedded ReceiverDefinition in the 5-tab member workbench linked to the suite."""
@@ -3137,13 +3205,35 @@ class WorkbenchSession:
         def_obj = next((d for d in s_slot.suite.designs if d.definition_id == definition_id), None)
         if def_obj is None:
             raise KeyError(f"Unknown definition_id '{definition_id}'.")
-        drill_ctx = self._build_drill_context(s_slot, definition_id)
+        if case_id is not None:
+            s_slot.active_case_id = case_id
+        if service_id is not None:
+            s_slot.active_service_id = service_id
+        drill_ctx = self._build_drill_context(
+            s_slot,
+            definition_id,
+            case_id=case_id,
+            service_id=service_id,
+            instance_id=instance_id,
+            target_freq_hz=target_freq_hz,
+            target_temp_c=target_temp_c,
+        )
+        valid_stage = None
+        if stage_id is not None:
+            all_ids = {st.id for st in def_obj.design.chain.stages}
+            if def_obj.design.chain.antenna is not None:
+                all_ids.add(def_obj.design.chain.antenna.id)
+            if def_obj.design.chain.adc is not None:
+                all_ids.add(def_obj.design.chain.adc.id)
+            if stage_id in all_ids:
+                valid_stage = stage_id
+
         if s_slot.drilled_member_slot_id and s_slot.drilled_member_slot_id in self.slots:
             m_slot = self.slots[s_slot.drilled_member_slot_id]
             m_slot.doc = def_obj.design
             m_slot.undo_stack.clear()
             m_slot.redo_stack.clear()
-            m_slot.selected_stage_id = None
+            m_slot.selected_stage_id = valid_stage
             m_slot.parent_definition_id = definition_id
             m_slot.parent_suite_slot_id = suite_slot_id
             m_slot.suite_drill_context = drill_ctx
@@ -3156,12 +3246,540 @@ class WorkbenchSession:
                 source_origin="file",
                 evaluate=evaluate,
             )
+            m_slot.selected_stage_id = valid_stage
             m_slot.parent_suite_slot_id = suite_slot_id
             m_slot.parent_definition_id = definition_id
             m_slot.suite_drill_context = drill_ctx
             s_slot.drilled_member_slot_id = m_slot.slot_id
         s_slot.drilled_definition_id = definition_id
         return m_slot
+
+    def create_new_suite(self, suite: SystemSuite, *, evaluate: bool = True) -> OpenSuiteSlot:
+        """Create and open a new SystemSuite draft in the session."""
+        return self.open_suite(suite, saved_checkpoint=None, evaluate=evaluate)
+
+    def set_suite_active_context(
+        self,
+        slot_id: str,
+        *,
+        case_id: str | None = None,
+        service_id: str | None = None,
+    ) -> OpenSuiteSlot:
+        """Update selected case/service context on an OpenSuiteSlot and refresh linked drill context."""
+        sl = self.suite_slots[slot_id]
+        if case_id is not None:
+            sl.active_case_id = case_id
+            if service_id is None:
+                sl.active_service_id = next(
+                    (s.service_id for s in sl.suite.brief.services if s.case_id == case_id),
+                    sl.active_service_id,
+                )
+        if service_id is not None:
+            sl.active_service_id = service_id
+        self._sync_drilled_member_from_suite(sl)
+        return sl
+
+    def import_design_into_suite_slot(
+        self,
+        suite_slot_id: str,
+        source: Path | str,
+        *,
+        definition_id: str,
+        label: str | None = None,
+        workspace_root: Path | str | None = None,
+        source_dir: Path | str | None = None,
+        create_instance: bool = True,
+        instance_id: str | None = None,
+        native_plane_id: str | None = None,
+        direct_map_to_plane_id: str | None = None,
+    ) -> OpenSuiteSlot:
+        """Import a .corede.json file/text into a suite slot as an embedded definition (+ optional instance/interface)."""
+        def_obj, unres = import_design_into_suite(
+            source,
+            definition_id=definition_id,
+            label=label,
+            workspace_root=workspace_root,
+            source_dir=source_dir,
+        )
+
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            new_designs = [*suite.designs, def_obj]
+            new_unres = [*suite.unresolved_assets, *unres]
+            new_insts = list(suite.instances)
+            new_ifaces = list(suite.interfaces)
+            if create_instance:
+                iid = instance_id or f"inst_{definition_id}"
+                n_plane = native_plane_id or (
+                    suite.brief.physical_planes[0].plane_id if suite.brief.physical_planes else "p_native"
+                )
+                new_insts.append(
+                    ReceiverInstance(
+                        instance_id=iid,
+                        definition_id=definition_id,
+                        label=label or def_obj.label,
+                        native_plane_id=n_plane,
+                    )
+                )
+                ifid = f"if_{iid}"
+                corr = {n_plane: direct_map_to_plane_id} if direct_map_to_plane_id else {}
+                new_ifaces.append(
+                    SystemInterface(
+                        interface_id=ifid,
+                        label=f"{iid} RF Input",
+                        target_instance_id=iid,
+                        direct_plane_correspondence=corr,
+                    )
+                )
+            return suite.model_copy(
+                update={
+                    "designs": new_designs,
+                    "unresolved_assets": new_unres,
+                    "instances": new_insts,
+                    "interfaces": new_ifaces,
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def embed_design_slot_into_suite(
+        self,
+        suite_slot_id: str,
+        design_slot_id: str,
+        *,
+        definition_id: str,
+        label: str | None = None,
+        create_instance: bool = True,
+        instance_id: str | None = None,
+        native_plane_id: str | None = None,
+        direct_map_to_plane_id: str | None = None,
+    ) -> OpenSuiteSlot:
+        """Embed a deep copy of an open DesignDocument slot into an open SystemSuite."""
+        d_slot = self.slots[design_slot_id]
+        doc_copy = d_slot.doc.model_copy(deep=True)
+        def_obj = ReceiverDefinition(
+            definition_id=definition_id,
+            label=label or doc_copy.name,
+            design=doc_copy,
+        )
+
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            new_insts = list(suite.instances)
+            new_ifaces = list(suite.interfaces)
+            if create_instance:
+                iid = instance_id or f"inst_{definition_id}"
+                n_plane = native_plane_id or (
+                    suite.brief.physical_planes[0].plane_id if suite.brief.physical_planes else "p_native"
+                )
+                new_insts.append(
+                    ReceiverInstance(
+                        instance_id=iid,
+                        definition_id=definition_id,
+                        label=label or def_obj.label,
+                        native_plane_id=n_plane,
+                    )
+                )
+                corr = {n_plane: direct_map_to_plane_id} if direct_map_to_plane_id else {}
+                new_ifaces.append(
+                    SystemInterface(
+                        interface_id=f"if_{iid}",
+                        label=f"{iid} RF Input",
+                        target_instance_id=iid,
+                        direct_plane_correspondence=corr,
+                    )
+                )
+            return suite.model_copy(
+                update={
+                    "designs": [*suite.designs, def_obj],
+                    "instances": new_insts,
+                    "interfaces": new_ifaces,
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def apply_joint_crossover_move(
+        self,
+        suite_slot_id: str,
+        *,
+        service_id: str,
+        from_allocation_id: str,
+        to_allocation_id: str,
+        new_seam_freq_hz: float,
+        new_from_priority: int | None = None,
+        new_to_priority: int | None = None,
+        handoff_id: str | None = None,
+    ) -> OpenSuiteSlot:
+        """Atomically move a crossover seam across both adjacent allocations and the Handoff in one undo step."""
+        sl = self.suite_slots[suite_slot_id]
+        seam_hz = float(new_seam_freq_hz)
+
+        def _build(suite: SystemSuite) -> SystemSuite:
+            new_allocs = []
+            for a in suite.allocations:
+                if a.allocation_id == from_allocation_id:
+                    ivs = list(a.eligible_intervals_hz)
+                    ivs[-1] = FreqIntervalHz(f_min_hz=ivs[-1].f_min_hz, f_max_hz=seam_hz)
+                    upd: dict[str, Any] = {"eligible_intervals_hz": ivs}
+                    if new_from_priority is not None:
+                        upd["priority"] = int(new_from_priority)
+                    new_allocs.append(a.model_copy(update=upd))
+                elif a.allocation_id == to_allocation_id:
+                    ivs = list(a.eligible_intervals_hz)
+                    ivs[0] = FreqIntervalHz(f_min_hz=seam_hz, f_max_hz=ivs[0].f_max_hz)
+                    upd = {"eligible_intervals_hz": ivs}
+                    if new_to_priority is not None:
+                        upd["priority"] = int(new_to_priority)
+                    new_allocs.append(a.model_copy(update=upd))
+                else:
+                    new_allocs.append(a)
+
+            new_handoffs = []
+            updated_ho = False
+            for h in suite.handoffs:
+                if (
+                    (handoff_id is not None and h.handoff_id == handoff_id)
+                    or (
+                        handoff_id is None
+                        and h.service_id == service_id
+                        and h.from_allocation_id == from_allocation_id
+                        and h.to_allocation_id == to_allocation_id
+                    )
+                ):
+                    new_handoffs.append(h.model_copy(update={"seam_freq_hz": seam_hz}))
+                    updated_ho = True
+                else:
+                    new_handoffs.append(h)
+            if not updated_ho:
+                new_handoffs.append(
+                    Handoff(
+                        handoff_id=handoff_id or f"ho_{uuid.uuid4().hex[:8]}",
+                        service_id=service_id,
+                        seam_freq_hz=seam_hz,
+                        from_allocation_id=from_allocation_id,
+                        to_allocation_id=to_allocation_id,
+                    )
+                )
+            return suite.model_copy(update={"allocations": new_allocs, "handoffs": new_handoffs})
+
+        cand = _build(sl.suite)
+        preview = preview_routing_edit(sl.suite, cand, service_ids=[service_id])
+        if not preview.valid:
+            raise ValueError("; ".join(iss.message for iss in preview.blocking_issues))
+        return self.update_suite(suite_slot_id, lambda _s: cand)
+
+    def upsert_suite_power_entry(
+        self,
+        suite_slot_id: str,
+        entry: ChassisPowerEntry,
+        *,
+        auto_compute_basis: bool = True,
+    ) -> OpenSuiteSlot:
+        """Add or update a ChassisPowerEntry, optionally binding its current basis_revision."""
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            e_eff = entry
+            if auto_compute_basis:
+                rev = compute_power_basis_revision(
+                    suite,
+                    boundary_id=entry.boundary_id,
+                    config_id=entry.config_id,
+                    scope_kind=entry.scope_kind,
+                    owner_id=entry.owner_id,
+                    covered_owner_ids=entry.covered_owner_ids,
+                    condition_ids=entry.condition_ids,
+                )
+                e_eff = entry.model_copy(update={"basis_revision": rev})
+            entries = [x for x in suite.verification_inputs.chassis_power_entries if x.entry_id != e_eff.entry_id]
+            entries.append(e_eff)
+            return suite.model_copy(
+                update={
+                    "verification_inputs": suite.verification_inputs.model_copy(
+                        update={"chassis_power_entries": entries}
+                    )
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def delete_suite_power_entry(self, suite_slot_id: str, entry_id: str) -> OpenSuiteSlot:
+        return self.update_suite(
+            suite_slot_id,
+            lambda s: s.model_copy(
+                update={
+                    "verification_inputs": s.verification_inputs.model_copy(
+                        update={
+                            "chassis_power_entries": [
+                                x for x in s.verification_inputs.chassis_power_entries if x.entry_id != entry_id
+                            ]
+                        }
+                    )
+                }
+            ),
+        )
+
+    def revalidate_suite_power_entry(self, suite_slot_id: str, entry_id: str, *, note: str) -> OpenSuiteSlot:
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            out = []
+            for x in suite.verification_inputs.chassis_power_entries:
+                if x.entry_id == entry_id:
+                    rev = compute_power_basis_revision(
+                        suite,
+                        boundary_id=x.boundary_id,
+                        config_id=x.config_id,
+                        scope_kind=x.scope_kind,
+                        owner_id=x.owner_id,
+                        covered_owner_ids=x.covered_owner_ids,
+                        condition_ids=x.condition_ids,
+                    )
+                    out.append(x.model_copy(update={"basis_revision": rev, "revalidation_note": note}))
+                else:
+                    out.append(x)
+            return suite.model_copy(
+                update={
+                    "verification_inputs": suite.verification_inputs.model_copy(
+                        update={"chassis_power_entries": out}
+                    )
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def upsert_suite_window_observation(
+        self,
+        suite_slot_id: str,
+        obs: WindowObservation,
+        *,
+        auto_compute_basis: bool = True,
+    ) -> OpenSuiteSlot:
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            o_eff = obs
+            if auto_compute_basis:
+                rev = compute_window_basis_revision(
+                    suite,
+                    instance_id=obs.instance_id,
+                    interface_id=obs.interface_id,
+                    config_id=obs.config_id,
+                    plane_id=obs.plane_id,
+                    criterion=obs.criterion,
+                    acquisition_setting=obs.acquisition_setting,
+                    condition_ids=obs.condition_ids,
+                )
+                o_eff = obs.model_copy(update={"basis_revision": rev})
+            items = [x for x in suite.verification_inputs.window_observations if x.observation_id != o_eff.observation_id]
+            items.append(o_eff)
+            return suite.model_copy(
+                update={
+                    "verification_inputs": suite.verification_inputs.model_copy(
+                        update={"window_observations": items}
+                    )
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def delete_suite_window_observation(self, suite_slot_id: str, observation_id: str) -> OpenSuiteSlot:
+        return self.update_suite(
+            suite_slot_id,
+            lambda s: s.model_copy(
+                update={
+                    "verification_inputs": s.verification_inputs.model_copy(
+                        update={
+                            "window_observations": [
+                                x for x in s.verification_inputs.window_observations if x.observation_id != observation_id
+                            ]
+                        }
+                    )
+                }
+            ),
+        )
+
+    def revalidate_suite_window_observation(self, suite_slot_id: str, observation_id: str, *, note: str) -> OpenSuiteSlot:
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            out = []
+            for x in suite.verification_inputs.window_observations:
+                if x.observation_id == observation_id:
+                    rev = compute_window_basis_revision(
+                        suite,
+                        instance_id=x.instance_id,
+                        interface_id=x.interface_id,
+                        config_id=x.config_id,
+                        plane_id=x.plane_id,
+                        criterion=x.criterion,
+                        acquisition_setting=x.acquisition_setting,
+                        condition_ids=x.condition_ids,
+                    )
+                    out.append(x.model_copy(update={"basis_revision": rev, "revalidation_note": note}))
+                else:
+                    out.append(x)
+            return suite.model_copy(
+                update={
+                    "verification_inputs": suite.verification_inputs.model_copy(
+                        update={"window_observations": out}
+                    )
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def upsert_suite_joint_declaration(
+        self,
+        suite_slot_id: str,
+        decl: JointAcquisitionDeclaration,
+        *,
+        auto_compute_basis: bool = True,
+    ) -> OpenSuiteSlot:
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            d_eff = decl
+            if auto_compute_basis:
+                rev = compute_joint_acquisition_basis_revision(
+                    suite,
+                    case_id=decl.case_id,
+                    config_id=decl.config_id,
+                    path_pairs=decl.path_pairs,
+                    shared_resource_ids=decl.shared_resource_ids,
+                    condition_ids=decl.condition_ids,
+                )
+                d_eff = decl.model_copy(update={"basis_revision": rev})
+            items = [
+                x for x in suite.verification_inputs.joint_acquisition_declarations if x.declaration_id != d_eff.declaration_id
+            ]
+            items.append(d_eff)
+            return suite.model_copy(
+                update={
+                    "verification_inputs": suite.verification_inputs.model_copy(
+                        update={"joint_acquisition_declarations": items}
+                    )
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def delete_suite_joint_declaration(self, suite_slot_id: str, declaration_id: str) -> OpenSuiteSlot:
+        return self.update_suite(
+            suite_slot_id,
+            lambda s: s.model_copy(
+                update={
+                    "verification_inputs": s.verification_inputs.model_copy(
+                        update={
+                            "joint_acquisition_declarations": [
+                                x
+                                for x in s.verification_inputs.joint_acquisition_declarations
+                                if x.declaration_id != declaration_id
+                            ]
+                        }
+                    )
+                }
+            ),
+        )
+
+    def revalidate_suite_joint_declaration(self, suite_slot_id: str, declaration_id: str, *, note: str) -> OpenSuiteSlot:
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            out = []
+            for x in suite.verification_inputs.joint_acquisition_declarations:
+                if x.declaration_id == declaration_id:
+                    rev = compute_joint_acquisition_basis_revision(
+                        suite,
+                        case_id=x.case_id,
+                        config_id=x.config_id,
+                        path_pairs=x.path_pairs,
+                        shared_resource_ids=x.shared_resource_ids,
+                        condition_ids=x.condition_ids,
+                    )
+                    out.append(x.model_copy(update={"basis_revision": rev, "revalidation_note": note}))
+                else:
+                    out.append(x)
+            return suite.model_copy(
+                update={
+                    "verification_inputs": suite.verification_inputs.model_copy(
+                        update={"joint_acquisition_declarations": out}
+                    )
+                }
+            )
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    def attach_asset_to_suite_slot(
+        self,
+        suite_slot_id: str,
+        definition_id: str,
+        stage_id: str,
+        field_name: str,
+        raw_bytes: bytes,
+        filename: str,
+        *,
+        state_key: str | None = None,
+        evidence_origin: str = "unknown",
+        source: str | None = None,
+        note: str | None = None,
+    ) -> OpenSuiteSlot:
+        return self.update_suite(
+            suite_slot_id,
+            lambda s: attach_asset_to_suite_definition(
+                s,
+                definition_id=definition_id,
+                stage_id=stage_id,
+                field_name=field_name,
+                raw_bytes=raw_bytes,
+                filename=filename,
+                state_key=state_key,
+                evidence_origin=evidence_origin,  # type: ignore[arg-type]
+                source=source,
+                note=note,
+            ),
+        )
+
+    def repair_suite_interface_attachment(
+        self,
+        suite_slot_id: str,
+        interface_id: str,
+        *,
+        instance_id: str,
+        stage_id: str,
+        port: Literal["in", "out", "lo", "clk", "aux"] = "in",
+    ) -> OpenSuiteSlot:
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            new_ifaces = []
+            found = False
+            for ifc in suite.interfaces:
+                if ifc.interface_id == interface_id:
+                    found = True
+                    new_ifaces.append(
+                        ifc.model_copy(
+                            update={
+                                "target_instance_id": instance_id,
+                                "internal_attachment": InternalAttachment(
+                                    instance_id=instance_id,
+                                    stage_id=stage_id,
+                                    port=port,
+                                ),
+                                "unresolved_attachment": None,
+                            }
+                        )
+                    )
+                else:
+                    new_ifaces.append(ifc)
+            if not found:
+                raise KeyError(f"Unknown interface_id '{interface_id}'.")
+            return suite.model_copy(update={"interfaces": new_ifaces})
+
+        return self.update_suite(suite_slot_id, _apply)
+
+    @staticmethod
+    def parse_brief_table_rows(raw_text: str) -> list[dict[str, str]]:
+        """Parse pasted CSV or TSV specification rows into normalized dicts."""
+        txt = raw_text.strip()
+        if not txt:
+            return []
+        lines = [ln for ln in txt.splitlines() if ln.strip()]
+        delimiter = "\t" if "\t" in lines[0] else ","
+        reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delimiter)
+        if not reader.fieldnames:
+            return []
+        rows: list[dict[str, str]] = []
+        for row in reader:
+            cleaned = {str(k).strip().lower(): (str(v).strip() if v is not None else "") for k, v in row.items() if k}
+            if any(cleaned.values()):
+                rows.append(cleaned)
+        return rows
 
     def prepare_suite_save(self, slot_id: str) -> tuple[str, str, str]:
         """Prepare serialized JSON, filename, and exact authoring checkpoint for atomic save."""

@@ -252,6 +252,7 @@ class SuiteEvaluationRecord(BaseModel):
     effective_member_inputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
     member_eval_ids: dict[str, list[str]] = Field(default_factory=dict)
     observation_digests: list[dict[str, Any]] = Field(default_factory=list)
+    observation_ledger: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     export_context: SuiteExportContext | None = None
 
@@ -1261,6 +1262,12 @@ def evaluate_suite(
             ac_status = ComplianceStatus.PASS
             ac_reason = "All required service centers have an active primary route."
 
+        rt_sum = routing_summaries[svc.service_id]
+        ac_next = (
+            "Add or extend primary Allocation(s) to close uncovered gaps."
+            if rt.has_uncovered
+            else ("Resolve interface availability, instance mode, or broken attachments." if rt.has_unresolved else "All centers allocated.")
+        )
         _add_row(
             SuiteComplianceRow(
                 row_id=f"builtin:{svc.service_id}:allocated_centers",
@@ -1274,12 +1281,24 @@ def evaluate_suite(
                 status=ac_status,
                 reason=ac_reason,
                 qualification="supported" if ac_status != ComplianceStatus.UNEVALUATED else "incomplete",
+                details={
+                    "selected_spans": rt_sum.selected_spans,
+                    "uncovered_spans": rt_sum.uncovered_spans,
+                    "unresolved_spans": rt_sum.unresolved_spans,
+                    "seams": rt_sum.seams,
+                    "next_action": ac_next,
+                },
             ),
             case.role,
         )
 
         if svc.window_spec is not None:
             w_st, w_rsn, w_refs, w_det = _evaluate_window_for_service(snap, case, svc, rt, cfg_id)
+            w_det["next_action"] = (
+                "Record or revalidate a full-path WindowObservation covering pending centers and conditions."
+                if w_st == ComplianceStatus.UNEVALUATED
+                else ("Inspect excluded window intervals." if w_st == ComplianceStatus.FAIL else "Window support established.")
+            )
             _add_row(
                 SuiteComplianceRow(
                     row_id=f"builtin:{svc.service_id}:instantaneous_window",
@@ -1384,7 +1403,11 @@ def evaluate_suite(
                     reason=req.reason,
                     qualification="incomplete",
                     evidence_refs=[req.source_ref] if req.source_ref else [],
-                    details={"scope_description": req.scope_description},
+                    details={
+                        "scope_description": req.scope_description,
+                        "source_ref": req.source_ref,
+                        "next_action": req.verification_method_note or req.reason,
+                    },
                 ),
                 c_role,
             )
@@ -1436,6 +1459,11 @@ def evaluate_suite(
                             "missing_upper_owners": sorted({o for s in p_sums for o in s.missing_upper_owners}),
                             "unresolved_owners": sorted({o for s in p_sums for o in s.unresolved_owners}),
                             "has_conflict": any(s.has_conflict for s in p_sums),
+                            "next_action": (
+                                "Supply admissible upper bounds for missing owners or resolve conflicting entries."
+                                if p_st == ComplianceStatus.UNEVALUATED
+                                else ("Reduce chassis power or verify lower-bound measurement." if p_st == ComplianceStatus.FAIL else "Chassis power limit satisfied.")
+                            ),
                         },
                     ),
                     group_role,  # type: ignore[arg-type]
@@ -1511,6 +1539,33 @@ def evaluate_suite(
             has_any_admissible = False
             used_estimated = False
             open_reasons: list[str] = []
+            inadmissible_pairs: list[dict[str, Any]] = []
+            total_inadmissible_count = 0
+            plane_unmapped_instances: set[str] = set()
+
+            def _rec_inadm(
+                freq_hz: float,
+                temp_c: float | None,
+                inst_id: str | None,
+                iface_id: str | None,
+                status_s: str,
+                reason_s: str,
+                plane_ok_flag: bool,
+            ) -> None:
+                nonlocal total_inadmissible_count
+                total_inadmissible_count += 1
+                if len(inadmissible_pairs) < 50:
+                    inadmissible_pairs.append(
+                        {
+                            "freq_hz": freq_hz,
+                            "temp_c": temp_c,
+                            "instance_id": inst_id,
+                            "interface_id": iface_id,
+                            "status": status_s,
+                            "reason": reason_s,
+                            "plane_mapped": plane_ok_flag,
+                        }
+                    )
 
             worst_val: float | None = None
             worst_margin: float | None = None
@@ -1529,6 +1584,9 @@ def evaluate_suite(
                     if pc.mandatory:
                         has_missing_mandatory = True
                         open_reasons.append(f"Route {pc.owner_status} at {pc.freq_hz:.3f} Hz.")
+                        _rec_inadm(
+                            pc.freq_hz, None, None, None, f"route_{pc.owner_status}", f"Route {pc.owner_status}", False
+                        )
                     for tc in case.sampled_temp_corners_c:
                         traces_by_temp[float(tc)].append(
                             SuiteSamplePointRecord(
@@ -1545,8 +1603,18 @@ def evaluate_suite(
                 plane_ok = _plane_maps_to_service(pc.owner_instance_id, pc.owner_interface_id, svc)
                 if not plane_ok and pc.mandatory:
                     has_plane_mismatch = True
+                    plane_unmapped_instances.add(pc.owner_instance_id)
                     open_reasons.append(
                         f"Instance '{pc.owner_instance_id}' native plane does not map directly to '{svc.required_plane_id}'."
+                    )
+                    _rec_inadm(
+                        pc.freq_hz,
+                        None,
+                        pc.owner_instance_id,
+                        pc.owner_interface_id,
+                        "plane_unmapped",
+                        f"Native plane does not map directly to '{svc.required_plane_id}'.",
+                        False,
                     )
 
                 bundle = bundles[pc.owner_instance_id]
@@ -1556,6 +1624,15 @@ def evaluate_suite(
                     if sp is None:
                         if pc.mandatory:
                             has_missing_mandatory = True
+                            _rec_inadm(
+                                pc.freq_hz,
+                                tc_f,
+                                pc.owner_instance_id,
+                                pc.owner_interface_id,
+                                "missing",
+                                "Sample missing.",
+                                plane_ok,
+                            )
                         traces_by_temp[tc_f].append(
                             SuiteSamplePointRecord(
                                 freq_hz=pc.freq_hz,
@@ -1591,6 +1668,9 @@ def evaluate_suite(
                     if sp.status == "invalid":
                         has_invalid = True
                         open_reasons.append(sp.reason)
+                        _rec_inadm(
+                            pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True
+                        )
                         continue
 
                     # Check admissibility
@@ -1598,11 +1678,23 @@ def evaluate_suite(
                         if pc.mandatory:
                             has_missing_mandatory = True
                             open_reasons.append(sp.reason)
+                            _rec_inadm(
+                                pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True
+                            )
                         continue
                     if sp.is_estimated and not req.admit_estimated:
                         if pc.mandatory:
                             has_missing_mandatory = True
                             open_reasons.append("Estimated inputs not admitted by requirement.")
+                            _rec_inadm(
+                                pc.freq_hz,
+                                tc_f,
+                                pc.owner_instance_id,
+                                pc.owner_interface_id,
+                                "estimated_not_admitted",
+                                "Estimated inputs not admitted by requirement.",
+                                True,
+                            )
                         continue
 
                     assert sp.value is not None
@@ -1662,6 +1754,21 @@ def evaluate_suite(
                 rsn = f"{req.metric} meets {req.limit:.3g} {unit} across all required coordinates and corners."
 
             ev_ids = sorted({eid for b in bundles.values() for eid in b.member_eval_ids.values() if eid})
+            req_scope_str = ", ".join(f"{lo / 1e6:g}–{hi / 1e6:g} MHz" for lo, hi in scope_ivs)
+            corners_str = ", ".join(f"{t:+g} C" for t in case.sampled_temp_corners_c) or "none"
+            st_next_action = (
+                "Confirm physical plane correspondence or supply an upstream transfer model."
+                if plane_unmapped_instances
+                else (
+                    "Inspect member block evidence/extrapolation or stage ratings at the inadmissible coordinates."
+                    if total_inadmissible_count > 0
+                    else (
+                        "Open member workbench at the limiting frequency and corner to refine gain/NF/IIP3."
+                        if st == ComplianceStatus.FAIL
+                        else "All required coordinates and corners satisfied."
+                    )
+                )
+            )
             _add_row(
                 SuiteComplianceRow(
                     row_id=req.requirement_id,
@@ -1685,6 +1792,14 @@ def evaluate_suite(
                     limiting_freq_hz=lim_f,
                     limiting_temp_c=lim_t,
                     member_eval_ids=ev_ids,
+                    details={
+                        "required_scope_summary": f"{req_scope_str} @ {corners_str} (plane={svc.required_plane_id})",
+                        "evaluated_scope_summary": f"{len(plan.coordinates)} coords x {len(case.sampled_temp_corners_c)} corners",
+                        "inadmissible_pairs": inadmissible_pairs,
+                        "total_inadmissible_count": total_inadmissible_count,
+                        "plane_unmapped_instances": sorted(plane_unmapped_instances),
+                        "next_action": st_next_action,
+                    },
                 ),
                 case.role,
             )
@@ -2085,6 +2200,78 @@ def evaluate_suite(
         solver_code_revision=solver_rev,
     )
 
+    all_eval_rows = [*gov_rows, *diag_rows, *exp_rows]
+    obs_ledger: list[dict[str, Any]] = []
+    for o in sorted(snap.verification_inputs.window_observations, key=lambda x: x.observation_id):
+        exp_rev = compute_window_basis_revision(
+            snap,
+            instance_id=o.instance_id,
+            interface_id=o.interface_id,
+            config_id=o.config_id,
+            plane_id=o.plane_id,
+            criterion=o.criterion,
+            acquisition_setting=o.acquisition_setting,
+            condition_ids=o.condition_ids,
+        )
+        obs_ledger.append(
+            {
+                "id": o.observation_id,
+                "kind": "window",
+                "origin": o.origin,
+                "source_ref": o.source_ref,
+                "scope_summary": f"{o.instance_id}/{o.interface_id} @ {o.plane_id} ({o.support_mode})",
+                "freshness": "fresh" if o.basis_revision == exp_rev else "stale",
+                "basis_revision": o.basis_revision,
+                "expected_basis_revision": exp_rev,
+                "used_by_rows": [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs],
+            }
+        )
+    for p in sorted(snap.verification_inputs.chassis_power_entries, key=lambda x: x.entry_id):
+        exp_rev = compute_power_basis_revision(
+            snap,
+            boundary_id=p.boundary_id,
+            config_id=p.config_id,
+            scope_kind=p.scope_kind,
+            owner_id=p.owner_id,
+            covered_owner_ids=p.covered_owner_ids,
+            condition_ids=p.condition_ids,
+        )
+        obs_ledger.append(
+            {
+                "id": p.entry_id,
+                "kind": "power",
+                "origin": p.origin,
+                "source_ref": p.source_ref,
+                "scope_summary": f"{p.owner_id or p.scope_kind} ({p.bound_kind}, cfg={p.config_id})",
+                "freshness": "fresh" if p.basis_revision == exp_rev else "stale",
+                "basis_revision": p.basis_revision,
+                "expected_basis_revision": exp_rev,
+                "used_by_rows": [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs],
+            }
+        )
+    for j in sorted(snap.verification_inputs.joint_acquisition_declarations, key=lambda x: x.declaration_id):
+        exp_rev = compute_joint_acquisition_basis_revision(
+            snap,
+            case_id=j.case_id,
+            config_id=j.config_id,
+            path_pairs=j.path_pairs,
+            shared_resource_ids=j.shared_resource_ids,
+            condition_ids=j.condition_ids,
+        )
+        obs_ledger.append(
+            {
+                "id": j.declaration_id,
+                "kind": "joint_acq",
+                "origin": j.origin,
+                "source_ref": j.source_ref,
+                "scope_summary": f"{j.case_id} ({j.outcome}, cfg={j.config_id})",
+                "freshness": "fresh" if j.basis_revision == exp_rev else "stale",
+                "basis_revision": j.basis_revision,
+                "expected_basis_revision": exp_rev,
+                "used_by_rows": [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs],
+            }
+        )
+
     return SuiteEvaluationRecord(
         suite_id=snap.suite_id,
         lineage_id=snap.lineage_id,
@@ -2106,5 +2293,6 @@ def evaluate_suite(
         effective_member_inputs=effective_member_inputs,
         member_eval_ids={k: sorted(set(v)) for k, v in sorted(all_member_eval_ids.items())},
         observation_digests=obs_digests,
+        observation_ledger=obs_ledger,
         warnings=sorted(set(warnings)),
     )

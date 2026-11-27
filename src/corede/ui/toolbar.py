@@ -25,7 +25,10 @@ class WorkbenchUIContext:
 
     session: WorkbenchSession
     workspace_io: WorkspaceDirManager | None = None
-    active_workspace: str = "design"
+    ui_mode: Literal["hub", "suite", "standalone"] = "hub"
+    suite_tab: Literal["brief", "system", "receivers", "evaluate", "review"] = "evaluate"
+    receiver_tab: Literal["design", "optimize", "audits", "coherence", "signoff"] = "design"
+    active_workspace: str = "hub"
     syncing_controls: bool = False
     refresh_hooks: list[Callable[[], None]] = field(default_factory=list)
     suite_status_refreshers: list[Callable[[], None]] = field(default_factory=list)
@@ -39,8 +42,11 @@ class WorkbenchUIContext:
     on_ensure_domain_async: Callable[[str, str], str | None] = lambda sid, dom: None
     on_refresh_display: Callable[[], None] = lambda: None
     on_open_new_design: Callable[[], None] = lambda: None
+    on_open_new_suite: Callable[[], None] = lambda: None
+    on_go_hub: Callable[[], None] = lambda: None
     on_open_file_dialog: Callable[[], None] = lambda: None
     on_open_workspace_picker: Callable[[], None] = lambda: None
+    on_commit_prepared_open: Callable[[dict[str, Any], str | None], None] = lambda p, rp: None
     on_save_active_slot: Callable[[], None] = lambda: None
     on_save_suite_as: Callable[[], None] = lambda: None
     on_rename_suite_slot: Callable[[], None] = lambda: None
@@ -53,6 +59,8 @@ class WorkbenchUIContext:
     on_redo: Callable[[], None] = lambda: None
     on_select_stage: Callable[[str | None, bool], None] = lambda sid, rev: None
     on_switch_workspace: Callable[[str], None] = lambda ws: None
+    on_switch_suite_tab: Callable[[str], None] = lambda st: None
+    on_focus_suite_object: Callable[[str, dict[str, Any]], None] = lambda target, meta: None
     on_download_report: Callable[[], None] = lambda: None
     on_schedule_suite_eval: Callable[[str], None] = lambda sid: None
     on_drill_into_suite_member: Callable[[str, str], None] = lambda sid, did: None
@@ -100,8 +108,12 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         "bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap border-b border-slate-700"
     ):
         with ui.row().classes("items-center gap-2"):
-            ui.icon("radar", size="sm").classes("text-sky-400")
-            ui.label("corede").classes("text-base font-bold tracking-tight")
+            ui.button(icon="home", on_click=ctx.on_go_hub).props("flat color=sky-4 dense round size=sm").tooltip(
+                "Project Hub"
+            )
+            ui.label("corede").classes("text-base font-bold tracking-tight cursor-pointer").on(
+                "click", lambda _: ctx.on_go_hub()
+            )
             ui.label("Coherent RF Workbench").classes("text-xs text-slate-300 hidden md:inline")
             if ctx.workspace_io is not None:
                 ui.badge(f"WS: {ctx.workspace_io.root.name}", color="teal").props("dense outline").tooltip(
@@ -109,6 +121,9 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                 )
 
         with ui.row().classes("items-center gap-1.5 flex-wrap"):
+            ui.button("New SystemSuite", icon="hub", on_click=ctx.on_open_new_suite).props(
+                "unelevated color=indigo dense size=sm no-caps"
+            )
             ui.button("New Design", icon="add_circle", on_click=ctx.on_open_new_design).props(
                 "unelevated color=primary dense size=sm no-caps"
             )
@@ -166,37 +181,16 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             dest = (sl_active.workspace_rel_path or sl_active.source_filename or "unsaved design") if sl_active else ""
             save_btn.tooltip(f"Save standalone design -> {dest}" if dest else "Save active design")
 
+        standalone_slots = [(sid, sl) for sid, sl in session.slots.items() if not sl.parent_suite_slot_id]
+        if not standalone_slots and not session.suite_slots:
+            return
         with ui.row().classes(
             "w-full items-center gap-1.5 px-2 py-1 bg-white border border-slate-200 rounded shadow-xs flex-wrap"
         ):
-            ui.label("Open Designs:").classes("text-[11px] font-semibold text-slate-500 mr-1")
-            if not session.slots:
-                ui.label("None — click New Design, Presets, or Open File.").classes("text-xs text-slate-500")
-                return
-            for sid, sl in session.slots.items():
-                is_act = sid == session.active_slot_id
-                lbl = session.slot_display_label(sl)
-                btn_cls = "bg-blue-600 text-white" if is_act else "bg-slate-100 text-slate-800 hover:bg-slate-200"
-                with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {btn_cls}"):
-                    ui.button(
-                        lbl,
-                        on_click=lambda s=sid: ctx.on_activate_slot(s, True),
-                    ).props("flat dense size=sm no-caps").classes(
-                        "text-white font-semibold" if is_act else "text-slate-800"
-                    )
-                    if sl.is_evaluating:
-                        ui.spinner(size="xs", color="white" if is_act else "primary")
-                    elif sl.result_stale:
-                        ui.icon("schedule", size="xs").tooltip("Evaluation pending")
-                    ui.button(
-                        icon="close",
-                        on_click=lambda s=sid: ctx.on_confirm_close_slot(s),
-                    ).props("flat dense round size=xs").classes("text-white/80" if is_act else "text-slate-500")
-
             if session.suite_slots:
-                ui.label("Suites:").classes("text-[11px] font-semibold text-indigo-700 ml-2 mr-1")
+                ui.label("Suites:").classes("text-[11px] font-semibold text-indigo-700 mr-1")
                 for ssid, ssl in session.suite_slots.items():
-                    is_s_act = ssid == session.active_suite_slot_id
+                    is_s_act = ctx.ui_mode == "suite" and ssid == session.active_suite_slot_id
                     s_lbl = f"{ssl.suite.name}{' •' if ssl.is_dirty else ''}"
                     s_cls = "bg-indigo-600 text-white" if is_s_act else "bg-indigo-50 text-indigo-900 hover:bg-indigo-100"
                     dest_tip = ssl.workspace_rel_path or ssl.source_filename or "Unsaved suite draft"
@@ -216,38 +210,129 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                             on_click=lambda s=ssid: ctx.on_confirm_close_suite_slot(s),
                         ).props("flat dense round size=xs").classes("text-white/80" if is_s_act else "text-indigo-700")
 
-            if sl_active is not None and sl_active.parent_suite_slot_id and sl_active.parent_definition_id:
-                ps_slot = session.suite_slots.get(sl_active.parent_suite_slot_id)
-                if ps_slot is not None:
-                    dctx = sl_active.suite_drill_context or {}
-                    aff = dctx.get("affected_instances") or [
-                        i.instance_id for i in ps_slot.suite.instances if i.definition_id == sl_active.parent_definition_id
-                    ]
-                    case_lbl = dctx.get("case_id") or "—"
-                    planes_lbl = ", ".join(dctx.get("planes") or []) or "—"
-                    svcs_info = dctx.get("services") or []
-                    cond_bits = []
-                    if svcs_info:
-                        s0 = svcs_info[0]
+            if standalone_slots:
+                ui.label("Standalone Designs:").classes("text-[11px] font-semibold text-slate-500 ml-1 mr-1")
+                for sid, sl in standalone_slots:
+                    is_act = ctx.ui_mode == "standalone" and sid == session.active_slot_id
+                    lbl = session.slot_display_label(sl)
+                    btn_cls = "bg-blue-600 text-white" if is_act else "bg-slate-100 text-slate-800 hover:bg-slate-200"
+                    with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {btn_cls}"):
+                        ui.button(
+                            lbl,
+                            on_click=lambda s=sid: ctx.on_activate_slot(s, True),
+                        ).props("flat dense size=sm no-caps").classes(
+                            "text-white font-semibold" if is_act else "text-slate-800"
+                        )
+                        if sl.is_evaluating:
+                            ui.spinner(size="xs", color="white" if is_act else "primary")
+                        elif sl.result_stale:
+                            ui.icon("schedule", size="xs").tooltip("Evaluation pending")
+                        ui.button(
+                            icon="close",
+                            on_click=lambda s=sid: ctx.on_confirm_close_slot(s),
+                        ).props("flat dense round size=xs").classes("text-white/80" if is_act else "text-slate-500")
+
+    @ui.refreshable
+    def scenario_bar() -> None:
+        if ctx.ui_mode == "hub":
+            return
+
+        if ctx.ui_mode == "suite":
+            s_slot = session.active_suite_slot
+            if s_slot is not None:
+                suite = s_slot.suite
+                case_opts = {c.case_id: f"{c.label} ({c.role}, {c.case_id})" for c in suite.brief.cases}
+                cur_cid = s_slot.active_case_id if s_slot.active_case_id in case_opts else (
+                    next(iter(case_opts), None)
+                )
+                svc_opts = {
+                    s.service_id: f"{s.label} ({s.service_id} · plane={s.required_plane_id})"
+                    for s in suite.brief.services
+                    if cur_cid is None or s.case_id == cur_cid
+                }
+                cur_sid = s_slot.active_service_id if s_slot.active_service_id in svc_opts else (
+                    next(iter(svc_opts), None)
+                )
+                with ui.row().classes(
+                    "w-full items-center gap-2 px-2 py-1 bg-indigo-50/70 border border-indigo-200 rounded shadow-xs flex-wrap"
+                ):
+                    ui.label("Project Context:").classes("text-[11px] font-bold text-indigo-900")
+                    if case_opts:
+                        ui.select(
+                            options=case_opts,
+                            value=cur_cid,
+                            label="Case",
+                            on_change=lambda e: (
+                                None
+                                if ctx.syncing_controls
+                                else (
+                                    session.set_suite_active_context(s_slot.slot_id, case_id=str(e.value)),
+                                    ctx.refresh_chrome(),
+                                    ctx.on_switch_suite_tab(ctx.suite_tab),
+                                )
+                            ),
+                        ).props("outlined dense").classes("min-w-[220px]")
+                    if svc_opts:
+                        ui.select(
+                            options=svc_opts,
+                            value=cur_sid,
+                            label="Service",
+                            on_change=lambda e: (
+                                None
+                                if ctx.syncing_controls
+                                else (
+                                    session.set_suite_active_context(s_slot.slot_id, service_id=str(e.value)),
+                                    ctx.refresh_chrome(),
+                                    ctx.on_switch_suite_tab(ctx.suite_tab),
+                                )
+                            ),
+                        ).props("outlined dense").classes("min-w-[240px]")
+                    if s_slot.last_record is not None:
+                        ui.badge(f"Run {s_slot.last_record.suite_run_id[:10]}", color="indigo").props("outline dense")
+                    if ctx.suite_tab == "receivers" and s_slot.drilled_definition_id:
+                        sl_m = session.active_slot
+                        dctx = (sl_m.suite_drill_context if sl_m is not None else None) or {}
+                        aff = dctx.get("affected_instances") or []
+                        req_p = dctx.get("required_plane_id") or "—"
+                        nat_p = dctx.get("native_plane_id") or "—"
+                        p_ok = bool(dctx.get("plane_mapped"))
+                        svcs_info = dctx.get("services") or []
+                        s0 = next((x for x in svcs_info if x.get("service_id") == cur_sid), svcs_info[0] if svcs_info else {})
+                        cond_bits = []
                         if s0.get("rbw_hz") is not None:
                             cond_bits.append(f"RBW={s0['rbw_hz']/1e3:.3g}kHz")
                         if s0.get("rtbw_hz") is not None:
                             cond_bits.append(f"RTBW={s0['rtbw_hz']/1e6:.3g}MHz")
                         if s0.get("ref_snr_db") is not None:
                             cond_bits.append(f"SNR={s0['ref_snr_db']}dB")
-                        if s0.get("linearity_mode") is not None:
-                            cond_bits.append(f"Lin={s0['linearity_mode']}")
-                    if dctx.get("temp_corners_c"):
-                        cond_bits.append(f"T={dctx['temp_corners_c']}°C")
-                    cond_str = f" | {' '.join(cond_bits)}" if cond_bits else ""
-                    ui.badge(
-                        f"Suite Member: {ps_slot.suite.name} › {sl_active.parent_definition_id} "
-                        f"(Instances: {', '.join(aff)} | Case: {case_lbl} | Plane: {planes_lbl}{cond_str})",
-                        color="indigo",
-                    ).props("outline dense").classes("ml-2")
+                        if dctx.get("temp_corners_c"):
+                            cond_bits.append(f"T={dctx['temp_corners_c']}°C")
+                        cond_str = f" | {' '.join(cond_bits)}" if cond_bits else ""
+                        ui.badge(
+                            f"Suite Member: {suite.name} › {s_slot.drilled_definition_id} "
+                            f"(Instances: {', '.join(aff) or 'none'} | Req Plane: {req_p} | Native: {nat_p}{cond_str})",
+                            color="indigo",
+                        ).props("outline dense")
+                        ui.badge(
+                            "DIRECT PLANE MATCH" if p_ok else "UNMAPPED PLANE (Non-Governing Upstream)",
+                            color="positive" if p_ok else "negative",
+                        ).props("dense")
 
-    @ui.refreshable
-    def scenario_bar() -> None:
+                        # Explicit mismatch alert if standalone saved RBW/RTBW differs from suite service
+                        if sl_m is not None and s0:
+                            mismatches = []
+                            if s0.get("rbw_hz") is not None and abs(float(sl_m.doc.scenario.rbw_hz) - float(s0["rbw_hz"])) > 1e-6:
+                                mismatches.append(f"standalone RBW={sl_m.doc.scenario.rbw_hz/1e3:.3g}kHz vs suite {s0['rbw_hz']/1e3:.3g}kHz")
+                            if s0.get("rtbw_hz") is not None and abs(float(sl_m.doc.scenario.rtbw_hz) - float(s0["rtbw_hz"])) > 1e-3:
+                                mismatches.append(f"standalone RTBW={sl_m.doc.scenario.rtbw_hz/1e6:.3g}MHz vs suite {s0['rtbw_hz']/1e6:.3g}MHz")
+                            if mismatches:
+                                ui.badge(
+                                    f"Standalone ladder uses saved scenario ({'; '.join(mismatches)})",
+                                    color="amber",
+                                ).props("dense outline")
+            if ctx.suite_tab != "receivers":
+                return
+
         sl = session.active_slot
         if sl is None:
             return
@@ -362,7 +447,12 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         with ui.row().classes(
             "w-full items-center gap-2 px-2 py-1.5 bg-white border border-slate-200 rounded shadow-xs flex-wrap"
         ):
-            ui.label("Operating Scenario & Corners:").classes("text-[11px] font-bold text-slate-700")
+            bar_title = (
+                "Member Saved Standalone Scenario (Local Ladder — Separate from Suite Verdict):"
+                if (ctx.ui_mode == "suite" and ctx.suite_tab == "receivers")
+                else "Operating Scenario & Corners:"
+            )
+            ui.label(bar_title).classes("text-[11px] font-bold text-slate-700")
             ui.select(
                 options={
                     "nominal": "Nominal Corner",

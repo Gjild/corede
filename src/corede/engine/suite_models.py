@@ -271,6 +271,8 @@ class SampledTargetRequirement(BaseModel):
     scope_intervals_hz: list[FreqIntervalHz] | None = None
     admit_estimated: bool = False
     measured_only: bool = False
+    source_text: str | None = None
+    verification_method_note: str | None = None
 
 
 class StaticHandoffRequirement(BaseModel):
@@ -292,6 +294,8 @@ class StaticHandoffRequirement(BaseModel):
     max_abs_step: float | None = Field(default=None, ge=0.0)
     admit_estimated: bool = False
     measured_only: bool = False
+    source_text: str | None = None
+    verification_method_note: str | None = None
 
     @model_validator(mode="after")
     def _validate_handoff_req(self) -> StaticHandoffRequirement:
@@ -318,6 +322,8 @@ class ChassisPowerRequirement(BaseModel):
     max_power_w: float = Field(ge=0.0)
     case_condition_scopes: dict[str, list[str]] = Field(min_length=1)
     measured_only: bool = False
+    source_text: str | None = None
+    verification_method_note: str | None = None
 
 
 class ExternalObligationRequirement(BaseModel):
@@ -335,6 +341,8 @@ class ExternalObligationRequirement(BaseModel):
     case_id: str | None = None
     service_id: str | None = None
     reason: str = Field(min_length=1)
+    source_text: str | None = None
+    verification_method_note: str | None = None
 
 
 SuiteRequirement = Annotated[
@@ -348,6 +356,56 @@ SuiteRequirement = Annotated[
 ]
 
 
+class SourceDocumentRef(BaseModel):
+    """Reference to an incoming specification or supporting source document."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    doc_id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    ref: str = Field(min_length=1)
+    revision: str | None = None
+    note: str | None = None
+
+
+class BriefClauseDraft(BaseModel):
+    """Unmapped or ambiguous incoming specification clause preserved on SuiteBrief."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    clause_id: str = Field(min_length=1)
+    source_ref: str | None = None
+    raw_text: str = Field(min_length=1)
+    proposed_method: str | None = None
+    ambiguity_note: str | None = None
+    status: Literal["unmapped", "needs_confirmation", "deferred"] = "unmapped"
+
+
+class DerivedAllocationRef(BaseModel):
+    """Derived receiver-level budget allocation traced back to a parent SuiteRequirement."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    allocation_ref_id: str = Field(min_length=1)
+    parent_requirement_id: str = Field(min_length=1)
+    target_definition_id: str | None = None
+    target_metric: str = Field(min_length=1)
+    allocated_limit: float | None = None
+    unit: str | None = None
+    rationale: str = ""
+
+
+class StageGroupMeta(BaseModel):
+    """Navigational/review grouping of stages within a ReceiverDefinition (zero solver impact)."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    group_id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    stage_ids: list[str] = Field(default_factory=list)
+    collapsed_default: bool = False
+
+
 class SuiteBrief(BaseModel):
     """Shared system-level brief frozen across architecture comparisons."""
 
@@ -355,11 +413,15 @@ class SuiteBrief(BaseModel):
 
     brief_id: str = Field(default_factory=lambda: f"brf_{uuid.uuid4().hex[:12]}", min_length=1)
     engineering_question: str | None = None
+    source_revision: str | None = None
+    source_documents: list[SourceDocumentRef] = Field(default_factory=list)
     physical_planes: list[PhysicalRFPlane] = Field(default_factory=list)
     chassis_boundary: ChassisBoundary | None = None
     cases: list[OperatingCase] = Field(default_factory=list)
     services: list[Service] = Field(default_factory=list)
     requirements: list[SuiteRequirement] = Field(default_factory=list)
+    unmapped_clauses: list[BriefClauseDraft] = Field(default_factory=list)
+    derived_allocations: list[DerivedAllocationRef] = Field(default_factory=list)
 
 
 class ReceiverDefinition(BaseModel):
@@ -371,6 +433,7 @@ class ReceiverDefinition(BaseModel):
     label: str = Field(min_length=1)
     design: DesignDocument
     native_input_plane_label: str = "antenna_available_input"
+    stage_groups: list[StageGroupMeta] = Field(default_factory=list)
 
 
 class ReceiverInstance(BaseModel):

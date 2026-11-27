@@ -553,6 +553,10 @@ def compute_suite_run_id(
     defs_by_id = {d.definition_id: d for d in suite.designs}
     brief_dump = suite.brief.model_dump(mode="python")
     brief_dump.pop("engineering_question", None)
+    brief_dump.pop("source_revision", None)
+    brief_dump.pop("source_documents", None)
+    brief_dump.pop("unmapped_clauses", None)
+    brief_dump.pop("derived_allocations", None)
     for c in brief_dump.get("cases", []):
         c.pop("label", None)
         for cond in c.get("conditions", []):
@@ -568,6 +572,8 @@ def compute_suite_run_id(
     for r in brief_dump.get("requirements", []):
         r.pop("label", None)
         r.pop("description", None)
+        r.pop("source_text", None)
+        r.pop("verification_method_note", None)
 
     payload = {
         "solver_code_revision": solver_code_revision,

@@ -50,9 +50,14 @@ def test_nicegui_root_tabs_stage_drawer_and_wizard(
             ) as client:
                 user = User(client)
                 try:
+                    from corede.designs.presets.sub6_baseline import get_presets
+                    first_preset = next(iter(get_presets().keys()))
                     await user.open("/")
+                    await user.should_see("New SystemSuite")
                     await user.should_see("New Design")
                     await user.should_see("Open File")
+                    await user.should_see(first_preset)
+                    user.find(kind=ui.button, content=first_preset).click()
                     await user.should_see("Design & Ladder")
                     await user.should_see("Optimize & Compare")
                     await user.should_see("RF Integrity Audits")

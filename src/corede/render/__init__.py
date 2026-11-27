@@ -23,7 +23,11 @@ from corede.render.plots import (
 )
 from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_limits
 from corede.render.suite_diagram import render_suite_svg
-from corede.render.suite_plots import plot_suite_chassis_power, plot_suite_sampled_metric
+from corede.render.suite_plots import (
+    plot_suite_chassis_power,
+    plot_suite_coverage_layers,
+    plot_suite_sampled_metric,
+)
 from corede.render.suite_report import generate_suite_report
 from corede.render.system_diagram import render_multichannel_system_svg, render_system_svg
 from corede.render.tables import (
@@ -64,6 +68,7 @@ __all__ = [
     "plot_sfdr_waterfall",
     "plot_spur_map",
     "plot_suite_chassis_power",
+    "plot_suite_coverage_layers",
     "plot_suite_sampled_metric",
     "plot_sweep_1d",
     "plot_sweep_2d",

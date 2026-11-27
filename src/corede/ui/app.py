@@ -18,8 +18,13 @@ from nicegui import background_tasks, run, ui
 
 from corede.designs.presets.sub6_baseline import get_presets
 from corede.engine import evaluate_design_with_details, evaluate_suite, import_legacy_workspace
+from corede.ui.project_hub import build_project_hub
 from corede.ui.session import OpenDesignSlot, WorkbenchSession
-from corede.ui.suite_overview import build_suite_workspace
+from corede.ui.suite_brief import build_suite_brief_workspace
+from corede.ui.suite_evaluate import build_suite_evaluate_workspace
+from corede.ui.suite_review import build_suite_review_workspace
+from corede.ui.suite_system import build_suite_system_workspace
+from corede.ui.suite_wizard import open_new_suite_wizard
 from corede.ui.tabs_audits import build_audits_workspace
 from corede.ui.tabs_coherence import build_coherence_workspace
 from corede.ui.tabs_design import EDITABLE_STAGE_FIELDS, build_design_workspace
@@ -115,11 +120,8 @@ def index() -> None:
         ws_io = WorkspaceDirManager(_ACTIVE_WORKSPACE_DIR)
 
     session = WorkbenchSession()
-    default_preset = next(iter(get_presets().keys()))
-    session.open_preset(default_preset, evaluate=True)
-
     page_client = ui.context.client
-    ctx = WorkbenchUIContext(session=session, workspace_io=ws_io, active_workspace="design")
+    ctx = WorkbenchUIContext(session=session, workspace_io=ws_io, ui_mode="hub", active_workspace="hub")
     drawer_content_ref: dict[str, Any] = {}
     drawer = ui.right_drawer(value=False, bordered=True).props("width=380").classes("bg-white p-3")
 
@@ -219,6 +221,13 @@ def index() -> None:
         slot = session.switch_slot(slot_id)
         if evaluate_if_needed and (slot.last_record is None or slot.result_stale):
             session.evaluate_slot_sync(slot_id)
+        if slot.parent_suite_slot_id and slot.parent_suite_slot_id in session.suite_slots:
+            ctx.ui_mode = "suite"
+            ctx.suite_tab = "receivers"
+            ctx.active_workspace = "suite_receivers"
+        else:
+            ctx.ui_mode = "standalone"
+            ctx.active_workspace = ctx.receiver_tab
         drawer.value = bool(slot.selected_stage_id)
         _refresh_all(rebuild_drawer=True)
 
@@ -248,23 +257,48 @@ def index() -> None:
                 if not committed:
                     return
                 ctx.refresh_chrome()
-                if ctx.active_workspace == "suite" and session.active_suite_slot_id == suite_slot_id:
-                    if ctx.suite_result_refreshers:
+                if ctx.ui_mode == "suite" and session.active_suite_slot_id == suite_slot_id:
+                    if ctx.suite_tab == "evaluate" and ctx.suite_result_refreshers:
                         for fn in ctx.suite_result_refreshers:
                             fn()
                     else:
-                        _refresh_all(rebuild_drawer=False)
+                        _refresh_active_workspace()
 
         background_tasks.create(_worker(), name=f"suite-eval-{suite_slot_id}")
 
     def _activate_suite_slot(suite_slot_id: str) -> None:
         session.switch_suite_slot(suite_slot_id)
-        ctx.on_switch_workspace("suite")
+        ctx.ui_mode = "suite"
+        if ctx.suite_tab not in ("brief", "system", "receivers", "evaluate", "review"):
+            ctx.suite_tab = "evaluate"
+        ctx.on_switch_suite_tab(ctx.suite_tab)
         _refresh_all(rebuild_drawer=False)
 
-    def _drill_into_suite_member(suite_slot_id: str, definition_id: str) -> None:
-        m_slot = session.drill_into_suite_member(suite_slot_id, definition_id, evaluate=False)
+    def _drill_into_suite_member(
+        suite_slot_id: str,
+        definition_id: str,
+        *,
+        case_id: str | None = None,
+        service_id: str | None = None,
+        instance_id: str | None = None,
+        target_freq_hz: float | None = None,
+        target_temp_c: float | None = None,
+    ) -> None:
+        m_slot = session.drill_into_suite_member(
+            suite_slot_id,
+            definition_id,
+            case_id=case_id,
+            service_id=service_id,
+            instance_id=instance_id,
+            target_freq_hz=target_freq_hz,
+            target_temp_c=target_temp_c,
+            evaluate=False,
+        )
         _schedule_slot_eval(m_slot.slot_id)
+        ctx.ui_mode = "suite"
+        ctx.suite_tab = "receivers"
+        ctx.receiver_tab = "design"
+        ctx.on_switch_suite_tab("receivers")
         ctx.on_switch_workspace("design")
         _refresh_all(rebuild_drawer=True)
 
@@ -297,6 +331,19 @@ def index() -> None:
             session,
             on_created=lambda sl: _activate_slot(sl.slot_id, False),
         )
+
+    def _open_new_suite() -> None:
+        open_new_suite_wizard(
+            session,
+            workspace_io=ctx.workspace_io,
+            on_created=lambda ssl: _activate_suite_slot(ssl.slot_id),
+        )
+
+    def _go_hub() -> None:
+        ctx.ui_mode = "hub"
+        ctx.active_workspace = "hub"
+        drawer.value = False
+        _refresh_all(rebuild_drawer=False)
 
     def _apply_prepared_open(prepared: dict[str, Any], *, ws_rel_path: str | None = None) -> None:
         res = session.commit_prepared_open(prepared, ws_rel_path=ws_rel_path)
@@ -658,8 +705,11 @@ def index() -> None:
     ctx.on_slot_mutated = _on_slot_mutated
     ctx.on_ensure_domain_async = _ensure_domain_async
     ctx.on_open_new_design = _open_new_design
+    ctx.on_open_new_suite = _open_new_suite
+    ctx.on_go_hub = _go_hub
     ctx.on_open_file_dialog = _open_file_dialog
     ctx.on_open_workspace_picker = _open_workspace_picker
+    ctx.on_commit_prepared_open = lambda prep, rel=None: _apply_prepared_open(prep, ws_rel_path=rel)
     ctx.on_save_active_slot = _save_active_slot
     ctx.on_save_suite_as = _save_suite_as
     ctx.on_rename_suite_slot = _rename_suite_slot
@@ -731,57 +781,164 @@ def index() -> None:
             except Exception:
                 pass
 
-        with ui.tabs(value="design").props(
-            "dense inline-label outside-arrows mobile-arrows align=left"
-        ).classes("w-full bg-white rounded shadow-sm") as ws_tabs:
-            tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart")
-            tab_optimize = ui.tab("optimize", label="Optimize & Compare", icon="compare_arrows")
-            tab_audits = ui.tab("audits", label="RF Integrity Audits", icon="shield")
-            tab_coherence = ui.tab("coherence", label="Coherence & Array", icon="radar")
-            tab_signoff = ui.tab("signoff", label="Sign-Off & Export", icon="verified")
-            tab_suite = ui.tab("suite", label="SystemSuite Overview", icon="hub")
+        # Mode 1: Clean Project Hub
+        hub_panel = ui.column().classes("w-full")
+        with hub_panel:
+            ctx.workspace_refreshers["hub"] = build_project_hub(ctx)
 
-        tab_map = {
-            "design": tab_design,
-            "optimize": tab_optimize,
-            "audits": tab_audits,
-            "coherence": tab_coherence,
-            "signoff": tab_signoff,
-            "suite": tab_suite,
-        }
+        # Mode 2: SystemSuite 5-Workspace Project Shell (Brief, System, Receivers, Evaluate, Review)
+        suite_shell = ui.column().classes("w-full gap-1.5")
+        with suite_shell:
+            with ui.tabs(value="evaluate").props(
+                "dense inline-label outside-arrows mobile-arrows align=left"
+            ).classes("w-full bg-white rounded shadow-sm") as suite_tabs:
+                st_brief = ui.tab("brief", label="Brief", icon="assignment")
+                st_system = ui.tab("system", label="System", icon="account_tree")
+                st_receivers = ui.tab("receivers", label="Receivers", icon="memory")
+                st_evaluate = ui.tab("evaluate", label="Evaluate", icon="assessment")
+                st_review = ui.tab("review", label="Review", icon="fact_check")
+
+            with ui.tab_panels(suite_tabs, value=st_evaluate).props("animated=false").classes("w-full bg-white rounded shadow-sm p-2.5"):
+                with ui.tab_panel(st_brief).classes("p-1"):
+                    ctx.workspace_refreshers["suite_brief"] = build_suite_brief_workspace(ctx)
+                with ui.tab_panel(st_system).classes("p-1"):
+                    ctx.workspace_refreshers["suite_system"] = build_suite_system_workspace(ctx)
+                with ui.tab_panel(st_receivers).classes("p-1"):
+                    @ui.refreshable
+                    def _suite_receivers_selector() -> None:
+                        s_slot = session.active_suite_slot
+                        if s_slot is None:
+                            return
+                        if not s_slot.suite.designs:
+                            ui.label("No receiver definitions in this suite yet. Add one in System or New SystemSuite.").classes(
+                                "text-xs text-slate-500 p-2"
+                            )
+                            return
+                        with ui.row().classes("w-full items-center gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2"):
+                            ui.label("Embedded Receivers:").classes("text-xs font-bold text-slate-700")
+                            for d_obj in s_slot.suite.designs:
+                                is_cur = s_slot.drilled_definition_id == d_obj.definition_id
+                                ui.button(
+                                    f"{d_obj.label} ({d_obj.definition_id})",
+                                    on_click=lambda did=d_obj.definition_id: _drill_into_suite_member(s_slot.slot_id, did),
+                                ).props(
+                                    f"{'unelevated color=indigo' if is_cur else 'outline color=primary'} dense size=sm no-caps"
+                                )
+
+                    _suite_receivers_selector()
+                    ctx.workspace_refreshers["suite_receivers"] = _suite_receivers_selector.refresh
+                with ui.tab_panel(st_evaluate).classes("p-1"):
+                    eval_ref = build_suite_evaluate_workspace(ctx)
+                    ctx.workspace_refreshers["suite_evaluate"] = eval_ref
+                    ctx.workspace_refreshers["suite"] = eval_ref
+                with ui.tab_panel(st_review).classes("p-1"):
+                    ctx.workspace_refreshers["suite_review"] = build_suite_review_workspace(ctx)
+
+        # Mode 3 (shared with Suite -> Receivers): Single 5-Tab Receiver Workbench
+        receiver_workbench_panel = ui.column().classes("w-full gap-1.5")
+        with receiver_workbench_panel:
+            with ui.tabs(value="design").props(
+                "dense inline-label outside-arrows mobile-arrows align=left"
+            ).classes("w-full bg-white rounded shadow-sm") as ws_tabs:
+                tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart")
+                tab_optimize = ui.tab("optimize", label="Optimize & Compare", icon="compare_arrows")
+                tab_audits = ui.tab("audits", label="RF Integrity Audits", icon="shield")
+                tab_coherence = ui.tab("coherence", label="Coherence & Array", icon="radar")
+                tab_signoff = ui.tab("signoff", label="Sign-Off & Export", icon="verified")
+
+            with ui.tab_panels(ws_tabs, value=tab_design).classes("w-full bg-white rounded shadow-sm p-2.5"):
+                with ui.tab_panel(tab_design).classes("p-1"):
+                    refresh_design_full, refresh_design_disp, _ = build_design_workspace(
+                        ctx, drawer=drawer, drawer_content_ref=drawer_content_ref
+                    )
+                    ctx.workspace_refreshers["design"] = refresh_design_full
+                    ctx.on_refresh_display = refresh_design_disp
+                with ui.tab_panel(tab_optimize).classes("p-1"):
+                    ctx.workspace_refreshers["optimize"] = build_optimize_workspace(ctx)
+                with ui.tab_panel(tab_audits).classes("p-1"):
+                    ctx.workspace_refreshers["audits"] = build_audits_workspace(ctx)
+                with ui.tab_panel(tab_coherence).classes("p-1"):
+                    ctx.workspace_refreshers["coherence"] = build_coherence_workspace(ctx)
+                with ui.tab_panel(tab_signoff).classes("p-1"):
+                    ctx.workspace_refreshers["signoff"] = build_signoff_workspace(ctx)
+
+        def _sync_mode_visibility() -> None:
+            hub_panel.set_visibility(ctx.ui_mode == "hub")
+            suite_shell.set_visibility(ctx.ui_mode == "suite")
+            receiver_workbench_panel.set_visibility(
+                ctx.ui_mode == "standalone" or (ctx.ui_mode == "suite" and ctx.suite_tab == "receivers")
+            )
 
         def _switch_ws(ws_name: str) -> None:
-            if ws_name not in WORKBENCH_WORKSPACES:
+            if ws_name == "suite":
+                ctx.ui_mode = "suite"
+                _switch_suite_tab(ctx.suite_tab)
                 return
+            if ws_name not in ("design", "optimize", "audits", "coherence", "signoff"):
+                return
+            ctx.receiver_tab = ws_name  # type: ignore[assignment]
             ctx.active_workspace = ws_name
             if ws_tabs.value != ws_name:
                 ws_tabs.set_value(ws_name)
+            _sync_mode_visibility()
             _refresh_active_workspace()
             ui.timer(0.06, _refresh_active_workspace, once=True)
 
-        ctx.on_switch_workspace = _switch_ws
+        def _switch_suite_tab(tab_name: str) -> None:
+            if tab_name not in ("brief", "system", "receivers", "evaluate", "review"):
+                return
+            ctx.ui_mode = "suite"
+            ctx.suite_tab = tab_name  # type: ignore[assignment]
+            if suite_tabs.value != tab_name:
+                suite_tabs.set_value(tab_name)
+            if tab_name == "receivers":
+                s_slot = session.active_suite_slot
+                if s_slot is not None and s_slot.suite.designs and s_slot.drilled_definition_id is None:
+                    m_slot = session.drill_into_suite_member(
+                        s_slot.slot_id, s_slot.suite.designs[0].definition_id, evaluate=False
+                    )
+                    _schedule_slot_eval(m_slot.slot_id)
+                ctx.active_workspace = ctx.receiver_tab
+                if "suite_receivers" in ctx.workspace_refreshers:
+                    ctx.workspace_refreshers["suite_receivers"]()
+            else:
+                drawer.value = False
+                ctx.active_workspace = f"suite_{tab_name}"
+            _sync_mode_visibility()
+            ctx.refresh_chrome()
+            _refresh_active_workspace()
 
-        with ui.tab_panels(ws_tabs, value=tab_design).classes("w-full bg-white rounded shadow-sm p-2.5"):
-            with ui.tab_panel(tab_design).classes("p-1"):
-                refresh_design_full, refresh_design_disp, _ = build_design_workspace(
-                    ctx, drawer=drawer, drawer_content_ref=drawer_content_ref
+        def _focus_suite_object(target: str, meta: dict[str, Any]) -> None:
+            s_slot = session.active_suite_slot
+            if s_slot is None:
+                return
+            if meta.get("case_id") or meta.get("service_id"):
+                session.set_suite_active_context(
+                    s_slot.slot_id,
+                    case_id=meta.get("case_id"),
+                    service_id=meta.get("service_id"),
                 )
-                ctx.workspace_refreshers["design"] = refresh_design_full
-                ctx.on_refresh_display = refresh_design_disp
-            with ui.tab_panel(tab_optimize).classes("p-1"):
-                ctx.workspace_refreshers["optimize"] = build_optimize_workspace(ctx)
-            with ui.tab_panel(tab_audits).classes("p-1"):
-                ctx.workspace_refreshers["audits"] = build_audits_workspace(ctx)
-            with ui.tab_panel(tab_coherence).classes("p-1"):
-                ctx.workspace_refreshers["coherence"] = build_coherence_workspace(ctx)
-            with ui.tab_panel(tab_signoff).classes("p-1"):
-                ctx.workspace_refreshers["signoff"] = build_signoff_workspace(ctx)
-            with ui.tab_panel(tab_suite).classes("p-1"):
-                ctx.workspace_refreshers["suite"] = build_suite_workspace(ctx)
+            if target == "receivers" and meta.get("definition_id"):
+                _drill_into_suite_member(
+                    s_slot.slot_id,
+                    str(meta["definition_id"]),
+                    case_id=meta.get("case_id"),
+                    service_id=meta.get("service_id"),
+                    instance_id=meta.get("instance_id"),
+                    target_freq_hz=meta.get("freq_hz"),
+                    target_temp_c=meta.get("temp_c"),
+                )
+                return
+            _switch_suite_tab(target)
 
+        ctx.on_switch_workspace = _switch_ws
+        ctx.on_switch_suite_tab = _switch_suite_tab
+        ctx.on_focus_suite_object = _focus_suite_object
+        ctx.refresh_hooks.append(_sync_mode_visibility)
         ws_tabs.on_value_change(lambda e: _switch_ws(str(e.value)))
+        suite_tabs.on_value_change(lambda e: _switch_suite_tab(str(e.value)))
 
-        # Initial render for default preset slot
+        _sync_mode_visibility()
         _refresh_all(rebuild_drawer=True)
         ui.timer(0, _check_legacy_local_storage, once=True)
         ui.timer(0.05, lambda: ui.run_javascript("window.__coredeInitStageThreads?.()"), once=True)
