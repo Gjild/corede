@@ -2,7 +2,7 @@
 
 Pure-Python **RF-as-Code** engineering workbench for wideband, multi-channel, coherent RF receiver chains (Direct-RF, Single-Superheterodyne, and Dual-Superheterodyne architectures).
 
-Authoritative specification: [docs/SPEC_v10.md](docs/SPEC_v10.md).
+See the [authoritative tool specification](docs/SPEC.md) for current interfaces, model equations, evidence rules, and verification.
 
 ## Project Layout
 
@@ -22,7 +22,7 @@ corede/
 │   ├── tools/               # corede.tools   — Touchstone → COTS YAML importer
 │   └── parts/               # bundled COTS/EVB YAML + Touchstone data
 ├── tests/                   # pytest suite (+ locked fixtures)
-└── docs/                    # SPEC_v10.md and reviews
+└── docs/                    # SPEC.md, historical specifications, and reviews
 ```
 
 ## Supported Workflow (via `uv`)
@@ -58,12 +58,12 @@ uv run pytest -v
 2. **Stage Evidence Revision:** In the stage drawer, upgrade scalar datasheet ratings, preview and attach local Touchstone `.s2p` files (either **Refine Same Part** preserving stage ID and nonlinear ratings, or **Replace with Different Part** leaving unverified ratings `unknown`), or attach scoped **Bench / EVB NF Tables** to `LNA` stages with mandatory source-impedance applicability (`matched_50ohm`, `custom`, or `unknown`). Passive filter NF continues to follow modeled loss and physical temperature.
 3. **As-Evaluated & Common-Scenario Comparison:** Compare two open designs or saved results in **As evaluated** (suppresses incompatible deltas) or **Common scenario** (evaluates both on one shared grid under a governing target set). Export a replayable `.comparison.json` (embedding portable snapshots and SHA-256-verified evidence bytes) and `.comparison.csv`, optionally recording a **Decision Note** (`select_a`, `select_b`, or `defer`) outside the numerical evaluation identity.
 4. **Guided 1D Sweep:** Preview a 1D gain or attenuation sweep under the fixed resolved scenario, checking only model validity, operating headroom, and explicitly enabled targets before adopting.
-5. **Portable Evidence & Replay:** `.corede.json` embeds local `.s2p`, `.s1p`, and `.csv` bytes with SHA-256 verification and materializes them to managed scratch storage on load, so moving a design or `.comparison.json` to another directory reproduces identical physics and verdicts. Reopening a `.comparison.json` automatically replays embedded snapshots and reconciles metrics, limiting coordinates, coverage, verdicts, and solver version.
+5. **Portable Evidence & Replay** — Design files can embed `.s2p`, `.s1p`, and `.csv` evidence with SHA-256 verification. Replayable common-scenario comparisons carry both evaluated design snapshots. On reopen, Corede reruns those snapshots and checks metrics, limiting coordinates, coverage, verdicts, and solver version. As-evaluated comparisons open for inspection.
 
 ## Legacy Import, Relinking & Coherent Model Scope
 
 - **Legacy Imports:** Open legacy `WorkspaceSidecar` JSONs (restoring Active, Baseline, and Drafts as independent designs without discarding any) or plain chain sidecars (identifying missing scenario/requirement fields before comparison). Use **Relink Missing Artifact** in the stage drawer if a legacy file references an unresolved external path.
-- **Common-Path Coherence Scope:** The guided workflow models **2 antenna elements and 2 simultaneous channels** sharing one common signal path with explicit channel-relative mismatch (`per_channel_clock_skew_ps`, `per_channel_rf_delay_s`), LO/clock assumptions, and temperature-aware evaluation. Separately modeled unequal `channel_chains` are rejected at the coherence boundary; 5-element / 2-channel configurations are identified as `time_multiplexed` and supported through the legacy workflow.
+- **Common-Path Coherence Scope** — The guided reference configuration uses **2 antenna elements and 2 simultaneous channels** on a common modeled path with explicit RF delay and clock-skew inputs. Supported extended arrays can also be evaluated and are labeled outside that guided scope. The coherence solver rejects separately modeled unequal `channel_chains`.
 
 ## Export Formats & Recovery Guarantees
 

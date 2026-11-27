@@ -1,6 +1,6 @@
 """Top-down band-indexed RF budgeter and 1-DOF gain leveler (Phase 1).
 
-Implements SPEC_v10 Section 3.1 & 3.3.2:
+Implements docs/SPEC.md §§6 and 7.2:
 - Band-indexed SystemBudget from RequirementSpec + optional Antenna / ADC / Balun.
 - IEEE vs. realized antenna gain (G_IEEE vs. G_real) and Antenna Factor AF(f)
   without double-counting antenna mismatch loss.
@@ -133,7 +133,7 @@ class BandBudgetResult(BaseModel):
 
 
 class SystemBudget(BaseModel):
-    """Band-indexed top-down system budget (SPEC_v10 Section 3.1)."""
+    """Band-indexed top-down system budget (docs/SPEC.md §7.2)."""
 
     spec_name: str
     bands: dict[str, BandBudgetResult]
@@ -170,7 +170,7 @@ def resolve_adc_fullscale(
 ) -> tuple[float, float, float, list[AuditWarning]]:
     """Resolve ADC full-scale power (dBm), die-pin peak voltage (V), and NSD (dBm/Hz).
 
-    SPEC_v10 Section 3.3.2:
+    docs/SPEC.md §6.1:
         V_FS,die,pk = V_FS,pp / 2
         P_FS        = V_FS,die,pk^2 / (2 * Z_in,diff)
         NSD_ADC     = P_FS_dBm + nsd_dbfs_hz
@@ -235,7 +235,7 @@ def field_strength_to_available_mds_dbm(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert electric field sensitivity (uV/m) to available terminal MDS (dBm) and AF (dB/m).
 
-    SPEC_v10 Section 3.1 (IEEE vs. Realized Gain mismatch consistency):
+    docs/SPEC.md §7.2 (IEEE vs. Realized Gain mismatch consistency):
     - If ``gain_type == 'ieee'``: ``G_IEEE = 10**(gain_db/10)``, ``G_real = G_IEEE * (1 - |Gamma_ant|^2)``.
     - If ``gain_type == 'realized'``: ``G_real = 10**(gain_db/10)``, ``G_IEEE = G_real / (1 - |Gamma_ant|^2)``.
     Available terminal power is ``P_avail = (E_rms^2 / eta0) * (lambda^2 / (4*pi)) * G_IEEE``
@@ -281,7 +281,7 @@ def check_masthead_feasibility(
 ) -> MastheadFeasibility:
     """Audit whether mast-head LNA placement is required and verify coax DC voltage drop.
 
-    SPEC_v10 Section 3.1: Evaluates passive feed loss (SurgeArrestor, coax, BiasTee) via
+    docs/SPEC.md §7.2: Evaluates passive feed loss (SurgeArrestor, coax, BiasTee) via
     ``evaluate_linear_segment`` and checks DC drop ``I_LNA * R_DC`` across coax & bias-tee.
     """
     freqs = np.asarray(freqs_hz, dtype=float)
@@ -386,7 +386,7 @@ def compute_budget(
 ) -> SystemBudget:
     """Compute top-down band-indexed RF design envelope from RequirementSpec.
 
-    SPEC_v10 Section 3.1 & 3.3.2:
+    docs/SPEC.md §§6 and 7.2:
     - Derives required terminal MDS (dBm) from target_mds_dbm or target_field_uv_m.
     - Uses ITU-R P.372 / Antenna.noise_temp_k(f) to compute max allowed NF and flag
       external-noise-limited bands (T_ant >= 2*T0).
@@ -642,7 +642,7 @@ def compute_budget(
 
 
 # ---------------------------------------------------------------------------
-# 1-DOF Gain Leveler (SPEC_v10 Section 3.1)
+# 1-DOF Gain Leveler (docs/SPEC.md §7.2)
 # ---------------------------------------------------------------------------
 def _resolve_levelable_param(stage: RFNode) -> tuple[str, float, float, float, float]:
     """Return (param_name, current_val, lo, hi, sign) for a 1-DOF tunable stage.
@@ -684,7 +684,7 @@ def level_chain_gain(
 ) -> LevelResult:
     """Adjust a single designated stage/DSA/pad to hit target ADC noise loading.
 
-    SPEC_v10 Section 3.1:
+    docs/SPEC.md §7.2:
     Computes exact delivered thermal noise PSD at the ADC input:
         N0_ADC(f) = k_B * T_sys(f) * G_T,tot(f)
     and solves for the tunable parameter of ``stage_id`` such that
@@ -968,7 +968,7 @@ def suggest_architectures(
 ) -> list[SuggestedArchitecture]:
     """Synthesize 2-3 clean, editable starter ReceiverArchitectures from RequirementSpec.
 
-    SPEC_v10 Section 3.1:
+    docs/SPEC.md §7.2:
     - Generates sub-octave preselector band breaks, candidate IFs, Nyquist dead-zone
       avoidance, and initial parametric stage allocations.
     - For f_max <= 6 GHz: Direct-RF Sampling + Single-Superheterodyne.
@@ -1344,7 +1344,7 @@ def synthesize_gain_distribution(
     use_adaptive_validation: bool = True,
     conservatism: ConservatismConfig | None = None,
 ) -> GainSynthesisResult:
-    """Multi-band constrained gain/attenuation distribution solver (SPEC_v10 §3.1).
+    """Multi-band constrained gain/attenuation distribution solver (docs/SPEC.md §§5.4 and 7.2).
 
     Optimizes multiple tunable stages simultaneously across bands and temperature corners,
     then validates the final quantized candidate on the full requested (and optionally
@@ -1608,7 +1608,7 @@ def synthesize_gain_distribution(
 
 
 # ---------------------------------------------------------------------------
-# Phase 4 Per-Rail DC Supply & Regulator Loss Rollup (SPEC_v10 §3.7)
+# Phase 4 Per-Rail DC Supply & Regulator Loss Rollup (docs/SPEC.md §8.4)
 # ---------------------------------------------------------------------------
 class SupplyRailSummary(BaseModel):
     """Aggregated current, load power, regulator loss, and margin for one DC supply rail."""

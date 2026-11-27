@@ -6,7 +6,7 @@ description: "Non-negotiable RF cascade physics, S-parameter wave conventions, n
 
 # RF Physics Invariants (`src/corede/engine/` & `tests/`)
 
-Cite the exact reference equation (SPEC_v10 Section 3.3.1, Pozar, Egan, Bosma, ADI MT-001/MT-003) in the docstring of every physics kernel function.
+Cite the exact reference equation (docs/SPEC.md §5, Pozar, Egan, Bosma, ADI MT-001/MT-003) in the docstring of every physics kernel function.
 
 ## S-Parameters, Waves & Stability (`src/corede/engine/sparam.py`)
 1. **Single-Domain Stateless Kernel:** `evaluate_linear_segment(stages, freqs_hz)` operates strictly within one frequency domain on broadcast-agnostic `(..., n_freq)` NumPy arrays with zero Python loops over frequency.

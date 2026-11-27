@@ -1,6 +1,6 @@
 """Lightweight, honest amplitude-aware spur & frequency-plan solver (Phase 2).
 
-Implements SPEC_v10 Section 3.4:
+Implements docs/SPEC.md §8.1:
 - Single- and Dual-Superheterodyne mixer spurs (|m*f_RF +/- n*f_LO|, m+n <= 9)
   with real RF/IF filter rejection curves via evaluate_linear_segment and
   (m - 1) dB/dB RF backoff scaling.
@@ -140,7 +140,7 @@ def analyze_spurs(
 ) -> SpurPlanResult:
     """Analyze mixer, LO-cross, multiplier, PLL IBS, and ADC spurs across ``freqs_rf_hz``.
 
-    SPEC_v10 Section 3.4:
+    docs/SPEC.md §8.1:
     - Evaluates real RF preselector and IF filter rejection curves via
       ``evaluate_linear_segment`` (respecting stopband floors).
     - Scales order-m mixer spurs at (m - 1) dB/dB of RF backoff relative to spur_ref_rf_dbm.

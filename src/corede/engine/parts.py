@@ -1,6 +1,6 @@
 """Layered COTS + EVB hardware overlay loader, thru de-embedding, and YAML snapshots.
 
-Implements SPEC_v10 Section 3.7 (Phase 4) with strict parameter-level provenance:
+Implements docs/SPEC.md §§3.3 and 8.4 with strict parameter-level provenance:
 - Layered `load_part(base_yaml, overlay=None, *, deembed_thru_s2p=None)` and
   `apply_evb_overlays(chain, overlays)` preserving parameter-level provenance
   independently of whole-stage `fidelity`, rejecting topology/kind/part/field

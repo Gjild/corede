@@ -1,6 +1,6 @@
 """Deterministic pure-Python Jinja2 SVG multi-branch system diagram (Phase 2).
 
-Implements SPEC_v10 Section 3.8:
+Implements docs/SPEC.md §10:
 - Compiles directly from SwitchedBank, mast-head/shelter boundary, Mixers,
   Multiplier/Divider LO blocks, Balun, and ADC schemas into a crisp,
   Git-diffable, deterministic system-level SVG block diagram.

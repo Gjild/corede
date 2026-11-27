@@ -1,6 +1,6 @@
 """Vectorized Monte Carlo Statistical Verification & OAT Tornado Rev A Risk Register.
 
-Implements SPEC_v10 Section 3.7 (Phase 4):
+Implements docs/SPEC.md §§3.3 and 8.4:
 - Broadcast-agnostic vectorized `(n_trials, n_freq)` Monte Carlo propagation over
   Direct-RF (M=0), Single-Superhet (M=1), and Dual-Superhet (M=2) chains.
 - Strictly aggregates mean, standard deviation, 5th/50th/95th percentiles, +/-3-sigma

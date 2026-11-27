@@ -1,6 +1,6 @@
 """First-class Stage Power & Closed-Sum Bottleneck Table (Phase 1).
 
-Implements SPEC_v10 Section 3.3.2 & 3.8:
+Implements docs/SPEC.md §§5–6 and 10.1:
 - Per-stage Fidelity, P_in (MDS), P_in (Max Blocker), P_out (Max Blocker),
   P1dB Margin, P_max_CW Margin, V_peak / I_RMS Stress, closed-sum NF Contrib %
   (with Image-Band Folded Noise row), T_sys Contrib % (with External Antenna T_ant
@@ -229,7 +229,7 @@ def build_stage_table(
 ) -> StageTableData:
     """Build the first-class Stage Power & Closed-Sum Bottleneck Table.
 
-    SPEC_v10 Section 3.3.2 & 3.8:
+    docs/SPEC.md §§5–6 and 10.1:
     - ``P_in (MDS)`` and ``P_in (Max Blocker)`` use ``g_t_cum_to_stage[k]``.
     - ``P_out (Max Blocker)`` and ``Cum G_T`` use ``g_t_cum_to_stage[k+1]``
       (or ``g_t_tot`` for the final stage), preventing off-by-one shift.

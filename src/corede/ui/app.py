@@ -1,6 +1,6 @@
 """Unified thin NiceGUI 4.x RF-as-Code Workbench shell.
 
-Rules enforced (.agents/rules/ui-nicegui.md & SPEC_v10 §3.8):
+Rules enforced (.agents/rules/ui-nicegui.md & docs/SPEC.md §10):
 - Zero RF physics math inside ui/: delegates strictly to engine/ and render/.
 - Single source of truth: WorkbenchSession + OpenDesignSlot (no legacy WorkbenchState).
 - Native NiceGUI Quasar cards for the responsive wrapping clickable stage chain.

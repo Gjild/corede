@@ -1,6 +1,6 @@
 """Co-site EW survivability, TX-vs-RX harmonics, OOB IMD, POI & reciprocal mixing (Phase 3).
 
-Implements SPEC_v10 Section 3.3.1 Eq #2/#6 and Section 3.5:
+Implements docs/SPEC.md §§5.2, 5.5 and 8.2:
 - Co-site coupling S21_cosite(f), SwitchedNotchState, and C2 BlankingState propagation
   through evaluate_linear_segment().
 - Aggregate multi-band CW thermal burnout (P_max,CW), wave-derived multi-tone coherent
@@ -193,7 +193,7 @@ def integrate_piecewise_power_law(
 ) -> float:
     """Analytically integrate a piecewise power-law PSD L(df) over [df_lo, df_hi].
 
-    SPEC_v10 Section 3.5:
+    docs/SPEC.md §8.2:
     Each knot pair (f_i, L_i) -> (f_{i+1}, L_{i+1}) defines L(df) = L_i * (df / f_i)^(-alpha).
     Clamps flat outside [f_knots[0], f_knots[-1]] consistently with log-log interp.
     """
@@ -256,7 +256,7 @@ def integrate_log_offset(
 ) -> float:
     """Integrate ``fn(f)`` over [a, b] using log-spaced offset Gauss-Legendre quadrature.
 
-    SPEC_v10 Section 3.5:
+    docs/SPEC.md §8.2:
     Explicitly bans naive uniform-grid integration across steep 1/f^3 skirts by
     substituting u = ln|f - center| (df = |f - center| du) on sub-intervals split
     at ``center +/- rbw_guard_hz/2`` and all ``breakpoints``, subdivided into at
@@ -335,7 +335,7 @@ def kernel_superhet_mixer(
 ) -> np.ndarray:
     """Superheterodyne dual-sideband reciprocal-mixing kernel K_mix(f_IF; f_b) [Hz^-1].
 
-    SPEC_v10 Section 3.5:
+    docs/SPEC.md §8.2:
         K_mix(f_IF; f_b) = L_LO,eff(|f_b - f_sig(f_IF)|) + (1/R_IRM) * L_LO,eff(|f_b - f_im(f_IF)|)
     with |df| < RBW/2 carrier-region singularity guard on both signal and image paths
     and Multiplier +20*log10(N) scaling.
@@ -384,7 +384,7 @@ def kernel_direct_rf_adc(
 ) -> np.ndarray:
     """Periodic Poisson-summed Direct-RF ADC reciprocal-mixing kernel K_ADC(f_v; f_b) [Hz^-1].
 
-    SPEC_v10 Section 3.5:
+    docs/SPEC.md §8.2:
         K_ADC(f_v; f_b) = (f_b / f_clk)^2 * sum_{k=-K_max}^{K_max} [
             L_clk,eff(|f_v - f_b,fold + k*f_s|) + L_clk,eff(|f_v + f_b,fold + k*f_s|)
         ] + (2*pi*f_b*sigma_t_int)^2 / (f_s / 2)
@@ -537,7 +537,7 @@ def evaluate_reciprocal_mixing(
 ) -> ReciprocalMixingResult:
     """Evaluate RBW- vs RTBW-separated reciprocal mixing and co-channel desense.
 
-    SPEC_v10 Section 3.5:
+    docs/SPEC.md §8.2:
     - Evaluates at actual Mixer 1 / Mixer 2 / Direct-RF ADC reference planes.
     - Integrates continuous barrage PSD with log-offset Gauss-Legendre quadrature.
     - Separates Direct-RF Nyquist-aliased co-channel leakage across all k*fs +/- RTBW
@@ -1011,7 +1011,7 @@ def evaluate_cosite(
 ) -> CoSiteResult:
     """Run complete Phase 3 co-site EW survivability, harmonic, IMD, POI & reciprocal mixing audit.
 
-    SPEC_v10 Section 3.5.
+    docs/SPEC.md §8.2.
     """
     if conservatism is not None and temp_c is None:
         if conservatism.temp_corner == "min":

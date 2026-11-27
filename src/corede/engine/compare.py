@@ -1,6 +1,6 @@
 """ID-aligned A/B architecture diffing, 1D parametric sweeps, and override export.
 
-Implements SPEC_v10 Section 3.7 (Phase 1):
+Implements docs/SPEC.md §§7.3 and 9:
 - Strict ``node.id`` alignment across structural mutations (insert, replace,
   bypass, remove, reorder) with Longest Increasing Subsequence (LIS) reorder
   detection and live inline metric deltas.
@@ -376,7 +376,7 @@ def diff_chains(
     conservatism: ConservatismConfig | None = None,
     baseline_supported_span_hz: tuple[float, float] | None = None,
 ) -> ChainDiffResult:
-    """Compare two RF receiver chains strictly by unique ``node.id`` (SPEC_v10 §3.7).
+    """Compare two RF receiver chains strictly by unique ``node.id`` (docs/SPEC.md §9.1).
 
     Correctly tracks stages across ``insert_stage``, ``replace_stage``,
     ``bypass_stage``, removal, and structural reordering (e.g. moving an LNA
@@ -1754,7 +1754,7 @@ def diff_before_after_evb(
 
 
 # ---------------------------------------------------------------------------
-# Zero-Loss Session Export Helpers (SPEC_v10 §2 / §3.8)
+# Zero-Loss Session Export Helpers (docs/SPEC.md §9.3)
 # ---------------------------------------------------------------------------
 def _safe_py_ident(raw: str) -> str:
     cleaned = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in raw)

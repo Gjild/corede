@@ -5,7 +5,7 @@ batch dimensions ``(..., n_freq)`` with zero Python loops over frequency.
 Uses singularity-free forward traveling-wave recurrence (a_k, b_k) and Redheffer
 star products — never T-matrix inversion and never np.cumprod(G_T_stage).
 
-Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1 and #2; Pozar (4th ed.) Ch. 4 & 12.
+Reference: docs/SPEC.md §§5.1–5.2; Pozar (4th ed.) Ch. 4 & 12.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ from corede.engine.models import (
 
 @dataclass(frozen=True)
 class MultiToneStress:
-    """Multi-tone CW port stress metrics (SPEC_v10 Section 3.3.1 Eq #2)."""
+    """Multi-tone CW port stress metrics (docs/SPEC.md §5.2)."""
 
     v_peak_multi_v: np.ndarray
     i_peak_multi_a: np.ndarray
@@ -244,7 +244,7 @@ def switched_bank_sparams(
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Evaluate SwitchedBank S-parameters with SPnT switches, C_junc, and leakage caveat.
 
-    SPEC_v10 Section 3.2:
+    docs/SPEC.md §2:
     - Evaluates each branch between input/output SPnT switches.
     - Enforces off-path switch-isolation leakage floor (`SWITCHED_BANK_OFF_PATH_LEAKAGE`).
     - Supports optional SPnT common-junction shunt capacitance C_junc.
@@ -377,7 +377,7 @@ def adc_load_reflection_coeff(
 ) -> np.ndarray:
     """Compute complex frequency-dependent ADC input load reflection Gamma_L,ADC(f).
 
-    SPEC_v10 Section 3.3.2:
+    docs/SPEC.md §6.1:
     Supports Touchstone .s1p files, InlineS1P arrays, or lumped R_in,diff || C_in,diff
     models normalized to ``z_ref_load`` (which includes any Balun N_Z scaling).
     """
@@ -418,7 +418,7 @@ def adc_load_reflection_coeff(
 def redheffer_star(s_a: np.ndarray, s_b: np.ndarray) -> np.ndarray:
     """Cascade two 2-port S-parameter matrices via the Redheffer star product.
 
-    SPEC_v10 Section 3.3.1 Eq #2 / Pozar Ch. 4:
+    docs/SPEC.md §5.2 / Pozar Ch. 4:
     Singularity-free 2-port scattering cascade avoiding T-matrix inversion
     (no 1/S21 blow-up in reflective filter stopbands).
 
@@ -492,7 +492,7 @@ def enforce_passive_passivity(
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Clamp passive 2-port S-matrices to sigma_max <= 1 - eps via vectorized SVD.
 
-    SPEC_v10 Section 3.3.1 Eq #1:
+    docs/SPEC.md §5.1:
     Uses a single unified threshold for both clamping and warning emission so no
     passive passivity repair occurs silently:
     - Measured / S-parameter passive data (``strict_boundary=True``): clamp and warn
@@ -620,7 +620,7 @@ def filter_sparams(
 ) -> np.ndarray:
     """Synthesize passive reciprocal 2-port S-parameters for analytical Filter nodes.
 
-    SPEC_v10 Section 3.2:
+    docs/SPEC.md §2:
     Uses exact scipy.signal analog Butterworth/Chebyshev/Bessel prototypes with a
     configurable stopband leakage floor and optional parasitic re-entry passband.
     """
@@ -1133,7 +1133,7 @@ def evaluate_linear_segment(
 ) -> SegmentEvalResult:
     """Evaluate a single-frequency-domain linear RF segment using forward power waves.
 
-    Implements SPEC_v10 Section 3.3.1 Equations #1 and #2:
+    Implements docs/SPEC.md §§5.1–5.2:
     1. Bidirectional reflection sweeps (Gamma_out forward, Gamma_in backward).
     2. Passive passivity clamping (non-fatal) vs active oscillation-hazard halt
        (|Gamma_in| >= 1 or |Gamma_out| >= 1 -> NaN Friis + OSCILLATION_HAZARD).
@@ -1465,7 +1465,7 @@ def aggregate_multitone_port_stress(
 ) -> MultiToneStress:
     """Compute coherent peak V/I, RMS current, and aggregate CW thermal power.
 
-    SPEC_v10 Section 3.3.1 Eq #2:
+    docs/SPEC.md §5.2:
         |V_peak,multi| = sum_i |V_port(f_i)|
         |I_peak,multi| = sum_i |I_port(f_i)|
         I_RMS,multi    = sqrt(0.5 * sum_i |I_port(f_i)|^2)

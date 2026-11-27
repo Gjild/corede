@@ -1,7 +1,7 @@
 # corede — Coherent RF Receiver Chain Designer
 
 ## Reference Specification
-- Authoritative design spec: `docs/SPEC_v10.md`.
+- Authoritative tool specification: `docs/SPEC.md`.
 - Always check the spec before inventing new schemas, warning codes, or physics equations.
 
 ## Python & `uv` Tooling (Windows / Python 3.14)
@@ -20,7 +20,7 @@
 - `tests/` — Automated verification (`test_cross_validation.py`, `test_invariants.py`, `test_physics_benchmarks.py`, `test_integration.py`).
 
 ## Scope & Safety Discipline
-- Implement **only** the phase explicitly requested by the user. Do not prematurely scaffold later phases.
+- Implement only the scope explicitly requested by the user.
 - Core `RFNode` schemas require only standard COTS datasheet parameters; optional plugin fields must remain `None`/inert unless explicitly populated.
 - **Never** modify, relax tolerances on, or skip tests in `tests/test_physics_benchmarks.py` or `tests/fixtures/`.
 - Prefer native Python list helpers (`insert_stage`, `replace_stage`, `bypass_stage`) and Pydantic `.model_copy(update=...)` over string-parsed DSLs.

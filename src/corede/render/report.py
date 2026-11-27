@@ -1,6 +1,6 @@
 """Zero-dependency, print-to-PDF-ready HTML/CSS PDR/CDR proof package generator (Phase 4).
 
-Implements SPEC_v10 Section 3.8 with strict Review-2 decision-boundary integrity:
+Implements docs/SPEC.md §10 with strict Review-2 decision-boundary integrity:
 - 100% self-contained single HTML5 file with embedded CSS (`@media print`, `@page`)
   and zero external CDN `<script>` or `<link>` dependencies.
 - Validates EVERY caller-supplied precomputed result (`cascade_result`, `mc_result`,
@@ -1344,7 +1344,7 @@ def generate_pdr_cdr_report(
     parts.append(format_supply_rail_table_html(rollup))
     parts.append("</div>")
 
-    # 8. Architecture Diagrams & Stage Power/Bottleneck Table (SPEC_v10 §3.8: both system & active-path SVGs)
+    # 8. Architecture Diagrams & Stage Power/Bottleneck Table (docs/SPEC.md §10: both system & active-path SVGs)
     parts.append('<div class="section">')
     parts.append(
         f"<h2>8. Receiver Architecture &amp; Stage-by-Stage Level / Bottleneck Audit "

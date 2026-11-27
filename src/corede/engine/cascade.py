@@ -16,7 +16,7 @@ Orchestrates DomainSegments across up to M=2 mixer boundaries with:
 - Sequential large-signal compression, tracking vs. dwell-frozen AGC sweeps, and
   honest multi-state reverse-path LPI bounding at f_LO, f_LO/N, f_clk.
 
-Reference: docs/SPEC_v10.md Section 3.3.1 Equations #1-#6 & Section 3.3.2.
+Reference: docs/SPEC.md §§5–6.
 """
 
 from __future__ import annotations
@@ -401,7 +401,7 @@ def map_single_mixer_freqs(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Map RF signal frequencies to IF and Image frequencies across a single Mixer.
 
-    SPEC_v10 Section 3.3.1:
+    docs/SPEC.md §5.3:
     - fixed_lo:
       - diff + low-side LO:  f_IF = f_RF - f_LO, f_im = |2*f_LO - f_RF|
       - diff + high-side LO: f_IF = f_LO - f_RF, f_im = 2*f_LO - f_RF
@@ -563,7 +563,7 @@ def _stage_noise_temp(
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Compute single-stage input-referred excess noise temperature T_e,k (Kelvin).
 
-    SPEC_v10 Section 3.3.1 Eq #3 & Pozar Eq. 12.23:
+    docs/SPEC.md §5.4 & Pozar Eq. 12.23:
     - Passive (or bypassed active): F = 1 + (1/G_A - 1) * (T_phys / T0),
       i.e. T_e = T_phys * (1/G_A - 1).
     - EVB measured NF(f) CSV table (`nf_vs_freq_hz`) interpolated in linear F domain;
@@ -814,7 +814,7 @@ def _mixer_equiv_noise_temp(
 ) -> tuple[float | np.ndarray, list[AuditWarning]]:
     """Compute intrinsic signal-referred excess noise temperature T_mix,equiv (Eq #4).
 
-    SPEC_v10 Section 3.3.1 Eq #4:
+    docs/SPEC.md §5.4:
         SSB: T_mix,equiv = alpha_temp * T0 * (F_mix,SSB - 1 - 1/R_IRM)
         DSB: T_mix,equiv = alpha_temp * T0 * (1 + 1/R_IRM) * (F_mix,DSB - 1)
     Supports optional EVB measured ``nf_vs_freq_hz`` evaluated on the mixer's physical
@@ -1130,7 +1130,7 @@ def _stitch_mixer_phase_and_delay(
     freqs_if_hz: np.ndarray,
     s21_m_sq: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply SPEC_v10 Eq #5 high-side LO complex phase conjugation and positive additive delay."""
+    """Apply docs/SPEC.md §5.3 high-side LO complex phase conjugation and positive additive delay."""
     mag_m = math.sqrt(max(s21_m_sq, 0.0))
     tau_m = float(mixer.group_delay_s)
     phi_m_const = -2.0 * np.pi * freqs_if_hz * tau_m
@@ -1170,7 +1170,7 @@ def _compute_linearity_cascade(
 ]:
     """Compute 50-Ohm-consistent IIP3/IIP2 cascade and mode-consistent IIP3 Contrib %.
 
-    SPEC_v10 Section 3.3.1 Equation #6:
+    docs/SPEC.md §5.5:
         IIP3_del,k = IIP3_50,k * (1 - |S11,k|^2)
         IIP2_del,k = IIP2_50,k * (1 - |S11,k|^2)
         r3,k = G_T^(0..k-1) / IIP3_del,k,   r2,k = G_T^(0..k-1) / IIP2_del,k
@@ -1383,7 +1383,7 @@ def _resolve_ant_gamma(
 
 
 # ---------------------------------------------------------------------------
-# Pulsed-ELINT Matched-Filter Sensitivity (SPEC_v10 §3.1)
+# Pulsed-ELINT Matched-Filter Sensitivity (docs/SPEC.md §§5.4 and 7.2)
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class PulsedElintResult:
@@ -1421,7 +1421,7 @@ def compute_pulsed_elint_sensitivity(
 ) -> PulsedElintResult:
     """Compute Pulsed-ELINT matched-filter sensitivity (B_det ~ 1/tau_p).
 
-    SPEC_v10 Section 3.1 (Archetype B — Minerva / Gekata / ARHONT):
+    docs/SPEC.md §5.4:
         B_det = bt_product / tau_p
         SNR_req(Pd, Pfa, N_p) via Albersheim's equation
         MDS_ELINT = 10*log10(k_B * T_sys * B_det / 1e-3) + SNR_req
@@ -1833,7 +1833,7 @@ def evaluate_cascade(
 ) -> CascadeResult:
     """Evaluate a Direct-RF (M=0), Single-Superhet (M=1), or Dual-Superhet (M=2) Chain.
 
-    Implements SPEC_v10 Section 3.3.1 Equations #1-#6:
+    Implements docs/SPEC.md §5:
     - Splits Chain into DomainSegments at non-bypassed Mixer boundaries.
     - Executes exact mixer RF->IF1->IF2 available-power wave handoffs (Eq #2).
     - Runs Dual-Pass recursive 2^M-leaf noise propagation (Pass 1 IEEE 290 K vs Pass 2 T_ant(f), Eq #3/#4).
@@ -3094,7 +3094,7 @@ def evaluate_cascade(
 
 
 # ---------------------------------------------------------------------------
-# Full ADC Co-Design (SPEC_v10 §3.3.2)
+# Full ADC Co-Design (docs/SPEC.md §6.1)
 # ---------------------------------------------------------------------------
 class ADCInterfaceResult(BaseModel):
     """Complete RF-to-ADC co-design evaluation (clipping, aliasing, SFDR, jitter)."""
@@ -3215,7 +3215,7 @@ def evaluate_adc_interface(
     nyquist_guard_frac: float = 0.05,
     conservatism: ConservatismConfig | None = None,
 ) -> ADCInterfaceResult:
-    """Full RF-to-ADC co-design check across 0 -> f_ADC,BW (SPEC_v10 §3.3.2).
+    """Full RF-to-ADC co-design check across 0 -> f_ADC,BW (docs/SPEC.md §6.1).
 
     Evaluates:
     - Complex Gamma_L,ADC(f) behind Balun and analog BW roll-off (no DAC sinc null).
@@ -3819,7 +3819,7 @@ def evaluate_compression_sweep(
     *,
     temp_c: float | None = None,
 ) -> CompressionSweepResult:
-    """Evaluate sequential stage-by-stage large-signal gain compression (SPEC_v10 §3.3.2)."""
+    """Evaluate sequential stage-by-stage large-signal gain compression (docs/SPEC.md §6.2)."""
     p_grid = np.asarray(p_in_dbm_grid, dtype=float)
     f_arr = np.array([float(freq_hz)])
     res_ss = evaluate_cascade(chain, f_arr, p_avail_s_dbm=-80.0, temp_c=temp_c)
@@ -3960,7 +3960,7 @@ def evaluate_agc_sweep(
     frozen_state_idx: int = 0,
     temp_c: float | None = None,
 ) -> AGCSweepResult:
-    """Evaluate AGC transfer curves under tracking or dwell_frozen dynamics (SPEC_v10 §3.3.2)."""
+    """Evaluate AGC transfer curves under tracking or dwell_frozen dynamics (docs/SPEC.md §6.2)."""
     if len(agc_states) == 0:
         raise ValueError("evaluate_agc_sweep requires at least one AGCState.")
     p_grid = np.asarray(p_in_dbm_grid, dtype=float)
@@ -4052,7 +4052,7 @@ def evaluate_agc_sweep(
 
 
 # ---------------------------------------------------------------------------
-# Honest Multi-State Reverse-Path LPI / EMSEC Bounding (SPEC_v10 §3.3.2)
+# Honest Multi-State Reverse-Path LPI / EMSEC Bounding (docs/SPEC.md §8.1)
 # ---------------------------------------------------------------------------
 class LPIStateEmission(BaseModel):
     """Single (gain state, emitter) reverse-path antenna emission audit record."""
@@ -4140,7 +4140,7 @@ def evaluate_lpi_audit(
 ) -> LPIAuditResult:
     """Audit reverse-path LO, sub-harmonic, and ADC kickback leakage across all states.
 
-    SPEC_v10 Section 3.3.2:
+    docs/SPEC.md §8.1:
     - Evaluates evaluate_linear_segment strictly at f_LO, f_LO/N, and f_clk (never tuned f_RF).
     - Sweeps ALL AGC, DSA, and LNA-bypass states (capturing LNA-bypass reverse-isolation collapse).
     - Clamps missing/floor-limited reverse isolation to configurable pcb_isolation_floor_db

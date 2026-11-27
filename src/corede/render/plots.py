@@ -1,6 +1,6 @@
 """Interactive Plotly visualizations for corede (Phase 1).
 
-Implements SPEC_v10 Section 3.8:
+Implements docs/SPEC.md §10:
 - Stage-by-Stage RF Level Ladder (Signal MDS, Thermal Noise Floor RBW/RTBW,
   Max Blocker Envelope, Stage IP1dB, Stage IIP3, ADC NSD/P_FS lines, and
   optional ID-aligned A/B baseline overlay).
@@ -342,7 +342,7 @@ def plot_level_ladder(
     adc_interface: ADCInterfaceResult | None = None,
     selected_stage_id: str | None = None,
 ) -> go.Figure:
-    """Plot the Stage-by-Stage RF Level Ladder on a shared dBm axis (SPEC_v10 §3.8).
+    """Plot the Stage-by-Stage RF Level Ladder on a shared dBm axis (docs/SPEC.md §10).
 
     Enforces ``layout.uirevision = "constant"``.
     """

@@ -3,7 +3,7 @@
 All physical quantities strictly use SI base units:
 Hz, dBm, dB, rad, s, K, W, V, A, Ohm.
 
-Reference: docs/SPEC_v10.md Section 3.2.
+Reference: docs/SPEC.md §2.
 """
 
 from __future__ import annotations
@@ -180,7 +180,7 @@ class SupplyRail(BaseModel):
 
 
 class ConservatismConfig(BaseModel):
-    """Named preset + independent per-assumption conservatism toggles (SPEC_v10 §3.7)."""
+    """Named preset + independent per-assumption conservatism toggles (docs/SPEC.md §8.4)."""
 
     preset_name: str = "nominal"
     temp_corner: Literal["nom", "min", "max", "worst"] = "nom"
@@ -396,7 +396,7 @@ class RFNode(BaseModel):
     ) -> Self:
         """Return a validated copy, blocking silent scalar gain overwrites on .s2p nodes.
 
-        SPEC_v10 Section 2 / 3.2: On `.s2p`-backed nodes (`SPARAM` / `EVB_MEASURED`),
+        docs/SPEC.md §3.3: On `.s2p`-backed nodes (`SPARAM` / `EVB_MEASURED`),
         scalar gain/loss fields are protected against silent overwrite; callers must set
         `gain_delta_db` or explicitly call `.to_parametric()`.
         """
@@ -717,7 +717,7 @@ class Divider(RFNode):
 
 
 class ParametricPLL(BaseModel):
-    """5-parameter analytical PLL SSB phase-noise & lock-time generator (SPEC_v10 §3.2).
+    """5-parameter analytical PLL SSB phase-noise & lock-time generator (docs/SPEC.md §8.3).
 
     Couples loop bandwidth ``f_loop_hz`` directly between hop lock time
     (``tau_lock = K / f_loop``) and in-band vs. VCO-filtered phase noise.
@@ -1174,7 +1174,7 @@ SwitchedBank.model_rebuild()
 
 
 # ---------------------------------------------------------------------------
-# Phase 3 Co-Site Blocker & Multi-Channel Coherence Schemas (SPEC_v10 §3.2)
+# Phase 3 Co-Site Blocker & Multi-Channel Coherence Schemas (docs/SPEC.md §2)
 # ---------------------------------------------------------------------------
 class CWBlocker(BaseModel):
     """Single continuous or pulsed co-site CW aggressor (with optional TX PA harmonics)."""
@@ -1372,7 +1372,7 @@ class CalTree(BaseModel):
 
 
 class ChannelArray(BaseModel):
-    """Multi-channel coherent DF / TDOA receiver array architecture (SPEC_v10 §3.2 & §3.6)."""
+    """Multi-channel coherent DF / TDOA receiver array architecture (docs/SPEC.md §8.3)."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -2287,7 +2287,7 @@ def generate_adaptive_freq_grid(
     base_points: int = 41,
     max_points: int = 401,
 ) -> np.ndarray:
-    """Generate a compact 1D adaptive frequency grid (SPEC_v10 Section 3.2).
+    """Generate a compact 1D adaptive frequency grid (docs/SPEC.md §4.1).
 
     Refines around SwitchedBank crossovers, Filter band edges, consumed table knots,
     and long TransmissionLine standing-wave periods delta_f_sw = v_p / (2 * L).

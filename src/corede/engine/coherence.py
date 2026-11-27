@@ -1,6 +1,6 @@
 """Multi-channel coherence, LO tree, DF AOA CRLB, scan budget & TDOA engine (Phase 3).
 
-Implements SPEC_v10 Section 3.3.1 Eq #5 and Section 3.6:
+Implements docs/SPEC.md §§5.3 and 8.3:
 - LOTree drive budgeting (LO_UNDERDRIVE + optional mixer derating plugin),
   RF -> LO -> RF sneak-path crosstalk, and per-channel Divider 360/N hop phase ambiguity.
 - High-side LO complex phase conjugation & analytical filter-skirt phase-matching
@@ -288,7 +288,7 @@ def evaluate_lo_tree(
 ) -> LOTreeResult:
     """Budget LO drive, RF -> LO -> RF sneak-path isolation, and per-channel 360/N hop ambiguity.
 
-    SPEC_v10 Section 3.6.
+    docs/SPEC.md §8.3.
     """
     warnings: list[AuditWarning] = []
     p_curr = float(lo_tree.source.power_dbm)
@@ -506,7 +506,7 @@ def _lo_decorr_phase_deg(
 ) -> float:
     """Compute common-mode LO phase-noise decorrelation sigma_dphi [deg] for signed delta_tau_s.
 
-    SPEC_v10 Section 3.6:
+    docs/SPEC.md §8.3:
         sigma_dphi^2 = 4 * integral L_LO(df) * [1 - cos(2*pi*df*delta_tau)] d(df)
     """
     if abs(delta_tau_s) <= 1e-18:
@@ -644,7 +644,7 @@ def evaluate_coherence(
 ) -> CoherenceResult:
     """Evaluate multi-channel DF phase/amplitude coherence and AOA error domains.
 
-    SPEC_v10 Section 3.6.
+    docs/SPEC.md §8.3.
     """
     # Boundary validation: reject separately modeled unequal channel_chains
     if channel_array.channel_chains is not None:
@@ -1216,7 +1216,7 @@ def evaluate_scan_budget(
 ) -> ScanBudgetResult:
     """Compute hop-and-dwell scan rate coupled to ParametricPLL f_loop & ping_pong_lo.
 
-    SPEC_v10 Section 3.6:
+    docs/SPEC.md §8.3:
     Total per-hop time = effective_pll_overhead + filter_switch + dsa_agc_settle
                        + ddc_flush + divider_resync + fft_dwell (>= fft_window_factor / RBW).
     When ping_pong_lo=True, PLL lock time is amortized across the previous dwell:
@@ -1362,7 +1362,7 @@ def evaluate_tdoa_budget(
 ) -> TDOABudgetResult:
     """Compute distributed TDOA CRLB + group-delay drift + clock-sync geolocation budget.
 
-    SPEC_v10 Section 3.6:
+    docs/SPEC.md §8.3:
         sigma_tau,CRLB = 1 / (2 * pi * f_rms * sqrt(2 * B * T * SNR_eff))
         with f_rms = B / sqrt(12) for a flat rectangular signal spectrum of width B.
     """

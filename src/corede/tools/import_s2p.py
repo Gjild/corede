@@ -1,6 +1,6 @@
 """30-second Touchstone .s2p auto-importer CLI for corede COTS parts.
 
-Implements SPEC_v10 Section 2, 3.2 & 5.2:
+Implements docs/SPEC.md §§3.3 and 10.2:
 - Inspects vendor .s2p files (or directories of state-mapped .s2p files).
 - Reports frequency coverage, S21 gain, S11/S22 VSWR, S12 isolation,
   full-span Rollett K / Edwards-Sinsky mu, and passive passivity margins.

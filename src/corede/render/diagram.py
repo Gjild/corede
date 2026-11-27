@@ -1,6 +1,6 @@
 """Deterministic pure-Python Jinja2 SVG active-path diagram generator (Phase 1).
 
-Implements SPEC_v10 Section 3.8:
+Implements docs/SPEC.md §10:
 - Renders the currently selected active RF signal path as a crisp, Git-diffable,
   deterministic SVG horizontal stage strip.
 - Shows stage ID, kind, fidelity pill, G_A, NF %, T_sys %, IIP3 %, P1dB margin,
