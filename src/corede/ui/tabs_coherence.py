@@ -1,4 +1,4 @@
-"""Workspace 4 — Coherence & Array (Guided + extended CoherenceSetup, Phase Mechanisms, AOA/TDOA, Multi-Channel SVG).
+"""Workspace 4 — Coherence & Array (4-Scope Separation, Per-Channel Table, LOTree/CalTree, Suite Scopes).
 
 Zero RF physics math: delegates strictly to ``WorkbenchSession`` and ``corede.render``.
 """
@@ -17,6 +17,7 @@ from corede.render import (
     plot_empty_state,
     render_multichannel_system_svg,
 )
+from corede.ui.coherence_trees import render_coherence_tree_editors
 from corede.ui.toolbar import WorkbenchUIContext
 
 
@@ -25,6 +26,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     session = ctx.session
     mech_plot: ui.plotly | None = None
     aoa_plot: ui.plotly | None = None
+    quick_mode_state: dict[str, bool] = {"enabled": False}
 
     @ui.refreshable
     def coherence_controls() -> None:
@@ -45,9 +47,6 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         )
         is_inherited = scen.coherence_temp_corners_c is None
 
-        skew_ps = float(max(coh.per_channel_clock_skew_ps) if coh.per_channel_clock_skew_ps else 0.0)
-        rf_del_ns = float(max(coh.per_channel_rf_delay_s) * 1e9 if coh.per_channel_rf_delay_s else 0.0)
-
         def _upd_coh(**kw: Any) -> None:
             if ctx.syncing_controls:
                 return
@@ -57,15 +56,10 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             )
             ctx.on_slot_mutated(sl.slot_id)
 
-        def _upd_n_channels(n_ch_val: int) -> None:
-            if ctx.syncing_controls:
-                return
-            session.resize_coherence_channels(sl.slot_id, int(n_ch_val))
-            ctx.on_slot_mutated(sl.slot_id)
-
         def _upd_scalar_spread_preserving(field_name: str, val: float) -> None:
             if ctx.syncing_controls:
                 return
+
             def _apply(doc: Any) -> Any:
                 cur_vec = list(getattr(doc.coherence, field_name) or [])
                 n_ch = doc.coherence.n_channels
@@ -78,10 +72,53 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 return doc.model_copy(
                     update={"coherence": doc.coherence.model_copy(update={field_name: new_vec})}
                 )
+
             session.update_doc(sl.slot_id, _apply)
             ctx.on_slot_mutated(sl.slot_id)
 
-        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-1"):
+        def _open_remove_channel_modal() -> None:
+            if coh.n_channels <= 1:
+                ui.notify("At least 1 channel is required.", type="warning")
+                return
+            ch_opts = {i: f"CH{i + 1}" + (" (Reference)" if i == 0 else "") for i in range(coh.n_channels)}
+            sel_box: dict[str, int] = {"idx": coh.n_channels - 1}
+            with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4 bg-white"):
+                ui.label("Remove Coherence Channel (Preview)").classes("text-base font-bold text-slate-900 mb-2")
+
+                @ui.refreshable
+                def _rm_preview() -> None:
+                    prev = session.preview_coherence_channel_removal(sl.slot_id, [sel_box["idx"]])
+                    ui.label(
+                        f"Channels: {prev['current_n_channels']} → {prev['new_n_channels']} "
+                        f"(dropping {', '.join(prev['removed_channel_labels'])})"
+                    ).classes("text-xs text-slate-800")
+                    for tname, dropped in prev["dropped_tree_branches"].items():
+                        ui.label(f"{tname} dropped branches: {', '.join(dropped)}").classes("text-xs text-amber-800")
+
+                ui.select(
+                    options=ch_opts,
+                    value=sel_box["idx"],
+                    label="Channel to Remove",
+                    on_change=lambda e: (sel_box.__setitem__("idx", int(e.value)), _rm_preview.refresh()),
+                ).props("outlined dense").classes("w-full mb-2")
+                _rm_preview()
+
+                def _confirm_remove() -> None:
+                    session.resize_coherence_channels(
+                        sl.slot_id,
+                        coh.n_channels - 1,
+                        remove_indices=[sel_box["idx"]],
+                    )
+                    dlg.close()
+                    ctx.on_slot_mutated(sl.slot_id)
+
+                with ui.row().classes("w-full justify-end gap-2 mt-3"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                    ui.button("Remove Channel", icon="delete", color="negative", on_click=_confirm_remove).props("unelevated dense")
+            dlg.open()
+
+        # Corner badge header
+        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-2"):
             with ui.row().classes("items-center gap-2"):
                 t_str = "/".join(f"{t:+g}" for t in t_coh_eff)
                 if is_inherited:
@@ -100,35 +137,162 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ctx.on_slot_mutated(sl.slot_id),
                         ),
                     ).props("flat dense size=sm no-caps")
+            ui.badge("Dispersion: f_ADC_in (clock skew) vs RTBW/2 (IF group delay)", color="indigo").props("outline dense")
 
-        with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
-            ui.number("Antennas", value=coh.n_antennas, min=2, max=max(64, int(coh.n_antennas)), step=1, on_change=lambda e: _upd_coh(n_antennas=max(coh.n_channels, int(e.value or 2))) if e.value is not None else None).props("outlined dense").classes("w-24")
-            ui.number("Channels", value=coh.n_channels, min=1, max=coh.n_antennas, step=1, on_change=lambda e: _upd_n_channels(int(e.value or 2)) if e.value is not None else None).props("outlined dense").classes("w-24")
-            ui.number("Baseline (m)", value=float(coh.baseline_m), min=0.05, step=0.05, on_change=lambda e: _upd_coh(baseline_m=float(e.value or 0.5)) if e.value is not None else None).props("outlined dense").classes("w-24")
-            ui.select({"ganged": "Ganged AGC", "independent": "Independent AGC"}, value=coh.agc_mode, label="AGC Mode", on_change=lambda e: _upd_coh(agc_mode=str(e.value))).props("outlined dense").classes("w-36")
-            ui.number(
-                "Clock Skew (ps)",
-                value=skew_ps,
-                min=0.0,
-                max=500.0,
-                step=1.0,
-                on_change=lambda e: _upd_scalar_spread_preserving(
-                    "per_channel_clock_skew_ps", float(e.value or 0.0)
-                ) if e.value is not None else None,
-            ).props("outlined dense").classes("w-28")
-            ui.number("Skew Tempco (ps/°C)", value=float(coh.clock_skew_tempco_ps_per_c), min=-20.0, max=20.0, step=0.1, on_change=lambda e: _upd_coh(clock_skew_tempco_ps_per_c=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-32")
-            ui.number(
-                "RF Delay (ns)",
-                value=rf_del_ns,
-                min=0.0,
-                max=100.0,
-                step=0.25,
-                on_change=lambda e: _upd_scalar_spread_preserving(
-                    "per_channel_rf_delay_s", float(e.value or 0.0) * 1e-9
-                ) if e.value is not None else None,
-            ).props("outlined dense").classes("w-28")
-            ui.number("TDOA Sync (ns)", value=float(coh.tdoa_clock_sync_ns), min=0.0, step=1.0, on_change=lambda e: _upd_coh(tdoa_clock_sync_ns=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-28")
-            ui.number("DF Sig (dBm)", value=float(coh.signal_power_dbm), min=-140.0, max=0.0, step=2.0, on_change=lambda e: _upd_coh(signal_power_dbm=float(e.value or -100.0)) if e.value is not None else None).props("outlined dense").classes("w-28")
+        # Scope 1: Common-Path Channel Coherence (within this assembly)
+        with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-2"):
+                ui.label("Scope 1 — Common-Path Channel Coherence (Within This Receiver Assembly)").classes(
+                    "text-sm font-bold text-slate-800"
+                )
+                with ui.row().classes("items-center gap-2"):
+                    ui.checkbox(
+                        "2-Channel Quick Mode",
+                        value=quick_mode_state["enabled"] and coh.n_channels == 2,
+                        on_change=lambda e: (
+                            quick_mode_state.__setitem__("enabled", bool(e.value)),
+                            coherence_controls.refresh(),
+                        ),
+                    ).classes("text-xs")
+                    ui.button(
+                        "+ Add Channel",
+                        icon="add",
+                        on_click=lambda: (
+                            session.resize_coherence_channels(sl.slot_id, coh.n_channels + 1),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        ),
+                    ).props("outline dense size=sm no-caps color=primary")
+                    ui.button(
+                        "Remove Channel...",
+                        icon="remove",
+                        on_click=_open_remove_channel_modal,
+                    ).props("outline dense size=sm no-caps color=amber-9")
+
+            with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
+                ui.number("Antennas", value=coh.n_antennas, min=2, max=max(64, int(coh.n_antennas)), step=1, on_change=lambda e: _upd_coh(n_antennas=max(coh.n_channels, int(e.value or 2))) if e.value is not None else None).props("outlined dense").classes("w-24")
+                ui.label(f"Channels: {coh.n_channels}").classes("text-xs font-semibold text-slate-700 px-2 pb-2")
+                ui.number("Baseline (m)", value=float(coh.baseline_m), min=0.05, step=0.05, on_change=lambda e: _upd_coh(baseline_m=float(e.value or 0.5)) if e.value is not None else None).props("outlined dense").classes("w-24")
+                ui.select({"ula": "ULA", "uca": "UCA"}, value=coh.array_geometry, label="Geometry", on_change=lambda e: _upd_coh(array_geometry=str(e.value))).props("outlined dense").classes("w-24")
+                ui.select({"ganged": "Ganged AGC", "independent": "Independent AGC"}, value=coh.agc_mode, label="AGC Mode", on_change=lambda e: _upd_coh(agc_mode=str(e.value))).props("outlined dense").classes("w-36")
+                ui.number("Skew Tempco (ps/°C)", value=float(coh.clock_skew_tempco_ps_per_c), min=-20.0, max=20.0, step=0.1, on_change=lambda e: _upd_coh(clock_skew_tempco_ps_per_c=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-32")
+                ui.number("TDOA Sync (ns)", value=float(coh.tdoa_clock_sync_ns), min=0.0, step=1.0, on_change=lambda e: _upd_coh(tdoa_clock_sync_ns=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-28")
+                ui.number("DF Sig (dBm)", value=float(coh.signal_power_dbm), min=-140.0, max=0.0, step=2.0, on_change=lambda e: _upd_coh(signal_power_dbm=float(e.value or -100.0)) if e.value is not None else None).props("outlined dense").classes("w-28")
+
+            if quick_mode_state["enabled"] and coh.n_channels == 2:
+                skew_ps = float(max(coh.per_channel_clock_skew_ps) if coh.per_channel_clock_skew_ps else 0.0)
+                rf_del_ns = float(max(coh.per_channel_rf_delay_s) * 1e9 if coh.per_channel_rf_delay_s else 0.0)
+                with ui.row().classes("w-full items-end gap-2 flex-wrap bg-slate-50 p-2 rounded"):
+                    ui.number(
+                        "CH2 Clock Skew (ps)",
+                        value=skew_ps,
+                        min=0.0,
+                        max=500.0,
+                        step=1.0,
+                        on_change=lambda e: _upd_scalar_spread_preserving(
+                            "per_channel_clock_skew_ps", float(e.value or 0.0)
+                        ) if e.value is not None else None,
+                    ).props("outlined dense").classes("w-36")
+                    ui.number(
+                        "CH2 RF Delay (ns)",
+                        value=rf_del_ns,
+                        min=0.0,
+                        max=100.0,
+                        step=0.25,
+                        on_change=lambda e: _upd_scalar_spread_preserving(
+                            "per_channel_rf_delay_s", float(e.value or 0.0) * 1e-9
+                        ) if e.value is not None else None,
+                    ).props("outlined dense").classes("w-36")
+            else:
+                n_ch = coh.n_channels
+                rf_v = list(coh.per_channel_rf_delay_s or [0.0] * n_ch)
+                if1_v = list(coh.per_channel_if1_delay_s or [0.0] * n_ch)
+                if2_v = list(coh.per_channel_if2_delay_s or [0.0] * n_ch)
+                clk_v = list(coh.per_channel_clock_skew_ps or [0.0] * n_ch)
+                dsa_v = list(coh.per_channel_dsa_step_delta_db or [0.0] * n_ch)
+
+                table_draft = {
+                    "rf_ns": [float(rf_v[i]) * 1e9 for i in range(n_ch)],
+                    "if1_ns": [float(if1_v[i]) * 1e9 for i in range(n_ch)],
+                    "if2_ns": [float(if2_v[i]) * 1e9 for i in range(n_ch)],
+                    "clk_ps": [float(clk_v[i]) for i in range(n_ch)],
+                    "dsa_db": [float(dsa_v[i]) for i in range(n_ch)],
+                }
+
+                with ui.column().classes("w-full gap-1 bg-slate-50 border border-slate-200 rounded p-2"):
+                    ui.label(
+                        "Per-Channel Delays, Clock Skew & DSA Step Delta (signed values supported; existing rows preserved on channel add/remove)"
+                    ).classes("text-[11px] font-semibold text-slate-700")
+                    for idx in range(n_ch):
+                        with ui.row().classes("w-full items-center gap-1.5 flex-wrap border-b border-slate-200 pb-1"):
+                            ui.label(f"CH{idx + 1}" + (" (Ref)" if idx == 0 else "")).classes("text-xs font-bold w-20 text-slate-800")
+                            for key, lbl, step in (
+                                ("rf_ns", "RF Delay (ns)", 0.1),
+                                ("if1_ns", "IF1 Delay (ns)", 0.1),
+                                ("if2_ns", "IF2 Delay (ns)", 0.1),
+                                ("clk_ps", "Clock Skew (ps)", 1.0),
+                                ("dsa_db", "DSA Delta (dB)", 0.05),
+                            ):
+                                ui.number(
+                                    lbl,
+                                    value=table_draft[key][idx],
+                                    step=step,
+                                    on_change=lambda e, k=key, i=idx: table_draft[k].__setitem__(i, float(e.value or 0.0)),
+                                ).props("outlined dense").classes("w-28")
+
+                    def _apply_channel_table() -> None:
+                        session.update_coherence_vectors(
+                            sl.slot_id,
+                            rf_delay_s=[v * 1e-9 for v in table_draft["rf_ns"]],
+                            if1_delay_s=[v * 1e-9 for v in table_draft["if1_ns"]],
+                            if2_delay_s=[v * 1e-9 for v in table_draft["if2_ns"]],
+                            clock_skew_ps=table_draft["clk_ps"],
+                            dsa_step_delta_db=table_draft["dsa_db"],
+                        )
+                        ctx.on_slot_mutated(sl.slot_id)
+
+                    with ui.row().classes("w-full justify-end mt-1"):
+                        ui.button("Apply Channel Table", icon="check", on_click=_apply_channel_table).props(
+                            "unelevated color=primary dense size=sm no-caps"
+                        )
+
+        # Scope 2: Distribution & Calibration Trees
+        render_coherence_tree_editors(ctx, sl.slot_id, on_changed=lambda: ctx.on_slot_mutated(sl.slot_id))
+
+        # Scope 3 & Scope 4: Suite-Scoped Coherence Context
+        if sl.parent_suite_slot_id and sl.parent_suite_slot_id in session.suite_slots:
+            ssl = session.suite_slots[sl.parent_suite_slot_id]
+            suite = ssl.suite
+            sim_cases = [c for c in suite.brief.cases if c.acquisition_mode == "simultaneous_independent"]
+            if sim_cases:
+                with ui.card().classes("w-full p-3 mb-2 border border-indigo-200 bg-indigo-50/40"):
+                    with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                        ui.label("Scope 3 — Simultaneous Independent Acquisition (Suite-Scoped)").classes(
+                            "text-sm font-bold text-indigo-900"
+                        )
+                        with ui.row().classes("gap-1"):
+                            ui.button("Open System", on_click=lambda: ctx.on_switch_suite_tab("system")).props("flat dense size=sm no-caps color=primary")
+                            ui.button("Open Evaluate", on_click=lambda: ctx.on_switch_suite_tab("evaluate")).props("flat dense size=sm no-caps color=primary")
+                    ui.label(
+                        f"CoherenceSetup.n_channels={coh.n_channels} models coherent channels inside this assembly. "
+                        f"Suite defines {len(sim_cases)} simultaneous-independent case(s) and {len(suite.verification_inputs.joint_acquisition_declarations)} joint acquisition declaration(s)."
+                    ).classes("text-xs text-slate-700")
+
+            ext_reqs = [
+                r
+                for r in suite.brief.requirements
+                if r.req_type in ("external_obligation", "static_handoff")
+            ]
+            if ext_reqs:
+                with ui.card().classes("w-full p-3 mb-2 border border-amber-200 bg-amber-50/40"):
+                    with ui.row().classes("w-full items-center justify-between"):
+                        ui.label("Scope 4 — Cross-Receiver / Handoff & External Obligations (Suite-Scoped)").classes(
+                            "text-sm font-bold text-amber-900"
+                        )
+                        ui.button("Inspect in Evaluate", on_click=lambda: ctx.on_switch_suite_tab("evaluate")).props(
+                            "flat dense size=sm no-caps color=primary"
+                        )
+                    for req in ext_reqs:
+                        ui.label(f"• {req.scope_label or req.req_id} ({req.req_type}, {req.role})").classes("text-xs text-slate-800")
 
     @ui.refreshable
     def coherence_kpis_and_svg() -> None:

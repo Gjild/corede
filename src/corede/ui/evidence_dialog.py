@@ -17,6 +17,7 @@ from corede.engine import (
     BenchNFPreview,
     ComparisonRecord,
     DesignDocument,
+    EvidenceOrigin,
     RFNode,
     S2PAttachmentPreview,
     parse_nf_table_csv_bytes,
@@ -63,6 +64,8 @@ def open_s2p_or_replace_dialog(
         "dc_power_w": float(getattr(stage, "dc_power_w", 0.0) or 0.0),
         "carry_forward": [],
         "impact": None,
+        "evidence_origin": "measured",
+        "note": "",
     }
 
     with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
@@ -103,6 +106,25 @@ def open_s2p_or_replace_dialog(
             auto_upload=True,
             on_upload=_on_upload,
         ).props('accept=".s2p"').classes("w-full mb-2")
+
+        with ui.row().classes("w-full gap-2 items-center flex-wrap mb-2"):
+            ui.select(
+                options={
+                    "measured": "measured",
+                    "modeled": "modeled",
+                    "synthetic": "synthetic",
+                    "engineering_judgment": "engineering_judgment",
+                    "unknown": "unknown",
+                },
+                value=state_box["evidence_origin"],
+                label="Evidence Origin",
+                on_change=lambda e: state_box.__setitem__("evidence_origin", str(e.value)),
+            ).props("outlined dense").classes("w-48")
+            ui.input(
+                "Source / Conditions Note (temp, supply, fixture)",
+                value=state_box["note"],
+                on_change=lambda e: state_box.__setitem__("note", str(e.value or "")),
+            ).props("outlined dense").classes("flex-1 min-w-[180px]")
 
         def _build_candidate_doc() -> DesignDocument:
             sl = session.slots[slot_id]
@@ -182,6 +204,14 @@ def open_s2p_or_replace_dialog(
                         f"{prev.local_span.signal_span_hz[0]/1e6:g}–{prev.local_span.signal_span_hz[1]/1e6:g} MHz "
                         f"(Network covered={prev.network_covers_signal}) | Active NF source after={prev.active_nf_source_after}"
                     ).classes("text-[11px] text-slate-700")
+                    if prev.local_span.domain != "RF" and prev.local_span.mapped_rf_span_hz is not None:
+                        ui.label(
+                            f"Mapped RF center coverage: {prev.local_span.mapped_rf_span_hz[0]/1e6:g}–{prev.local_span.mapped_rf_span_hz[1]/1e6:g} MHz"
+                        ).classes("text-[11px] text-indigo-800")
+                    ui.label(
+                        "Parameter qualification: S2P qualifies small-signal S-parameters (and Touchstone noise if present); "
+                        "it does NOT qualify IIP3, IIP2, P1dB, or P_max,CW."
+                    ).classes("text-[10px] text-slate-500")
                     if state_box["mode"] == "same_part":
                         ui.label(
                             f"Affected: {', '.join(prev.affected_parameters)} | Preserved: {', '.join(prev.preserved_parameters)}"
@@ -190,6 +220,20 @@ def open_s2p_or_replace_dialog(
                         ui.badge(f"{w.code}: {w.message}", color="warning").props("outline dense")
 
             if state_box["mode"] == "replace_part":
+                suite_impact = session.preview_suite_member_replacement_impact(slot_id, stage.id)
+                if suite_impact is not None:
+                    with ui.card().classes("w-full bg-amber-50 border border-amber-300 p-2.5 mb-2 gap-0.5"):
+                        ui.label(
+                            f"Suite Impact Preview ({suite_impact['definition_label']}): "
+                            f"{len(suite_impact['affected_instance_ids'])} instance(s), "
+                            f"{len(suite_impact['affected_interface_ids'])} tapped interface(s)"
+                        ).classes("text-xs font-bold text-amber-900")
+                        ui.label(
+                            f"Observations requiring revalidation after replacement: "
+                            f"power={len(suite_impact['stale_power_entry_ids'])}, "
+                            f"window={len(suite_impact['stale_window_observation_ids'])}, "
+                            f"joint={len(suite_impact['stale_joint_declaration_ids'])}"
+                        ).classes("text-[11px] text-amber-900")
                 with ui.card().classes("w-full border border-slate-200 p-2.5 mb-2 gap-1.5"):
                     ui.label("New Part Identity & Verified Ratings (blank stays unknown)").classes(
                         "text-xs font-bold text-slate-800"
@@ -230,12 +274,19 @@ def open_s2p_or_replace_dialog(
 
         def _commit(*, and_compare: bool) -> None:
             before_doc = session.slots[slot_id].doc.model_copy(deep=True)
+            orig: EvidenceOrigin = state_box["evidence_origin"]
+            note_txt = str(state_box["note"] or "").strip() or None
             try:
                 if state_box["mode"] == "same_part":
                     if state_box["raw_bytes"] is None:
                         raise ValueError("Upload a valid .s2p file first.")
                     session.apply_stage_s2p_same_part(
-                        slot_id, stage.id, state_box["raw_bytes"], state_box["filename"]
+                        slot_id,
+                        stage.id,
+                        state_box["raw_bytes"],
+                        state_box["filename"],
+                        evidence_origin=orig,
+                        note=note_txt,
                     )
                 else:
                     ratings = {
@@ -252,6 +303,8 @@ def open_s2p_or_replace_dialog(
                         s2p_filename=state_box["filename"],
                         scalar_ratings=ratings,
                         carry_forward_estimates=list(state_box["carry_forward"]),
+                        evidence_origin=orig,
+                        note=note_txt,
                     )
                 if and_compare:
                     session.compare_before_after_revision(
@@ -305,6 +358,7 @@ def open_bench_nf_dialog(
         "csv_filename": None,
         "source_condition": stage.nf_table_source_condition or "matched_50ohm",
         "source_z0": float(stage.nf_table_source_z0_ohm or 50.0),
+        "evidence_origin": "measured",
         "note": "",
         "inline_text": "\n".join(f"{f/1e6:g}, {nf:g}" for f, nf in existing_rows),
         "preview": None,
@@ -377,6 +431,18 @@ def open_bench_nf_dialog(
                 on_change=lambda e: state_box.__setitem__("source_z0", float(e.value or 50.0)),
             ).props("outlined dense").classes("w-32")
             z0_inp.set_visibility(state_box["source_condition"] == "custom")
+            ui.select(
+                options={
+                    "measured": "measured",
+                    "modeled": "modeled",
+                    "synthetic": "synthetic",
+                    "engineering_judgment": "engineering_judgment",
+                    "unknown": "unknown",
+                },
+                value=state_box["evidence_origin"],
+                label="Evidence Origin",
+                on_change=lambda e: state_box.__setitem__("evidence_origin", str(e.value)),
+            ).props("outlined dense").classes("w-40")
             ui.input(
                 "Evidence Note",
                 value=state_box["note"],
@@ -435,6 +501,10 @@ def open_bench_nf_dialog(
                         f"Coverage: Signal ({prev.local_span.signal_span_hz[0]/1e6:g}–{prev.local_span.signal_span_hz[1]/1e6:g} MHz)={prev.covers_signal} | "
                         f"Image={prev.covers_image} | ADC Wideband={prev.covers_wideband} | Active solver NF source=nf_table"
                     ).classes("text-[11px] text-slate-700")
+                    if prev.local_span.domain != "RF" and prev.local_span.mapped_rf_span_hz is not None:
+                        ui.label(
+                            f"Mapped RF center coverage: {prev.local_span.mapped_rf_span_hz[0]/1e6:g}–{prev.local_span.mapped_rf_span_hz[1]/1e6:g} MHz"
+                        ).classes("text-[11px] text-indigo-800")
             if state_box["impact"] is not None:
                 with ui.card().classes("w-full bg-blue-50/70 border border-blue-200 p-2.5 mb-2 gap-0.5"):
                     ui.label("Before vs. After Impact Preview (Same Scenario)").classes("text-xs font-bold text-blue-900")
@@ -458,6 +528,7 @@ def open_bench_nf_dialog(
                     raw_csv_bytes=state_box["raw_csv_bytes"],
                     csv_filename=state_box["csv_filename"],
                     note=state_box["note"] or None,
+                    evidence_origin=state_box["evidence_origin"],
                 )
                 if and_compare:
                     session.compare_before_after_revision(
@@ -529,16 +600,40 @@ def open_adc_s1p_dialog(
     on_applied: Callable[[], None],
 ) -> None:
     """Open a dialog to attach a 1-port Touchstone (.s1p) ADC input reflection file."""
+    box: dict[str, Any] = {"evidence_origin": "measured", "note": ""}
     with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
         ui.label("Attach ADC Load .s1p (1-Port Touchstone)").classes("text-base font-bold text-slate-900 mb-1")
         ui.label("Embeds verified S11(f) into the DesignDocument via SHA-256 artifact storage.").classes(
             "text-xs text-slate-600 mb-2"
         )
+        ui.select(
+            options={
+                "measured": "measured",
+                "modeled": "modeled",
+                "synthetic": "synthetic",
+                "engineering_judgment": "engineering_judgment",
+                "unknown": "unknown",
+            },
+            value=box["evidence_origin"],
+            label="Evidence Origin",
+            on_change=lambda e: box.__setitem__("evidence_origin", str(e.value)),
+        ).props("outlined dense").classes("w-full mb-2")
+        ui.input(
+            "Source / Conditions Note",
+            value=box["note"],
+            on_change=lambda e: box.__setitem__("note", str(e.value or "")),
+        ).props("outlined dense").classes("w-full mb-2")
 
         async def _on_upload(event: Any) -> None:
             try:
                 raw = await event.file.read()
-                _, prev = session.attach_adc_s1p(slot_id, raw, str(event.file.name or "adc_load.s1p"))
+                _, prev = session.attach_adc_s1p(
+                    slot_id,
+                    raw,
+                    str(event.file.name or "adc_load.s1p"),
+                    evidence_origin=box["evidence_origin"],
+                    note=str(box["note"] or "").strip() or None,
+                )
                 for w in prev.warnings:
                     ui.notify(w, type="warning")
                 ui.notify(f"Attached {prev.filename} ({prev.n_points} pts, max |S11|={prev.max_s11_mag:.3f})", type="positive")

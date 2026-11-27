@@ -809,3 +809,41 @@ def apply_tuning_snapshot_yaml(
         new_stages.append(st.model_copy(update=upd) if upd else st)
 
     return chain.model_copy(update={"stages": new_stages}), warnings
+
+
+def list_packaged_cots_parts() -> list[dict[str, Any]]:
+    """Discover and summarize bundled COTS YAML parts under ``corede/parts/cots``."""
+    cots_dir = Path(__file__).resolve().parent.parent / "parts" / "cots"
+    if not cots_dir.is_dir():
+        return []
+    entries: list[dict[str, Any]] = []
+    for yml in sorted(cots_dir.glob("*.yaml")):
+        try:
+            node = load_part(yml)
+        except Exception:
+            continue
+        entries.append(
+            {
+                "key": yml.stem,
+                "yaml_path": str(yml),
+                "id": node.id,
+                "name": node.name or yml.stem,
+                "kind": node.kind,
+                "part_number": node.part_number,
+                "fidelity": node.fidelity.value,
+                "is_passive": bool(node.is_passive),
+                "has_s2p": bool(getattr(node, "s2p_path", None) is not None),
+                "summary_text": (
+                    f"{node.name or yml.stem} ({node.kind}"
+                    + (f" · {node.part_number}" if node.part_number else "")
+                    + f" · {node.fidelity.value})"
+                ),
+            }
+        )
+    return entries
+
+
+def instantiate_cots_part(yaml_path: Path | str, *, stage_id: str) -> AnyRFNode:
+    """Load a COTS YAML part and assign ``stage_id`` for chain insertion."""
+    node = load_part(yaml_path)
+    return node.model_copy(update={"id": stage_id})

@@ -399,6 +399,8 @@ from corede.engine.parts import (
     deembed_2x_thru,
     deembed_2x_thru_audited,
     export_tuning_snapshot_yaml,
+    instantiate_cots_part,
+    list_packaged_cots_parts,
     load_1d_freq_csv,
     load_2d_sfdr_csv,
     load_part,
@@ -418,6 +420,7 @@ from corede.engine.spurs import (
     SpurPlanResult,
     SpurProduct,
     analyze_spurs,
+    compute_frequency_plan_summary,
     sweep_if_plan,
 )
 
@@ -667,6 +670,9 @@ __all__ = [
     "generate_adaptive_freq_grid",
     "generate_override_snippet",
     "insert_stage",
+    "instantiate_cots_part",
+    "list_packaged_cots_parts",
+    "compute_frequency_plan_summary",
     "integrate_log_offset",
     "integrate_piecewise_power_law",
     "kernel_direct_rf_adc",

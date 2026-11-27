@@ -11,7 +11,16 @@ from typing import Any
 import numpy as np
 from nicegui import ui
 
-from corede.engine import ComplianceStatus, Mixer, RFNode, SwitchedBank, build_evaluation_identity
+from corede.engine import (
+    ComplianceStatus,
+    FilterBranch,
+    Mixer,
+    RFNode,
+    StageGroupMeta,
+    SwitchedBank,
+    build_evaluation_identity,
+    create_generic_stage,
+)
 from corede.render import (
     StageTableRow,
     build_stage_table,
@@ -156,6 +165,12 @@ def build_design_workspace(
                 if sl.last_error:
                     ui.badge(sl.last_error, color="negative").props("dense")
             with ui.row().classes("items-center gap-1.5"):
+                if any(isinstance(s, Mixer) for s in sl.doc.chain.stages):
+                    ui.button(
+                        "Open Frequency Plan",
+                        icon="tune",
+                        on_click=lambda: ctx.on_switch_workspace("freq_plan"),
+                    ).props("outline dense size=sm no-caps color=indigo")
                 ui.button("Sign-Off & Report", icon="verified", on_click=lambda: ctx.on_switch_workspace("signoff")).props(
                     "flat dense size=sm no-caps color=deep-purple"
                 )
@@ -198,8 +213,75 @@ def build_design_workspace(
                     )
 
     # ------------------------------------------------------------------
-    # Wrapping Clickable Native Quasar Stage Strip
+    # Wrapping Clickable Native Quasar Stage Strip (with Stage Groups)
     # ------------------------------------------------------------------
+    collapsed_groups: set[str] = set()
+
+    def _active_stage_groups(sl: Any) -> list[StageGroupMeta]:
+        if sl is None or not sl.parent_suite_slot_id or not sl.parent_definition_id:
+            return []
+        ssl = session.suite_slots.get(sl.parent_suite_slot_id)
+        if ssl is None:
+            return []
+        d_obj = next((d for d in ssl.suite.designs if d.definition_id == sl.parent_definition_id), None)
+        return list(d_obj.stage_groups) if d_obj is not None else []
+
+    def _open_manage_sections_dialog() -> None:
+        sl = session.active_slot
+        if sl is None or not sl.parent_suite_slot_id or not sl.parent_definition_id:
+            ui.notify("Stage section grouping is available for suite-linked receivers.", type="info")
+            return
+        ssl = session.suite_slots.get(sl.parent_suite_slot_id)
+        if ssl is None:
+            return
+        groups = _active_stage_groups(sl)
+        box: dict[str, Any] = {"label": "Front End", "stage_ids": [s.id for s in sl.doc.chain.stages[:2]]}
+        stage_opts = {s.id: f"{s.id} ({s.kind})" for s in sl.doc.chain.stages}
+        with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4 bg-white"):
+            ui.label("Manage Stage Sections (Navigational Only)").classes("text-base font-bold text-slate-900 mb-1")
+            ui.label("Groups stages visually without changing flat solver topology or IDs.").classes("text-xs text-slate-500 mb-2")
+            for idx, grp in enumerate(groups):
+                with ui.row().classes("w-full items-center justify-between border border-slate-200 rounded p-1.5 mb-1"):
+                    ui.label(f"{grp.label}: {', '.join(grp.stage_ids)}").classes("text-xs text-slate-800")
+                    ui.button(
+                        icon="delete",
+                        color="negative",
+                        on_click=lambda i=idx: (
+                            session.update_receiver_stage_groups(
+                                ssl.slot_id,
+                                sl.parent_definition_id,  # type: ignore[arg-type]
+                                [g for j, g in enumerate(groups) if j != i],
+                            ),
+                            dlg.close(),
+                            _build_or_update_stage_strip(),
+                        ),
+                    ).props("flat dense round size=sm")
+            ui.input("New Section Label", value=box["label"], on_change=lambda e: box.__setitem__("label", str(e.value or ""))).props("outlined dense").classes("w-full mt-2 mb-1")
+            ui.select(options=stage_opts, value=box["stage_ids"], multiple=True, label="Stages in Section", on_change=lambda e: box.__setitem__("stage_ids", list(e.value or []))).props("outlined dense use-chips").classes("w-full mb-2")
+
+            def _add_grp() -> None:
+                if not box["stage_ids"]:
+                    ui.notify("Select at least one stage.", type="warning")
+                    return
+                import uuid as _uuid
+
+                next_groups = [
+                    *groups,
+                    StageGroupMeta(
+                        group_id=f"grp_{_uuid.uuid4().hex[:6]}",
+                        label=str(box["label"] or "Section").strip() or "Section",
+                        stage_ids=list(box["stage_ids"]),
+                    ),
+                ]
+                session.update_receiver_stage_groups(ssl.slot_id, sl.parent_definition_id, next_groups)  # type: ignore[arg-type]
+                dlg.close()
+                _build_or_update_stage_strip()
+
+            with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                ui.button("Close", on_click=dlg.close).props("flat dense")
+                ui.button("Add Section", icon="add", on_click=_add_grp).props("unelevated color=primary dense")
+        dlg.open()
+
     def _build_or_update_stage_strip() -> None:
         if stage_cards_row is None:
             return
@@ -224,7 +306,34 @@ def build_design_workspace(
                 f"{len(chain.stages)} stage(s)" + (" + ADC" if chain.adc is not None else " (no ADC)")
             )
 
+        groups = _active_stage_groups(sl)
+        stage_to_group: dict[str, StageGroupMeta] = {}
+        for g in groups:
+            for sid in g.stage_ids:
+                stage_to_group[sid] = g
+
         with stage_cards_row:
+            if groups:
+                with ui.row().classes("w-full items-center gap-1.5 flex-wrap mb-1"):
+                    ui.label("Sections:").classes("text-[10px] font-bold text-slate-500")
+                    for g in groups:
+                        is_col = g.group_id in collapsed_groups
+                        ui.button(
+                            f"{'▸' if is_col else '▾'} {g.label} ({len(g.stage_ids)})",
+                            on_click=lambda gid=g.group_id: (
+                                collapsed_groups.remove(gid) if gid in collapsed_groups else collapsed_groups.add(gid),
+                                _build_or_update_stage_strip(),
+                            ),
+                        ).props("outline dense size=xs no-caps color=indigo")
+                        ui.button(
+                            "Duplicate",
+                            icon="content_copy",
+                            on_click=lambda grp=g: (
+                                session.duplicate_stage_section(sl.slot_id, grp.stage_ids, group_label=f"{grp.label} Copy"),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        ).props("flat dense size=xs no-caps color=slate")
+
             if chain.antenna is not None:
                 ant = chain.antenna
                 sel_ant = "ring-2 ring-blue-600" if sl.selected_stage_id == "__ant__" else ""
@@ -241,6 +350,9 @@ def build_design_workspace(
                     ui.label(f"VSWR {ant.vswr:.2f} | {ant.t_ant_mode}").classes("text-[10px] text-slate-600")
 
             for st in chain.stages:
+                grp = stage_to_group.get(st.id)
+                if grp is not None and grp.group_id in collapsed_groups:
+                    continue
                 r = row_map.get(st.id)
                 k_min = _stage_rollett_k(casc, st.id)
                 border_cls = _stage_border_classes(st, r, k_min)
@@ -359,32 +471,52 @@ def build_design_workspace(
                 sl.slot_id,
                 on_changed=lambda: ctx.on_slot_mutated(sl.slot_id),
             )
+            adc_draft: dict[str, float] = {}
             for fname, lbl, lo, hi, step in (
                 ("fs_hz", "Sample Rate fs (Hz)", 1e6, 20e9, 1e8),
+                ("f_adc_bw_hz", "Analog BW (Hz)", 1e6, 40e9, 1e8),
                 ("p_fs_dbm", "Full-Scale P_FS (dBm)", -10.0, 25.0, 0.5),
                 ("nsd_dbfs_hz", "NSD (dBFS/Hz)", -175.0, -110.0, 1.0),
+                ("enob", "ENOB (bits)", 4.0, 20.0, 0.5),
+                ("sfdr_db", "SFDR (dB)", 30.0, 120.0, 1.0),
+                ("z_in_diff_ohm", "Diff Input Z (Ω)", 25.0, 1000.0, 10.0),
                 ("clock_skew_ps", "ADC Clock Skew (ps)", 0.0, 500.0, 1.0),
+                ("dc_power_w", "DC Power (W)", 0.0, 30.0, 0.1),
             ):
                 cur_v = getattr(adc, fname, None)
-                if cur_v is not None:
-                    num = ui.number(lbl, value=float(cur_v), min=lo, max=hi, step=step).props("outlined dense").classes("w-full mb-1.5")
+                num = ui.number(
+                    lbl,
+                    value=float(cur_v) if cur_v is not None else None,
+                    min=lo,
+                    max=hi,
+                    step=step,
+                    on_change=lambda e, f=fname: adc_draft.__setitem__(f, float(e.value)) if e.value is not None else adc_draft.pop(f, None),
+                ).props("outlined dense").classes("w-full mb-1.5")
+                if cur_v is None:
+                    num.props('placeholder="Unknown"')
 
-                    def _apply_adc(val: Any, f: str = fname) -> None:
-                        if val is None:
-                            return
-                        session.update_doc(
-                            sl.slot_id,
-                            lambda doc: doc.model_copy(
-                                update={
-                                    "chain": doc.chain.model_copy(
-                                        update={"adc": doc.chain.adc.model_copy(update={f: float(val)})}  # type: ignore[union-attr]
-                                    )
-                                }
-                            ),
-                        )
-                        ctx.on_slot_mutated(sl.slot_id)
+            def _apply_adc_staged() -> None:
+                if not adc_draft:
+                    return
+                try:
+                    session.update_doc(
+                        sl.slot_id,
+                        lambda doc: doc.model_copy(
+                            update={
+                                "chain": doc.chain.model_copy(
+                                    update={"adc": doc.chain.adc.model_copy(update=dict(adc_draft))}  # type: ignore[union-attr]
+                                )
+                            }
+                        ),
+                    )
+                    adc_draft.clear()
+                    ctx.on_slot_mutated(sl.slot_id)
+                except Exception as exc:
+                    ui.notify(f"ADC edit rejected: {exc}", type="negative")
 
-                    num.on("blur", lambda _, w=num, f=fname: _apply_adc(w.value, f))
+            ui.button("Apply ADC Changes", icon="check", on_click=_apply_adc_staged).props(
+                "unelevated color=primary dense size=sm no-caps"
+            ).classes("w-full mt-1")
             return
 
         stage = next((s for s in sl.doc.chain.stages if s.id == sid), None)
@@ -403,120 +535,426 @@ def build_design_workspace(
             on_changed=lambda: ctx.on_slot_mutated(sl.slot_id),
             on_compare_open=lambda: ctx.on_switch_workspace("optimize"),
         )
-        if isinstance(stage, Mixer):
-            ui.select(
-                options={"fixed_lo": "fixed_lo (Spot/Instantaneous Dwell)", "tuned_if": "tuned_if (Swept-LO Constant IF)"},
-                value=stage.lo_mode,
-                label="Mixer LO Mode",
-                on_change=lambda e: (
-                    session.update_stage_fields(
-                        sl.slot_id,
-                        stage.id,
-                        {
-                            "lo_mode": str(e.value),
-                            "if_freq_hz": (stage.if_freq_hz or 1.5e9) if str(e.value) == "tuned_if" else None,
-                        },
-                    ),
-                    ctx.on_slot_mutated(sl.slot_id),
-                ),
-            ).props("outlined dense").classes("w-full mb-1.5")
-            ui.select(
-                options={"low": "Low-Side LO", "high": "High-Side LO"},
-                value=stage.lo_side,
-                label="LO Side",
-                on_change=lambda e: (
-                    session.update_stage_fields(sl.slot_id, stage.id, {"lo_side": str(e.value)}),
-                    ctx.on_slot_mutated(sl.slot_id),
-                ),
-            ).props("outlined dense").classes("w-full mb-1.5")
-            ui.select(
-                options={"diff": "Difference (|f_RF - f_LO|)", "sum": "Sum (f_RF + f_LO)"},
-                value=stage.mixing_mode,
-                label="Mixing Mode",
-                on_change=lambda e: (
-                    session.update_stage_fields(sl.slot_id, stage.id, {"mixing_mode": str(e.value)}),
-                    ctx.on_slot_mutated(sl.slot_id),
-                ),
-            ).props("outlined dense").classes("w-full mb-1.5")
+
+        # Dedicated SwitchedBank Editor
         if isinstance(stage, SwitchedBank):
-            with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mb-1.5 gap-1"):
-                ui.label(f"SwitchedBank Branches ({len(stage.branches)})").classes("text-xs font-bold text-slate-800")
-                cj_ff = float(stage.c_junc_f) * 1e15 if stage.c_junc_f is not None else None
-                cj_in = ui.number(
-                    "Switch Junction Cap c_junc (fF)",
-                    value=cj_ff,
-                    min=0.0,
-                    max=10000.0,
-                    step=5.0,
-                ).props("outlined dense clearable").classes("w-full mb-1")
-                cj_in.on(
-                    "blur",
-                    lambda _, w=cj_in: (
-                        session.update_stage_fields(
+            f_ref = (
+                float(sl.last_cascade.freqs_hz[sl.freq_idx])
+                if sl.last_cascade is not None and sl.last_cascade.freqs_hz.size > sl.freq_idx
+                else 2.2e9
+            )
+            active_br = stage.select_branch_for_freq(f_ref)
+            with ui.expansion(
+                f"SwitchedBank Branches ({len(stage.branches)}) — Active @ {f_ref/1e6:g} MHz: {active_br.branch_id}",
+                icon="alt_route",
+                value=True,
+            ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2"):
+                with ui.column().classes("w-full p-2 gap-1.5"):
+                    br_opts = {"__auto__": "Auto (by tune frequency)"}
+                    for br in stage.branches:
+                        br_opts[br.branch_id] = f"Force {br.branch_id} ({br.f_low_hz/1e6:g}–{br.f_high_hz/1e6:g} MHz)"
+                    ui.select(
+                        options=br_opts,
+                        value=stage.active_branch_id or "__auto__",
+                        label="Branch Selection Mode",
+                        on_change=lambda e: (
+                            session.update_switched_bank(
+                                sl.slot_id,
+                                stage.id,
+                                lambda sb: sb.model_copy(
+                                    update={"active_branch_id": None if str(e.value) == "__auto__" else str(e.value)}
+                                ),
+                            ),
+                            ctx.on_slot_mutated(sl.slot_id),
+                        ),
+                    ).props("outlined dense").classes("w-full")
+
+                    with ui.row().classes("w-full gap-1.5 flex-wrap"):
+                        cj_ff = float(stage.c_junc_f) * 1e15 if stage.c_junc_f is not None else None
+                        cj_in = ui.number("c_junc (fF)", value=cj_ff, min=0.0, max=10000.0, step=5.0).props("outlined dense clearable").classes("w-32")
+                        cj_in.on(
+                            "blur",
+                            lambda _, w=cj_in: (
+                                session.update_stage_fields(
+                                    sl.slot_id,
+                                    stage.id,
+                                    {"c_junc_f": float(w.value) * 1e-15 if w.value is not None else None},
+                                ),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        )
+                        ui.checkbox(
+                            "Recombine Adjacent",
+                            value=bool(stage.recombine_adjacent),
+                            on_change=lambda e: (
+                                session.update_stage_fields(sl.slot_id, stage.id, {"recombine_adjacent": bool(e.value)}),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        ).classes("text-xs")
+
+                    def _add_branch() -> None:
+                        existing_bids = {b.branch_id for b in stage.branches}
+                        idx = len(stage.branches) + 1
+                        while f"b{idx}" in existing_bids:
+                            idx += 1
+                        new_bid = f"b{idx}"
+                        last_hi = max(b.f_high_hz for b in stage.branches)
+                        f_lo = last_hi
+                        f_hi = last_hi + 1.0e9
+                        existing_sids = {s.id for s in sl.doc.chain.stages}
+                        for s in sl.doc.chain.stages:
+                            if isinstance(s, SwitchedBank):
+                                existing_sids.update(sub.id for br in s.branches for sub in br.stages)
+                        sub_id = f"{stage.id}_{new_bid}_bpf"
+                        while sub_id in existing_sids:
+                            sub_id = f"{sub_id}_x"
+                        sub_node = create_generic_stage("filter", sub_id, f_min_hz=f_lo, f_max_hz=f_hi)
+                        new_br = FilterBranch(branch_id=new_bid, f_low_hz=f_lo, f_high_hz=f_hi, stages=[sub_node])  # type: ignore[list-item]
+                        session.update_switched_bank(
                             sl.slot_id,
                             stage.id,
-                            {"c_junc_f": float(w.value) * 1e-15 if w.value is not None else None},
-                        ),
-                        ctx.on_slot_mutated(sl.slot_id),
-                    ),
-                )
-                for b_idx, br in enumerate(stage.branches):
-                    with ui.row().classes("w-full items-center gap-1 flex-wrap"):
-                        ui.label(getattr(br, "name", None) or br.branch_id).classes("text-[11px] font-semibold w-24 truncate")
-                        f_lo_in = ui.number(
-                            "f_low (MHz)",
-                            value=float(br.f_low_hz) / 1e6,
-                            min=0.001,
-                            step=10.0,
-                        ).props("outlined dense").classes("w-28")
-                        f_hi_in = ui.number(
-                            "f_high (MHz)",
-                            value=float(br.f_high_hz) / 1e6,
-                            min=0.001,
-                            step=10.0,
-                        ).props("outlined dense").classes("w-28")
+                            lambda sb: sb.model_copy(update={"branches": [*sb.branches, new_br]}),
+                        )
+                        ctx.on_slot_mutated(sl.slot_id)
 
-                        def _upd_branch(idx: int = b_idx, w_lo: Any = f_lo_in, w_hi: Any = f_hi_in) -> None:
-                            if w_lo.value is None or w_hi.value is None:
-                                return
-                            new_brs = [b.model_dump(mode="python") for b in stage.branches]
-                            new_brs[idx]["f_low_hz"] = float(w_lo.value) * 1e6
-                            new_brs[idx]["f_high_hz"] = float(w_hi.value) * 1e6
-                            session.update_stage_fields(sl.slot_id, stage.id, {"branches": new_brs})
-                            ctx.on_slot_mutated(sl.slot_id)
+                    ui.button("+ Add Branch", icon="add", on_click=_add_branch).props("outline dense size=sm no-caps color=primary")
 
-                        f_lo_in.on("blur", lambda _, fn=_upd_branch: fn())
-                        f_hi_in.on("blur", lambda _, fn=_upd_branch: fn())
-        for fname, lbl, lo, hi, step in EDITABLE_STAGE_FIELDS:
-            if fname == "c_junc_f":
-                continue
-            if stage.is_sparam_backed and fname in ("gain_db", "insertion_loss_db", "conversion_gain_db"):
-                continue
-            if fname == "gain_delta_db" and not stage.is_sparam_backed:
-                continue
-            if isinstance(stage, Mixer) and stage.lo_mode == "tuned_if" and fname == "lo_freq_hz":
-                continue
-            if not hasattr(stage, fname):
-                continue
-            cur_v = getattr(stage, fname, None)
-            if cur_v is None:
-                if fname == "gain_delta_db" and stage.is_sparam_backed:
-                    cur_v = 0.0
-                else:
+                    for b_idx, br in enumerate(stage.branches):
+                        is_active = br.branch_id == active_br.branch_id
+                        b_cls = "border-primary bg-blue-50/40" if is_active else "border-slate-200 bg-white"
+                        with ui.card().classes(f"w-full p-2 border {b_cls} shadow-none gap-1"):
+                            with ui.row().classes("w-full items-center justify-between gap-1 flex-wrap"):
+                                ui.label(
+                                    f"#{b_idx+1} {br.branch_id}" + (" [ACTIVE]" if is_active else "")
+                                ).classes("text-xs font-bold text-slate-800")
+                                with ui.row().classes("gap-0.5"):
+                                    if b_idx > 0:
+                                        ui.button(
+                                            icon="arrow_upward",
+                                            on_click=lambda i=b_idx: (
+                                                session.update_switched_bank(
+                                                    sl.slot_id,
+                                                    stage.id,
+                                                    lambda sb: sb.model_copy(
+                                                        update={
+                                                            "branches": [
+                                                                sb.branches[i] if k == i - 1 else (sb.branches[i - 1] if k == i else sb.branches[k])
+                                                                for k in range(len(sb.branches))
+                                                            ]
+                                                        }
+                                                    ),
+                                                ),
+                                                ctx.on_slot_mutated(sl.slot_id),
+                                            ),
+                                        ).props("flat dense round size=xs")
+                                    if b_idx < len(stage.branches) - 1:
+                                        ui.button(
+                                            icon="arrow_downward",
+                                            on_click=lambda i=b_idx: (
+                                                session.update_switched_bank(
+                                                    sl.slot_id,
+                                                    stage.id,
+                                                    lambda sb: sb.model_copy(
+                                                        update={
+                                                            "branches": [
+                                                                sb.branches[i + 1] if k == i else (sb.branches[i] if k == i + 1 else sb.branches[k])
+                                                                for k in range(len(sb.branches))
+                                                            ]
+                                                        }
+                                                    ),
+                                                ),
+                                                ctx.on_slot_mutated(sl.slot_id),
+                                            ),
+                                        ).props("flat dense round size=xs")
+                                    if len(stage.branches) > 1:
+                                        ui.button(
+                                            icon="delete",
+                                            color="negative",
+                                            on_click=lambda bid=br.branch_id: (
+                                                session.update_switched_bank(
+                                                    sl.slot_id,
+                                                    stage.id,
+                                                    lambda sb: sb.model_copy(
+                                                        update={
+                                                            "branches": [b for b in sb.branches if b.branch_id != bid],
+                                                            "active_branch_id": None if sb.active_branch_id == bid else sb.active_branch_id,
+                                                        }
+                                                    ),
+                                                ),
+                                                ctx.on_slot_mutated(sl.slot_id),
+                                            ),
+                                        ).props("flat dense round size=xs")
+
+                            with ui.row().classes("w-full items-center gap-1 flex-wrap"):
+                                f_lo_in = ui.number("f_low (MHz)", value=float(br.f_low_hz) / 1e6, min=0.001, step=10.0).props("outlined dense").classes("w-28")
+                                f_hi_in = ui.number("f_high (MHz)", value=float(br.f_high_hz) / 1e6, min=0.001, step=10.0).props("outlined dense").classes("w-28")
+
+                                def _upd_branch(idx: int = b_idx, w_lo: Any = f_lo_in, w_hi: Any = f_hi_in) -> None:
+                                    if w_lo.value is None or w_hi.value is None:
+                                        return
+                                    try:
+                                        new_brs = [b.model_dump(mode="python") for b in stage.branches]
+                                        new_brs[idx]["f_low_hz"] = float(w_lo.value) * 1e6
+                                        new_brs[idx]["f_high_hz"] = float(w_hi.value) * 1e6
+                                        session.update_stage_fields(sl.slot_id, stage.id, {"branches": new_brs})
+                                        ctx.on_slot_mutated(sl.slot_id)
+                                    except Exception as exc:
+                                        ui.notify(str(exc), type="negative")
+
+                                f_lo_in.on("blur", lambda _, fn=_upd_branch: fn())
+                                f_hi_in.on("blur", lambda _, fn=_upd_branch: fn())
+
+                            # Sub-stages inside branch
+                            for sub in br.stages:
+                                with ui.row().classes("w-full items-center justify-between bg-slate-50 rounded px-1.5 py-0.5 gap-1 flex-wrap"):
+                                    ui.label(f"{sub.id} ({sub.kind})").classes("text-[10px] font-semibold text-slate-700")
+                                    with ui.row().classes("items-center gap-1"):
+                                        if hasattr(sub, "insertion_loss_db"):
+                                            il_in = ui.number("IL (dB)", value=float(getattr(sub, "insertion_loss_db")), step=0.2).props("outlined dense").classes("w-20")
+                                            il_in.on(
+                                                "blur",
+                                                lambda _, w=il_in, bid=br.branch_id, sid_sub=sub.id: (
+                                                    session.update_bank_substage_fields(
+                                                        sl.slot_id, stage.id, bid, sid_sub, {"insertion_loss_db": float(w.value or 0.0)}
+                                                    ),
+                                                    ctx.on_slot_mutated(sl.slot_id),
+                                                ),
+                                            )
+                                        elif hasattr(sub, "gain_db"):
+                                            g_in = ui.number("Gain (dB)", value=float(getattr(sub, "gain_db")), step=0.5).props("outlined dense").classes("w-20")
+                                            g_in.on(
+                                                "blur",
+                                                lambda _, w=g_in, bid=br.branch_id, sid_sub=sub.id: (
+                                                    session.update_bank_substage_fields(
+                                                        sl.slot_id, stage.id, bid, sid_sub, {"gain_db": float(w.value or 0.0)}
+                                                    ),
+                                                    ctx.on_slot_mutated(sl.slot_id),
+                                                ),
+                                            )
+                                        ui.button(
+                                            icon="close",
+                                            color="negative",
+                                            on_click=lambda bid=br.branch_id, sid_sub=sub.id: (
+                                                session.delete_bank_substage(sl.slot_id, stage.id, bid, sid_sub),
+                                                ctx.on_slot_mutated(sl.slot_id),
+                                            ),
+                                        ).props("flat dense round size=xs")
+
+                            with ui.row().classes("w-full items-center gap-1"):
+                                for add_k, add_lbl in (("filter", "+ Filter"), ("lna", "+ LNA"), ("dsa", "+ DSA")):
+                                    ui.button(
+                                        add_lbl,
+                                        on_click=lambda bid=br.branch_id, k=add_k: (
+                                            session.add_stage_to_bank_branch(sl.slot_id, stage.id, bid, k),
+                                            ctx.on_slot_mutated(sl.slot_id),
+                                        ),
+                                    ).props("flat dense size=xs no-caps color=primary")
+
+        # Typed Grouped Stage Inspector & Explicit Unknown State (Staged Multi-Field Apply)
+        draft_scalars: dict[str, Any] = {}
+        draft_clear: set[str] = set()
+        draft_meta: dict[str, str] = {"source": "datasheet", "note": ""}
+
+        _NULLABLE_RATINGS = frozenset({"iip3_dbm", "iip2_dbm", "p1db_dbm", "p_max_cw_dbm"})
+        _CONSUMED_FIELDS = frozenset(
+            {"gain_db", "gain_delta_db", "insertion_loss_db", "conversion_gain_db", "attenuation_db", "nf_db", "iip3_dbm", "p1db_dbm", "p_max_cw_dbm", "dc_power_w", "lo_freq_hz", "if_freq_hz", "r_irm_db"}
+        )
+        _FIELD_TO_PROV_GROUP = {
+            "gain_db": "s_params",
+            "insertion_loss_db": "s_params",
+            "conversion_gain_db": "s_params",
+            "gain_delta_db": "s_params",
+            "nf_db": "nf",
+            "iip3_dbm": "iip3",
+            "iip2_dbm": "iip2",
+            "p1db_dbm": "p1db",
+            "p_max_cw_dbm": "p_max_cw",
+            "dc_power_w": "dc_power",
+        }
+        _FIELD_MAP = {row[0]: row for row in EDITABLE_STAGE_FIELDS}
+        _SECTIONS: list[tuple[str, str, list[str], bool]] = [
+            ("Identity & Ports", "badge", ["z0_ohm", "vswr", "vswr_in", "vswr_out", "impedance_ratio_nz", "amp_imbalance_db", "phase_imbalance_deg", "length_m"], False),
+            ("Frequency & Transfer", "tune", ["gain_db", "gain_delta_db", "insertion_loss_db", "conversion_gain_db", "attenuation_db", "f_low_hz", "f_high_hz", "order", "stopband_floor_db", "lo_freq_hz", "if_freq_hz", "r_irm_db", "switch_loss_db", "switch_isolation_db"], True),
+            ("Noise & Linearity", "graphic_eq", ["nf_db", "iip3_dbm", "iip2_dbm", "p1db_dbm", "gain_tempco_db_per_c", "nf_tempco_db_per_c"], True),
+            ("Operating States & Ratings", "security", ["p_max_cw_dbm", "clamping_threshold_dbm", "lo_drive_nom_dbm"], False),
+            ("Power", "bolt", ["dc_power_w"], False),
+        ]
+
+        def _prov_badge_for(fname: str, cur_v: Any) -> tuple[str, str]:
+            if cur_v is None and fname in _NULLABLE_RATINGS:
+                return ("Unknown", "warning")
+            grp = _FIELD_TO_PROV_GROUP.get(fname)
+            if grp is None:
+                return ("Param", "slate")
+            prov = stage.get_param_provenance(grp)
+            if prov.is_synthetic:
+                return ("Synthetic", "deep-purple")
+            mapping = {
+                "evb_measured": ("Measured", "positive"),
+                "sparam": ("S-Param", "teal"),
+                "datasheet": ("Datasheet", "primary"),
+                "estimated": ("Estimated", "amber-8"),
+                "unknown": ("Unknown", "warning"),
+                "analytical": ("Analytical", "blue-grey"),
+            }
+            return mapping.get(prov.source, (prov.source, "slate"))
+
+        for sec_title, sec_icon, sec_fields, default_open in _SECTIONS:
+            visible_fields: list[str] = []
+            for fn in sec_fields:
+                if fn not in _FIELD_MAP and fn != "z0_ohm":
                     continue
-            num = ui.number(lbl, value=float(cur_v), min=lo, max=hi, step=step).props("outlined dense").classes("w-full mb-1.5")
+                if stage.is_sparam_backed and fn in ("gain_db", "insertion_loss_db", "conversion_gain_db"):
+                    continue
+                if fn == "gain_delta_db" and not stage.is_sparam_backed:
+                    continue
+                if isinstance(stage, Mixer) and stage.lo_mode == "tuned_if" and fn == "lo_freq_hz":
+                    continue
+                if hasattr(stage, fn):
+                    visible_fields.append(fn)
 
-            def _apply_stage(val: Any, f: str = fname) -> None:
-                if val is None:
-                    return
+            has_mixer_selects = sec_title == "Frequency & Transfer" and isinstance(stage, Mixer)
+            has_identity_txt = sec_title == "Identity & Ports"
+            if not visible_fields and not has_mixer_selects and not has_identity_txt:
+                continue
+
+            with ui.expansion(sec_title, icon=sec_icon, value=default_open).classes("w-full border border-slate-200 rounded mb-1.5 bg-white"):
+                with ui.column().classes("w-full p-2 gap-1.5"):
+                    if has_identity_txt:
+                        name_in = ui.input(
+                            "Stage Name",
+                            value=stage.name or "",
+                            on_change=lambda e: draft_scalars.__setitem__("__name", str(e.value or "")),
+                        ).props("outlined dense").classes("w-full")
+                        pn_in = ui.input(
+                            "Part Number",
+                            value=stage.part_number or "",
+                            on_change=lambda e: draft_scalars.__setitem__("__part_number", str(e.value or "").strip() or None),
+                        ).props("outlined dense").classes("w-full")
+                        del name_in, pn_in
+                    if has_mixer_selects and isinstance(stage, Mixer):
+                        ui.select(
+                            options={"fixed_lo": "fixed_lo (Spot/Instantaneous Dwell)", "tuned_if": "tuned_if (Swept-LO Constant IF)"},
+                            value=stage.lo_mode,
+                            label="Mixer LO Mode",
+                            on_change=lambda e: (
+                                session.update_stage_fields(
+                                    sl.slot_id,
+                                    stage.id,
+                                    {
+                                        "lo_mode": str(e.value),
+                                        "if_freq_hz": (stage.if_freq_hz or 1.5e9) if str(e.value) == "tuned_if" else None,
+                                    },
+                                ),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        ).props("outlined dense").classes("w-full")
+                        ui.select(
+                            options={"low": "Low-Side LO", "high": "High-Side LO"},
+                            value=stage.lo_side,
+                            label="LO Side",
+                            on_change=lambda e: (
+                                session.update_stage_fields(sl.slot_id, stage.id, {"lo_side": str(e.value)}),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        ).props("outlined dense").classes("w-full")
+                        ui.select(
+                            options={"diff": "Difference (|f_RF - f_LO|)", "sum": "Sum (f_RF + f_LO)"},
+                            value=stage.mixing_mode,
+                            label="Mixing Mode",
+                            on_change=lambda e: (
+                                session.update_stage_fields(sl.slot_id, stage.id, {"mixing_mode": str(e.value)}),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        ).props("outlined dense").classes("w-full")
+
+                    for fn in visible_fields:
+                        if fn == "z0_ohm":
+                            lbl, lo, hi, step = ("Port Z0 (Ω)", 1.0, 1000.0, 5.0)
+                        else:
+                            _, lbl, lo, hi, step = _FIELD_MAP[fn]
+                        cur_v = getattr(stage, fn, None)
+                        if cur_v is None and fn == "gain_delta_db" and stage.is_sparam_backed:
+                            cur_v = 0.0
+                        badge_txt, badge_col = _prov_badge_for(fn, cur_v)
+                        with ui.row().classes("w-full items-center justify-between gap-1"):
+                            with ui.row().classes("items-center gap-1"):
+                                ui.label(lbl).classes("text-[11px] font-semibold text-slate-800")
+                                ui.badge(badge_txt, color=badge_col).props("outline dense")
+                                if fn in _CONSUMED_FIELDS:
+                                    ui.badge("Consumed", color="indigo").props("outline dense")
+                            if cur_v is not None and fn in _NULLABLE_RATINGS:
+                                ui.button(
+                                    "Clear to Unknown",
+                                    on_click=lambda f=fn: (
+                                        draft_clear.add(f),
+                                        draft_scalars.pop(f, None),
+                                        ui.notify(f"{f} staged to clear to Unknown — click Apply Changes.", type="info"),
+                                    ),
+                                ).props("flat dense size=xs no-caps color=amber-9")
+
+                        num = ui.number(
+                            value=float(cur_v) if cur_v is not None else None,
+                            min=lo,
+                            max=hi,
+                            step=step,
+                            on_change=lambda e, f=fn: (
+                                draft_scalars.__setitem__(f, int(round(float(e.value))) if f == "order" else float(e.value)),
+                                draft_clear.discard(f),
+                            ) if e.value is not None else draft_scalars.pop(f, None),
+                        ).props("outlined dense").classes("w-full")
+                        if cur_v is None:
+                            num.props('placeholder="Unknown — enter value to set"')
+
+        # Provenance & Staged Apply Footer
+        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-1 gap-1.5"):
+            ui.label("Commit Parameter Edits with Provenance").classes("text-[11px] font-bold text-slate-700")
+            with ui.row().classes("w-full gap-1.5"):
+                ui.select(
+                    options={"datasheet": "Datasheet", "estimated": "Estimated", "evb_measured": "Measured (EVB/Bench)"},
+                    value=draft_meta["source"],
+                    label="Edit Provenance",
+                    on_change=lambda e: draft_meta.__setitem__("source", str(e.value)),
+                ).props("outlined dense").classes("w-40")
+                ui.input(
+                    "Source / Note",
+                    value=draft_meta["note"],
+                    on_change=lambda e: draft_meta.__setitem__("note", str(e.value or "")),
+                ).props("outlined dense").classes("flex-1")
+
+            def _apply_staged_stage_edits() -> None:
                 try:
-                    v_typed: Any = int(round(float(val))) if f == "order" else float(val)
-                    session.update_stage_scalar_datasheet(sl.slot_id, stage.id, {f: v_typed})
+                    id_updates: dict[str, Any] = {}
+                    if "__name" in draft_scalars:
+                        id_updates["name"] = draft_scalars.pop("__name")
+                    if "__part_number" in draft_scalars:
+                        id_updates["part_number"] = draft_scalars.pop("__part_number")
+                    non_scalar_keys = [k for k in draft_scalars if k in ("z0_ohm",)]
+                    for k in non_scalar_keys:
+                        id_updates[k] = draft_scalars.pop(k)
+                    if id_updates:
+                        session.update_stage_fields(sl.slot_id, stage.id, id_updates)
+                    if draft_scalars or draft_clear:
+                        src_lit: Literal["datasheet", "estimated", "evb_measured", "unknown"] = draft_meta["source"]  # type: ignore[assignment]
+                        session.update_stage_scalar_datasheet(
+                            sl.slot_id,
+                            stage.id,
+                            dict(draft_scalars),
+                            clear_fields=sorted(draft_clear),
+                            source=src_lit,
+                            note=draft_meta["note"] or None,
+                        )
+                    draft_scalars.clear()
+                    draft_clear.clear()
                     ctx.on_slot_mutated(sl.slot_id)
                 except Exception as exc:
-                    ui.notify(f"Edit rejected: {exc}", type="negative")
+                    ui.notify(f"Stage edit rejected: {exc}", type="negative")
 
-            num.on("blur", lambda _, w=num, f=fname: _apply_stage(w.value, f))
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Reset", on_click=lambda: drawer_content.refresh()).props("flat dense size=sm no-caps")
+                ui.button("Apply Changes", icon="check", on_click=_apply_staged_stage_edits).props(
+                    "unelevated color=primary dense size=sm no-caps"
+                )
 
     with drawer:
         drawer_content()
@@ -667,6 +1105,11 @@ def build_design_workspace(
                         else ui.notify("ADC endpoint is already present.", type="info")
                     ),
                 ).props("flat dense size=sm no-caps color=deep-purple")
+                ui.button(
+                    "Manage Sections",
+                    icon="folder_open",
+                    on_click=_open_manage_sections_dialog,
+                ).props("flat dense size=sm no-caps color=indigo")
             ui.label("Click any stage card to edit").classes("text-[10px] text-slate-400 hidden sm:inline")
 
         with (

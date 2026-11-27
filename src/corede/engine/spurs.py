@@ -36,6 +36,7 @@ from corede.engine.models import (
     Balun,
     Chain,
     Mixer,
+    SwitchedBank,
     WarningSeverity,
     replace_stage,
 )
@@ -666,3 +667,181 @@ def sweep_if_plan(
 
     candidates.sort(key=lambda c: (c.worst_inband_spur_dbc, c.min_image_rejection_db), reverse=True)
     return candidates
+
+
+def compute_frequency_plan_summary(
+    chain: Chain,
+    rf_freqs_hz: Sequence[float] | np.ndarray,
+    *,
+    rtbw_hz: float = 20e6,
+    occupied_window_hz: float | None = None,
+) -> dict[str, object]:
+    """Compute a read-only local RF/IF/LO/image/Nyquist frequency plan summary for ``chain``."""
+    rf_arr = np.asarray(rf_freqs_hz, dtype=float)
+    if rf_arr.size == 0:
+        raise ValueError("rf_freqs_hz must be non-empty.")
+
+    segments, mixers, _ = split_domain_segments(chain)
+    issues: list[dict[str, str]] = []
+    mixer_rows: list[dict[str, object]] = []
+    bank_rows: list[dict[str, object]] = []
+
+    rf_min = float(np.min(rf_arr))
+    rf_max = float(np.max(rf_arr))
+    half_win = 0.5 * float(occupied_window_hz if occupied_window_hz is not None else rtbw_hz)
+
+    freqs_cur = rf_arr.copy()
+    for m_idx, mixer in enumerate(mixers):
+        f_in_arr = freqs_cur.copy()
+        lo_arr = resolve_mixer_lo_freqs_hz(f_in_arr, mixer)
+        f_if_arr, f_im_arr = map_single_mixer_freqs(f_in_arr, mixer, allow_nonpositive_image=True)
+        nonpos_cnt = int(np.sum(f_if_arr <= 0.0))
+        if nonpos_cnt > 0:
+            issues.append(
+                {
+                    "severity": "error",
+                    "code": "NONPOSITIVE_IF",
+                    "stage_id": mixer.id,
+                    "message": f"Mixer '{mixer.id}' produces {nonpos_cnt} non-positive IF sample(s).",
+                }
+            )
+        pos_im = f_im_arr[f_im_arr > 0.0]
+        im_span = (float(np.min(pos_im)), float(np.max(pos_im))) if pos_im.size > 0 else None
+        im_overlaps_rf = bool(im_span is not None and not (im_span[1] < rf_min or im_span[0] > rf_max))
+        if im_overlaps_rf:
+            issues.append(
+                {
+                    "severity": "warning",
+                    "code": "IMAGE_OVERLAPS_RF",
+                    "stage_id": mixer.id,
+                    "message": (
+                        f"Mixer '{mixer.id}' image band [{im_span[0]/1e6:.1f}, {im_span[1]/1e6:.1f}] MHz "
+                        f"overlaps RF band [{rf_min/1e6:.1f}, {rf_max/1e6:.1f}] MHz."
+                    ),
+                }
+            )
+        mixer_rows.append(
+            {
+                "stage_id": mixer.id,
+                "stage_name": mixer.name or mixer.id,
+                "lo_mode": mixer.lo_mode,
+                "lo_side": mixer.lo_side,
+                "mixing_mode": mixer.mixing_mode,
+                "lo_freq_hz": float(mixer.lo_freq_hz),
+                "if_freq_hz": float(mixer.if_freq_hz) if mixer.if_freq_hz is not None else None,
+                "input_span_hz": (float(np.min(f_in_arr)), float(np.max(f_in_arr))),
+                "lo_span_hz": (float(np.min(lo_arr)), float(np.max(lo_arr))),
+                "if_span_hz": (float(np.min(f_if_arr)), float(np.max(f_if_arr))),
+                "image_span_hz": im_span,
+                "nonpositive_if_count": nonpos_cnt,
+                "image_overlaps_rf": im_overlaps_rf,
+            }
+        )
+        freqs_cur = f_if_arr
+
+    # Check SwitchedBank coverage in each segment's local domain
+    seg_freqs = rf_arr.copy()
+    for seg_idx, seg in enumerate(segments):
+        dom_label = "RF" if seg_idx == 0 else f"IF{seg_idx}"
+        for st in seg.stages:
+            if isinstance(st, SwitchedBank):
+                uncovered_sig: list[float] = []
+                active_ids: list[str] = []
+                for f_val in seg_freqs:
+                    fv = float(f_val)
+                    covered = any(b.f_low_hz <= fv <= b.f_high_hz for b in st.branches)
+                    if not covered:
+                        uncovered_sig.append(fv)
+                    active_ids.append(st.select_branch_for_freq(fv).branch_id)
+                if uncovered_sig:
+                    issues.append(
+                        {
+                            "severity": "warning",
+                            "code": "BANK_COVERAGE_GAP",
+                            "stage_id": st.id,
+                            "message": (
+                                f"SwitchedBank '{st.id}' ({dom_label}) has {len(uncovered_sig)} sample(s) "
+                                "outside branch passbands."
+                            ),
+                        }
+                    )
+                bank_rows.append(
+                    {
+                        "stage_id": st.id,
+                        "domain": dom_label,
+                        "active_branches": sorted(set(active_ids)),
+                        "uncovered_signal_freqs_hz": uncovered_sig,
+                    }
+                )
+        if seg_idx < len(mixers):
+            seg_freqs, _ = map_single_mixer_freqs(seg_freqs, mixers[seg_idx], allow_nonpositive_image=True)
+
+    # ADC Nyquist zone & analog bandwidth summary
+    adc_info: dict[str, object] | None = None
+    if chain.adc is not None:
+        adc = chain.adc
+        nyq = 0.5 * float(adc.fs_hz)
+        if mixers and any(m.lo_mode == "tuned_if" for m in mixers):
+            f_med = float(np.median(freqs_cur))
+            if_span = (max(1.0, f_med - half_win), f_med + half_win)
+        else:
+            if_span = (float(np.min(freqs_cur)), float(np.max(freqs_cur)))
+
+        zones: set[int] = set()
+        collisions: list[float] = []
+        guard = max(1e6, 0.02 * nyq)
+        for f_pt in np.linspace(if_span[0], if_span[1], 17):
+            if f_pt <= 0.0:
+                continue
+            nz = int(math.floor(f_pt / nyq)) + 1
+            zones.add(nz)
+            # Check proximity to integer multiples of fs/2
+            nearest_k = round(f_pt / nyq)
+            if nearest_k >= 1 and abs(f_pt - nearest_k * nyq) <= guard:
+                collisions.append(float(nearest_k * nyq))
+        uniq_collisions = sorted(set(collisions))
+        exceeds_bw = bool(if_span[1] > float(adc.f_adc_bw_hz))
+        if uniq_collisions:
+            issues.append(
+                {
+                    "severity": "warning",
+                    "code": "ADC_NYQUIST_BOUNDARY",
+                    "stage_id": adc.id,
+                    "message": (
+                        f"ADC '{adc.id}' input spans Nyquist boundary near "
+                        + ", ".join(f"{c/1e6:.1f} MHz" for c in uniq_collisions)
+                        + f" (fs={adc.fs_hz/1e6:.1f} MHz)."
+                    ),
+                }
+            )
+        if exceeds_bw:
+            issues.append(
+                {
+                    "severity": "error",
+                    "code": "ADC_BW_EXCEEDED",
+                    "stage_id": adc.id,
+                    "message": (
+                        f"ADC '{adc.id}' input {if_span[1]/1e6:.1f} MHz exceeds "
+                        f"f_adc_bw_hz={adc.f_adc_bw_hz/1e6:.1f} MHz."
+                    ),
+                }
+            )
+        adc_info = {
+            "adc_id": adc.id,
+            "fs_hz": float(adc.fs_hz),
+            "nyquist_hz": nyq,
+            "f_adc_bw_hz": float(adc.f_adc_bw_hz),
+            "input_span_hz": if_span,
+            "nyquist_zones": sorted(zones),
+            "nyquist_boundary_collisions_hz": uniq_collisions,
+            "exceeds_adc_bw": exceeds_bw,
+        }
+
+    return {
+        "has_mixers": bool(mixers),
+        "rf_span_hz": (rf_min, rf_max),
+        "mixers": mixer_rows,
+        "switched_banks": bank_rows,
+        "adc": adc_info,
+        "issues": issues,
+    }

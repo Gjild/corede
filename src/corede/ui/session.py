@@ -28,6 +28,7 @@ from corede.engine import (
     ADCS1PPreview,
     AGCState,
     AGCSweepResult,
+    Antenna,
     AOASNRSweepResult,
     ArtifactMaterializer,
     AuditSettings,
@@ -52,8 +53,12 @@ from corede.engine import (
     DecisionNote,
     DesignDocument,
     DesignRequirements,
+    EmbeddedArtifact,
     EvaluationScenario,
     EVBDiffResult,
+    EvidenceBinding,
+    EvidenceOrigin,
+    FilterBranch,
     FreqIntervalHz,
     GenericCoupler,
     GenericLO,
@@ -66,6 +71,7 @@ from corede.engine import (
     LPIAuditResult,
     Mixer,
     MonteCarloResult,
+    PhysicalRFPlane,
     PLLLoopBWSweepResult,
     ReceiverDefinition,
     ReceiverInstance,
@@ -78,6 +84,7 @@ from corede.engine import (
     ScanBudgetResult,
     SharedEvaluationRecord,
     SpurPlanResult,
+    StageGroupMeta,
     SuiteEvaluationRecord,
     SuiteExportContext,
     SupplyRailRollup,
@@ -110,11 +117,13 @@ from corede.engine import (
     compute_power_basis_revision,
     compute_supply_rail_rollup,
     compute_window_basis_revision,
+    create_generic_adc,
     create_generic_stage,
     delete_stage,
     describe_sweep_constraints,
     diff_before_after_evb,
     eligible_sweep_fields,
+    embed_chain_artifacts,
     evaluate_agc_sweep,
     evaluate_compliance,
     evaluate_cosite,
@@ -134,6 +143,7 @@ from corede.engine import (
     import_legacy_chain_sidecar,
     import_legacy_workspace,
     insert_stage,
+    instantiate_cots_part,
     load_comparison_json,
     load_design_document,
     load_evaluation_json,
@@ -1627,11 +1637,21 @@ class WorkbenchSession:
         filename: str,
         *,
         gain_delta_db: float | None = None,
+        evidence_origin: EvidenceOrigin | None = None,
+        note: str | None = None,
     ) -> tuple[OpenDesignSlot, S2PAttachmentPreview]:
         preview_box: list[S2PAttachmentPreview] = []
 
         def _upd(doc: DesignDocument) -> DesignDocument:
-            next_doc, prev = apply_s2p_same_part(doc, stage_id, raw_bytes, filename, gain_delta_db=gain_delta_db)
+            next_doc, prev = apply_s2p_same_part(
+                doc,
+                stage_id,
+                raw_bytes,
+                filename,
+                gain_delta_db=gain_delta_db,
+                evidence_origin=evidence_origin,
+                note=note,
+            )
             preview_box.append(prev)
             return next_doc
 
@@ -1649,6 +1669,8 @@ class WorkbenchSession:
         s2p_filename: str | None = None,
         scalar_ratings: Mapping[str, float | None] | None = None,
         carry_forward_estimates: Sequence[str] = (),
+        evidence_origin: EvidenceOrigin | None = None,
+        note: str | None = None,
     ) -> OpenDesignSlot:
         return self.update_doc(
             slot_id,
@@ -1661,6 +1683,8 @@ class WorkbenchSession:
                 s2p_filename=s2p_filename,
                 scalar_ratings=scalar_ratings,
                 carry_forward_estimates=carry_forward_estimates,
+                evidence_origin=evidence_origin,
+                note=note,
             ),
         )
 
@@ -1671,11 +1695,19 @@ class WorkbenchSession:
         updates: Mapping[str, float],
         *,
         clear_fields: Sequence[str] = (),
+        source: Literal["datasheet", "estimated", "evb_measured", "unknown"] = "datasheet",
         note: str | None = None,
     ) -> OpenDesignSlot:
         return self.update_doc(
             slot_id,
-            lambda doc: apply_scalar_datasheet_update(doc, stage_id, updates, clear_fields=clear_fields, note=note),
+            lambda doc: apply_scalar_datasheet_update(
+                doc,
+                stage_id,
+                updates,
+                clear_fields=clear_fields,
+                source=source,
+                note=note,
+            ),
         )
 
     def update_stage_fields(
@@ -1713,12 +1745,21 @@ class WorkbenchSession:
         slot_id: str,
         raw_bytes: bytes,
         filename: str,
+        *,
+        evidence_origin: EvidenceOrigin | None = None,
+        note: str | None = None,
     ) -> tuple[OpenDesignSlot, ADCS1PPreview]:
         """Validate and embed a 1-port .s1p load file onto doc.chain.adc."""
         preview_box: list[ADCS1PPreview] = []
 
         def _upd(doc: DesignDocument) -> DesignDocument:
-            new_doc, prev = apply_adc_s1p(doc, raw_bytes, filename)
+            new_doc, prev = apply_adc_s1p(
+                doc,
+                raw_bytes,
+                filename,
+                evidence_origin=evidence_origin,
+                note=note,
+            )
             preview_box.append(prev)
             return new_doc
 
@@ -1856,6 +1897,7 @@ class WorkbenchSession:
         raw_csv_bytes: bytes | None = None,
         csv_filename: str | None = None,
         note: str | None = None,
+        evidence_origin: EvidenceOrigin | None = None,
     ) -> tuple[OpenDesignSlot, BenchNFPreview]:
         preview_box: list[BenchNFPreview] = []
 
@@ -1869,6 +1911,7 @@ class WorkbenchSession:
                 raw_csv_bytes=raw_csv_bytes,
                 csv_filename=csv_filename,
                 note=note,
+                evidence_origin=evidence_origin,
             )
             preview_box.append(prev)
             return next_doc
@@ -4098,3 +4141,554 @@ class WorkbenchSession:
             return {"kind": "legacy_workspace", "slots": opened}
 
         raise ValueError(f"Unsupported prepared open kind '{kind}'.")
+
+    # ------------------------------------------------------------------
+    # Phase 3 — In-Suite Receiver Creation, SwitchedBank, Grouping,
+    # Coherence Per-Channel/Trees, IF-Plan & Replacement Impact
+    # ------------------------------------------------------------------
+    def create_receiver_in_suite(
+        self,
+        suite_slot_id: str,
+        *,
+        mode: Literal["empty", "starter", "preset", "copy_slot"],
+        label: str,
+        definition_id: str | None = None,
+        preset_name: str | None = None,
+        source_slot_id: str | None = None,
+        starter_doc: DesignDocument | None = None,
+        include_adc: bool = True,
+        create_instance: bool = True,
+        native_plane_id: str | None = None,
+        direct_map_to_plane_id: str | None = None,
+        chassis_membership: Literal["included", "excluded", "unresolved"] = "included",
+    ) -> tuple[OpenSuiteSlot, str]:
+        """Create and embed a new ReceiverDefinition (+ optional instance/interface) inside a SystemSuite."""
+        ssl = self.suite_slots[suite_slot_id]
+        suite = ssl.suite
+        clean_label = label.strip() or "New Receiver"
+        existing_def_ids = {d.definition_id for d in suite.designs}
+        did = (definition_id or "").strip() or f"def_{uuid.uuid4().hex[:6]}"
+        while did in existing_def_ids:
+            did = f"def_{uuid.uuid4().hex[:6]}"
+
+        active_svc = next(
+            (s for s in suite.brief.services if s.service_id == ssl.active_service_id),
+            suite.brief.services[0] if suite.brief.services else None,
+        )
+        f_lo = min((iv.f_min_hz for iv in active_svc.required_intervals_hz), default=2.0e9) if active_svc else 2.0e9
+        f_hi = max((iv.f_max_hz for iv in active_svc.required_intervals_hz), default=4.0e9) if active_svc else 4.0e9
+        rtbw_hz = float(active_svc.rtbw_hz or 20e6) if active_svc else 20e6
+        rbw_hz = float(active_svc.rbw_hz or 1e3) if active_svc else 1e3
+        snr_db = float(active_svc.ref_snr_db if active_svc and active_svc.ref_snr_db is not None else 10.0)
+
+        if mode == "empty":
+            adc = create_generic_adc(fs_hz=max(3.0e9, 2.5 * f_hi)) if include_adc else None
+            chain = Chain(
+                name=clean_label,
+                antenna=Antenna(id="ant1", name="RX Input", vswr=1.5),
+                stages=[],
+                adc=adc,
+                rbw_hz=rbw_hz,
+                rtbw_hz=rtbw_hz,
+                snr_min_db=snr_db,
+            )
+            doc = DesignDocument(
+                name=clean_label,
+                chain=chain,
+                scenario=EvaluationScenario(
+                    f_min_hz=f_lo,
+                    f_max_hz=f_hi,
+                    rtbw_hz=rtbw_hz,
+                    rbw_hz=rbw_hz,
+                    snr_min_db=snr_db,
+                ),
+                requirements=DesignRequirements(
+                    spec=RequirementSpec(
+                        name=clean_label,
+                        f_min_hz=f_lo,
+                        f_max_hz=f_hi,
+                        rtbw_hz=rtbw_hz,
+                        rbw_hz=rbw_hz,
+                        ref_snr_db=snr_db,
+                    )
+                ),
+            )
+        elif mode == "starter":
+            if starter_doc is None:
+                raise ValueError("starter_doc is required when mode='starter'.")
+            doc = starter_doc.model_copy(update={"name": clean_label})
+        elif mode == "preset":
+            if not preset_name:
+                raise ValueError("preset_name is required when mode='preset'.")
+            from corede.designs.presets.elint_dual_superhet import get_elint_presets
+            from corede.designs.presets.sub6_baseline import get_presets
+
+            all_presets = {**get_presets(), **get_elint_presets()}
+            if preset_name not in all_presets:
+                raise KeyError(f"Unknown preset '{preset_name}'.")
+            ch, spec, freqs = all_presets[preset_name]
+            f_list = [float(f) for f in freqs]
+            doc = DesignDocument(
+                name=clean_label,
+                chain=ch.model_copy(deep=True),
+                coherence=CoherenceSetup(n_antennas=2, n_channels=2),
+                requirements=DesignRequirements(spec=spec),
+                scenario=EvaluationScenario(
+                    freqs_hz=f_list,
+                    grid_mode="fixed",
+                    f_min_hz=float(f_list[0]),
+                    f_max_hz=float(f_list[-1]),
+                    rbw_hz=float(ch.rbw_hz),
+                    rtbw_hz=float(ch.rtbw_hz),
+                    snr_min_db=float(ch.snr_min_db),
+                    temp_c=float(spec.temp_nom_c),
+                    max_blocker_dbm=-30.0,
+                    assumption_sources={"preset": preset_name},
+                ),
+            )
+        elif mode == "copy_slot":
+            if not source_slot_id or source_slot_id not in self.slots:
+                raise KeyError("Valid source_slot_id is required when mode='copy_slot'.")
+            doc = self.slots[source_slot_id].doc.model_copy(deep=True)
+            doc = doc.model_copy(update={"name": clean_label})
+        else:
+            raise ValueError(f"Unsupported receiver creation mode '{mode}'.")
+
+        artifacts, bindings, unresolved = embed_chain_artifacts(
+            doc.chain,
+            existing_artifacts=doc.artifacts,
+            existing_bindings=doc.evidence_bindings,
+        )
+        if unresolved:
+            raise ValueError(f"Cannot embed unresolved artifacts: {unresolved}")
+        embedded_doc = doc.model_copy(update={"artifacts": artifacts, "evidence_bindings": bindings})
+
+        def _upd(s: SystemSuite) -> SystemSuite:
+            new_def = ReceiverDefinition(definition_id=did, label=clean_label, design=embedded_doc)
+            new_defs = [*s.designs, new_def]
+            new_insts = list(s.instances)
+            new_ifaces = list(s.interfaces)
+            new_planes = list(s.brief.physical_planes)
+            new_brief = s.brief
+            if create_instance:
+                existing_inst_ids = {i.instance_id for i in new_insts}
+                iid = f"inst_{did}"
+                while iid in existing_inst_ids:
+                    iid = f"inst_{uuid.uuid4().hex[:6]}"
+                nat_plane = (native_plane_id or "").strip() or f"plane_{did}"
+                if not any(p.plane_id == nat_plane for p in new_planes):
+                    new_planes.append(PhysicalRFPlane(plane_id=nat_plane, label=f"{clean_label} Native Plane"))
+                    new_brief = s.brief.model_copy(update={"physical_planes": new_planes})
+                new_insts.append(
+                    ReceiverInstance(
+                        instance_id=iid,
+                        definition_id=did,
+                        label=f"{clean_label} Instance",
+                        native_plane_id=nat_plane,
+                        chassis_membership=chassis_membership,
+                    )
+                )
+                if direct_map_to_plane_id is not None:
+                    existing_if_ids = {ix.interface_id for ix in new_ifaces}
+                    ifid = f"if_{did}"
+                    while ifid in existing_if_ids:
+                        ifid = f"if_{uuid.uuid4().hex[:6]}"
+                    new_ifaces.append(
+                        SystemInterface(
+                            interface_id=ifid,
+                            label=f"{clean_label} RF Input",
+                            target_instance_id=iid,
+                            exposed_plane_ids=[direct_map_to_plane_id],
+                            direct_plane_correspondence={direct_map_to_plane_id: nat_plane},
+                        )
+                    )
+            return s.model_copy(
+                update={
+                    "brief": new_brief,
+                    "designs": new_defs,
+                    "instances": new_insts,
+                    "interfaces": new_ifaces,
+                }
+            )
+
+        updated = self.update_suite(suite_slot_id, _upd)
+        return updated, did
+
+    def add_custom_stage(
+        self,
+        slot_id: str,
+        new_stage: RFNode,
+        *,
+        before_id: str | None = None,
+        after: bool = False,
+        extra_artifacts: Mapping[str, EmbeddedArtifact] | None = None,
+        extra_bindings: Sequence[EvidenceBinding] | None = None,
+    ) -> tuple[OpenDesignSlot, RFNode]:
+        """Insert a custom, COTS, or placeholder RFNode into ``slot_id`` with unique ID allocation."""
+        slot = self.slots[slot_id]
+        used_across_lineage = {
+            st.id
+            for sl in self.slots.values()
+            if sl.doc.lineage_id == slot.doc.lineage_id
+            for st in sl.doc.chain.stages
+        }
+        if new_stage.id in used_across_lineage or any(s.id == new_stage.id for s in slot.doc.chain.stages):
+            new_id = allocate_stage_id(slot.doc.chain, new_stage.kind.lower(), existing_ids=used_across_lineage)
+            stage_to_add = new_stage.model_copy(update={"id": new_id})
+        else:
+            stage_to_add = new_stage
+
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            ch = doc.chain
+            if before_id is not None and any(s.id == before_id for s in ch.stages):
+                next_ch = insert_stage(ch, before_id, stage_to_add, after=after)
+            else:
+                next_ch = ch.model_copy(update={"stages": [*ch.stages, stage_to_add]})
+            arts = dict(doc.artifacts)
+            if extra_artifacts:
+                arts.update(extra_artifacts)
+            bnds = list(doc.evidence_bindings)
+            if extra_bindings:
+                for b in extra_bindings:
+                    bnds.append(b.model_copy(update={"stage_id": stage_to_add.id}))
+            arts, bnds, _ = embed_chain_artifacts(next_ch, existing_artifacts=arts, existing_bindings=bnds)
+            return doc.model_copy(update={"chain": next_ch, "artifacts": arts, "evidence_bindings": bnds})
+
+        self.update_doc(slot_id, _upd)
+        slot.selected_stage_id = stage_to_add.id
+        slot.last_selected_stage_id = stage_to_add.id
+        return slot, stage_to_add
+
+    def add_cots_catalog_stage(
+        self,
+        slot_id: str,
+        yaml_path: Path | str,
+        *,
+        before_id: str | None = None,
+    ) -> tuple[OpenDesignSlot, RFNode]:
+        """Instantiate a packaged COTS YAML part, embed its .s2p artifact, and insert into ``slot_id``."""
+        slot = self.slots[slot_id]
+        probe = instantiate_cots_part(yaml_path, stage_id="__tmp__")
+        new_id = allocate_stage_id(slot.doc.chain, probe.kind.lower())
+        node = instantiate_cots_part(yaml_path, stage_id=new_id)
+        return self.add_custom_stage(slot_id, node, before_id=before_id)
+
+    def update_receiver_stage_groups(
+        self,
+        suite_slot_id: str,
+        definition_id: str,
+        stage_groups: list[StageGroupMeta],
+    ) -> OpenSuiteSlot:
+        """Update navigational ``stage_groups`` metadata on a suite ReceiverDefinition."""
+        def _upd(s: SystemSuite) -> SystemSuite:
+            new_defs = [
+                d.model_copy(update={"stage_groups": list(stage_groups)})
+                if d.definition_id == definition_id
+                else d
+                for d in s.designs
+            ]
+            return s.model_copy(update={"designs": new_defs})
+
+        return self.update_suite(suite_slot_id, _upd)
+
+    def duplicate_stage_section(
+        self,
+        slot_id: str,
+        stage_ids: Sequence[str],
+        *,
+        group_label: str = "Copied Section",
+    ) -> tuple[OpenDesignSlot, list[str]]:
+        """Duplicate selected stages with fresh unique IDs, preserving flat solver topology."""
+        slot = self.slots[slot_id]
+        target_set = set(stage_ids)
+        src_stages = [st for st in slot.doc.chain.stages if st.id in target_set]
+        if not src_stages:
+            raise ValueError("No matching stages to duplicate.")
+
+        existing_ids: set[str] = {st.id for st in slot.doc.chain.stages}
+        for st in slot.doc.chain.stages:
+            if isinstance(st, SwitchedBank):
+                existing_ids.update(sub.id for br in st.branches for sub in br.stages)
+
+        cloned_stages: list[RFNode] = []
+        new_ids: list[str] = []
+        for st in src_stages:
+            nid = allocate_stage_id(slot.doc.chain, st.kind.lower(), existing_ids=existing_ids)
+            existing_ids.add(nid)
+            new_ids.append(nid)
+            if isinstance(st, SwitchedBank):
+                new_branches = []
+                for br in st.branches:
+                    new_subs = []
+                    for sub in br.stages:
+                        sub_id = allocate_stage_id(slot.doc.chain, sub.kind.lower(), existing_ids=existing_ids)
+                        existing_ids.add(sub_id)
+                        new_subs.append(sub.model_copy(update={"id": sub_id}))
+                    new_branches.append(br.model_copy(update={"stages": new_subs}))
+                cloned_stages.append(st.model_copy(update={"id": nid, "branches": new_branches}))
+            else:
+                cloned_stages.append(st.model_copy(update={"id": nid}))
+
+        last_src_id = src_stages[-1].id
+
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            out_stages: list[RFNode] = []
+            for st in doc.chain.stages:
+                out_stages.append(st)
+                if st.id == last_src_id:
+                    out_stages.extend(cloned_stages)
+            return doc.model_copy(update={"chain": doc.chain.model_copy(update={"stages": out_stages})})
+
+        self.update_doc(slot_id, _upd)
+
+        if slot.parent_suite_slot_id and slot.parent_definition_id and slot.parent_suite_slot_id in self.suite_slots:
+            ssl = self.suite_slots[slot.parent_suite_slot_id]
+            d_obj = next((d for d in ssl.suite.designs if d.definition_id == slot.parent_definition_id), None)
+            if d_obj is not None:
+                groups = list(d_obj.stage_groups)
+                groups.append(
+                    StageGroupMeta(
+                        group_id=f"grp_{uuid.uuid4().hex[:6]}",
+                        label=group_label,
+                        stage_ids=new_ids,
+                        collapsed_default=False,
+                    )
+                )
+                self.update_receiver_stage_groups(ssl.slot_id, d_obj.definition_id, groups)
+
+        return slot, new_ids
+
+    def update_switched_bank(
+        self,
+        slot_id: str,
+        bank_id: str,
+        updater: Callable[[SwitchedBank], SwitchedBank],
+    ) -> OpenDesignSlot:
+        """Apply a structural/parameter edit to a SwitchedBank in one undoable transaction."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            st = next((s for s in doc.chain.stages if s.id == bank_id), None)
+            if not isinstance(st, SwitchedBank):
+                raise KeyError(f"SwitchedBank '{bank_id}' not found.")
+            new_bank = updater(st)
+            return doc.model_copy(update={"chain": replace_stage_preserving_id(doc.chain, bank_id, new_bank)})
+
+        return self.update_doc(slot_id, _upd)
+
+    def add_stage_to_bank_branch(
+        self,
+        slot_id: str,
+        bank_id: str,
+        branch_id: str,
+        kind: str,
+        *,
+        filter_topology: Literal["butterworth", "chebyshev", "bessel"] = "butterworth",
+    ) -> OpenDesignSlot:
+        """Create an allowed linear sub-stage inside SwitchedBank branch ``branch_id``."""
+        slot = self.slots[slot_id]
+        bank = next((s for s in slot.doc.chain.stages if s.id == bank_id and isinstance(s, SwitchedBank)), None)
+        if bank is None:
+            raise KeyError(f"SwitchedBank '{bank_id}' not found.")
+        branch = next((b for b in bank.branches if b.branch_id == branch_id), None)
+        if branch is None:
+            raise KeyError(f"Branch '{branch_id}' not found in SwitchedBank '{bank_id}'.")
+
+        existing_ids: set[str] = {s.id for s in slot.doc.chain.stages}
+        for s in slot.doc.chain.stages:
+            if isinstance(s, SwitchedBank):
+                existing_ids.update(sub.id for br in s.branches for sub in br.stages)
+        sub_id = allocate_stage_id(slot.doc.chain, f"{bank_id}_{branch_id}_{kind.lower()}", existing_ids=existing_ids)
+        sub_node = create_generic_stage(
+            kind,
+            sub_id,
+            f_min_hz=branch.f_low_hz,
+            f_max_hz=branch.f_high_hz,
+            filter_topology=filter_topology,
+        )
+
+        def _upd_bank(sb: SwitchedBank) -> SwitchedBank:
+            new_brs = [
+                br.model_copy(update={"stages": [*br.stages, sub_node]}) if br.branch_id == branch_id else br
+                for br in sb.branches
+            ]
+            return sb.model_copy(update={"branches": new_brs})
+
+        return self.update_switched_bank(slot_id, bank_id, _upd_bank)
+
+    def update_bank_substage_fields(
+        self,
+        slot_id: str,
+        bank_id: str,
+        branch_id: str,
+        substage_id: str,
+        updates: Mapping[str, Any],
+    ) -> OpenDesignSlot:
+        """Update fields on a sub-stage inside a SwitchedBank branch."""
+        def _upd_bank(sb: SwitchedBank) -> SwitchedBank:
+            new_brs = []
+            for br in sb.branches:
+                if br.branch_id != branch_id:
+                    new_brs.append(br)
+                    continue
+                new_subs = []
+                for sub in br.stages:
+                    if sub.id == substage_id:
+                        merged = sub.model_dump(mode="python")
+                        merged.update(updates)
+                        new_subs.append(type(sub).model_validate(merged))
+                    else:
+                        new_subs.append(sub)
+                new_brs.append(br.model_copy(update={"stages": new_subs}))
+            return sb.model_copy(update={"branches": new_brs})
+
+        return self.update_switched_bank(slot_id, bank_id, _upd_bank)
+
+    def delete_bank_substage(
+        self,
+        slot_id: str,
+        bank_id: str,
+        branch_id: str,
+        substage_id: str,
+    ) -> OpenDesignSlot:
+        """Delete a sub-stage from a SwitchedBank branch."""
+        def _upd_bank(sb: SwitchedBank) -> SwitchedBank:
+            new_brs = [
+                br.model_copy(update={"stages": [sub for sub in br.stages if sub.id != substage_id]})
+                if br.branch_id == branch_id
+                else br
+                for br in sb.branches
+            ]
+            return sb.model_copy(update={"branches": new_brs})
+
+        return self.update_switched_bank(slot_id, bank_id, _upd_bank)
+
+    def preview_suite_member_replacement_impact(
+        self,
+        slot_id: str,
+        stage_id: str,
+    ) -> dict[str, Any] | None:
+        """Preview which suite instances, interfaces, and observations become stale if ``stage_id`` is replaced."""
+        sl = self.slots.get(slot_id)
+        if sl is None or not sl.parent_suite_slot_id or not sl.parent_definition_id:
+            return None
+        ssl = self.suite_slots.get(sl.parent_suite_slot_id)
+        if ssl is None:
+            return None
+        suite = ssl.suite
+        did = sl.parent_definition_id
+        d_obj = next((d for d in suite.designs if d.definition_id == did), None)
+        aff_insts = [i for i in suite.instances if i.definition_id == did]
+        aff_inst_ids = {i.instance_id for i in aff_insts}
+        aff_ifaces = [
+            ix
+            for ix in suite.interfaces
+            if ix.target_instance_id in aff_inst_ids
+            and ix.internal_attachment is not None
+            and ix.internal_attachment.stage_id == stage_id
+        ]
+        stale_power = [
+            e.entry_id
+            for e in suite.verification_inputs.chassis_power_entries
+            if e.owner_id in aff_inst_ids or e.scope_kind == "whole_boundary"
+        ]
+        stale_windows = [
+            w.observation_id
+            for w in suite.verification_inputs.window_observations
+            if w.instance_id in aff_inst_ids
+        ]
+        stale_joint = [
+            j.declaration_id
+            for j in suite.verification_inputs.joint_acquisition_declarations
+            if any(pid in aff_inst_ids for pid in j.path_ids)
+        ]
+        return {
+            "definition_id": did,
+            "definition_label": d_obj.label if d_obj else did,
+            "affected_instance_ids": [i.instance_id for i in aff_insts],
+            "affected_interface_ids": [ix.interface_id for ix in aff_ifaces],
+            "stale_power_entry_ids": stale_power,
+            "stale_window_observation_ids": stale_windows,
+            "stale_joint_declaration_ids": stale_joint,
+        }
+
+    def update_coherence_vectors(
+        self,
+        slot_id: str,
+        *,
+        rf_delay_s: Sequence[float] | None = None,
+        if1_delay_s: Sequence[float] | None = None,
+        if2_delay_s: Sequence[float] | None = None,
+        clock_skew_ps: Sequence[float] | None = None,
+        dsa_step_delta_db: Sequence[float] | None = None,
+    ) -> OpenDesignSlot:
+        """Update per-channel coherence vectors atomically in one undoable step."""
+        def _upd(doc: DesignDocument) -> DesignDocument:
+            coh = doc.coherence
+            updates: dict[str, Any] = {}
+            if rf_delay_s is not None:
+                updates["per_channel_rf_delay_s"] = [float(v) for v in rf_delay_s]
+            if if1_delay_s is not None:
+                updates["per_channel_if1_delay_s"] = [float(v) for v in if1_delay_s]
+            if if2_delay_s is not None:
+                updates["per_channel_if2_delay_s"] = [float(v) for v in if2_delay_s]
+            if clock_skew_ps is not None:
+                updates["per_channel_clock_skew_ps"] = [float(v) for v in clock_skew_ps]
+            if dsa_step_delta_db is not None:
+                updates["per_channel_dsa_step_delta_db"] = [float(v) for v in dsa_step_delta_db]
+            return doc.model_copy(update={"coherence": coh.model_copy(update=updates)})
+
+        return self.update_doc(slot_id, _upd)
+
+    def preview_coherence_channel_removal(
+        self,
+        slot_id: str,
+        remove_indices: Sequence[int],
+    ) -> dict[str, Any]:
+        """Summarize which channels and distribution tree branches will be dropped on shrink."""
+        coh = self.slots[slot_id].doc.coherence
+        n_ch = coh.n_channels
+        drop_set = sorted({int(i) for i in remove_indices if 0 <= int(i) < n_ch})
+        dropped_trees: dict[str, list[str]] = {}
+        for tree_name in ("lo1_tree", "lo2_tree", "adc_clk_tree"):
+            tree = getattr(coh, tree_name, None)
+            if tree is not None and tree.branches:
+                dropped_trees[tree_name] = [
+                    tree.branches[i].channel_id for i in drop_set if i < len(tree.branches)
+                ]
+        return {
+            "current_n_channels": n_ch,
+            "new_n_channels": max(1, n_ch - len(drop_set)),
+            "removed_indices": drop_set,
+            "removed_channel_labels": [f"CH{i + 1}" for i in drop_set],
+            "dropped_tree_branches": dropped_trees,
+        }
+
+    def update_coherence_tree(
+        self,
+        slot_id: str,
+        tree_field: Literal["lo1_tree", "lo2_tree", "adc_clk_tree", "cal_tree"],
+        tree_obj: LOTree | CalTree | None,
+    ) -> OpenDesignSlot:
+        """Attach, update, or remove a distribution/calibration tree in one undoable step."""
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(update={"coherence": doc.coherence.model_copy(update={tree_field: tree_obj})}),
+        )
+
+    def adopt_if_plan_candidate(
+        self,
+        slot_id: str,
+        mixer_id: str,
+        *,
+        lo_freq_hz: float,
+        lo_side: Literal["high", "low"],
+    ) -> OpenDesignSlot:
+        """Adopt a frequency-plan / IF-trade candidate onto ``mixer_id`` in one undoable step."""
+        return self.update_stage_fields(
+            slot_id,
+            mixer_id,
+            {
+                "lo_mode": "fixed_lo",
+                "lo_freq_hz": float(lo_freq_hz),
+                "lo_side": lo_side,
+            },
+        )

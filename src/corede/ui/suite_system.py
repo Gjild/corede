@@ -23,6 +23,7 @@ from corede.render import (
     plot_suite_coverage_layers,
     render_suite_svg,
 )
+from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
 from corede.ui.toolbar import WorkbenchUIContext
 
 
@@ -123,7 +124,12 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         dlg.open()
 
                     if ctx.workspace_io is not None:
-                        ui.button("Import Receiver", icon="add", on_click=_open_import_member).props("outline dense size=sm no-caps color=primary")
+                        ui.button("Import Receiver", icon="upload_file", on_click=_open_import_member).props("outline dense size=sm no-caps color=primary")
+                    ui.button(
+                        "New Receiver",
+                        icon="add",
+                        on_click=lambda: open_new_receiver_in_suite_dialog(ctx, s_slot.slot_id),
+                    ).props("unelevated dense size=sm no-caps color=primary")
 
             with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
                 for def_obj in suite.designs:

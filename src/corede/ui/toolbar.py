@@ -27,7 +27,7 @@ class WorkbenchUIContext:
     workspace_io: WorkspaceDirManager | None = None
     ui_mode: Literal["hub", "suite", "standalone"] = "hub"
     suite_tab: Literal["brief", "system", "receivers", "evaluate", "review"] = "evaluate"
-    receiver_tab: Literal["design", "optimize", "audits", "coherence", "signoff"] = "design"
+    receiver_tab: Literal["design", "freq_plan", "optimize", "audits", "coherence", "signoff"] = "design"
     active_workspace: str = "hub"
     syncing_controls: bool = False
     refresh_hooks: list[Callable[[], None]] = field(default_factory=list)

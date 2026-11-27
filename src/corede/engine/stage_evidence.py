@@ -24,6 +24,7 @@ from corede.engine.evidence import (
     EmbeddedArtifact,
     EvidenceApplicability,
     EvidenceBinding,
+    EvidenceOrigin,
 )
 from corede.engine.models import (
     LNA,
@@ -48,6 +49,7 @@ class StageLocalEvalSpan(BaseModel):
     signal_span_hz: tuple[float, float]
     image_span_hz: tuple[float, float] | None = None
     wideband_span_hz: tuple[float, float] | None = None
+    mapped_rf_span_hz: tuple[float, float] | None = None
 
 
 class S2PAttachmentPreview(BaseModel):
@@ -172,12 +174,13 @@ def resolve_stage_local_eval_span(doc: DesignDocument, stage_id: str) -> StageLo
                 break
 
     freqs_cur = np.asarray(ev_grid, dtype=float)
+    rf_span = (float(np.min(freqs_cur)), float(np.max(freqs_cur)))
     im_span: tuple[float, float] | None = None
     domain_name: Literal["RF", "IF1", "IF2"] = "RF"
 
     if seg_idx == 0:
         domain_name = "RF"
-        sig_span = (float(np.min(freqs_cur)), float(np.max(freqs_cur)))
+        sig_span = rf_span
         if mixers:
             _, f_im = map_single_mixer_freqs(freqs_cur, mixers[0], allow_nonpositive_image=True)
             pos_im = f_im[f_im > 0.0]
@@ -209,6 +212,7 @@ def resolve_stage_local_eval_span(doc: DesignDocument, stage_id: str) -> StageLo
         signal_span_hz=sig_span,
         image_span_hz=im_span,
         wideband_span_hz=wb_span,
+        mapped_rf_span_hz=rf_span,
     )
 
 
@@ -339,6 +343,8 @@ def apply_s2p_same_part(
     filename: str,
     *,
     gain_delta_db: float | None = None,
+    evidence_origin: EvidenceOrigin | None = None,
+    note: str | None = None,
 ) -> tuple[DesignDocument, S2PAttachmentPreview]:
     """Attach a local .s2p file to ``stage_id`` as same-part small-signal evidence.
 
@@ -357,15 +363,20 @@ def apply_s2p_same_part(
     artifacts = dict(doc.artifacts)
     artifacts[art.artifact_id] = art
 
+    eff_is_synthetic = evidence_origin == "synthetic"
+    eff_sp_src: Literal["sparam", "synthetic_demo"] = "synthetic_demo" if eff_is_synthetic else "sparam"
+
     # Preserve unrelated parameter provenances explicitly
     prov: dict[str, ParameterProvenance] = {
         grp: stage.get_param_provenance(grp)
         for grp in ("s_params", "nf", "iip3", "iip2", "p1db", "p_max_cw", "dc_power")
     }
     prov["s_params"] = ParameterProvenance(
-        source="sparam",
+        source=eff_sp_src,
         origin=preview.filename,
         freq_span_hz=(preview.f_min_hz, preview.f_max_hz),
+        is_synthetic=eff_is_synthetic,
+        note=note,
     )
 
     bindings = [
@@ -379,18 +390,22 @@ def apply_s2p_same_part(
             param_group="s_params",
             field_name="s2p_path",
             artifact_id=art.artifact_id,
-            source="sparam",
-            applicability=EvidenceApplicability(freq_span_hz=(preview.f_min_hz, preview.f_max_hz)),
-            note=f"Same-part Touchstone .s2p ({preview.filename})",
+            source=eff_sp_src,
+            applicability=EvidenceApplicability(freq_span_hz=(preview.f_min_hz, preview.f_max_hz), note=note),
+            is_synthetic=eff_is_synthetic,
+            evidence_origin=evidence_origin,
+            note=note or f"Same-part Touchstone .s2p ({preview.filename})",
         ),
     )
 
     if preview.has_noise_block and not stage.is_passive and preview.noise_f_min_hz is not None and preview.noise_f_max_hz is not None:
         if not getattr(stage, "nf_vs_freq_hz", None):
             prov["nf"] = ParameterProvenance(
-                source="sparam",
+                source=eff_sp_src,
                 origin=preview.filename,
                 freq_span_hz=(preview.noise_f_min_hz, preview.noise_f_max_hz),
+                is_synthetic=eff_is_synthetic,
+                note=note,
             )
         bindings = _upsert_binding(
             bindings,
@@ -399,9 +414,11 @@ def apply_s2p_same_part(
                 param_group="nf",
                 field_name="s2p_path",
                 artifact_id=art.artifact_id,
-                source="sparam",
-                applicability=EvidenceApplicability(freq_span_hz=(preview.noise_f_min_hz, preview.noise_f_max_hz)),
-                note=f"Touchstone noise parameters ({preview.filename})",
+                source=eff_sp_src,
+                applicability=EvidenceApplicability(freq_span_hz=(preview.noise_f_min_hz, preview.noise_f_max_hz), note=note),
+                is_synthetic=eff_is_synthetic,
+                evidence_origin=evidence_origin,
+                note=note or f"Touchstone noise parameters ({preview.filename})",
             ),
         )
     elif prov["nf"].source == "sparam":
@@ -455,6 +472,8 @@ def apply_part_replacement(
     s2p_filename: str | None = None,
     scalar_ratings: Mapping[str, float | None] | None = None,
     carry_forward_estimates: Sequence[str] = (),
+    evidence_origin: EvidenceOrigin | None = None,
+    note: str | None = None,
 ) -> DesignDocument:
     """Explicitly replace the part at logical position ``stage_id`` while preserving ``stage_id``.
 
@@ -528,9 +547,11 @@ def apply_part_replacement(
                 param_group="s_params",
                 field_name="s2p_path",
                 artifact_id=art.artifact_id,
-                source="sparam",
-                applicability=EvidenceApplicability(freq_span_hz=(rep.f_min_hz, rep.f_max_hz)),
-                note=f"Part replacement ({new_node.name})",
+                source="synthetic_demo" if evidence_origin == "synthetic" else "sparam",
+                applicability=EvidenceApplicability(freq_span_hz=(rep.f_min_hz, rep.f_max_hz), note=note),
+                is_synthetic=(evidence_origin == "synthetic"),
+                evidence_origin=evidence_origin,
+                note=note or f"Part replacement ({new_node.name})",
             )
         )
         if rep.noise is not None and not new_node.is_passive:
@@ -540,10 +561,14 @@ def apply_part_replacement(
                     param_group="nf",
                     field_name="s2p_path",
                     artifact_id=art.artifact_id,
-                    source="sparam",
+                    source="synthetic_demo" if evidence_origin == "synthetic" else "sparam",
                     applicability=EvidenceApplicability(
-                        freq_span_hz=(float(np.min(rep.noise.freqs_hz)), float(np.max(rep.noise.freqs_hz)))
+                        freq_span_hz=(float(np.min(rep.noise.freqs_hz)), float(np.max(rep.noise.freqs_hz))),
+                        note=note,
                     ),
+                    is_synthetic=(evidence_origin == "synthetic"),
+                    evidence_origin=evidence_origin,
+                    note=note,
                 )
             )
     else:
@@ -601,7 +626,7 @@ def apply_scalar_datasheet_update(
     updates: Mapping[str, float],
     *,
     clear_fields: Sequence[str] = (),
-    source: Literal["datasheet", "estimated"] = "datasheet",
+    source: Literal["datasheet", "estimated", "evb_measured", "unknown"] = "datasheet",
     note: str | None = None,
 ) -> DesignDocument:
     """Update scalar datasheet ratings on ``stage_id`` while preserving untouched provenances."""
@@ -911,6 +936,9 @@ def apply_adc_s1p(
     doc: DesignDocument,
     raw_bytes: bytes,
     filename: str,
+    *,
+    evidence_origin: EvidenceOrigin | None = None,
+    note: str | None = None,
 ) -> tuple[DesignDocument, ADCS1PPreview]:
     """Embed a verified 1-port .s1p artifact onto ``doc.chain.adc``."""
     preview = preview_adc_s1p(doc, raw_bytes, filename)
@@ -924,6 +952,7 @@ def apply_adc_s1p(
     )
     artifacts = dict(doc.artifacts)
     artifacts[art.artifact_id] = art
+    eff_is_synthetic = evidence_origin == "synthetic"
     bindings = _upsert_binding(
         doc.evidence_bindings,
         EvidenceBinding(
@@ -931,8 +960,11 @@ def apply_adc_s1p(
             param_group="s1p",
             field_name="s1p_path",
             artifact_id=art.artifact_id,
-            source="measured_s2p",
-            note=f"Embedded ADC S1P {preview.filename}",
+            source="synthetic_demo" if eff_is_synthetic else "measured_s2p",
+            applicability=EvidenceApplicability(freq_span_hz=(preview.f_min_hz, preview.f_max_hz), note=note),
+            is_synthetic=eff_is_synthetic,
+            evidence_origin=evidence_origin,
+            note=note or f"Embedded ADC S1P {preview.filename}",
         ),
     )
     new_adc = adc.model_copy(

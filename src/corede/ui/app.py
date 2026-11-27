@@ -18,8 +18,10 @@ from nicegui import background_tasks, run, ui
 
 from corede.designs.presets.sub6_baseline import get_presets
 from corede.engine import evaluate_design_with_details, evaluate_suite, import_legacy_workspace
+from corede.ui.freq_plan_view import build_freq_plan_workspace
 from corede.ui.project_hub import build_project_hub
 from corede.ui.session import OpenDesignSlot, WorkbenchSession
+from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
 from corede.ui.suite_brief import build_suite_brief_workspace
 from corede.ui.suite_evaluate import build_suite_evaluate_workspace
 from corede.ui.suite_review import build_suite_review_workspace
@@ -809,21 +811,24 @@ def index() -> None:
                         s_slot = session.active_suite_slot
                         if s_slot is None:
                             return
-                        if not s_slot.suite.designs:
-                            ui.label("No receiver definitions in this suite yet. Add one in System or New SystemSuite.").classes(
-                                "text-xs text-slate-500 p-2"
-                            )
-                            return
-                        with ui.row().classes("w-full items-center gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2"):
-                            ui.label("Embedded Receivers:").classes("text-xs font-bold text-slate-700")
-                            for d_obj in s_slot.suite.designs:
-                                is_cur = s_slot.drilled_definition_id == d_obj.definition_id
-                                ui.button(
-                                    f"{d_obj.label} ({d_obj.definition_id})",
-                                    on_click=lambda did=d_obj.definition_id: _drill_into_suite_member(s_slot.slot_id, did),
-                                ).props(
-                                    f"{'unelevated color=indigo' if is_cur else 'outline color=primary'} dense size=sm no-caps"
-                                )
+                        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2"):
+                            with ui.row().classes("items-center gap-2 flex-wrap"):
+                                ui.label("Embedded Receivers:").classes("text-xs font-bold text-slate-700")
+                                if not s_slot.suite.designs:
+                                    ui.label("No receiver definitions in this suite yet.").classes("text-xs text-slate-500")
+                                for d_obj in s_slot.suite.designs:
+                                    is_cur = s_slot.drilled_definition_id == d_obj.definition_id
+                                    ui.button(
+                                        f"{d_obj.label} ({d_obj.definition_id})",
+                                        on_click=lambda did=d_obj.definition_id: _drill_into_suite_member(s_slot.slot_id, did),
+                                    ).props(
+                                        f"{'unelevated color=indigo' if is_cur else 'outline color=primary'} dense size=sm no-caps"
+                                    )
+                            ui.button(
+                                "New Receiver",
+                                icon="add",
+                                on_click=lambda: open_new_receiver_in_suite_dialog(ctx, s_slot.slot_id),
+                            ).props("unelevated color=primary dense size=sm no-caps")
 
                     _suite_receivers_selector()
                     ctx.workspace_refreshers["suite_receivers"] = _suite_receivers_selector.refresh
@@ -841,6 +846,7 @@ def index() -> None:
                 "dense inline-label outside-arrows mobile-arrows align=left"
             ).classes("w-full bg-white rounded shadow-sm") as ws_tabs:
                 tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart")
+                tab_freq_plan = ui.tab("freq_plan", label="Frequency Plan", icon="tune")
                 tab_optimize = ui.tab("optimize", label="Optimize & Compare", icon="compare_arrows")
                 tab_audits = ui.tab("audits", label="RF Integrity Audits", icon="shield")
                 tab_coherence = ui.tab("coherence", label="Coherence & Array", icon="radar")
@@ -853,6 +859,8 @@ def index() -> None:
                     )
                     ctx.workspace_refreshers["design"] = refresh_design_full
                     ctx.on_refresh_display = refresh_design_disp
+                with ui.tab_panel(tab_freq_plan).classes("p-1"):
+                    ctx.workspace_refreshers["freq_plan"] = build_freq_plan_workspace(ctx)
                 with ui.tab_panel(tab_optimize).classes("p-1"):
                     ctx.workspace_refreshers["optimize"] = build_optimize_workspace(ctx)
                 with ui.tab_panel(tab_audits).classes("p-1"):
@@ -874,7 +882,7 @@ def index() -> None:
                 ctx.ui_mode = "suite"
                 _switch_suite_tab(ctx.suite_tab)
                 return
-            if ws_name not in ("design", "optimize", "audits", "coherence", "signoff"):
+            if ws_name not in ("design", "freq_plan", "optimize", "audits", "coherence", "signoff"):
                 return
             ctx.receiver_tab = ws_name  # type: ignore[assignment]
             ctx.active_workspace = ws_name

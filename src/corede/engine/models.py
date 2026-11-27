@@ -1663,8 +1663,56 @@ def create_generic_stage(
         return GenericLimiter(stage_id, insertion_loss_db=0.5, clamping_threshold_dbm=10.0)
     if norm == "switch":
         return GenericSwitch(stage_id, insertion_loss_db=0.6, isolation_db=50.0)
-    if norm == "cable":
+    if norm in ("cable", "transmission_line"):
         return CoaxCable(stage_id, length_m=1.0)
+    if norm == "surge_arrestor":
+        return SurgeArrestor(id=stage_id, name=stage_id, fidelity=Fidelity.ESTIMATED)
+    if norm == "bias_tee":
+        return BiasTee(id=stage_id, name=stage_id, fidelity=Fidelity.ESTIMATED)
+    if norm == "switched_bank":
+        f_lo = max(1e5, float(f_min_hz))
+        f_hi = max(f_lo + 2.0e6, float(f_max_hz))
+        f_mid = 0.5 * (f_lo + f_hi)
+        return SwitchedBank(
+            id=stage_id,
+            name=f"Switched Bank ({stage_id})",
+            fidelity=Fidelity.ESTIMATED,
+            branches=[
+                FilterBranch(
+                    branch_id="b1",
+                    f_low_hz=f_lo,
+                    f_high_hz=f_mid,
+                    stages=[ButterworthFilter(f"{stage_id}_b1_bpf", f_low_hz=f_lo, f_high_hz=f_mid, order=5, insertion_loss_db=1.5)],
+                ),
+                FilterBranch(
+                    branch_id="b2",
+                    f_low_hz=f_mid,
+                    f_high_hz=f_hi,
+                    stages=[ButterworthFilter(f"{stage_id}_b2_bpf", f_low_hz=f_mid, f_high_hz=f_hi, order=5, insertion_loss_db=1.5)],
+                ),
+            ],
+        )
+    if norm in ("placeholder", "opaque"):
+        f_lo = max(1e5, 0.92 * float(f_min_hz))
+        f_hi = max(f_lo + 1e6, 1.08 * float(f_max_hz))
+        return Filter(
+            id=stage_id,
+            name=f"Placeholder ({stage_id})",
+            fidelity=Fidelity.ESTIMATED,
+            data_origin="estimated",
+            filter_response="bandpass",
+            topology="scalar",
+            f_low_hz=f_lo,
+            f_high_hz=f_hi,
+            insertion_loss_db=1.0,
+            param_provenance={
+                "s_params": ParameterProvenance(
+                    source="estimated",
+                    origin="opaque_placeholder",
+                    note="Opaque/unsupported assembly placeholder — requires full modeling or measurement evidence.",
+                )
+            },
+        )
     raise ValueError(f"Unsupported generic stage kind: {kind!r}.")
 
 
