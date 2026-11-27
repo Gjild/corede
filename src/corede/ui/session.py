@@ -73,6 +73,7 @@ from corede.engine import (
     Sweep2DResult,
     SweepConstraintFinding,
     SweepConstraintSpec,
+    SwitchedBank,
     SystemBudget,
     TDOABudgetResult,
     TornadoResult,
@@ -129,7 +130,7 @@ from corede.engine import (
     sweep_point_findings,
     validate_chain_topology,
 )
-from corede.engine.identity import canonical_digest
+from corede.engine.identity import canonical_digest, resolve_eval_temp_corners
 from corede.render import StageTableData, build_stage_table, generate_pdr_cdr_report
 from corede.ui.workspace_io import WorkspaceDirManager, safe_filename
 
@@ -147,7 +148,7 @@ EvalOutcome = tuple[
 
 @dataclass(frozen=True)
 class RunTicket:
-    """Monotonic run ticket used to discard stale or out-of-order async completions."""
+    """Input snapshot used to discard stale or out-of-order run completions."""
 
     slot_id: str
     run_token: int
@@ -262,7 +263,7 @@ class OpenDesignSlot:
     undo_stack: list[DesignDocument] = field(default_factory=list)
     redo_stack: list[DesignDocument] = field(default_factory=list)
     active_run_token: int = 0
-    is_evaluating: bool = False
+    active_evaluation: RunTicket | None = None
     result_stale: bool = False
     last_record: SharedEvaluationRecord | None = None
     last_resolved_chain: Chain | None = None
@@ -286,6 +287,10 @@ class OpenDesignSlot:
     last_sweep_axis: tuple[str, str] | None = None
     last_sweep_objective: str = "MDS"
     domain_caches: SlotDomainCaches = field(default_factory=SlotDomainCaches)
+
+    @property
+    def is_evaluating(self) -> bool:
+        return self.active_evaluation is not None
 
     @property
     def is_dirty(self) -> bool:
@@ -318,6 +323,9 @@ class CompareSessionState:
     source_a: str | None = None
     source_b: str | None = None
     common_scenario: EvaluationScenario | None = None
+    common_scenario_customized: bool = False
+    common_scenario_source: Literal["a", "b"] = "a"
+    common_scenario_seed_source: str | None = None
     governing_targets: DesignRequirements | None = None
     governing_source: Literal["a", "b", "custom"] = "a"
     last_comparison: ComparisonRecord | None = None
@@ -325,6 +333,7 @@ class CompareSessionState:
     last_details_a: EvalOutcome | None = None
     last_details_b: EvalOutcome | None = None
     last_chain_diff: ChainDiffResult | None = None
+    last_live_inputs: tuple[tuple[str, str], tuple[str, str]] | None = None
     last_error: str | None = None
     selected_metric: str = "MDS"
 
@@ -373,18 +382,21 @@ class WorkbenchSession:
         if slot is None:
             return
         slot.active_run_token += 1
+        slot.active_evaluation = None
         slot.result_stale = True
         slot.pending_preview = None
+        slot.domain_caches = SlotDomainCaches()
 
     def begin_evaluation(self, slot_id: str) -> RunTicket:
         slot = self.slots[slot_id]
-        slot.is_evaluating = True
-        slot.last_error = None
-        return RunTicket(
+        ticket = RunTicket(
             slot_id=slot_id,
             run_token=slot.active_run_token,
             input_key=self.current_input_key(slot),
         )
+        slot.active_evaluation = ticket
+        slot.last_error = None
+        return ticket
 
     def commit_evaluation(
         self,
@@ -395,12 +407,12 @@ class WorkbenchSession:
     ) -> bool:
         """Commit an evaluation result ONLY if the ticket still matches the slot's current inputs."""
         slot = self.slots.get(ticket.slot_id)
-        if slot is None:
-            return False
-        if ticket.run_token != slot.active_run_token or ticket.input_key != self.current_input_key(slot):
+        if slot is None or slot.active_evaluation is not ticket:
             return False
 
-        slot.is_evaluating = False
+        slot.active_evaluation = None
+        if ticket.input_key != self.current_input_key(slot):
+            return False
         if error is not None or outcome is None:
             slot.last_error = error or "Evaluation failed."
             slot.result_stale = True
@@ -714,13 +726,17 @@ class WorkbenchSession:
         )
         return self.open_document(doc, saved_revision=None, evaluate=evaluate)
 
-    def save_slot_json(self, slot_id: str) -> tuple[str, str, list[str]]:
-        slot = self.slots[slot_id]
+    def _prepare_slot_save(self, slot: OpenDesignSlot) -> tuple[str, str, list[str]]:
         raw_json, unresolved = serialize_design_document(slot.doc, embed_external_artifacts=True)
-        slot.saved_revision = slot.doc.content_revision
         fname = slot.source_filename or _safe_corede_filename(slot.doc.name)
         if not fname.endswith(".corede.json"):
             fname = _safe_corede_filename(Path(fname).stem)
+        return raw_json, fname, unresolved
+
+    def save_slot_json(self, slot_id: str) -> tuple[str, str, list[str]]:
+        slot = self.slots[slot_id]
+        raw_json, fname, unresolved = self._prepare_slot_save(slot)
+        slot.saved_revision = slot.doc.content_revision
         slot.source_filename = fname
         return raw_json, fname, unresolved
 
@@ -773,18 +789,17 @@ class WorkbenchSession:
 
         if "record_version" in parsed and "replay_capability" in parsed:
             cmp_rec = load_comparison_json(raw_text)
+            rep = replay_comparison(cmp_rec) if cmp_rec.replay_capability == "replayable" else None
             self.compare.mode = cmp_rec.mode
             self.compare.last_details_a = None
             self.compare.last_details_b = None
             self.compare.last_chain_diff = None
+            self.compare.last_live_inputs = None
             self.compare.last_error = None
-            if cmp_rec.replay_capability == "replayable":
-                rep = replay_comparison(cmp_rec)
-                self.compare.last_comparison = rep.replayed_record
-                self.compare.last_replay = rep
-                return {"kind": "comparison_replay", "replay": rep}
             self.compare.last_comparison = cmp_rec
-            self.compare.last_replay = None
+            self.compare.last_replay = rep
+            if rep is not None:
+                return {"kind": "comparison_replay", "replay": rep}
             return {"kind": "comparison_inspection", "record": cmp_rec}
 
         if "result_version" in parsed and "full_evaluation_id" in parsed:
@@ -813,6 +828,8 @@ class WorkbenchSession:
                 doc,
                 saved_revision=None,
                 source_filename=filename,
+                source_origin="legacy_sidecar",
+                eval_mode="legacy",
                 legacy_missing_fields=missing,
                 evaluate=True,
             )
@@ -951,7 +968,10 @@ class WorkbenchSession:
                 enabled.append(metric)
             scopes = dict(doc.requirements.target_temp_scopes_c)
             if metric not in scopes:
-                corners = doc.scenario.temp_corners_c or (float(doc.scenario.temp_c or 25.0),)
+                scenario = doc.scenario
+                corners = resolve_eval_temp_corners(
+                    scenario.temp_c, scenario.conservatism, scenario.temp_corners_c or None,
+                )
                 scopes[metric] = (float(min(corners)), float(max(corners)))
             spec_upd: dict[str, Any] = {}
             if metric == "MDS" and doc.requirements.spec.target_mds_dbm is None:
@@ -1078,10 +1098,38 @@ class WorkbenchSession:
         )
         return self.update_doc(
             slot_id,
-            lambda doc: doc.model_copy(
-                update={"chain": replace_stage_preserving_id(doc.chain, stage_id, replacement)}
-            ),
+            lambda doc: self._change_stage_topology(doc, stage_id, replacement),
         )
+
+    @staticmethod
+    def _change_stage_topology(doc: DesignDocument, stage_id: str, replacement: RFNode | None) -> DesignDocument:
+        chain = (
+            delete_stage(doc.chain, stage_id)
+            if replacement is None
+            else replace_stage_preserving_id(doc.chain, stage_id, replacement)
+        )
+        previous = next(stage for stage in doc.chain.stages if stage.id == stage_id)
+        removed_ids = set()
+        if isinstance(previous, SwitchedBank):
+            removed_ids.update(sub.id for branch in previous.branches for sub in branch.stages)
+        if replacement is None:
+            removed_ids.add(stage_id)
+        removed_dsa_ids = removed_ids | ({stage_id} if not isinstance(replacement, DSA) else set())
+        replaced_ids = removed_ids | {stage_id}
+        states = [
+            state.model_copy(update={
+                "dsa_attenuations_db": {
+                    sid: value for sid, value in state.dsa_attenuations_db.items() if sid not in removed_dsa_ids
+                },
+                "bypassed_stage_ids": [sid for sid in state.bypassed_stage_ids if sid not in removed_ids],
+            })
+            for state in doc.agc_states
+        ]
+        return doc.model_copy(update={
+            "chain": chain,
+            "agc_states": states,
+            "evidence_bindings": [binding for binding in doc.evidence_bindings if binding.stage_id not in replaced_ids],
+        })
 
     def move_stage(self, slot_id: str, stage_id: str, delta: int) -> OpenDesignSlot:
         return self.update_doc(
@@ -1099,7 +1147,7 @@ class WorkbenchSession:
         slot = self.slots[slot_id]
         self.update_doc(
             slot_id,
-            lambda doc: doc.model_copy(update={"chain": delete_stage(doc.chain, stage_id)}),
+            lambda doc: self._change_stage_topology(doc, stage_id, None),
         )
         if slot.selected_stage_id == stage_id:
             slot.selected_stage_id = None
@@ -1216,7 +1264,7 @@ class WorkbenchSession:
                 raise ValueError(f"Open design '{sid}' is no longer available.")
             if slot.last_record is None or slot.result_stale:
                 self.evaluate_slot_sync(sid)
-            if slot.last_record is None:
+            if slot.last_record is None or slot.result_stale:
                 raise ValueError(slot.last_error or f"Design '{slot.doc.name}' has no valid evaluation.")
             return slot.last_record
         if source_key.startswith("res:"):
@@ -1233,63 +1281,103 @@ class WorkbenchSession:
             raise ValueError("Cannot seed common scenario from a result-only export; select an open design.")
         slot = self.slots[src_key[4:]]
         self.compare.common_scenario = slot.doc.scenario.model_copy(deep=True)
-        self.compare.governing_targets = slot.doc.requirements.model_copy(deep=True)
-        self.compare.governing_source = which
+        self.compare.common_scenario_customized = False
+        self.compare.common_scenario_source = which
+        self.compare.common_scenario_seed_source = src_key
+
+    def prepare_common_comparison(
+        self, slot_a: OpenDesignSlot, slot_b: OpenDesignSlot,
+    ) -> tuple[EvaluationScenario, DesignRequirements]:
+        state = self.compare
+        if state.common_scenario is None or (
+            not state.common_scenario_customized and state.common_scenario_seed_source is not None
+        ):
+            slot = slot_a if state.common_scenario_source == "a" else slot_b
+            state.common_scenario = slot.doc.scenario.model_copy(deep=True)
+            state.common_scenario_seed_source = f"doc:{slot.slot_id}"
+        if state.governing_source == "b":
+            state.governing_targets = slot_b.doc.requirements.model_copy(deep=True)
+        elif state.governing_source == "a" or state.governing_targets is None:
+            state.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
+        return state.common_scenario, state.governing_targets
+
+    def _compare_source_input(self, source: str) -> tuple[str, str]:
+        if source.startswith("doc:"):
+            slot = self.slots.get(source[4:])
+            return source, self.current_input_key(slot) if slot is not None else ""
+        return source, ""
+
+    def comparison_is_stale(self) -> bool:
+        state = self.compare
+        record = state.last_comparison
+        if record is None or state.last_live_inputs is None:
+            return False
+        source_a, source_b = state.source_a, state.source_b
+        if not source_a or not source_b or state.mode != record.mode:
+            return True
+        if state.last_live_inputs != (self._compare_source_input(source_a), self._compare_source_input(source_b)):
+            return True
+        if record.mode == "common_scenario":
+            scenario, targets = self.prepare_common_comparison(self.slots[source_a[4:]], self.slots[source_b[4:]])
+            return scenario != record.common_scenario or targets != record.governing_targets
+        return False
 
     def run_comparison(self) -> ComparisonRecord:
-        self.compare.last_error = None
-        if not self.compare.source_a or not self.compare.source_b:
+        state = self.compare
+        state.last_error = None
+        state.last_comparison = None
+        state.last_replay = None
+        state.last_details_a = None
+        state.last_details_b = None
+        state.last_chain_diff = None
+        state.last_live_inputs = None
+        source_a, source_b = state.source_a, state.source_b
+        if not source_a or not source_b:
             raise ValueError("Select both Candidate A and Candidate B to compare.")
+        inputs = (self._compare_source_input(source_a), self._compare_source_input(source_b))
 
-        if self.compare.mode == "as_evaluated":
-            rec_a = self.resolve_compare_record(self.compare.source_a)
-            rec_b = self.resolve_compare_record(self.compare.source_b)
+        if state.mode == "as_evaluated":
+            rec_a = self.resolve_compare_record(source_a)
+            rec_b = self.resolve_compare_record(source_b)
             cmp_rec = compare_as_evaluated(rec_a, rec_b)
-            self.compare.last_comparison = cmp_rec
-            self.compare.last_details_a = None
-            self.compare.last_details_b = None
-            self.compare.last_chain_diff = None
+            state.last_comparison = cmp_rec
+            state.last_live_inputs = inputs
             return cmp_rec
 
         # Common scenario requires design revisions for both candidates
-        if not self.compare.source_a.startswith("doc:") or not self.compare.source_b.startswith("doc:"):
+        if not source_a.startswith("doc:") or not source_b.startswith("doc:"):
             raise ValueError(
                 "Common-scenario rerun requires design documents for both candidates; "
                 "a result-only export is inspection-only (switch to 'As evaluated' or open the design file)."
             )
-        slot_a = self.slots[self.compare.source_a[4:]]
-        slot_b = self.slots[self.compare.source_b[4:]]
-        if self.compare.common_scenario is None:
-            self.compare.common_scenario = slot_a.doc.scenario.model_copy(deep=True)
-        if self.compare.governing_targets is None:
-            if self.compare.governing_source == "b":
-                self.compare.governing_targets = slot_b.doc.requirements.model_copy(deep=True)
-            else:
-                self.compare.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
+        slot_a = self.slots[source_a[4:]]
+        slot_b = self.slots[source_b[4:]]
+        scenario, targets = self.prepare_common_comparison(slot_a, slot_b)
+        scenario = EvaluationScenario.model_validate(scenario.model_dump(mode="python"))
 
         try:
             cmp_rec, det_a, det_b, ch_diff = compare_common_scenario_with_details(
                 slot_a.doc,
                 slot_b.doc,
-                common_scenario=self.compare.common_scenario,
-                governing_targets=self.compare.governing_targets,
+                common_scenario=scenario,
+                governing_targets=targets,
                 embed_snapshots=True,
             )
         except FileNotFoundError as exc:
             cmp_rec, det_a, det_b, ch_diff = compare_common_scenario_with_details(
                 slot_a.doc,
                 slot_b.doc,
-                common_scenario=self.compare.common_scenario,
-                governing_targets=self.compare.governing_targets,
+                common_scenario=scenario,
+                governing_targets=targets,
                 embed_snapshots=False,
             )
-            self.compare.last_error = f"Snapshot embedding skipped (inspection-only): {exc}"
+            state.last_error = f"Snapshot embedding skipped (inspection-only): {exc}"
 
-        self.compare.last_comparison = cmp_rec
-        self.compare.last_replay = None
-        self.compare.last_details_a = det_a
-        self.compare.last_details_b = det_b
-        self.compare.last_chain_diff = ch_diff
+        state.last_comparison = cmp_rec
+        state.last_live_inputs = inputs
+        state.last_details_a = det_a
+        state.last_details_b = det_b
+        state.last_chain_diff = ch_diff
         return cmp_rec
 
     def set_decision_note(
@@ -1303,6 +1391,8 @@ class WorkbenchSession:
         """Attach or update a DecisionNote on the active comparison without altering eval IDs."""
         if self.compare.last_comparison is None:
             raise ValueError("Run or open a comparison before recording a decision note.")
+        if self.comparison_is_stale():
+            raise ValueError("Evaluate the current comparison before recording a decision note.")
         clean_rat = rationale.strip()
         if not clean_rat:
             raise ValueError("Decision rationale cannot be empty.")
@@ -1317,7 +1407,10 @@ class WorkbenchSession:
         self.compare.last_comparison = updated
         if self.compare.last_replay is not None:
             self.compare.last_replay = self.compare.last_replay.model_copy(
-                update={"replayed_record": updated, "decision_note": note}
+                update={
+                    "replayed_record": self.compare.last_replay.replayed_record.model_copy(update={"decision_note": note}),
+                    "decision_note": note,
+                }
             )
         return updated
 
@@ -1340,8 +1433,10 @@ class WorkbenchSession:
         self.compare.source_b = f"doc:{slot_b.slot_id}"
         if rec.common_scenario is not None:
             self.compare.common_scenario = rec.common_scenario.model_copy(deep=True)
+            self.compare.common_scenario_customized = True
         if rec.governing_targets is not None:
             self.compare.governing_targets = rec.governing_targets.model_copy(deep=True)
+            self.compare.governing_source = "custom"
         return slot_a, slot_b
 
     def export_active_evaluation(self, slot_id: str) -> tuple[str, str, str]:
@@ -1358,6 +1453,8 @@ class WorkbenchSession:
         cmp_rec = self.compare.last_comparison
         if cmp_rec is None:
             raise ValueError("No comparison result available to export.")
+        if self.comparison_is_stale():
+            raise ValueError("Evaluate the current comparison before exporting.")
         base = (
             f"{cmp_rec.design_a_name}_vs_{cmp_rec.design_b_name}"
             .replace(" ", "_")
@@ -1662,12 +1759,15 @@ class WorkbenchSession:
         )
         self.compare.mode = "common_scenario"
         self.compare.common_scenario = before_doc.scenario.model_copy(deep=True)
+        self.compare.common_scenario_customized = True
         self.compare.governing_targets = before_doc.requirements.model_copy(deep=True)
+        self.compare.governing_source = "custom"
         self.compare.last_comparison = cmp_rec
         self.compare.last_replay = None
         self.compare.last_details_a = det_a
         self.compare.last_details_b = det_b
         self.compare.last_chain_diff = ch_diff
+        self.compare.last_live_inputs = None
         return cmp_rec
 
     # ------------------------------------------------------------------
@@ -1686,7 +1786,7 @@ class WorkbenchSession:
         slot = self.slots[slot_id]
         if slot.last_record is None or slot.result_stale:
             self.evaluate_slot_sync(slot_id)
-        if slot.last_record is None:
+        if slot.last_record is None or slot.result_stale:
             raise ValueError(slot.last_error or "Design evaluation is required before running a guided sweep.")
 
         scen = slot.doc.scenario
@@ -1910,7 +2010,8 @@ class WorkbenchSession:
             key = self._domain_key(slot, "coherence_extras", {"f_ref": f_ref})
             return caches.is_fresh("coherence_extras", key) and caches.aoa_snr is not None
         if domain == "rail_rollup":
-            return caches.is_fresh("rail_rollup", self._domain_key(slot, "rail_rollup")) and caches.rail_rollup is not None
+            n_ch = max(1, int(doc.coherence.n_channels))
+            return caches.is_fresh("rail_rollup", self._domain_key(slot, "rail_rollup", {"n_ch": n_ch})) and caches.rail_rollup is not None
         if domain == "tornado":
             return caches.is_fresh("tornado", self._domain_key(slot, "tornado", {"metric": audit.reva_target_metric})) and caches.tornado is not None
         if domain == "mc":
@@ -1948,19 +2049,25 @@ class WorkbenchSession:
         ],
         *,
         force: bool = False,
+        evaluate_if_needed: bool = True,
     ) -> SlotDomainCaches:
         """Lazily compute a diagnostic domain into ``slot.domain_caches`` keyed by revision & scenario."""
         slot = self.slots[slot_id]
-        if slot.last_record is None or slot.last_cascade is None or slot.last_resolved_chain is None or slot.result_stale:
+        if evaluate_if_needed and (slot.last_record is None or slot.result_stale):
             self.evaluate_slot_sync(slot_id)
-        if slot.last_record is None or slot.last_cascade is None or slot.last_resolved_chain is None:
-            raise ValueError(slot.last_error or "Slot evaluation failed.")
 
         caches = slot.domain_caches
         doc = slot.doc
+        record = slot.last_record
         chain = slot.last_resolved_chain
         casc = slot.last_cascade
-        freqs = np.asarray(slot.last_record.evaluated_grid_hz, dtype=float)
+        coherence = slot.last_coherence
+        adc_res = slot.last_adc_res
+        rev = doc.content_revision
+        if record is None or casc is None or chain is None or slot.result_stale or record.content_revision != rev:
+            raise ValueError(slot.last_error or "A current design evaluation is required.")
+        freqs = np.asarray(record.evaluated_grid_hz, dtype=float)
+        freq_idx = max(0, min(doc.reference_view.freq_idx, len(freqs) - 1))
         scen = doc.scenario
         audit = doc.effective_audit_settings
         eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
@@ -1968,8 +2075,6 @@ class WorkbenchSession:
         eff_corners = tuple(float(t) for t in casc.evaluated_temp_corners_c)
         eff_temp = eff_corners[0] if len(eff_corners) == 1 else None
         max_blk = float(scen.max_blocker_dbm)
-        rev = doc.content_revision
-
         try:
             if domain == "budget":
                 key = self._domain_key(slot, "budget")
@@ -2008,7 +2113,7 @@ class WorkbenchSession:
                 caches.errors.pop("spurs", None)
 
             elif domain == "agc":
-                f_ref = float(freqs[slot.freq_idx])
+                f_ref = float(freqs[freq_idx])
                 key = self._domain_key(slot, "agc", {"f_ref": f_ref, "n_agc": len(doc.agc_states)})
                 if not force and caches.is_fresh("agc", key) and caches.agc_tracking is not None:
                     return caches
@@ -2107,7 +2212,7 @@ class WorkbenchSession:
                 caches.errors.pop("cosite", None)
 
             elif domain == "coherence_extras":
-                f_ref = float(freqs[slot.freq_idx])
+                f_ref = float(freqs[freq_idx])
                 key = self._domain_key(slot, "coherence_extras", {"f_ref": f_ref})
                 if not force and caches.is_fresh("coherence_extras", key) and caches.aoa_snr is not None:
                     return caches
@@ -2125,8 +2230,8 @@ class WorkbenchSession:
                     )
                 caches.channel_array = arr
                 coh_corners = (
-                    tuple(float(t) for t in slot.last_coherence.evaluated_temp_corners_c)
-                    if slot.last_coherence is not None
+                    tuple(float(t) for t in coherence.evaluated_temp_corners_c)
+                    if coherence is not None
                     else eff_corners
                 )
                 coh_temp = float(coh_corners[0]) if len(coh_corners) == 1 else float(max(coh_corners))
@@ -2140,10 +2245,11 @@ class WorkbenchSession:
                 caches.errors.pop("coherence_extras", None)
 
             elif domain == "rail_rollup":
-                key = self._domain_key(slot, "rail_rollup")
+                n_ch = max(1, int(doc.coherence.n_channels))
+                key = self._domain_key(slot, "rail_rollup", {"n_ch": n_ch})
                 if not force and caches.is_fresh("rail_rollup", key) and caches.rail_rollup is not None:
                     return caches
-                caches.rail_rollup = compute_supply_rail_rollup(chain)
+                caches.rail_rollup = compute_supply_rail_rollup(chain, channel_multiplier=n_ch)
                 caches.keys["rail_rollup"] = key
                 caches.revisions["rail_rollup"] = rev
                 caches.errors.pop("rail_rollup", None)
@@ -2227,7 +2333,9 @@ class WorkbenchSession:
 
             elif domain == "signoff":
                 for dep in ("spurs", "lpi", "rail_rollup", "tornado", "mc", "evb_diff"):
-                    self.ensure_domain(slot_id, dep, force=force)  # type: ignore[arg-type]
+                    self.ensure_domain(slot_id, dep, force=force, evaluate_if_needed=False)  # type: ignore[arg-type]
+                    if not self.is_domain_fresh(slot_id, dep):  # type: ignore[arg-type]
+                        raise ValueError(f"{dep}: {caches.errors.get(dep) or 'Audit result is unavailable.'}")
                 key = self._domain_key(slot, "signoff", {"trials": audit.mc_trials, "metric": audit.reva_target_metric})
                 if not force and caches.is_fresh("signoff", key) and caches.signoff_compliance is not None:
                     return caches
@@ -2245,10 +2353,10 @@ class WorkbenchSession:
                     max_blocker_dbm=max_blk,
                     enabled_targets=set(doc.requirements.enabled_targets),
                     target_temp_scopes_c=doc.requirements.target_temp_scopes_c or None,
-                    coherence_result=slot.last_coherence,
+                    coherence_result=coherence,
                     rf_delay_phase_limit_deg=doc.requirements.max_rf_delay_phase_deg,
                     rf_delay_rtbw_hz=doc.requirements.rf_delay_rtbw_hz,
-                    adc_interface=slot.last_adc_res,
+                    adc_interface=adc_res,
                     min_adc_headroom_db=doc.requirements.min_adc_headroom_db,
                     require_evidenced_for_unqualified_pass=(slot.eval_mode == "guided"),
                     include_diagnostics=True,
@@ -2267,7 +2375,7 @@ class WorkbenchSession:
         rev = slot.doc.content_revision
         caches = slot.domain_caches
         tagged: list[tuple[str, AuditWarning]] = []
-        if slot.last_record is not None:
+        if slot.last_record is not None and not slot.result_stale and slot.last_record.content_revision == rev:
             for w in slot.last_record.warnings:
                 tagged.append(("Core", w))
         for dom_label, dom_key, obj in (
@@ -2278,7 +2386,7 @@ class WorkbenchSession:
             ("Monte Carlo", "mc", caches.mc),
             ("Sign-Off", "signoff", caches.signoff_compliance),
         ):
-            if obj is not None and caches.revisions.get(dom_key) == rev:
+            if obj is not None and self.is_domain_fresh(slot_id, dom_key):  # type: ignore[arg-type]
                 for w in getattr(obj, "warnings", ()):
                     tagged.append((dom_label, w))
         seen: set[tuple[str, str | None, str]] = set()
@@ -2377,10 +2485,12 @@ class WorkbenchSession:
         slot = self.slots[slot_id]
         if slot.last_record is None or slot.result_stale:
             self.evaluate_slot_sync(slot_id)
-        if slot.last_record is None or slot.last_cascade is None:
+        if slot.last_record is None or slot.last_cascade is None or slot.result_stale:
             raise ValueError(slot.last_error or "Cannot generate PDR/CDR report: active design has no valid evaluation.")
         if ensure_signoff:
-            self.ensure_domain(slot_id, "signoff")
+            caches = self.ensure_domain(slot_id, "signoff")
+            if not self.is_domain_fresh(slot_id, "signoff"):
+                raise ValueError(caches.errors.get("signoff") or "Sign-off audits are unavailable.")
 
         rec = slot.last_record
         base_chain = slot.last_resolved_chain or slot.doc.chain
@@ -2392,11 +2502,10 @@ class WorkbenchSession:
             rep_chain = apply_agc_state(base_chain, s_obj)
             is_agc_shifted = True
         rep_freqs = np.asarray(rec.evaluated_grid_hz, dtype=float)
-        rev = slot.doc.content_revision
         caches = slot.domain_caches
 
         def _fresh(dom: str, val: Any) -> Any:
-            return val if (not is_agc_shifted and caches.revisions.get(dom) == rev) else None
+            return val if (not is_agc_shifted and self.is_domain_fresh(slot_id, dom)) else None  # type: ignore[arg-type]
 
         eff_lin = slot.doc.scenario.linearity_mode or slot.doc.scenario.conservatism.linearity_mode
         cfg_eval = slot.doc.scenario.conservatism.model_copy(update={"linearity_mode": eff_lin})
@@ -2442,9 +2551,11 @@ class WorkbenchSession:
     ) -> tuple[Path, list[str]]:
         """Atomically save a slot's DesignDocument inside ``ws_io`` and clear ``is_dirty``."""
         slot = self.slots[slot_id]
-        raw_json, fname, unresolved = self.save_slot_json(slot_id)
+        revision = slot.doc.content_revision
+        raw_json, fname, unresolved = self._prepare_slot_save(slot)
         rel = filename or slot.workspace_rel_path or fname
         written = ws_io.atomic_write_text(rel, raw_json)
+        slot.saved_revision = revision
         slot.workspace_rel_path = written.relative_to(ws_io.root).as_posix()
         slot.source_filename = written.name
         return written, unresolved

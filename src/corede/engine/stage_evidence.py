@@ -38,7 +38,6 @@ from corede.engine.models import (
     replace_stage_preserving_id,
 )
 from corede.engine.parts import FIDELITY_RANK
-from corede.tools.import_s2p import build_cots_node_from_s2p, inspect_s2p
 
 
 class StageLocalEvalSpan(BaseModel):
@@ -262,6 +261,8 @@ def preview_s2p_attachment(
     if not hasattr(stage, "s2p_path"):
         raise ValueError(f"Stage '{stage_id}' ({stage.kind}) does not support .s2p attachments.")
 
+    from corede.tools.import_s2p import inspect_s2p
+
     sha = hashlib.sha256(raw_bytes).hexdigest()
     with tempfile.TemporaryDirectory(prefix="corede_s2p_preview_") as td:
         tmp_path = Path(td) / (Path(filename).name or "upload.s2p")
@@ -367,7 +368,10 @@ def apply_s2p_same_part(
         freq_span_hz=(preview.f_min_hz, preview.f_max_hz),
     )
 
-    bindings = list(doc.evidence_bindings)
+    bindings = [
+        binding for binding in doc.evidence_bindings
+        if not (binding.stage_id == stage_id and binding.param_group == "nf" and binding.field_name == "s2p_path")
+    ]
     bindings = _upsert_binding(
         bindings,
         EvidenceBinding(
@@ -399,6 +403,11 @@ def apply_s2p_same_part(
                 applicability=EvidenceApplicability(freq_span_hz=(preview.noise_f_min_hz, preview.noise_f_max_hz)),
                 note=f"Touchstone noise parameters ({preview.filename})",
             ),
+        )
+    elif prov["nf"].source == "sparam":
+        prov["nf"] = ParameterProvenance(
+            source="estimated" if getattr(stage, "nf_db", None) is not None else "unknown",
+            note="Replacement Touchstone file contains no noise parameters.",
         )
 
     updates: dict[str, Any] = {
@@ -461,6 +470,8 @@ def apply_part_replacement(
     artifacts = dict(doc.artifacts)
 
     if raw_s2p_bytes is not None:
+        from corede.tools.import_s2p import build_cots_node_from_s2p, inspect_s2p
+
         if not s2p_filename or Path(s2p_filename).suffix.lower() != ".s2p":
             raise ValueError("Part replacement with .s2p requires a valid .s2p filename.")
         with tempfile.TemporaryDirectory(prefix="corede_s2p_rep_") as td:
@@ -945,6 +956,8 @@ def relink_stage_artifact(
     stage = _find_stage(doc.chain, stage_id)
     ext = Path(filename).suffix.lower()
     if ext == ".s2p":
+        from corede.tools.import_s2p import inspect_s2p
+
         with tempfile.TemporaryDirectory(prefix="corede_relink_") as td:
             p = Path(td) / (Path(filename).name or "relink.s2p")
             p.write_bytes(raw_bytes)

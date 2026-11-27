@@ -37,6 +37,7 @@ from corede.engine.models import (
     ParameterProvenance,
     SwitchedBank,
     WarningSeverity,
+    _resolve_state_s2p_paths,
 )
 
 FIDELITY_RANK: dict[Fidelity, int] = {
@@ -341,11 +342,7 @@ def _resolve_layer_paths(raw: dict[str, Any], base_dir: Path) -> dict[str, Any]:
     ):
         if out.get(key) is not None:
             out[key] = _resolve_rel_path(out[key], base_dir)
-    if isinstance(out.get("state_s2p_paths"), Mapping):
-        out["state_s2p_paths"] = {
-            str(k): _resolve_rel_path(v, base_dir)
-            for k, v in out["state_s2p_paths"].items()
-        }
+    _resolve_state_s2p_paths(out, base_dir)
     return out
 
 

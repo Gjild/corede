@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import sympy as sp
 
 from corede import engine as rf
 from corede.render.report import generate_pdr_cdr_report
@@ -89,34 +88,20 @@ def test_tuned_if_pointwise_equivalence_single_and_dual_superhet(lo_side: str, d
             update={"lo_mode": "fixed_lo", "if_freq_hz": None, "lo_freq_hz": float(lo_vec[i])}
         )
         ch_spot = rf.replace_stage(ch_tuned, "mix1", spot_mix)
-        res_spot = rf.evaluate_cascade(ch_spot, np.array([float(f_i)]), p_avail_s_dbm=-30.0)
+        # The local slope around the middle point gives the fixed-LO delay reference.
+        res_spot = rf.evaluate_cascade(ch_spot, f_i + np.array([-1e4, 0.0, 1e4]), p_avail_s_dbm=-30.0)
 
-        assert abs(float(res_tuned.g_t_tot_db[i] - res_spot.g_t_tot_db[0])) < 1e-12
-        assert abs(float(res_tuned.nf_ieee_db[i] - res_spot.nf_ieee_db[0])) < 1e-12
-        assert abs(float(res_tuned.t_sys_k[i] - res_spot.t_sys_k[0])) < 1e-10
-        assert abs(float(res_tuned.mds_rbw_dbm[i] - res_spot.mds_rbw_dbm[0])) < 1e-12
-        assert abs(float(res_tuned.iip3_dbm[i] - res_spot.iip3_dbm[0])) < 1e-12
-        assert abs(float(res_tuned.sfdr3_thermal_db[i] - res_spot.sfdr3_thermal_db[0])) < 1e-12
-
-
-def test_sympy_dual_superhet_4leaf_image_and_local_if_group_delay() -> None:
-    """Verify Dual-Superhet 4-leaf image noise & local-IF group delay against SymPy."""
-    ch = _make_wideband_tuned_if_chain(lo_side="low", dual=True)
-    freqs = np.array([6.0e9])
-    res = rf.evaluate_cascade(ch, freqs, p_avail_s_dbm=-30.0)
-
-    # SymPy 4-leaf linear available gain sum at constant RF + IF1 + IF2 segments
-    g_rf, g_m1, g_if1, g_m2, g_if2 = sp.symbols("g_rf g_m1 g_if1 g_m2 g_if2", positive=True)
-    irm1, irm2 = sp.symbols("irm1 irm2", positive=True)
-    # Check positive group delay across RF cable + IF1 filter + IF2 filter (> 0)
-    assert float(res.group_delay_tot_s[0]) > 0.0
-    # Check 4-leaf image noise contribution is strictly >= single-leaf IEEE noise factor
-    f_rf_if = g_rf * g_m1 * g_if1 * g_m2 * g_if2
-    f_im1_sig2 = f_rf_if / irm1
-    f_sig1_im2 = f_rf_if / irm2
-    f_im1_im2 = f_rf_if / (irm1 * irm2)
-    sym_ratio = sp.simplify((f_rf_if + f_im1_sig2 + f_sig1_im2 + f_im1_im2) / f_rf_if)
-    assert float(sym_ratio.subs({irm1: 10 ** 3.5, irm2: 10 ** 4.0})) > 1.0
+        for metric in ("g_t_tot_db", "nf_ieee_db", "mds_rbw_dbm", "iip3_dbm", "sfdr3_thermal_db"):
+            assert abs(getattr(res_tuned, metric)[i] - getattr(res_spot, metric)[1]) < 1e-12, metric
+        assert abs(res_tuned.t_sys_k[i] - res_spot.t_sys_k[1]) < 1e-10
+        # Isolate IF delay from RF phase unwrapping on the wide tuned grid.
+        tuned_if_delay = res_tuned.group_delay_tot_s[i] - res_tuned.segment_results[0].group_delay_s[i]
+        fixed_if_delay = res_spot.group_delay_tot_s[1] - res_spot.segment_results[0].group_delay_s[1]
+        assert tuned_if_delay > 0.0
+        assert tuned_if_delay == pytest.approx(fixed_if_delay, rel=0.0, abs=1e-13)
+        assert res_tuned.noise_leaf_freqs_hz.keys() == res_spot.noise_leaf_freqs_hz.keys()
+        for leaf, freqs_hz in res_spot.noise_leaf_freqs_hz.items():
+            np.testing.assert_allclose(res_tuned.noise_leaf_freqs_hz[leaf][i], freqs_hz[1], rtol=0.0, atol=1e-6)
 
 
 def test_signal_locked_switched_bank_image_leaf_rejection() -> None:

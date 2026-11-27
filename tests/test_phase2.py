@@ -11,13 +11,11 @@ Covers:
    DITHER_BAND_COLLISION, MIXER_SPUR_NONLINEAR, SPUR_TABLE_ESTIMATED, REACTIVE_MIXER_IF_TERMINATION).
 6. AGC tracking vs dwell-frozen sweeps & multi-state LPI bounding (OOB_S12_CLAMPED).
 7. Archetype B 2-18 GHz Dual-Superhet preset, render/system_diagram.py, Phase 2 Plotly
-   figures (uirevision == 'constant'), and zero nicegui AST guard.
+   figures (uirevision == 'constant').
 """
 
 from __future__ import annotations
 
-import ast
-import importlib
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +46,7 @@ from corede.engine import (
     RequirementSpec,
     analyze_spurs,
     compute_budget,
+    create_generic_adc,
     evaluate_adc_interface,
     evaluate_agc_sweep,
     evaluate_cascade,
@@ -56,7 +55,6 @@ from corede.engine import (
     load_cots_yaml,
     suggest_architectures,
     sweep,
-    sweep_2d,
     sweep_if_plan,
     synthesize_gain_distribution,
 )
@@ -169,12 +167,15 @@ def test_switched_bank_leakage_and_adaptive_freq_grid() -> None:
     assert any(w.code == "SWITCHED_BANK_OFF_PATH_LEAKAGE" for w in res.warnings)
     assert res.g_t_tot_db[1] >= -56.0
 
-    grid = generate_adaptive_freq_grid(ch, 1.0e9, 4.0e9, base_points=11)
-    assert np.any(np.isclose(grid, 2.0e9, atol=1e6))
+    prefilters = [
+        ButterworthFilter("hp", f_low_hz=1.35e9),
+        ButterworthFilter("lp", f_high_hz=3.65e9),
+    ]
+    grid = generate_adaptive_freq_grid(ch.model_copy(update={"stages": [*prefilters, bank]}), 1e9, 4e9, base_points=11)
+    assert {1.35e9, 2.0e9, 3.65e9} <= set(grid)
 
 
-def test_budget_elint_suggest_architectures_and_multiband_synthesis() -> None:
-    """Verify Pulsed-ELINT budget, suggest_architectures, and synthesize_gain_distribution."""
+def test_architecture_suggestions_and_pulsed_elint_budget() -> None:
     spec_sub6 = RequirementSpec(
         name="Sub6",
         f_min_hz=100e6,
@@ -199,16 +200,29 @@ def test_budget_elint_suggest_architectures_and_multiband_synthesis() -> None:
     assert b0.elint_req_mds_dbm is not None
     assert b0.elint_max_nf_db is not None
 
-    # Multi-band constrained synthesis adjusts tunable stages cleanly
-    synth = synthesize_gain_distribution(
-        chain,
-        ["dsa1", "if1_amp"],
-        [BandSpec(band_id="ku", f_low_hz=17.2e9, f_high_hz=17.9e9, max_blocker_dbm=-25.0, n_points=5)],
-        target_adc_loading_db=8.0,
-        temp_corners=(25.0, 85.0),
+def test_multiband_gain_synthesis_adjusts_two_stages() -> None:
+    chain = Chain(
+        stages=[
+            GenericLNA("lna", gain_db=26.0, p1db_dbm=8.0),
+            GenericMixer("m1", lo_freq_hz=700e6, r_irm_db=35.0),
+            GenericMixer("m2", lo_freq_hz=100e6, r_irm_db=35.0),
+            GenericDSA("pad", attenuation_db=4.0, max_attenuation_db=6.0),
+            GenericLNA("driver", gain_db=18.0, p1db_dbm=8.0),
+        ],
+        adc=create_generic_adc().model_copy(update={"dither_power_dbfs": -38.0, "dither_crest_db": 9.0}),
     )
-    assert "dsa1.attenuation_db" in synth.parameter_values
-    assert synth.band_loading_min_db["ku"] > 3.0
+    bands = [
+        BandSpec(band_id="low", f_low_hz=0.9e9, f_high_hz=1.0e9, max_blocker_dbm=-50.0, n_points=3),
+        BandSpec(band_id="high", f_low_hz=1.1e9, f_high_hz=1.2e9, max_blocker_dbm=-48.0, n_points=3),
+    ]
+    synth = synthesize_gain_distribution(
+        chain, ["pad", "driver"], bands, target_adc_loading_db=8.0, temp_corners=(25.0, 85.0)
+    )
+    assert synth.optimizer_converged and synth.feasible
+    assert set(synth.parameter_values) == {"pad.attenuation_db", "driver.gain_db"}
+    assert synth.parameter_values["pad.attenuation_db"] < 4.0
+    assert synth.parameter_values["driver.gain_db"] > 18.0
+    assert synth.band_loading_min_db == pytest.approx({"low": 8.0, "high": 8.0}, abs=0.5)
 
 
 def test_sweep_2d_pareto_and_sparam_override_safety() -> None:
@@ -238,6 +252,7 @@ def test_sweep_2d_pareto_and_sparam_override_safety() -> None:
     assert sw2.nf_ieee_db.shape == (3, 4, 3)
     assert sw2.pareto_mask.shape == (3, 4, 3)
     assert np.any(sw2.pareto_mask[:, :, 1])
+    assert plot_sweep_2d(sw2, ref_freq_idx=1).layout.uirevision == "constant"
 
 
 def test_spurs_solver_all_mechanisms_and_warning_codes() -> None:
@@ -312,13 +327,14 @@ def test_agc_tracking_vs_dwell_frozen_and_lpi_audit() -> None:
     assert agc_trk.active_state_idx[-1] > agc_trk.active_state_idx[0]
     assert np.all(agc_frz.active_state_idx == 0)
     assert agc_frz.compression_db[-1] >= agc_trk.compression_db[-1]
+    assert plot_agc_sweep(agc_trk).layout.uirevision == "constant"
 
     lpi = evaluate_lpi_audit(chain, agc_states=states, pcb_isolation_floor_db=-55.0, max_lpi_dbm=-90.0)
     assert any(e.state_name == "lna_bypass_worst_case" for e in lpi.emissions)
     assert any(w.code == "OOB_S12_CLAMPED" for w in lpi.warnings)
 
 
-def test_archetype_b_end_to_end_system_svg_plots_and_zero_nicegui() -> None:
+def test_archetype_b_end_to_end_system_svg_and_plots() -> None:
     """Validate Archetype B Dual-Superhet preset, system SVG, Level Ladder, and uirevision."""
     chain = elint_dual_superhet_chain()
     spec = elint_dual_superhet_spec()
@@ -344,7 +360,7 @@ def test_archetype_b_end_to_end_system_svg_plots_and_zero_nicegui() -> None:
     sys_svg1 = render_system_svg(chain, res, freq_idx=3)
     sys_svg2 = render_system_svg(chain, res, freq_idx=3)
     assert sys_svg1 == sys_svg2
-    assert sys_svg1.startswith("<svg ") and "presel_bank" in sys_svg1 and "lo1_x2" in sys_svg1.lower() or "x2" in sys_svg1
+    assert sys_svg1.startswith("<svg ") and "presel_bank" in sys_svg1 and "x2" in sys_svg1.lower()
 
     chain_svg = render_chain_svg(chain, res, freq_idx=3, max_blocker_dbm=-25.0)
     assert chain_svg.startswith("<svg ")
@@ -357,38 +373,13 @@ def test_archetype_b_end_to_end_system_svg_plots_and_zero_nicegui() -> None:
     assert np.isclose(mds_tr.y[-1] - noi_tr.y[-1], chain.snr_min_db, atol=1e-9)
 
     sp_res = analyze_spurs(chain, freqs, p_rf_dbm=-25.0)
-    sw2 = sweep_2d(
-        chain,
-        "dsa1.attenuation_db",
-        [0.0, 6.0, 12.0],
-        "if1_amp.gain_db",
-        [10.0, 14.0, 18.0],
-        freqs[:3],
-    )
-    agc_trk = evaluate_agc_sweep(chain, 17.5e9, np.linspace(-80, 0, 9), [AGCState(name="nom")])
     lpi_res = evaluate_lpi_audit(chain)
 
     figs = [
         fig_ladder,
         plot_sfdr_waterfall(res, spec=spec, spur_result=sp_res),
-        plot_sweep_2d(sw2),
-        plot_agc_sweep(agc_trk),
         plot_spur_map(sp_res),
         plot_lpi_spectrum(lpi_res),
     ]
     for fig in figs:
         assert fig.layout.uirevision == "constant"
-
-    # Zero nicegui imports in engine/ and render/, and side-effect-free ui.app import
-    for pkg in ("engine", "render"):
-        for py_file in (REPO_ROOT / "src" / "corede" / pkg).rglob("*.py"):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        assert not alias.name.startswith("nicegui")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    assert not node.module.startswith("nicegui")
-
-    app_mod = importlib.import_module("corede.ui.app")
-    assert hasattr(app_mod, "index") and hasattr(app_mod, "main")

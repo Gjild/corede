@@ -423,9 +423,21 @@ def open_new_design_wizard(
                 @ui.refreshable
                 def arch_cards() -> None:
                     spec = _build_brief_spec()
-                    draft.suggestions = suggest_architectures(spec, antenna=_resolved_antenna(), adc=_pinned_adc_or_none())
+                    sug_error: str | None = None
+                    try:
+                        draft.suggestions = suggest_architectures(spec, antenna=_resolved_antenna(), adc=_pinned_adc_or_none())
+                    except Exception as exc:
+                        draft.suggestions = []
+                        draft.selected_arch_key = "manual"
+                        sug_error = str(exc)
                     if draft.selected_arch_key not in {s.architecture_kind for s in draft.suggestions} | {"manual"}:
                         draft.selected_arch_key = draft.suggestions[0].architecture_kind if draft.suggestions else "manual"
+
+                    if sug_error is not None:
+                        ui.label(
+                            f"Could not generate starter architectures: {sug_error}. "
+                            "You can adjust the brief or continue with a Manual / Blank Chain below."
+                        ).classes("w-full text-xs text-red-800 bg-red-50 border border-red-300 rounded p-2 mb-2")
 
                     with ui.row().classes("w-full items-center gap-3 flex-wrap mb-2"):
                         ui.checkbox(
@@ -502,8 +514,29 @@ def open_new_design_wizard(
 
                 _step3_scope_note()
                 with ui.row().classes("w-full gap-2 flex-wrap"):
-                    ui.number("Antennas", value=draft.n_antennas, min=2, max=16, step=1, on_change=lambda e: (setattr(draft, "n_antennas", int(e.value or 2)), _step3_scope_note.refresh())).props("outlined dense").classes("w-28")
-                    ui.number("Channels", value=draft.n_channels, min=1, max=16, step=1, on_change=lambda e: (setattr(draft, "n_channels", int(e.value or 2)), _step3_scope_note.refresh())).props("outlined dense").classes("w-28")
+                    ui.number(
+                        "Antennas",
+                        value=draft.n_antennas,
+                        min=2,
+                        max=64,
+                        step=1,
+                        on_change=lambda e: (
+                            setattr(draft, "n_antennas", max(2, int(e.value or 2))),
+                            setattr(draft, "n_channels", min(draft.n_channels, draft.n_antennas)),
+                            _step3_scope_note.refresh(),
+                        ),
+                    ).props("outlined dense").classes("w-28")
+                    ui.number(
+                        "Channels",
+                        value=draft.n_channels,
+                        min=1,
+                        max=64,
+                        step=1,
+                        on_change=lambda e: (
+                            setattr(draft, "n_channels", max(1, min(int(e.value or 2), draft.n_antennas))),
+                            _step3_scope_note.refresh(),
+                        ),
+                    ).props("outlined dense").classes("w-28")
                     ui.number("Baseline (m)", value=draft.baseline_m, min=0.05, step=0.05, on_change=lambda e: setattr(draft, "baseline_m", float(e.value or 0.5))).props("outlined dense").classes("w-28")
                     ui.select({"ganged": "Ganged AGC", "independent": "Independent AGC"}, value=draft.agc_mode, label="AGC Mode", on_change=lambda e: setattr(draft, "agc_mode", e.value)).props("outlined dense").classes("w-36")
                 with ui.row().classes("w-full gap-2 flex-wrap mt-2"):

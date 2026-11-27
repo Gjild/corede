@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from corede.engine.budget import compute_supply_rail_rollup
 from corede.engine.cascade import (
     ADCInterfaceResult,
     CascadeResult,
@@ -110,6 +111,12 @@ class MetricSeriesRecord(BaseModel):
     sources_used: dict[str, str] = Field(default_factory=dict)
     unavailable_reason: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_sample_count(self) -> MetricSeriesRecord:
+        if len(self.freqs_hz) != len(self.values):
+            raise ValueError("Metric series must have a value or null for every frequency.")
+        return self
 
 
 class ArrayEvaluationSummary(BaseModel):
@@ -264,6 +271,21 @@ def _chain_has_estimated_for(chain: Chain, groups: tuple[str, ...]) -> bool:
     return False
 
 
+def _resolve_evaluation_chain(
+    doc: DesignDocument,
+    scenario: EvaluationScenario,
+    *,
+    scratch_root: Path | str | None = None,
+) -> Chain:
+    materializer = ArtifactMaterializer(scratch_root=scratch_root)
+    chain = materializer.resolve_chain_artifacts(doc.chain, doc.artifacts, doc.evidence_bindings)
+    return chain.model_copy(update={
+        "rbw_hz": float(scenario.rbw_hz),
+        "rtbw_hz": float(scenario.rtbw_hz),
+        "snr_min_db": float(scenario.snr_min_db),
+    })
+
+
 def evaluate_design_with_details(
     doc: DesignDocument,
     *,
@@ -282,26 +304,16 @@ def evaluate_design_with_details(
     eff_scenario = scenario_override or doc.scenario
     eff_reqs = targets_override or doc.requirements
 
-    materializer = ArtifactMaterializer(scratch_root=scratch_root)
-    resolved_chain = materializer.resolve_chain_artifacts(doc.chain, doc.artifacts, doc.evidence_bindings)
-    eval_chain = resolved_chain.model_copy(
-        update={
-            "rbw_hz": float(eff_scenario.rbw_hz),
-            "rtbw_hz": float(eff_scenario.rtbw_hz),
-            "snr_min_db": float(eff_scenario.snr_min_db),
-        }
-    )
+    eval_chain = _resolve_evaluation_chain(doc, eff_scenario, scratch_root=scratch_root)
 
     topo_errors = validate_chain_topology(eval_chain)
     if topo_errors:
         raise ValueError(" ".join(topo_errors))
     topo_info = classify_chain_topology(eval_chain)
 
+    req_grid, ev_grid = resolve_evaluation_grid(eval_chain, eff_scenario)
     if forced_eval_grid_hz is not None:
-        req_grid, _ = resolve_evaluation_grid(eval_chain, eff_scenario)
         ev_grid = np.asarray(forced_eval_grid_hz, dtype=float)
-    else:
-        req_grid, ev_grid = resolve_evaluation_grid(eval_chain, eff_scenario)
 
     cfg = eff_scenario.conservatism
     eff_lin = eff_scenario.linearity_mode or cfg.linearity_mode
@@ -493,7 +505,7 @@ def evaluate_design_with_details(
         spec=eff_reqs.spec,
         cascade_result=casc,
         mc_result=mc_result,
-        rail_rollup=rail_rollup,
+        rail_rollup=rail_rollup or compute_supply_rail_rollup(sens_chain, channel_multiplier=doc.coherence.n_channels),
         spur_result=spur_result,
         lpi_result=lpi_result,
         conservatism=cfg_eval,
@@ -779,6 +791,11 @@ def evaluate_design_with_details(
         },
     )
 
+    for metric in ("G_T", "NF_IEEE", "MDS", "SFDR3", "ELINT_MDS"):
+        corners = casc.worst_corner_temp_c.get("MDS" if metric == "ELINT_MDS" else metric)
+        if metric in metrics and corners is not None:
+            metrics[metric].metadata["worst_corner_temp_c"] = _sanitized_float_list(corners)
+
     all_warnings = list(agc_warnings)
     all_warnings.extend(casc.warnings)
     if adc_res is not None:
@@ -804,6 +821,7 @@ def evaluate_design_with_details(
             dedup_w.append(w)
 
     eff_conds: dict[str, Any] = {
+        "evaluation_mode": mode,
         "rbw_hz": float(eff_scenario.rbw_hz),
         "rtbw_hz": float(eff_scenario.rtbw_hz),
         "snr_min_db": float(eff_scenario.snr_min_db),

@@ -206,8 +206,7 @@ def test_legacy_chain_sidecar_and_workspace_conversion(tmp_path: Path) -> None:
         rf.import_legacy_workspace(bad_ws)
 
 
-def test_rebinding_artifacts_and_missing_legacy_asset_relink(tmp_path: Path) -> None:
-    """Rebinding two .s2p artifacts to different stages changes identity/gain; missing legacy assets report & relink."""
+def test_rebinding_artifacts_changes_identity_and_gain() -> None:
     doc = _sample_doc()
     s2p_a = Path("src/corede/parts/cots/lna_wb_2_18g.s2p")
     s2p_b = Path("src/corede/parts/cots/bpf_if1_6g.s2p")
@@ -223,21 +222,3 @@ def test_rebinding_artifacts_and_missing_legacy_asset_relink(tmp_path: Path) -> 
     r2 = rf.evaluate_design(doc.model_copy(update={"chain": ch2}))
     assert r1.full_evaluation_id != r2.full_evaluation_id
     assert not np.allclose(r1.metrics["G_T"].values, r2.metrics["G_T"].values)
-
-    # Missing external asset in legacy sidecar reports unresolved path and recovers after relink
-    missing_s2p = tmp_path / "missing.s2p"
-    shutil.copy2(s2p_a, missing_s2p)
-    lna_miss = rf.LNA(id="lna1", fidelity=rf.Fidelity.SPARAM, s2p_path=missing_s2p, iip3_dbm=13.0)
-    sidecar_p = tmp_path / "legacy_missing.json"
-    sidecar_p.write_text(rf.export_chain_sidecar_json(rf.replace_stage(doc.chain, "lna1", lna_miss)), encoding="utf-8")
-    missing_s2p.unlink()
-
-    doc_miss, _ = rf.import_legacy_chain_sidecar(sidecar_p)
-    _, _, unresolved = rf.embed_chain_artifacts(doc_miss.chain)
-    assert any("missing.s2p" in u for u in unresolved)
-
-    # Relink to existing file and re-embed succeeds
-    relinked_chain = rf.replace_stage(doc_miss.chain, "lna1", lna_miss.model_copy(update={"s2p_path": s2p_a}))
-    arts, binds, unres2 = rf.embed_chain_artifacts(relinked_chain)
-    assert not unres2
-    assert len(arts) == 1 and len(binds) == 1

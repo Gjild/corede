@@ -30,6 +30,11 @@ def build_compare_panel(
 ) -> Callable[[], None]:
     """Build the Compare tab UI and return a ``refresh()`` callback."""
     cmp_plot: ui.plotly | None = None
+    stale_notice: ui.label | None = None
+
+    def _show_comparison_freshness() -> None:
+        if stale_notice is not None:
+            stale_notice.set_visibility(session.comparison_is_stale())
 
     def _source_options() -> dict[str, str]:
         opts: dict[str, str] = {}
@@ -49,6 +54,9 @@ def build_compare_panel(
 
     @ui.refreshable
     def compare_body() -> None:
+        nonlocal cmp_plot, stale_notice
+        cmp_plot = None
+        stale_notice = None
         opts = _source_options()
         if session.compare.source_a not in opts:
             session.compare.source_a = next(iter(opts), None)
@@ -99,7 +107,7 @@ def build_compare_panel(
                     on_click=_save_comparison_to_ws,
                 ).props("unelevated color=positive dense no-caps")
 
-        if not opts or len(opts) < 1:
+        if not opts and session.compare.last_comparison is None:
             ui.label("Create or open two designs (or saved results) to compare.").classes("text-sm text-slate-600")
             return
 
@@ -127,6 +135,14 @@ def build_compare_panel(
             ui.label("Click 'Evaluate Comparison' to compute comparison metrics and target verdicts.").classes(
                 "text-xs text-slate-500"
             )
+            return
+
+        stale_notice = ui.label("Comparison inputs changed. Evaluate again to update the results.").classes(
+            "text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 mb-2"
+        )
+        stale = session.comparison_is_stale()
+        stale_notice.set_visibility(stale)
+        if stale:
             return
 
         # Replay verification banner (when opened from a saved ComparisonRecord JSON)
@@ -303,18 +319,17 @@ def build_compare_panel(
 
         # Interactive Comparison Trace Plot
         avail_metrics = list(cmp_rec.metrics.keys())
-        if session.compare.selected_metric not in avail_metrics and avail_metrics:
-            session.compare.selected_metric = avail_metrics[0]
-        with ui.row().classes("items-center gap-2 mt-1 mb-1"):
-            ui.select(
-                options=avail_metrics,
-                value=session.compare.selected_metric,
-                label="Trace Metric",
-                on_change=lambda e: (setattr(session.compare, "selected_metric", str(e.value)), _update_cmp_plot()),
-            ).props("outlined dense").classes("w-56")
-        cmp_plot_local = ui.plotly(plot_comparison_traces(cmp_rec, session.compare.selected_metric)).classes("w-full")
-        nonlocal cmp_plot
-        cmp_plot = cmp_plot_local
+        if avail_metrics:
+            if session.compare.selected_metric not in avail_metrics:
+                session.compare.selected_metric = avail_metrics[0]
+            with ui.row().classes("items-center gap-2 mt-1 mb-1"):
+                ui.select(
+                    options=avail_metrics,
+                    value=session.compare.selected_metric,
+                    label="Trace Metric",
+                    on_change=lambda e: (setattr(session.compare, "selected_metric", str(e.value)), _update_cmp_plot()),
+                ).props("outlined dense").classes("w-56")
+            cmp_plot = ui.plotly(plot_comparison_traces(cmp_rec, session.compare.selected_metric)).classes("w-full")
 
         # Stage & Topology Comparison
         if cmp_rec.stage_diff_available and session.compare.last_chain_diff is not None and session.compare.last_details_b is not None:
@@ -483,19 +498,35 @@ def build_compare_panel(
         slot_b = session.slots.get(src_b[4:]) if src_b.startswith("doc:") else None
         if slot_a is None or slot_b is None:
             return
-        if session.compare.common_scenario is None:
-            session.compare.common_scenario = slot_a.doc.scenario.model_copy(deep=True)
-        if session.compare.governing_targets is None:
-            session.compare.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
-
-        scen = session.compare.common_scenario
-        gov = session.compare.governing_targets
+        scen, gov = session.prepare_common_comparison(slot_a, slot_b)
         f_lo_mhz = float((scen.f_min_hz or (scen.freqs_hz or [2.1e9])[0]) / 1e6)
         f_hi_mhz = float((scen.f_max_hz or (scen.freqs_hz or [2.3e9])[-1]) / 1e6)
 
         def _upd_scen(**kw: Any) -> None:
             assert session.compare.common_scenario is not None
             session.compare.common_scenario = session.compare.common_scenario.model_copy(update=kw)
+            session.compare.common_scenario_customized = True
+            _show_comparison_freshness()
+
+        def _upd_freq_bound(field: str, value_mhz: float | None) -> None:
+            if value_mhz is None:
+                return
+            current = session.compare.common_scenario
+            assert current is not None
+            bounds = {
+                "f_min_hz": current.f_min_hz or f_lo_mhz * 1e6,
+                "f_max_hz": current.f_max_hz or f_hi_mhz * 1e6,
+            }
+            bounds[field] = value_mhz * 1e6
+            _upd_scen(freqs_hz=None, **bounds)
+
+        def _upd_temperature(value: float | None) -> None:
+            if value is not None:
+                _upd_scen(temp_c=value, headroom_temp_c=value)
+
+        def _upd_blocker(value: float | None) -> None:
+            if value is not None:
+                _upd_scen(max_blocker_dbm=value, p_avail_s_dbm=value)
 
         with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
             with ui.card().classes("flex-1 min-w-[340px] p-2.5 border border-slate-200"):
@@ -505,12 +536,12 @@ def build_compare_panel(
                         ui.button("Seed from A", on_click=lambda: (session.seed_common_scenario_from("a"), _run_and_refresh())).props("flat dense size=sm no-caps")
                         ui.button("Seed from B", on_click=lambda: (session.seed_common_scenario_from("b"), _run_and_refresh())).props("flat dense size=sm no-caps")
                 with ui.row().classes("w-full gap-1.5 flex-wrap"):
-                    ui.number("f_min (MHz)", value=f_lo_mhz, min=0.1, on_change=lambda e: _upd_scen(f_min_hz=float(e.value or f_lo_mhz) * 1e6, freqs_hz=None)).props("outlined dense").classes("w-28")
-                    ui.number("f_max (MHz)", value=f_hi_mhz, min=0.2, on_change=lambda e: _upd_scen(f_max_hz=float(e.value or f_hi_mhz) * 1e6, freqs_hz=None)).props("outlined dense").classes("w-28")
+                    ui.number("f_min (MHz)", value=f_lo_mhz, min=0.1, on_change=lambda e: _upd_freq_bound("f_min_hz", e.value)).props("outlined dense").classes("w-28")
+                    ui.number("f_max (MHz)", value=f_hi_mhz, min=0.2, on_change=lambda e: _upd_freq_bound("f_max_hz", e.value)).props("outlined dense").classes("w-28")
                     ui.number("RBW (kHz)", value=float(scen.rbw_hz) / 1e3, min=0.001, on_change=lambda e: _upd_scen(rbw_hz=float(e.value or 1.0) * 1e3)).props("outlined dense").classes("w-24")
                     ui.number("RTBW (MHz)", value=float(scen.rtbw_hz) / 1e6, min=0.001, on_change=lambda e: _upd_scen(rtbw_hz=float(e.value or 10.0) * 1e6)).props("outlined dense").classes("w-24")
-                    ui.number("Temp (°C)", value=float(scen.temp_c or 25.0), on_change=lambda e: _upd_scen(temp_c=float(e.value or 25.0), headroom_temp_c=float(e.value or 25.0))).props("outlined dense").classes("w-24")
-                    ui.number("Blk (dBm)", value=float(scen.max_blocker_dbm), on_change=lambda e: _upd_scen(max_blocker_dbm=float(e.value or -30.0), p_avail_s_dbm=float(e.value or -30.0))).props("outlined dense").classes("w-24")
+                    ui.number("Temp (°C)", value=scen.temp_c, on_change=lambda e: _upd_temperature(e.value)).props("outlined dense").classes("w-24")
+                    ui.number("Blk (dBm)", value=scen.max_blocker_dbm, on_change=lambda e: _upd_blocker(e.value)).props("outlined dense").classes("w-24")
                     ui.select({"incoherent": "Incoherent", "coherent": "Coherent"}, value=scen.linearity_mode or scen.conservatism.linearity_mode, label="IIP3", on_change=lambda e: _upd_scen(linearity_mode=e.value, conservatism=scen.conservatism.model_copy(update={"linearity_mode": e.value}))).props("outlined dense").classes("w-28")
 
             with ui.card().classes("flex-1 min-w-[340px] p-2.5 border border-slate-200"):
@@ -519,7 +550,7 @@ def build_compare_panel(
                     ui.select(
                         options={"a": "Use A's Targets", "b": "Use B's Targets", "custom": "Custom"},
                         value=session.compare.governing_source,
-                        on_change=lambda e: _set_gov_source(str(e.value), slot_a, slot_b),
+                        on_change=lambda e: _set_gov_source(str(e.value)),
                     ).props("outlined dense").classes("w-40")
                 enabled_txt = ", ".join(gov.enabled_targets) if gov.enabled_targets else "None"
                 ui.label(f"Enabled: {enabled_txt}").classes("text-[11px] text-slate-600")
@@ -536,12 +567,8 @@ def build_compare_panel(
                         on_change=lambda e: _upd_gov_rf_delay(float(e.value)) if e.value is not None else None,
                     ).props("outlined dense").classes("w-48 mt-1")
 
-    def _set_gov_source(src: str, slot_a: Any, slot_b: Any) -> None:
+    def _set_gov_source(src: str) -> None:
         session.compare.governing_source = src  # type: ignore[assignment]
-        if src == "a":
-            session.compare.governing_targets = slot_a.doc.requirements.model_copy(deep=True)
-        elif src == "b":
-            session.compare.governing_targets = slot_b.doc.requirements.model_copy(deep=True)
         _run_and_refresh()
 
     def _upd_gov_mds(val: float) -> None:
@@ -552,6 +579,7 @@ def build_compare_panel(
         session.compare.governing_targets = g.model_copy(
             update={"spec": g.spec.model_copy(update={"target_mds_dbm": float(val)})}
         )
+        _show_comparison_freshness()
 
     def _upd_gov_rf_delay(val: float) -> None:
         if session.compare.governing_targets is None:
@@ -559,6 +587,7 @@ def build_compare_panel(
         session.compare.governing_source = "custom"
         g = session.compare.governing_targets
         session.compare.governing_targets = g.model_copy(update={"max_rf_delay_phase_deg": float(val)})
+        _show_comparison_freshness()
 
     def refresh_compare() -> None:
         compare_body.refresh()

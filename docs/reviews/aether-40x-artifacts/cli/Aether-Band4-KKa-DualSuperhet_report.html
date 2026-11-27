@@ -1,0 +1,1371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>PDR / CDR RF Receiver Proof Package — Aether-Band4-KKa-DualSuperhet</title>
+<style>
+@page { size: letter landscape; margin: 10mm; }
+@media print {
+  body { background: #fff !important; color: #0f172a !important; font-size: 8.5pt; padding: 0 !important; }
+  .section { box-shadow: none !important; border: 1px solid #cbd5e1 !important; page-break-inside: auto; break-inside: auto; }
+  .kpi-grid, .callout, .callout-info, .svg-wrap, .report-figure, tr { break-inside: avoid; page-break-inside: avoid; }
+  h2, .figure-caption { break-after: avoid; page-break-after: avoid; }
+  thead { display: table-header-group; }
+  table { font-size: 7.5pt !important; }
+  table.corede-stage-table { font-size: 6.8pt !important; table-layout: fixed; }
+  table.corede-stage-table th, table.corede-stage-table td { padding: 3px 4px !important; overflow-wrap: anywhere; }
+  .no-print { display: none !important; }
+}
+* { box-sizing: border-box; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  background: #f8fafc; color: #0f172a; margin: 0; padding: 20px; line-height: 1.45;
+}
+.container { max-width: 1380px; margin: 0 auto; }
+svg, .svg-wrap svg { max-width: 100%; height: auto; display: block; }
+.header-banner {
+  background: #0f172a; color: #f8fafc; padding: 18px 24px; border-radius: 8px;
+  margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center;
+}
+.header-banner h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; }
+.header-meta { font-size: 12px; color: #cbd5e1; text-align: right; }
+.section {
+  background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px;
+  padding: 16px 20px; margin-bottom: 16px; box-shadow: 0 1px 2px rgba(15,23,42,0.04);
+}
+.section h2 {
+  margin: 0 0 10px 0; font-size: 15px; color: #0f172a; border-bottom: 2px solid #e2e8f0; padding-bottom: 6px;
+}
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.kpi-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 10px 12px; }
+.kpi-label { font-size: 11px; color: #475569; text-transform: uppercase; letter-spacing: 0.04em; }
+.kpi-val { font-size: 18px; font-weight: 700; color: #0f172a; margin-top: 2px; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+th, td { border: 1px solid #cbd5e1; padding: 5px 8px; text-align: left; overflow-wrap: anywhere; }
+th { background: #f1f5f9; font-weight: 600; color: #1e293b; }
+tr.row-total td { font-weight: 700; background: #f1f5f9; }
+tr.row-removed_stage td { color: #64748b; background: #f8fafc; font-style: italic; }
+tr.row-overcurrent td { background: #fef2f2; color: #991b1b; font-weight: 600; }
+.badge {
+  display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
+}
+.badge-pass { background: #dcfce7; color: #166534; }
+.badge-fail { background: #fee2e2; color: #991b1b; }
+.badge-info { background: #dbeafe; color: #1e40af; }
+.badge-warning { background: #fef3c7; color: #92400e; }
+.badge-critical { background: #fee2e2; color: #991b1b; }
+.badge-neutral { background: #e2e8f0; color: #334155; }
+.callout {
+  background: #fffbeb; border: 1px solid #f59e0b; border-radius: 6px; padding: 8px 12px;
+  font-size: 12px; color: #78350f; margin: 8px 0;
+}
+.callout-info {
+  background: #eff6ff; border: 1px solid #60a5fa; border-radius: 6px; padding: 8px 12px;
+  font-size: 12px; color: #1e3a8a; margin: 8px 0;
+}
+.svg-wrap { overflow-x: auto; padding: 6px 0; }
+.report-figure { margin: 8px 0 12px 0; padding: 0; break-inside: avoid; page-break-inside: avoid; }
+.figure-caption { font-size: 12px; font-weight: 600; color: #1e293b; margin: 0 0 4px 0; }
+</style>
+</head>
+<body>
+<div class="container">
+<div class="header-banner">
+<div><h1>PDR / CDR RF Receiver Proof Package — Aether-Band4-KKa-DualSuperhet</h1><div style="font-size:12px;color:#94a3b8;margin-top:4px;">Band: 18000.0–40000.0 MHz | RBW: 0.2 kHz | SNR: 10.0 dB | RTBW: 2000.0 MHz | Temp: -40 C, +25 C, +85 C | Reference: 26865.00 MHz | Blocker: -5 dBm</div></div>
+<div class="header-meta">Generated: 2026-11-26 20:44 UTC<br>Conservatism: <b>nominal</b> | Scenario ID: <code>12e8cab971f5</code></div>
+</div>
+<div class="section">
+<h2>1. Executive KPIs, Evaluation Identity &amp; Active Conservatism Assumptions</h2>
+<div class="callout"><b>Critical diagnostic findings</b><ul>
+<li>LPI analysis · <b>LPI_LIMIT_EXCEEDED</b> Worst-case LPI emission -32.0 dBm (state=&#x27;blocker_survival&#x27;, emitter=&#x27;mix1_LO@24.00G&#x27; @ 24000.00 MHz) exceeds max_lpi_dbm=-95.0 dBm.</li>
+<li>Coherence · dsn_1bd2943cdb42_array analysis · <b>DF_AMBIGUITY_JUMP_RISK</b> ChannelArray &#x27;dsn_1bd2943cdb42_array&#x27; 3-sigma phase error (167.0 deg) exceeds wide-baseline (d/lambda=33.36) ambiguity threshold (30.0 deg).</li>
+<li>Coherence · dsn_1bd2943cdb42_array analysis · <b>DF_AMBIGUITY_JUMP_RISK</b> ChannelArray &#x27;dsn_1bd2943cdb42_array&#x27; 3-sigma phase error (86.6 deg) exceeds wide-baseline (d/lambda=33.36) ambiguity threshold (30.0 deg).</li>
+<li>Coherence · dsn_1bd2943cdb42_array analysis · <b>DF_AMBIGUITY_JUMP_RISK</b> ChannelArray &#x27;dsn_1bd2943cdb42_array&#x27; 3-sigma phase error (157.7 deg) exceeds wide-baseline (d/lambda=33.36) ambiguity threshold (30.0 deg).</li>
+</ul></div>
+<div class="callout-info">ADC clipping at 26865.00 MHz: Evaluated, die-pin margin +18.41 dB (stimulus=IN_COVERAGE, wideband=OOB_NOISE_PARAM_EXTRAPOLATED; OOB_SPARAM_EXTRAPOLATED)</div>
+<p>Requirements: AETHER Band 4 K/Ka (18-40 GHz)</p>
+<div class="kpi-grid">
+<div class="kpi-card"><div class="kpi-label">Worst NF (IEEE)</div><div class="kpi-val">15.10 dB</div></div>
+<div class="kpi-card"><div class="kpi-label">Min Transducer Gain</div><div class="kpi-val">5.16 dB</div></div>
+<div class="kpi-card"><div class="kpi-label">Worst MDS (RBW)</div><div class="kpi-val">-125.86 dBm</div></div>
+<div class="kpi-card"><div class="kpi-label">Min IIP3</div><div class="kpi-val">4.31 dBm</div></div>
+<div class="kpi-card"><div class="kpi-label">Min SFDR3</div><div class="kpi-val">96.58 dB</div></div>
+<div class="kpi-card"><div class="kpi-label">Total DC Load</div><div class="kpi-val">67.52 W (In: 79.23 W)</div></div>
+</div>
+<div class="callout-info"><b>Canonical Evaluation Identity:</b> <code>54299661c06b741a</code> | Chain Digest: <code>1d8defc4d041</code> | Grid Digest: <code>64517bbd63a3</code> | Evaluated Temps: <b>-40 C, +25 C, +85 C</b> | Referenced Artifacts: <code>43244ca6722aeb85e5c216a9ce0af3fe39178f448b9be27705eb3b46ef130759.s2p:43244ca6, 82f624d633d11998bbf89639567b18efd7f939d30e13ffc491c90aa2b1f42470.s1p:82f624d6, a7f03fefd003dfe6ce7e6b25c9477a0674a68d1c3ac1f70c5f021d01d9f11b95.s2p:a7f03fef, d1874a289efbcc5a4dc7030ff590ede0aa068a990100441591e950a48879b1d8.s2p:d1874a28</code></div>
+<div class="callout-info"><b>Shared Guided Record:</b> Design <code>dsn_1bd2943cdb42</code> (rev <code>c2f7c5b30e41</code>) | Full Eval ID: <code>e64ebb101da4</code> (<code>e64ebb101da425dc396e...</code>) | Solver: <code>0.1.0</code> | Array: 16 Ant / 16 Ch (simultaneous, guided_scope=False) | Clock-Skew Phase max: 1.80 deg | RF-Delay Phase (RTBW/2) max: 0.90 deg</div>
+<table><thead><tr><th>Stage</th><th>Kind</th><th>Fidelity</th><th>S-Params Source</th><th>NF Source Consumed</th><th>IIP3 Source</th></tr></thead><tbody><tr><td>sa1</td><td>surge_arrestor</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>unknown</td></tr><tr><td>lim1</td><td>limiter</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>unknown</td></tr><tr><td>lna1</td><td>lna</td><td>SPARAM</td><td>sparam</td><td><b>touchstone_noise</b></td><td>datasheet</td></tr><tr><td>presel_b4</td><td>switched_bank</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>unknown</td></tr><tr><td>mix1</td><td>mixer</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>estimated</td></tr><tr><td>if1_bpf</td><td>filter</td><td>SPARAM</td><td>synthetic_demo</td><td><b>passive_thermal</b></td><td>unknown</td></tr><tr><td>mix2</td><td>mixer</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>estimated</td></tr><tr><td>if2_bpf</td><td>filter</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>unknown</td></tr><tr><td>dsa1</td><td>dsa</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>estimated</td></tr><tr><td>if2_amp</td><td>lna</td><td>SPARAM</td><td>synthetic_demo</td><td><b>touchstone_noise</b></td><td>synthetic_demo</td></tr><tr><td>bal1</td><td>balun</td><td>ESTIMATED</td><td>unknown</td><td><b>passive_thermal</b></td><td>unknown</td></tr></tbody></table>
+<table><thead><tr><th>Temp Corners</th><th>Linearity Mode</th><th>PCB Iso Floor</th><th>Active Mismatch NF Penalty</th><th>Worst VSWR Phase</th><th>Filter Stopband Cap</th><th>Sigma Multiplier</th></tr></thead><tbody><tr><td>worst (-40 C, +25 C, +85 C)</td><td>coherent</td><td>-55.0 dB</td><td>+0.00 dB</td><td>NO</td><td>None</td><td>1.00x</td></tr></tbody></table></div>
+<div class="callout-info"><b>Blocker Eval Mode:</b> <code>agc_mitigated</code> | <b>Sensitivity State:</b> <code>high_gain</code> | <b>Blocker State:</b> <code>blocker_survival</code></div>
+<div class="section">
+<h2>2. Requirements Compliance &amp; Monte Carlo Yield Matrix &nbsp;<span class="badge badge-fail">FAIL</span></h2>
+<div class="callout"><b>Out-of-Coverage Model Extrapolation:</b> Evaluated grid extends beyond measured/S-parameter/table span for lna1 [18000.0-40000.0 MHz]. Affected rows cannot receive unconditional PASS.</div>
+<h3>Governing Targets</h3>
+<table><thead><tr><th>Metric</th><th>Spec Limit</th><th>Conditions (Eval / Req)</th><th>Nominal</th><th>Worst 3-Sigma</th><th>Nominal Margin</th><th>MC Yield</th><th>Coverage &amp; Evidence</th><th>Status</th></tr></thead><tbody><tr><td>MDS</td><td><= -134.00 dBm</td><td><small>18000.0-40000.0 MHz, T=-40C/+25C/+85C, RBW=0.2 kHz, SNR=10.0 dB<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C, RBW=0.2 kHz, SNR=10.0 dB</i></small></td><td>-125.86 dBm</td><td>-125.86 dBm</td><td>-8.14 dB</td><td>0.0%</td><td><small>EXTRAPOLATED (lna1)</small></td><td><span class="badge badge-fail">FAIL</span></td></tr><tr><td>SFDR3</td><td>>= 80.00 dB</td><td><small>18000.0-40000.0 MHz, T=-40C/+25C/+85C, RBW=0.2 kHz<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C, RBW=0.2 kHz</i></small></td><td>96.58 dB</td><td>96.58 dB</td><td>+16.58 dB</td><td>100.0%</td><td><small>EXTRAPOLATED (lna1)</small></td><td><span class="badge badge-warning">PROVISIONAL (EXTRAPOLATED)</span></td></tr><tr><td>ELINT_MDS</td><td><= -74.00 dBm</td><td><small>18000.0-40000.0 MHz, T=-40C/+25C/+85C<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C</i></small></td><td>-77.04 dBm</td><td>-</td><td>+3.04 dB</td><td>-</td><td><small>EXTRAPOLATED (lna1)</small></td><td><span class="badge badge-warning">PROVISIONAL (EXTRAPOLATED)</span></td></tr><tr><td>RF_DELAY_PHASE</td><td><= 2.00 deg</td><td><small>18000.0-40000.0 MHz, RTBW=2e+03 MHz<br><i>Req: 18000.0-40000.0 MHz, RTBW=2e+03 MHz</i></small></td><td>0.90 deg</td><td>-</td><td>+1.10 deg</td><td>-</td><td><small>ASSUMPTION_QUALIFIED (ESTIMATED)</small></td><td><span class="badge badge-critical">INVALID</span></td></tr><tr><td>ADC_CLIPPING_HEADROOM</td><td>>= 6.00 dB</td><td><small>18000.0-40000.0 MHz, T=+85C<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C</i></small></td><td>18.41 dB</td><td>-</td><td>+12.41 dB</td><td>-</td><td><small>EXTRAPOLATED (lna1); PARTIAL_TEMP_COVERAGE</small></td><td><span class="badge badge-warning">PROVISIONAL (EXTRAPOLATED)</span></td></tr></tbody></table>
+<h3 style="margin-top:12px;">Diagnostic Audits (Advisory — Not Governing Overall Verdict)</h3>
+<table><thead><tr><th>Metric</th><th>Spec Limit</th><th>Conditions (Eval / Req)</th><th>Nominal</th><th>Worst 3-Sigma</th><th>Nominal Margin</th><th>MC Yield</th><th>Coverage &amp; Evidence</th><th>Status</th></tr></thead><tbody><tr><td>SFDR2</td><td>>= 72.00 dB</td><td><small>18000.0-40000.0 MHz, T=-40C/+25C/+85C, RBW=0.2 kHz<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C, RBW=0.2 kHz</i></small></td><td>85.28 dB</td><td>-</td><td>+13.28 dB</td><td>-</td><td><small>EXTRAPOLATED (lna1)</small></td><td><span class="badge badge-warning">PROVISIONAL (EXTRAPOLATED)</span></td></tr><tr><td>FIXED_SPUR_SFDR</td><td>>= 76.00 dB</td><td><small>18000.0-40000.0 MHz, T=-40C<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C</i></small></td><td>78.00 dB</td><td>-</td><td>+2.00 dB</td><td>-</td><td><small>EXTRAPOLATED (lna1); PARTIAL_TEMP_COVERAGE</small></td><td><span class="badge badge-warning">PROVISIONAL (EXTRAPOLATED)</span></td></tr><tr><td>IMAGE_REJECTION</td><td>>= 70.00 dB</td><td><small>18000.0-40000.0 MHz, T=-40C<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C</i></small></td><td>20.79 dB</td><td>-</td><td>-49.21 dB</td><td>-</td><td><small>EXTRAPOLATED (lna1); PARTIAL_TEMP_COVERAGE</small></td><td><span class="badge badge-fail">FAIL</span></td></tr><tr><td>MAX_LPI</td><td><= -95.00 dBm</td><td><small>18000.0-40000.0 MHz, T=-40C<br><i>Req: 18000.0-40000.0 MHz, T=-40..+85C</i></small></td><td>-31.98 dBm</td><td>-</td><td>-63.02 dB</td><td>-</td><td><small>EXTRAPOLATED (lna1); PARTIAL_TEMP_COVERAGE; MISSING_EVIDENCE (adc_b4 (5.00 GHz ADC clock kickback: clock_kickback_dbm unset))<br><small>Additional emitter(s) unevaluated: adc_b4 (5.00 GHz ADC clock kickback: clock_kickback_dbm unset).</small></small></td><td><span class="badge badge-fail">FAIL</span></td></tr></tbody></table>
+</div>
+<div class="section">
+<h2>3. Band-Indexed Top-Down System Budget Summary</h2>
+<table><thead><tr><th>Band ID</th><th>Span</th><th>Max NF Budget</th><th>Min IIP3 Budget</th><th>Ext Noise Limited</th><th>Required AGC DR</th></tr></thead><tbody><tr><td>full_band</td><td>18000.0–40000.0 MHz</td><td>6.96 dB</td><td>-24.00 dBm</td><td>NO</td><td>17.1 dB</td></tr></tbody></table></div>
+<div class="section">
+<h2>4. Parameter-Level Provenance, Stage Fidelity &amp; Solver AuditWarning Rollup</h2>
+<p>Stage fidelity summary (display only — see parameter provenance below): <b>ESTIMATED</b>: 8 | <b>DATASHEET</b>: 0 | <b>SPARAM</b>: 3 | <b>EVB_MEASURED</b>: 0</p>
+<div class="callout"><b>Bundled Synthetic / Demo Data Notice:</b> Stages <code>if1_bpf, if2_amp</code> use bundled synthetic demonstration files (not lab-measured vendor hardware).</div>
+<table><thead><tr><th>Stage</th><th>Kind</th><th>Stage Fidelity</th><th>S-Params</th><th>NF</th><th>IIP3</th><th>P1dB</th><th>P_max,CW</th><th>DC Power</th></tr></thead><tbody><tr><td>sa1</td><td>surge_arrestor</td><td><b>ESTIMATED</b></td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>estimated</td><td>estimated</td></tr><tr><td>lim1</td><td>limiter</td><td><b>ESTIMATED</b></td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>estimated</td><td>estimated</td></tr><tr><td>lna1</td><td>lna</td><td><b>SPARAM</b></td><td>sparam</td><td>datasheet</td><td>datasheet</td><td>datasheet</td><td>datasheet</td><td>datasheet</td></tr><tr><td>presel_b4</td><td>switched_bank</td><td><b>ESTIMATED</b></td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>estimated</td></tr><tr><td>mix1</td><td>mixer</td><td><b>ESTIMATED</b></td><td>unknown</td><td>estimated</td><td>estimated</td><td>estimated</td><td>estimated</td><td>estimated</td></tr><tr><td>if1_bpf</td><td>filter</td><td><b>SPARAM</b></td><td>synthetic_demo</td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>synthetic_demo</td></tr><tr><td>mix2</td><td>mixer</td><td><b>ESTIMATED</b></td><td>unknown</td><td>estimated</td><td>estimated</td><td>estimated</td><td>estimated</td><td>estimated</td></tr><tr><td>if2_bpf</td><td>filter</td><td><b>ESTIMATED</b></td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>estimated</td></tr><tr><td>dsa1</td><td>dsa</td><td><b>ESTIMATED</b></td><td>unknown</td><td>unknown</td><td>estimated</td><td>unknown</td><td>estimated</td><td>estimated</td></tr><tr><td>if2_amp</td><td>lna</td><td><b>SPARAM</b></td><td>synthetic_demo</td><td>synthetic_demo</td><td>synthetic_demo</td><td>synthetic_demo</td><td>synthetic_demo</td><td>synthetic_demo</td></tr><tr><td>bal1</td><td>balun</td><td><b>ESTIMATED</b></td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>unknown</td><td>estimated</td></tr></tbody></table>
+<table style='margin-top:10px;'><thead><tr><th>Severity</th><th>Code</th><th>Source</th><th>Stage</th><th>Diagnostic Message</th></tr></thead><tbody><tr><td><span class="badge badge-critical">CRITICAL</span></td><td><code>LPI_LIMIT_EXCEEDED</code></td><td>LPI</td><td>-</td><td>Worst-case LPI emission -32.0 dBm (state=&#x27;blocker_survival&#x27;, emitter=&#x27;mix1_LO@24.00G&#x27; @ 24000.00 MHz) exceeds max_lpi_dbm=-95.0 dBm.</td></tr><tr><td><span class="badge badge-critical">CRITICAL</span></td><td><code>DF_AMBIGUITY_JUMP_RISK</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>dsn_1bd2943cdb42_array</td><td>ChannelArray &#x27;dsn_1bd2943cdb42_array&#x27; 3-sigma phase error (167.0 deg) exceeds wide-baseline (d/lambda=33.36) ambiguity threshold (30.0 deg).</td></tr><tr><td><span class="badge badge-critical">CRITICAL</span></td><td><code>DF_AMBIGUITY_JUMP_RISK</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>dsn_1bd2943cdb42_array</td><td>ChannelArray &#x27;dsn_1bd2943cdb42_array&#x27; 3-sigma phase error (86.6 deg) exceeds wide-baseline (d/lambda=33.36) ambiguity threshold (30.0 deg).</td></tr><tr><td><span class="badge badge-critical">CRITICAL</span></td><td><code>DF_AMBIGUITY_JUMP_RISK</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>dsn_1bd2943cdb42_array</td><td>ChannelArray &#x27;dsn_1bd2943cdb42_array&#x27; 3-sigma phase error (157.7 deg) exceeds wide-baseline (d/lambda=33.36) ambiguity threshold (30.0 deg).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_SPARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Requested frequencies [3.000e+10, 5.200e+10] Hz extend outside .s2p span [1.800e+10, 4.000e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>REACTIVE_MIXER_IMAGE_TERMINATION</code></td><td>Cascade</td><td>mix1</td><td>Passive mixer &#x27;mix1&#x27; sees reactive image-band termination (max |Gamma_out,im|=0.757); consider a diplexer or resistive pad.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>REACTIVE_MIXER_IMAGE_TERMINATION</code></td><td>Cascade</td><td>mix2</td><td>Passive mixer &#x27;mix2&#x27; sees reactive image-band termination (max |Gamma_out,im|=0.980); consider a diplexer or resistive pad.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_SPARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Requested frequencies [2.200e+10, 4.400e+10] Hz extend outside .s2p span [1.800e+10, 4.000e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_SPARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Requested frequencies [2.600e+10, 4.800e+10] Hz extend outside .s2p span [1.800e+10, 4.000e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_NOISE_PARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Stage &#x27;lna1&#x27; Touchstone noise block [1.800e+10, 3.000e+10] Hz extrapolated for [1.800e+10, 4.000e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_NOISE_PARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Stage &#x27;lna1&#x27; Touchstone noise block [1.800e+10, 3.000e+10] Hz extrapolated for [3.000e+10, 5.200e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_NOISE_PARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Stage &#x27;lna1&#x27; Touchstone noise block [1.800e+10, 3.000e+10] Hz extrapolated for [2.200e+10, 4.400e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_NOISE_PARAM_EXTRAPOLATED</code></td><td>Cascade</td><td>lna1</td><td>Stage &#x27;lna1&#x27; Touchstone noise block [1.800e+10, 3.000e+10] Hz extrapolated for [2.600e+10, 4.800e+10] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_SPARAM_EXTRAPOLATED</code></td><td>ADC Interface</td><td>adc_b4</td><td>ADC &#x27;adc_b4&#x27; .s1p [1.000e+07, 2.000e+09] Hz extrapolated on wideband grid [3.000e+07, 6.000e+09] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_SPARAM_EXTRAPOLATED</code></td><td>ADC Interface</td><td>if2_amp</td><td>Requested frequencies [3.000e+07, 6.000e+09] Hz extend outside .s2p span [5.000e+07, 6.000e+09] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_NOISE_PARAM_EXTRAPOLATED</code></td><td>ADC Interface</td><td>if2_amp</td><td>Stage &#x27;if2_amp&#x27; Touchstone noise block [5.000e+07, 6.000e+09] Hz extrapolated for [3.000e+07, 6.000e+09] Hz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>REACTIVE_MIXER_IMAGE_TERMINATION</code></td><td>ADC Interface</td><td>mix1</td><td>Passive mixer &#x27;mix1&#x27; sees reactive image-band termination (max |Gamma_out,im|=0.237); consider a diplexer or resistive pad.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>DITHER_BAND_COLLISION</code></td><td>ADC Interface</td><td>adc_b4</td><td>ADC &#x27;adc_b4&#x27; folded dither band (2380000000.0, 2460000000.0) Hz overlaps active tuned RTBW.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>NYQUIST_DEAD_ZONE_COLLISION</code></td><td>ADC Interface</td><td>adc_b4</td><td>ADC &#x27;adc_b4&#x27; tuned band overlaps Nyquist boundary k*fs/2 = 2500.00 MHz.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>MONTE_CARLO_NOMINAL_ONLY</code></td><td>Monte Carlo</td><td>-</td><td>Monte Carlo ran 1000 unperturbed nominal-only copies with zero active tolerances across corners (-40.0, 25.0, 85.0) C; empirical yield does not substantiate manufacturing variation.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>MIXER_SPUR_NONLINEAR</code></td><td>Spurs</td><td>mix1</td><td>Mixer &#x27;mix1&#x27; RF drive (+9.5 dBm) is within 10 dB of P1dB (+10.9 dBm); (m-1) dB/dB spur scaling is unreliable.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>REACTIVE_MIXER_IF_TERMINATION</code></td><td>Spurs</td><td>mix1</td><td>Passive mixer &#x27;mix1&#x27; sees reactive IF load |Gamma_IF|=0.980 &gt; 0.7 (consider an IF diplexer or resistive pad).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>REACTIVE_MIXER_IF_TERMINATION</code></td><td>Spurs</td><td>mix2</td><td>Passive mixer &#x27;mix2&#x27; sees reactive IF load |Gamma_IF|=0.999 &gt; 0.7 (consider an IF diplexer or resistive pad).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>DITHER_BAND_COLLISION</code></td><td>Spurs</td><td>adc_b4</td><td>ADC &#x27;adc_b4&#x27; folded dither band (2380000000.0, 2460000000.0) Hz collides with tuned RTBW.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 6000.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 32500.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 8125.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 8750.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 46000.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 11500.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>OOB_S12_CLAMPED</code></td><td>LPI</td><td>-</td><td>Reverse isolation at 4000.00 MHz bounded by PCB/cavity isolation floor (-55.0 dB).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LPI_ADC_KICKBACK_UNEVALUATED</code></td><td>LPI</td><td>adc_b4</td><td>ADC &#x27;adc_b4&#x27; (f_clk=5.00 GHz) clock kickback was not evaluated because clock_kickback_dbm is unset. Populate ADC.clock_kickback_dbm to audit Direct-RF/IF clock radiation.</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch1&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch2&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch3&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch4&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch5&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch6&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch7&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch8&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch9&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch10&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch11&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch12&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch13&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch14&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch15&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo1_tree_16ch</td><td>LOTree &#x27;lo1_tree_16ch&#x27; channel &#x27;ch16&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch1&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch2&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch3&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch4&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch5&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch6&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch7&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch8&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch9&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch10&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch11&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch12&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch13&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch14&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch15&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-warning">WARNING</span></td><td><code>LO_UNDERDRIVE</code></td><td>Coherence · dsn_1bd2943cdb42_array</td><td>lo2_tree_16ch</td><td>LOTree &#x27;lo2_tree_16ch&#x27; channel &#x27;ch16&#x27; delivers +10.5 dBm (margin -2.5 dB vs nominal +13.0 dBm).</td></tr><tr><td><span class="badge badge-info">INFO</span></td><td><code>SPUR_TABLE_ESTIMATED</code></td><td>Spurs</td><td>mix1</td><td>Mixer &#x27;mix1&#x27; uses parametric fallback spur table (no datasheet spur_table_dbc).</td></tr></tbody></table>
+</div>
+<div class="section">
+<h2>5. OAT Tornado Sensitivity &amp; Rev A EVB Risk Register</h2>
+<div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 302" style="max-width:100%;height:auto;">
+<text x="230" y="15" font-size="11" font-weight="700" fill="#334155">OAT NF_IEEE Swing (dB)</text>
+<text x="222" y="39" font-size="11" text-anchor="end" fill="#0f172a">if2_bpf.insertion_loss_db</text>
+<rect x="230" y="27" width="540.0" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="776.0" y="39" font-size="10" fill="#334155">2.69 (ESTIMATED)</text>
+<text x="222" y="65" font-size="11" text-anchor="end" fill="#0f172a">mix1.conversion_gain_db</text>
+<rect x="230" y="53" width="523.2" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="759.2" y="65" font-size="10" fill="#334155">2.60 (ESTIMATED)</text>
+<text x="222" y="91" font-size="11" text-anchor="end" fill="#0f172a">lim1.insertion_loss_db</text>
+<rect x="230" y="79" width="472.7" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="708.7" y="91" font-size="10" fill="#334155">2.35 (ESTIMATED)</text>
+<text x="222" y="117" font-size="11" text-anchor="end" fill="#0f172a">sa1.insertion_loss_db</text>
+<rect x="230" y="105" width="367.2" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="603.2" y="117" font-size="10" fill="#334155">1.83 (ESTIMATED)</text>
+<text x="222" y="143" font-size="11" text-anchor="end" fill="#0f172a">mix2.conversion_gain_db</text>
+<rect x="230" y="131" width="331.9" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="567.9" y="143" font-size="10" fill="#334155">1.65 (ESTIMATED)</text>
+<text x="222" y="169" font-size="11" text-anchor="end" fill="#0f172a">mix2.nf_db</text>
+<rect x="230" y="157" width="145.2" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="381.2" y="169" font-size="10" fill="#334155">0.72 (ESTIMATED)</text>
+<text x="222" y="195" font-size="11" text-anchor="end" fill="#0f172a">if1_bpf.gain_delta_db</text>
+<rect x="230" y="183" width="128.6" height="18" rx="3" fill="#2563eb" opacity="0.88"/>
+<text x="364.6" y="195" font-size="10" fill="#334155">0.64 (SPARAM)</text>
+<text x="222" y="221" font-size="11" text-anchor="end" fill="#0f172a">lna1.gain_delta_db</text>
+<rect x="230" y="209" width="128.3" height="18" rx="3" fill="#2563eb" opacity="0.88"/>
+<text x="364.3" y="221" font-size="10" fill="#334155">0.64 (SPARAM)</text>
+<text x="222" y="247" font-size="11" text-anchor="end" fill="#0f172a">mix1.nf_db</text>
+<rect x="230" y="235" width="18.6" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="254.6" y="247" font-size="10" fill="#334155">0.09 (ESTIMATED)</text>
+<text x="222" y="273" font-size="11" text-anchor="end" fill="#0f172a">bal1.insertion_loss_db</text>
+<rect x="230" y="261" width="5.8" height="18" rx="3" fill="#dc2626" opacity="0.88"/>
+<text x="241.8" y="273" font-size="10" fill="#334155">0.03 (ESTIMATED)</text>
+</svg></div>
+<table><thead><tr><th>EVB Rank</th><th>Stage</th><th>Parameter</th><th>Perturbation</th><th>Fidelity</th><th>Swing</th><th>Priority Score</th><th>Warnings</th></tr></thead><tbody><tr><td>#1</td><td>if2_bpf</td><td>insertion_loss_db</td><td>+/-1.50 dB</td><td>ESTIMATED</td><td>2.69 dB</td><td><b>8.06</b></td><td>-</td></tr><tr><td>#2</td><td>mix1</td><td>conversion_gain_db</td><td>+/-1.50 dB</td><td>ESTIMATED</td><td>2.60 dB</td><td><b>7.81</b></td><td>REACTIVE_MIXER_IMAGE_TERMINATION</td></tr><tr><td>#3</td><td>lim1</td><td>insertion_loss_db</td><td>+/-1.50 dB</td><td>ESTIMATED</td><td>2.35 dB</td><td><b>7.05</b></td><td>-</td></tr><tr><td>#4</td><td>sa1</td><td>insertion_loss_db</td><td>+/-1.50 dB</td><td>ESTIMATED</td><td>1.83 dB</td><td><b>5.48</b></td><td>-</td></tr><tr><td>#5</td><td>mix2</td><td>conversion_gain_db</td><td>+/-1.50 dB</td><td>ESTIMATED</td><td>1.65 dB</td><td><b>4.95</b></td><td>REACTIVE_MIXER_IMAGE_TERMINATION</td></tr><tr><td>#6</td><td>mix2</td><td>nf_db</td><td>+/-1.00 dB</td><td>ESTIMATED</td><td>0.72 dB</td><td><b>2.17</b></td><td>REACTIVE_MIXER_IMAGE_TERMINATION</td></tr><tr><td>#7</td><td>if1_bpf</td><td>gain_delta_db</td><td>+/-0.35 dB</td><td>SPARAM</td><td>0.64 dB</td><td><b>0.77</b></td><td>-</td></tr><tr><td>#8</td><td>lna1</td><td>gain_delta_db</td><td>+/-0.35 dB</td><td>SPARAM</td><td>0.64 dB</td><td><b>0.77</b></td><td>OOB_SPARAM_EXTRAPOLATED, OOB_NOISE_PARAM_EXTRAPOLATED</td></tr><tr><td>#9</td><td>mix1</td><td>nf_db</td><td>+/-1.00 dB</td><td>ESTIMATED</td><td>0.09 dB</td><td><b>0.28</b></td><td>REACTIVE_MIXER_IMAGE_TERMINATION</td></tr><tr><td>#10</td><td>bal1</td><td>insertion_loss_db</td><td>+/-1.50 dB</td><td>ESTIMATED</td><td>0.03 dB</td><td><b>0.09</b></td><td>-</td></tr><tr><td>#11</td><td>if2_amp</td><td>gain_delta_db</td><td>+/-0.35 dB</td><td>SPARAM</td><td>0.00 dB</td><td><b>0.00</b></td><td>-</td></tr></tbody></table>
+</div>
+<div class="section">
+<h2>6. Vectorized Monte Carlo Statistical Verification (N=1000, seed=42, Linear-Domain Aggregation) &nbsp;<span class="badge badge-warning">NOMINAL-ONLY (NO VARIATION)</span></h2>
+<p>Valid trials: <b>1000/1000</b> | Invalid trials: <b>0</b> (Oscillation hazard trials: <b>0</b>) | Joint Yield (over checked criteria): <b>0.0%</b> | 95% Empirical Failure Upper Bound (conditional on model): <b>&le;100.00%</b><br><small><b>Nominal definition:</b> unperturbed_worst_corner_envelope (-40.0 C, +25.0 C, +85.0 C) | <b>Corners:</b> -40C, +25C, +85C | <b>Dependence:</b> independent_gaussian_per_stage_parameter | <b>Checked criteria:</b> MDS &lt;= -134.00 dBm, SFDR3 &gt;= 80.00 dB</small></p>
+<div class="callout"><b>Nominal-Only Run:</b> Zero active parameter tolerances were populated. Empirical yield reflects repeated evaluation of the unperturbed corner envelope, not production variation.</div>
+<table><thead><tr><th>Metric</th><th>Unit</th><th>Nominal</th><th>Mean (Lin)</th><th>Std</th><th>P05</th><th>P50</th><th>P95</th><th>-3 Sigma</th><th>+3 Sigma</th><th>Invalid</th><th>Yield</th><th>95% Fail UB</th></tr></thead><tbody><tr><td>G_T</td><td>dB</td><td>5.16</td><td>5.16</td><td>0.00</td><td>5.16</td><td>5.16</td><td>5.16</td><td>5.16</td><td>5.16</td><td>0</td><td>-</td><td>-</td></tr><tr><td>NF_IEEE</td><td>dB</td><td>15.10</td><td>15.10</td><td>0.00</td><td>15.10</td><td>15.10</td><td>15.10</td><td>15.10</td><td>15.10</td><td>0</td><td>-</td><td>-</td></tr><tr><td>T_sys</td><td>K</td><td>9384.14</td><td>9384.14</td><td>0.00</td><td>9384.14</td><td>9384.14</td><td>9384.14</td><td>9384.14</td><td>9384.14</td><td>0</td><td>-</td><td>-</td></tr><tr><td>MDS</td><td>dBm</td><td>-125.86</td><td>-125.86</td><td>0.00</td><td>-125.86</td><td>-125.86</td><td>-125.86</td><td>-125.86</td><td>-125.86</td><td>0</td><td>0.0%</td><td>&le;100.00%</td></tr><tr><td>IIP3</td><td>dBm</td><td>4.31</td><td>4.31</td><td>0.00</td><td>4.31</td><td>4.31</td><td>4.31</td><td>4.31</td><td>4.31</td><td>0</td><td>-</td><td>-</td></tr><tr><td>IIP2</td><td>dBm</td><td>30.00</td><td>30.00</td><td>0.00</td><td>30.00</td><td>30.00</td><td>30.00</td><td>30.00</td><td>30.00</td><td>0</td><td>-</td><td>-</td></tr><tr><td>SFDR3</td><td>dB</td><td>96.58</td><td>96.58</td><td>0.00</td><td>96.58</td><td>96.58</td><td>96.58</td><td>96.58</td><td>96.58</td><td>0</td><td>100.0%</td><td>&le;0.30%</td></tr><tr><td>P1dB_margin</td><td>dB</td><td>3.41</td><td>1.41</td><td>0.00</td><td>1.41</td><td>1.41</td><td>1.41</td><td>1.41</td><td>1.41</td><td>0</td><td>-</td><td>-</td></tr></tbody></table>
+</div>
+<div class="section">
+<h2>7. DC Supply-Rail Power-Tree &amp; Regulator Loss Rollup</h2>
+<table class="corede-rail-table"><thead><tr><th>Rail</th><th>Voltage</th><th>Current (mA)</th><th>Load Power (W)</th><th>Reg Loss (W)</th><th>Input Power (W)</th><th>Limit (mA)</th><th>Margin</th><th>Status</th><th>Stages</th></tr></thead><tbody><tr class="row-rail"><td>AVDD_1V8</td><td>1.80 V</td><td>14400.0</td><td>25.920</td><td>4.574</td><td>30.494</td><td>Unbounded</td><td>-</td><td>NO LIMIT</td><td>adc_b4</td></tr><tr class="row-rail"><td>DVDD_1V0</td><td>1.00 V</td><td>17600.0</td><td>17.600</td><td>3.863</td><td>21.463</td><td>Unbounded</td><td>-</td><td>NO LIMIT</td><td>adc_b4</td></tr><tr class="row-rail"><td>VDD_5V_RF</td><td>5.00 V</td><td>4800.0</td><td>24.000</td><td>3.273</td><td>27.273</td><td>Unbounded</td><td>-</td><td>NO LIMIT</td><td>lna1, if2_amp</td></tr><tr class="row-total"><td>TOTAL</td><td>-</td><td>-</td><td>67.520</td><td>11.710</td><td>79.230</td><td>-</td><td>-</td><td>NO LIMITS</td><td>x16 ch</td></tr></tbody></table>
+</div>
+<div class="section">
+<h2>8. Receiver Architecture &amp; Stage-by-Stage Level / Bottleneck Audit (@ 26865.00 MHz, Blocker=-5 dBm)</h2>
+<figure class="report-figure"><figcaption class="figure-caption">System-Level Multi-Branch Architecture (SVG)</figcaption><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" width="1308" height="561" viewBox="0 0 1308 561" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="sys-rf-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    </marker>
+    <marker id="sys-lo-arrow" markerWidth="7" markerHeight="5" refX="6" refY="2.5" orient="auto">
+      <polygon points="0 0, 7 2.5, 0 5" fill="#7c3aed" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1308" height="561" fill="#f8fafc" rx="8" />
+  <rect x="12" y="10" width="1284" height="38" fill="#0f172a" rx="6" />
+  <text x="24" y="30" fill="#f8fafc" font-size="13" font-weight="bold">Aether-Band4-KKa-DualSuperhet — System Block Diagram</text>
+  
+  <text x="1284" y="34" fill="#cbd5e1" font-size="11" text-anchor="end">f_RF=26.865 GHz (Solved G_A) | RTBW=2000.0 MHz | RBW=0.2 kHz</text>
+  
+
+  
+  <rect x="16" y="60" width="1284" height="486" rx="8"
+        fill="rgba(100, 116, 139, 0.04)" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6,4" />
+  <text x="26" y="78" fill="#475569" font-size="11" font-weight="bold">SYSTEM ARCHITECTURE TOPOLOGY</text>
+  
+
+  
+  <line x1="160" y1="162" x2="191" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="330" y1="162" x2="361" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="500" y1="162" x2="531" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="670" y1="162" x2="702" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="704" y1="162" x2="718" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+         />
+  
+  
+  <line x1="718" y1="162" x2="730" y2="122"
+        stroke="#94a3b8" stroke-width="1.8"
+        
+         />
+  
+  
+  <line x1="882" y1="122" x2="894" y2="162"
+        stroke="#94a3b8" stroke-width="1.8"
+        
+         />
+  
+  
+  <line x1="718" y1="162" x2="730" y2="202"
+        stroke="#2563eb" stroke-width="1.8"
+        
+         />
+  
+  
+  <line x1="882" y1="202" x2="894" y2="162"
+        stroke="#2563eb" stroke-width="1.8"
+        
+         />
+  
+  
+  <line x1="894" y1="162" x2="939" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1010" y1="237" x2="1010" y2="202"
+        stroke="#7c3aed" stroke-width="1.8"
+        
+        marker-end="url(#sys-lo-arrow)" />
+  
+  
+  <line x1="1078" y1="162" x2="1109" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="1248" y1="162" x2="1280" y2="162"
+        stroke="#475569" stroke-width="1.8"
+        stroke-dasharray="4,3"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  <text x="1264" y="157" fill="#475569" font-size="9" font-weight="bold" text-anchor="middle">cont.</text>
+  
+  
+  <line x1="28" y1="380" x2="57" y2="380"
+        stroke="#475569" stroke-width="1.8"
+        stroke-dasharray="4,3"
+        marker-end="url(#sys-rf-arrow)" />
+  
+  <text x="42" y="375" fill="#475569" font-size="9" font-weight="bold" text-anchor="middle">cont.</text>
+  
+  
+  <line x1="128" y1="455" x2="128" y2="420"
+        stroke="#7c3aed" stroke-width="1.8"
+        
+        marker-end="url(#sys-lo-arrow)" />
+  
+  
+  <line x1="196" y1="380" x2="227" y2="380"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="366" y1="380" x2="397" y2="380"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="536" y1="380" x2="567" y2="380"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="706" y1="380" x2="737" y2="380"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+  <line x1="876" y1="380" x2="907" y2="380"
+        stroke="#475569" stroke-width="1.8"
+        
+        marker-end="url(#sys-rf-arrow)" />
+  
+  
+
+  
+
+  
+  <g>
+    <rect x="24" y="125" width="136" height="74" rx="6"
+          fill="#ecfeff" stroke="#0891b2" stroke-width="2.0"
+           />
+    <rect x="29" y="130" width="126" height="16" rx="3" fill="#0e7490" />
+    <text x="34" y="141" fill="#ffffff" font-size="10" font-weight="bold">ant1</text>
+    <text x="34" y="159" fill="#334155" font-size="9">ant (ieee)</text>
+    <text x="34" y="173" fill="#0f172a" font-size="9" font-weight="bold">G=+4.0 dBi</text>
+    <text x="34" y="187" fill="#475569" font-size="9">VSWR=2.30</text>
+  </g>
+  
+  <g>
+    <rect x="194" y="125" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="199" y="130" width="126" height="16" rx="3" fill="#334155" />
+    <text x="204" y="141" fill="#ffffff" font-size="10" font-weight="bold">sa1</text>
+    <text x="204" y="159" fill="#334155" font-size="9">surge_arrestor</text>
+    <text x="204" y="173" fill="#0f172a" font-size="9" font-weight="bold">G_A=-0.5 dB</text>
+    <text x="204" y="187" fill="#475569" font-size="9">VSWR=1.25</text>
+  </g>
+  
+  <g>
+    <rect x="364" y="125" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="369" y="130" width="126" height="16" rx="3" fill="#334155" />
+    <text x="374" y="141" fill="#ffffff" font-size="10" font-weight="bold">lim1</text>
+    <text x="374" y="159" fill="#334155" font-size="9">limiter</text>
+    <text x="374" y="173" fill="#0f172a" font-size="9" font-weight="bold">G_A=-1.0 dB</text>
+    <text x="374" y="187" fill="#475569" font-size="9">VSWR=1.20</text>
+  </g>
+  
+  <g>
+    <rect x="534" y="125" width="136" height="74" rx="6"
+          fill="#f0fdf4" stroke="#15803d" stroke-width="1.8"
+           />
+    <rect x="539" y="130" width="126" height="16" rx="3" fill="#166534" />
+    <text x="544" y="141" fill="#ffffff" font-size="10" font-weight="bold">lna1</text>
+    <text x="544" y="159" fill="#334155" font-size="9">lna</text>
+    <text x="544" y="173" fill="#0f172a" font-size="9" font-weight="bold">G_A=+17.0 dB</text>
+    <text x="544" y="187" fill="#475569" font-size="9">NF=2.2 | IIP3=10</text>
+  </g>
+  
+  <g>
+    <rect x="730" y="88" width="152" height="68" rx="6"
+          fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"
+          stroke-dasharray="5,3" opacity="0.75" />
+    <rect x="735" y="93" width="142" height="16" rx="3" fill="#64748b" />
+    <text x="740" y="104" fill="#ffffff" font-size="10" font-weight="bold">presel_b4:b4_1</text>
+    <text x="740" y="122" fill="#334155" font-size="9">18.00-26.50 GHz</text>
+    <text x="740" y="136" fill="#0f172a" font-size="9" font-weight="bold">Iso 46 dB</text>
+    <text x="740" y="150" fill="#475569" font-size="9">bpf_b4_1</text>
+  </g>
+  
+  <g>
+    <rect x="730" y="168" width="152" height="68" rx="6"
+          fill="#eff6ff" stroke="#2563eb" stroke-width="2.2"
+           />
+    <rect x="735" y="173" width="142" height="16" rx="3" fill="#1d4ed8" />
+    <text x="740" y="184" fill="#ffffff" font-size="10" font-weight="bold">presel_b4:b4_2</text>
+    <text x="740" y="202" fill="#334155" font-size="9">26.50-40.00 GHz</text>
+    <text x="740" y="216" fill="#0f172a" font-size="9" font-weight="bold">ACTIVE PATH</text>
+    <text x="740" y="230" fill="#475569" font-size="9">bpf_b4_2</text>
+  </g>
+  
+  <g>
+    <rect x="946" y="237" width="128" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"
+           />
+    <rect x="951" y="242" width="118" height="16" rx="3" fill="#6d28d9" />
+    <text x="956" y="253" fill="#ffffff" font-size="10" font-weight="bold">mix1_LO</text>
+    <text x="956" y="271" fill="#334155" font-size="9">Swept LO</text>
+    <text x="956" y="285" fill="#0f172a" font-size="9" font-weight="bold">x4 Mult</text>
+    <text x="956" y="299" fill="#475569" font-size="9">+13 dBm</text>
+  </g>
+  
+  <g>
+    <rect x="942" y="125" width="136" height="74" rx="6"
+          fill="#fff7ed" stroke="#c2410c" stroke-width="1.8"
+           />
+    <rect x="947" y="130" width="126" height="16" rx="3" fill="#9a3412" />
+    <text x="952" y="141" fill="#ffffff" font-size="10" font-weight="bold">mix1</text>
+    <text x="952" y="159" fill="#334155" font-size="9">mixer (high-LO, tuned_if)</text>
+    <text x="952" y="173" fill="#0f172a" font-size="9" font-weight="bold">G_A=-7.9 dB</text>
+    <text x="952" y="187" fill="#475569" font-size="9">Tuned IF=6.00 GHz</text>
+  </g>
+  
+  <g>
+    <rect x="1112" y="125" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="1117" y="130" width="126" height="16" rx="3" fill="#334155" />
+    <text x="1122" y="141" fill="#ffffff" font-size="10" font-weight="bold">if1_bpf</text>
+    <text x="1122" y="159" fill="#334155" font-size="9">filter</text>
+    <text x="1122" y="173" fill="#0f172a" font-size="9" font-weight="bold">G_A=-1.8 dB</text>
+    <text x="1122" y="187" fill="#475569" font-size="9">VSWR=99.00</text>
+  </g>
+  
+  <g>
+    <rect x="64" y="455" width="128" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.6"
+           />
+    <rect x="69" y="460" width="118" height="16" rx="3" fill="#6d28d9" />
+    <text x="74" y="471" fill="#ffffff" font-size="10" font-weight="bold">mix2_LO</text>
+    <text x="74" y="489" fill="#334155" font-size="9">f_LO=4.00 GHz</text>
+    <text x="74" y="503" fill="#0f172a" font-size="9" font-weight="bold">Direct LO</text>
+    <text x="74" y="517" fill="#475569" font-size="9">+13 dBm</text>
+  </g>
+  
+  <g>
+    <rect x="60" y="343" width="136" height="74" rx="6"
+          fill="#fff7ed" stroke="#c2410c" stroke-width="1.8"
+           />
+    <rect x="65" y="348" width="126" height="16" rx="3" fill="#9a3412" />
+    <text x="70" y="359" fill="#ffffff" font-size="10" font-weight="bold">mix2</text>
+    <text x="70" y="377" fill="#334155" font-size="9">mixer (low-LO, fixed_lo)</text>
+    <text x="70" y="391" fill="#0f172a" font-size="9" font-weight="bold">G_A=-7.4 dB</text>
+    <text x="70" y="405" fill="#475569" font-size="9">LO=4.00 GHz</text>
+  </g>
+  
+  <g>
+    <rect x="230" y="343" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="235" y="348" width="126" height="16" rx="3" fill="#334155" />
+    <text x="240" y="359" fill="#ffffff" font-size="10" font-weight="bold">if2_bpf</text>
+    <text x="240" y="377" fill="#334155" font-size="9">filter</text>
+    <text x="240" y="391" fill="#0f172a" font-size="9" font-weight="bold">G_A=-1.4 dB</text>
+    <text x="240" y="405" fill="#475569" font-size="9">VSWR=1.30</text>
+  </g>
+  
+  <g>
+    <rect x="400" y="343" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="405" y="348" width="126" height="16" rx="3" fill="#334155" />
+    <text x="410" y="359" fill="#ffffff" font-size="10" font-weight="bold">dsa1</text>
+    <text x="410" y="377" fill="#334155" font-size="9">dsa</text>
+    <text x="410" y="391" fill="#0f172a" font-size="9" font-weight="bold">Attn=0.0 dB</text>
+    <text x="410" y="405" fill="#475569" font-size="9">VSWR=1.20</text>
+  </g>
+  
+  <g>
+    <rect x="570" y="343" width="136" height="74" rx="6"
+          fill="#f0fdf4" stroke="#15803d" stroke-width="1.8"
+           />
+    <rect x="575" y="348" width="126" height="16" rx="3" fill="#166534" />
+    <text x="580" y="359" fill="#ffffff" font-size="10" font-weight="bold">if2_amp</text>
+    <text x="580" y="377" fill="#334155" font-size="9">lna</text>
+    <text x="580" y="391" fill="#0f172a" font-size="9" font-weight="bold">G_A=+17.9 dB</text>
+    <text x="580" y="405" fill="#475569" font-size="9">NF=2.4 | IIP3=26</text>
+  </g>
+  
+  <g>
+    <rect x="740" y="343" width="136" height="74" rx="6"
+          fill="#ffffff" stroke="#334155" stroke-width="1.8"
+           />
+    <rect x="745" y="348" width="126" height="16" rx="3" fill="#334155" />
+    <text x="750" y="359" fill="#ffffff" font-size="10" font-weight="bold">bal1</text>
+    <text x="750" y="377" fill="#334155" font-size="9">balun</text>
+    <text x="750" y="391" fill="#0f172a" font-size="9" font-weight="bold">Nz=1:2.0</text>
+    <text x="750" y="405" fill="#475569" font-size="9">IL=0.8 dB</text>
+  </g>
+  
+  <g>
+    <rect x="910" y="343" width="146" height="74" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="2.0"
+           />
+    <rect x="915" y="348" width="136" height="16" rx="3" fill="#5b21b6" />
+    <text x="920" y="359" fill="#ffffff" font-size="10" font-weight="bold">adc_b4</text>
+    <text x="920" y="377" fill="#334155" font-size="9">fs=5.00 GHz</text>
+    <text x="920" y="391" fill="#0f172a" font-size="9" font-weight="bold">NSD=-154 dBFS/Hz</text>
+    <text x="920" y="405" fill="#475569" font-size="9">Z=100 Ohm | 4x</text>
+  </g>
+  
+</svg></div></figure>
+<figure class="report-figure"><figcaption class="figure-caption">Active Signal Path Strip (SVG)</figcaption><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" width="1562" height="410" viewBox="0 0 1562 410" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="active-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="1562" height="410" fill="#f8fafc" rx="8" />
+  <rect x="12" y="10" width="1538" height="38" fill="#0f172a" rx="6" />
+  <text x="24" y="30" fill="#f8fafc" font-size="13" font-weight="bold">Aether-Band4-KKa-DualSuperhet — Active Signal Path @ 26865.00 MHz</text>
+  
+  <text x="1538" y="34" fill="#cbd5e1" font-size="11" text-anchor="end">G_T=+8.14 dB | NF=12.46 dB | MDS=-128.5 dBm | IIP3=+5.9 dBm | SFDR3=97.2 dB | DC=4.22 W</text>
+  
+
+  
+  <line x1="190" y1="137" x2="233" y2="137" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="213.0" y="130" fill="#334155" font-size="10" text-anchor="middle">-5.5 dBm</text>
+  
+  <line x1="402" y1="137" x2="445" y2="137" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="425.0" y="130" fill="#334155" font-size="10" text-anchor="middle">-5.8 dBm</text>
+  
+  <line x1="614" y1="137" x2="657" y2="137" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="637.0" y="130" fill="#334155" font-size="10" text-anchor="middle">-6.6 dBm</text>
+  
+  <line x1="826" y1="137" x2="869" y2="137" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="849.0" y="130" fill="#334155" font-size="10" text-anchor="middle">+12.1 dBm</text>
+  
+  <line x1="1038" y1="137" x2="1081" y2="137" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="1061.0" y="130" fill="#334155" font-size="10" text-anchor="middle">+7.4 dBm</text>
+  
+  <line x1="1250" y1="137" x2="1293" y2="137" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="1273.0" y="130" fill="#334155" font-size="10" text-anchor="middle">-1.0 dBm</text>
+  
+  <line x1="1462" y1="137" x2="1496" y2="137" stroke="#475569" stroke-width="2"
+        stroke-dasharray="4,3" marker-end="url(#active-arrow)" />
+  <text x="1481.0" y="130" fill="#334155" font-size="10" text-anchor="middle">cont.</text>
+  
+  <line x1="28" y1="313" x2="59" y2="313" stroke="#475569" stroke-width="2"
+        stroke-dasharray="4,3" marker-end="url(#active-arrow)" />
+  <text x="43.0" y="306" fill="#334155" font-size="10" text-anchor="middle">-2.8 dBm</text>
+  
+  <line x1="228" y1="313" x2="271" y2="313" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="251.0" y="306" fill="#334155" font-size="10" text-anchor="middle">-9.8 dBm</text>
+  
+  <line x1="440" y1="313" x2="483" y2="313" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="463.0" y="306" fill="#334155" font-size="10" text-anchor="middle">-11.1 dBm</text>
+  
+  <line x1="652" y1="313" x2="695" y2="313" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="675.0" y="306" fill="#334155" font-size="10" text-anchor="middle">-11.9 dBm</text>
+  
+  <line x1="864" y1="313" x2="907" y2="313" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="887.0" y="306" fill="#334155" font-size="10" text-anchor="middle">+5.9 dBm</text>
+  
+  <line x1="1076" y1="313" x2="1119" y2="313" stroke="#475569" stroke-width="2"
+         marker-end="url(#active-arrow)" />
+  <text x="1099.0" y="306" fill="#334155" font-size="10" text-anchor="middle">+3.1 dBm</text>
+  
+
+  
+  <g>
+    <rect x="24" y="66" width="166" height="142" rx="8"
+          fill="#ecfeff" stroke="#0891b2" stroke-width="2"
+           />
+    <rect x="32" y="74" width="150" height="18" rx="4" fill="#0e7490" />
+    <text x="38" y="87" fill="#ffffff" font-size="11" font-weight="bold">ant1</text>
+    <text x="178" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="36" y="108" fill="#334155" font-size="10">antenna (ieee)</text>
+    <text x="36" y="124" fill="#0f172a" font-size="10" font-weight="bold">G=+4.0 dBi | VSWR=2.30</text>
+    <text x="36" y="140" fill="#334155" font-size="10">T_ant=290 K</text>
+    <text x="36" y="156" fill="#334155" font-size="10">T_sys%=5.7%</text>
+    <text x="36" y="172" fill="#0e7490" font-size="10" font-weight="bold">Blk=-5.0 dBm</text>
+    
+  </g>
+  
+  <g>
+    <rect x="236" y="66" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="244" y="74" width="150" height="18" rx="4" fill="#334155" />
+    <text x="250" y="87" fill="#ffffff" font-size="11" font-weight="bold">sa1</text>
+    <text x="390" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="248" y="108" fill="#334155" font-size="10">surge_arrestor</text>
+    <text x="248" y="124" fill="#0f172a" font-size="10" font-weight="bold">G_A=-0.46 dB</text>
+    <text x="248" y="140" fill="#334155" font-size="10">NF:0.8% Tsys:0.8%</text>
+    <text x="248" y="156" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="248" y="172" fill="#15803d" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="448" y="66" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="456" y="74" width="150" height="18" rx="4" fill="#334155" />
+    <text x="462" y="87" fill="#ffffff" font-size="11" font-weight="bold">lim1</text>
+    <text x="602" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="460" y="108" fill="#334155" font-size="10">limiter</text>
+    <text x="460" y="124" fill="#0f172a" font-size="10" font-weight="bold">G_A=-0.99 dB</text>
+    <text x="460" y="140" fill="#334155" font-size="10">NF:2.1% Tsys:2.0%</text>
+    <text x="460" y="156" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="460" y="172" fill="#15803d" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="660" y="66" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="668" y="74" width="150" height="18" rx="4" fill="#1e293b" />
+    <text x="674" y="87" fill="#ffffff" font-size="11" font-weight="bold">lna1</text>
+    <text x="814" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">SPARAM</text>
+    <text x="672" y="108" fill="#334155" font-size="10">lna</text>
+    <text x="672" y="124" fill="#0f172a" font-size="10" font-weight="bold">G_A=+17.02 dB</text>
+    <text x="672" y="140" fill="#334155" font-size="10">NF:7.2% Tsys:6.8%</text>
+    <text x="672" y="156" fill="#334155" font-size="10">IIP3:28.0% | 0.70W</text>
+    <text x="672" y="172" fill="#15803d" font-size="10" font-weight="bold">P1dB +6.5 dB @+85C</text>
+    
+  </g>
+  
+  <g>
+    <rect x="872" y="66" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#475569" stroke-width="2.2"
+           />
+    <rect x="880" y="74" width="150" height="18" rx="4" fill="#334155" />
+    <text x="886" y="87" fill="#ffffff" font-size="11" font-weight="bold">presel_b4</text>
+    <text x="1026" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="884" y="108" fill="#334155" font-size="10">bank:b4_2</text>
+    <text x="884" y="124" fill="#0f172a" font-size="10" font-weight="bold">G_A=-5.12 dB</text>
+    <text x="884" y="140" fill="#334155" font-size="10">NF:0.5% Tsys:0.4%</text>
+    <text x="884" y="156" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="884" y="172" fill="#475569" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="1084" y="66" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="1092" y="74" width="150" height="18" rx="4" fill="#334155" />
+    <text x="1098" y="87" fill="#ffffff" font-size="11" font-weight="bold">mix1</text>
+    <text x="1238" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="1096" y="108" fill="#334155" font-size="10">mixer</text>
+    <text x="1096" y="124" fill="#0f172a" font-size="10" font-weight="bold">G_A=-7.90 dB</text>
+    <text x="1096" y="140" fill="#334155" font-size="10">NF:4.1% Tsys:3.8%</text>
+    <text x="1096" y="156" fill="#334155" font-size="10">IIP3:69.2% | 0.00W</text>
+    <text x="1096" y="172" fill="#15803d" font-size="10" font-weight="bold">P1dB +3.5 dB @-40C</text>
+    
+  </g>
+  
+  <g>
+    <rect x="1296" y="66" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#475569" stroke-width="2.2"
+           />
+    <rect x="1304" y="74" width="150" height="18" rx="4" fill="#334155" />
+    <text x="1310" y="87" fill="#ffffff" font-size="11" font-weight="bold">if1_bpf</text>
+    <text x="1450" y="87" fill="#e2e8f0" font-size="9" text-anchor="end">SPARAM</text>
+    <text x="1308" y="108" fill="#334155" font-size="10">filter</text>
+    <text x="1308" y="124" fill="#0f172a" font-size="10" font-weight="bold">G_A=-1.81 dB</text>
+    <text x="1308" y="140" fill="#334155" font-size="10">NF:2.1% Tsys:2.0%</text>
+    <text x="1308" y="156" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="1308" y="172" fill="#475569" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="62" y="242" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="70" y="250" width="150" height="18" rx="4" fill="#334155" />
+    <text x="76" y="263" fill="#ffffff" font-size="11" font-weight="bold">mix2</text>
+    <text x="216" y="263" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="74" y="284" fill="#334155" font-size="10">mixer</text>
+    <text x="74" y="300" fill="#0f172a" font-size="10" font-weight="bold">G_A=-7.36 dB</text>
+    <text x="74" y="316" fill="#334155" font-size="10">NF:29.0% Tsys:27.4%</text>
+    <text x="74" y="332" fill="#334155" font-size="10">IIP3:2.6% | 0.00W</text>
+    <text x="74" y="348" fill="#15803d" font-size="10" font-weight="bold">P1dB +15.7 dB @-40C</text>
+    
+  </g>
+  
+  <g>
+    <rect x="274" y="242" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#475569" stroke-width="2.2"
+           />
+    <rect x="282" y="250" width="150" height="18" rx="4" fill="#334155" />
+    <text x="288" y="263" fill="#ffffff" font-size="11" font-weight="bold">if2_bpf</text>
+    <text x="428" y="263" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="286" y="284" fill="#334155" font-size="10">filter</text>
+    <text x="286" y="300" fill="#0f172a" font-size="10" font-weight="bold">G_A=-1.38 dB</text>
+    <text x="286" y="316" fill="#334155" font-size="10">NF:12.8% Tsys:12.1%</text>
+    <text x="286" y="332" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="286" y="348" fill="#475569" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="486" y="242" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="494" y="250" width="150" height="18" rx="4" fill="#334155" />
+    <text x="500" y="263" fill="#ffffff" font-size="11" font-weight="bold">dsa1</text>
+    <text x="640" y="263" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="498" y="284" fill="#334155" font-size="10">dsa</text>
+    <text x="498" y="300" fill="#0f172a" font-size="10" font-weight="bold">G_A=-0.83 dB</text>
+    <text x="498" y="316" fill="#334155" font-size="10">NF:9.9% Tsys:9.3%</text>
+    <text x="498" y="332" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="498" y="348" fill="#15803d" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="698" y="242" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#16a34a" stroke-width="2.2"
+           />
+    <rect x="706" y="250" width="150" height="18" rx="4" fill="#1e293b" />
+    <text x="712" y="263" fill="#ffffff" font-size="11" font-weight="bold">if2_amp</text>
+    <text x="852" y="263" fill="#e2e8f0" font-size="9" text-anchor="end">SPARAM</text>
+    <text x="710" y="284" fill="#334155" font-size="10">lna</text>
+    <text x="710" y="300" fill="#0f172a" font-size="10" font-weight="bold">G_A=+17.92 dB</text>
+    <text x="710" y="316" fill="#334155" font-size="10">NF:31.1% Tsys:29.4%</text>
+    <text x="710" y="332" fill="#334155" font-size="10">IIP3:0.2% | 0.80W</text>
+    <text x="710" y="348" fill="#15803d" font-size="10" font-weight="bold">P1dB +26.8 dB @-40C</text>
+    
+  </g>
+  
+  <g>
+    <rect x="910" y="242" width="166" height="142" rx="8"
+          fill="#ffffff" stroke="#475569" stroke-width="2.2"
+           />
+    <rect x="918" y="250" width="150" height="18" rx="4" fill="#334155" />
+    <text x="924" y="263" fill="#ffffff" font-size="11" font-weight="bold">bal1</text>
+    <text x="1064" y="263" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="922" y="284" fill="#334155" font-size="10">balun</text>
+    <text x="922" y="300" fill="#0f172a" font-size="10" font-weight="bold">G_A=-0.79 dB</text>
+    <text x="922" y="316" fill="#334155" font-size="10">NF:0.2% Tsys:0.2%</text>
+    <text x="922" y="332" fill="#334155" font-size="10">IIP3:0.0% | 0.00W</text>
+    <text x="922" y="348" fill="#475569" font-size="10" font-weight="bold">Linear/Passive</text>
+    
+  </g>
+  
+  <g>
+    <rect x="1122" y="242" width="166" height="142" rx="8"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"
+           />
+    <rect x="1130" y="250" width="150" height="18" rx="4" fill="#5b21b6" />
+    <text x="1136" y="263" fill="#ffffff" font-size="11" font-weight="bold">adc_b4</text>
+    <text x="1276" y="263" fill="#e2e8f0" font-size="9" text-anchor="end">ESTIMATED</text>
+    <text x="1134" y="284" fill="#334155" font-size="10">adc (fs=5.00 GHz)</text>
+    <text x="1134" y="300" fill="#0f172a" font-size="10" font-weight="bold">NSD=-154.0 dBFS/Hz</text>
+    <text x="1134" y="316" fill="#334155" font-size="10">SFDR=78.0 dB</text>
+    <text x="1134" y="332" fill="#334155" font-size="10">Z_in=100 Ohm | 2.72W</text>
+    <text x="1134" y="348" fill="#5b21b6" font-size="10" font-weight="bold">Out Blk=+3.1 dBm</text>
+    
+  </g>
+  
+</svg></div></figure>
+<figure class="report-figure"><figcaption class="figure-caption">Multi-Channel Coherent Array, LOTree &amp; CalTree (SVG)</figcaption><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" width="884" height="816" viewBox="0 0 884 816" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <marker id="mc-rf-arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569" />
+    </marker>
+    <marker id="mc-lo-arrow" markerWidth="7" markerHeight="5" refX="6" refY="2.5" orient="auto">
+      <polygon points="0 0, 7 2.5, 0 5" fill="#7c3aed" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="884" height="816" fill="#f8fafc" rx="8" />
+  <rect x="12" y="10" width="860" height="52" fill="#0f172a" rx="6" />
+  <text x="24" y="30" fill="#f8fafc" font-size="13" font-weight="bold">Aether-Band4-KKa-DualSuperhet Array — Multi-Channel Coherent Topology</text>
+  
+  <text x="24" y="48" fill="#cbd5e1" font-size="11">f_RF=26.865 GHz | N=16 ch / M=16 ant | Sync=10 ns</text>
+  
+
+  
+  <rect x="14" y="70" width="856" height="440" rx="8"
+        fill="rgba(14, 165, 233, 0.04)" stroke="#0284c7" stroke-width="1.5" stroke-dasharray="6,4" />
+  <text x="24" y="88" fill="#0369a1" font-size="11" font-weight="bold">MULTI-CHANNEL RF / IF / ADC ARRAY (16 CHANNELS, GANGED AGC)</text>
+  
+  <rect x="14" y="522" width="856" height="284" rx="8"
+        fill="rgba(124, 58, 237, 0.04)" stroke="#7c3aed" stroke-width="1.5" stroke-dasharray="6,4" />
+  <text x="24" y="540" fill="#6d28d9" font-size="11" font-weight="bold">COHERENT LO &amp; CLOCK DISTRIBUTION TREES</text>
+  
+
+  
+  <line x1="156" y1="304" x2="177" y2="304"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="312" y1="304" x2="343" y2="137"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="498" y1="137" x2="587" y2="137"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="312" y1="304" x2="343" y2="215"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="498" y1="215" x2="587" y2="215"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="312" y1="304" x2="343" y2="293"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="498" y1="293" x2="587" y2="293"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="312" y1="304" x2="343" y2="371"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="498" y1="371" x2="587" y2="371"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="312" y1="304" x2="343" y2="471"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="498" y1="471" x2="587" y2="471"
+        stroke="#475569" stroke-width="1.7"
+        
+        marker-end="url(#mc-rf-arrow)" />
+  
+  
+  <line x1="196" y1="578" x2="221" y2="578"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="370" y1="578" x2="397" y2="578"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="490" y1="544" x2="490" y2="534"
+        stroke="#9333ea" stroke-width="1.7"
+        
+         />
+  
+  
+  <line x1="490" y1="534" x2="520" y2="534"
+        stroke="#9333ea" stroke-width="1.7"
+        
+         />
+  
+  
+  <line x1="520" y1="534" x2="520" y2="151"
+        stroke="#9333ea" stroke-width="1.7"
+        
+         />
+  
+  <text x="520" y="96" fill="#9333ea" font-size="9" font-weight="bold" text-anchor="middle">LO1 -&gt; All 16 Ch</text>
+  
+  
+  <line x1="520" y1="151" x2="501" y2="151"
+        stroke="#9333ea" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="520" y1="229" x2="501" y2="229"
+        stroke="#9333ea" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="520" y1="307" x2="501" y2="307"
+        stroke="#9333ea" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="520" y1="385" x2="501" y2="385"
+        stroke="#9333ea" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="520" y1="485" x2="501" y2="485"
+        stroke="#9333ea" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="196" y1="662" x2="221" y2="662"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="370" y1="662" x2="397" y2="662"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="490" y1="628" x2="490" y2="618"
+        stroke="#c026d3" stroke-width="1.7"
+        
+         />
+  
+  
+  <line x1="490" y1="618" x2="544" y2="618"
+        stroke="#c026d3" stroke-width="1.7"
+        
+         />
+  
+  
+  <line x1="544" y1="618" x2="544" y2="161"
+        stroke="#c026d3" stroke-width="1.7"
+        
+         />
+  
+  <text x="544" y="85" fill="#c026d3" font-size="9" font-weight="bold" text-anchor="middle">LO2 -&gt; All 16 Ch</text>
+  
+  
+  <line x1="544" y1="161" x2="501" y2="161"
+        stroke="#c026d3" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="544" y1="239" x2="501" y2="239"
+        stroke="#c026d3" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="544" y1="317" x2="501" y2="317"
+        stroke="#c026d3" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="544" y1="395" x2="501" y2="395"
+        stroke="#c026d3" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="544" y1="495" x2="501" y2="495"
+        stroke="#c026d3" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="196" y1="746" x2="221" y2="746"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="370" y1="746" x2="397" y2="746"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="580" y1="746" x2="752" y2="746"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+         />
+  
+  
+  <line x1="752" y1="746" x2="752" y2="137"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+         />
+  
+  <text x="746" y="125" fill="#7c3aed" font-size="9" font-weight="bold" text-anchor="start">ADC_CLK -&gt; All 16 Ch</text>
+  
+  
+  <line x1="752" y1="137" x2="725" y2="137"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="752" y1="215" x2="725" y2="215"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="752" y1="293" x2="725" y2="293"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="752" y1="371" x2="725" y2="371"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+  <line x1="752" y1="471" x2="725" y2="471"
+        stroke="#7c3aed" stroke-width="1.7"
+        
+        marker-end="url(#mc-lo-arrow)" />
+  
+  
+
+  
+  <text x="534" y="430" fill="#64748b" font-size="10" font-weight="bold" text-anchor="middle">... (11 channels omitted: CH5..CH15) ...</text>
+  
+
+  
+  <g>
+    <rect x="24" y="268" width="132" height="72" rx="6"
+          fill="#ecfeff" stroke="#0891b2" stroke-width="2.0"
+           />
+    <rect x="29" y="273" width="122" height="16" rx="3" fill="#0e7490" />
+    <text x="34" y="284" fill="#ffffff" font-size="10" font-weight="bold">16-Ant UCA</text>
+    <text x="34" y="302" fill="#334155" font-size="9">d=0.25 m</text>
+    <text x="34" y="316" fill="#0f172a" font-size="9" font-weight="bold">Simul 16x</text>
+    <text x="34" y="330" fill="#475569" font-size="9">Iso=70 dB</text>
+  </g>
+  
+  <g>
+    <rect x="180" y="268" width="132" height="72" rx="6"
+          fill="#f0fdf4" stroke="#16a34a" stroke-width="1.8"
+           />
+    <rect x="185" y="273" width="122" height="16" rx="3" fill="#15803d" />
+    <text x="190" y="284" fill="#ffffff" font-size="10" font-weight="bold">CalTree: cal_aether_16ch</text>
+    <text x="190" y="302" fill="#334155" font-size="9">Cpl=20 | D=20 dB</text>
+    <text x="190" y="316" fill="#0f172a" font-size="9" font-weight="bold">ANT ISO SW: ON</text>
+    <text x="190" y="330" fill="#475569" font-size="9">Hdg=+/-0.20 deg</text>
+  </g>
+  
+  <g>
+    <rect x="346" y="104" width="152" height="66" rx="6"
+          fill="#ffffff" stroke="#1e40af" stroke-width="1.6"
+           />
+    <rect x="351" y="109" width="142" height="16" rx="3" fill="#1d4ed8" />
+    <text x="356" y="120" fill="#ffffff" font-size="10" font-weight="bold">CH1: Aether-Band4-K</text>
+    <text x="356" y="138" fill="#334155" font-size="9">11 stages | GANGED</text>
+    <text x="356" y="152" fill="#0f172a" font-size="9" font-weight="bold">RTBW=2000 MHz</text>
+    <text x="356" y="166" fill="#475569" font-size="9">dT_RF=0.0 ps</text>
+  </g>
+  
+  <g>
+    <rect x="590" y="104" width="132" height="66" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="595" y="109" width="122" height="16" rx="3" fill="#5b21b6" />
+    <text x="600" y="120" fill="#ffffff" font-size="10" font-weight="bold">CH1 ADC</text>
+    <text x="600" y="138" fill="#334155" font-size="9">fs=5.00 GHz</text>
+    <text x="600" y="152" fill="#0f172a" font-size="9" font-weight="bold">Skew=0.0 ps</text>
+    <text x="600" y="166" fill="#475569" font-size="9">Sync=10 ns</text>
+  </g>
+  
+  <g>
+    <rect x="346" y="182" width="152" height="66" rx="6"
+          fill="#ffffff" stroke="#1e40af" stroke-width="1.6"
+           />
+    <rect x="351" y="187" width="142" height="16" rx="3" fill="#1d4ed8" />
+    <text x="356" y="198" fill="#ffffff" font-size="10" font-weight="bold">CH2: Aether-Band4-K</text>
+    <text x="356" y="216" fill="#334155" font-size="9">11 stages | GANGED</text>
+    <text x="356" y="230" fill="#0f172a" font-size="9" font-weight="bold">RTBW=2000 MHz</text>
+    <text x="356" y="244" fill="#475569" font-size="9">dT_RF=0.0 ps</text>
+  </g>
+  
+  <g>
+    <rect x="590" y="182" width="132" height="66" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="595" y="187" width="122" height="16" rx="3" fill="#5b21b6" />
+    <text x="600" y="198" fill="#ffffff" font-size="10" font-weight="bold">CH2 ADC</text>
+    <text x="600" y="216" fill="#334155" font-size="9">fs=5.00 GHz</text>
+    <text x="600" y="230" fill="#0f172a" font-size="9" font-weight="bold">Skew=0.0 ps</text>
+    <text x="600" y="244" fill="#475569" font-size="9">Sync=10 ns</text>
+  </g>
+  
+  <g>
+    <rect x="346" y="260" width="152" height="66" rx="6"
+          fill="#ffffff" stroke="#1e40af" stroke-width="1.6"
+           />
+    <rect x="351" y="265" width="142" height="16" rx="3" fill="#1d4ed8" />
+    <text x="356" y="276" fill="#ffffff" font-size="10" font-weight="bold">CH3: Aether-Band4-K</text>
+    <text x="356" y="294" fill="#334155" font-size="9">11 stages | GANGED</text>
+    <text x="356" y="308" fill="#0f172a" font-size="9" font-weight="bold">RTBW=2000 MHz</text>
+    <text x="356" y="322" fill="#475569" font-size="9">dT_RF=0.0 ps</text>
+  </g>
+  
+  <g>
+    <rect x="590" y="260" width="132" height="66" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="595" y="265" width="122" height="16" rx="3" fill="#5b21b6" />
+    <text x="600" y="276" fill="#ffffff" font-size="10" font-weight="bold">CH3 ADC</text>
+    <text x="600" y="294" fill="#334155" font-size="9">fs=5.00 GHz</text>
+    <text x="600" y="308" fill="#0f172a" font-size="9" font-weight="bold">Skew=0.0 ps</text>
+    <text x="600" y="322" fill="#475569" font-size="9">Sync=10 ns</text>
+  </g>
+  
+  <g>
+    <rect x="346" y="338" width="152" height="66" rx="6"
+          fill="#ffffff" stroke="#1e40af" stroke-width="1.6"
+           />
+    <rect x="351" y="343" width="142" height="16" rx="3" fill="#1d4ed8" />
+    <text x="356" y="354" fill="#ffffff" font-size="10" font-weight="bold">CH4: Aether-Band4-K</text>
+    <text x="356" y="372" fill="#334155" font-size="9">11 stages | GANGED</text>
+    <text x="356" y="386" fill="#0f172a" font-size="9" font-weight="bold">RTBW=2000 MHz</text>
+    <text x="356" y="400" fill="#475569" font-size="9">dT_RF=0.0 ps</text>
+  </g>
+  
+  <g>
+    <rect x="590" y="338" width="132" height="66" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="595" y="343" width="122" height="16" rx="3" fill="#5b21b6" />
+    <text x="600" y="354" fill="#ffffff" font-size="10" font-weight="bold">CH4 ADC</text>
+    <text x="600" y="372" fill="#334155" font-size="9">fs=5.00 GHz</text>
+    <text x="600" y="386" fill="#0f172a" font-size="9" font-weight="bold">Skew=0.0 ps</text>
+    <text x="600" y="400" fill="#475569" font-size="9">Sync=10 ns</text>
+  </g>
+  
+  <g>
+    <rect x="346" y="438" width="152" height="66" rx="6"
+          fill="#ffffff" stroke="#1e40af" stroke-width="1.6"
+           />
+    <rect x="351" y="443" width="142" height="16" rx="3" fill="#1d4ed8" />
+    <text x="356" y="454" fill="#ffffff" font-size="10" font-weight="bold">CH16: Aether-Band4-K</text>
+    <text x="356" y="472" fill="#334155" font-size="9">11 stages | GANGED</text>
+    <text x="356" y="486" fill="#0f172a" font-size="9" font-weight="bold">RTBW=2000 MHz</text>
+    <text x="356" y="500" fill="#475569" font-size="9">dT_RF=2.5 ps</text>
+  </g>
+  
+  <g>
+    <rect x="590" y="438" width="132" height="66" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="595" y="443" width="122" height="16" rx="3" fill="#5b21b6" />
+    <text x="600" y="454" fill="#ffffff" font-size="10" font-weight="bold">CH16 ADC</text>
+    <text x="600" y="472" fill="#334155" font-size="9">fs=5.00 GHz</text>
+    <text x="600" y="486" fill="#0f172a" font-size="9" font-weight="bold">Skew=1.2 ps</text>
+    <text x="600" y="500" fill="#475569" font-size="9">Sync=10 ns</text>
+  </g>
+  
+  <g>
+    <rect x="24" y="544" width="172" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"
+           />
+    <rect x="29" y="549" width="162" height="16" rx="3" fill="#6d28d9" />
+    <text x="34" y="560" fill="#ffffff" font-size="10" font-weight="bold">LO1: lo1_src</text>
+    <text x="34" y="578" fill="#334155" font-size="9">f=9.00 GHz | +10 dBm</text>
+    <text x="34" y="592" fill="#0f172a" font-size="9" font-weight="bold">f_loop=350k | PING-PONG</text>
+    <text x="34" y="606" fill="#475569" font-size="9">t_lock=11.4 us</text>
+  </g>
+  
+  <g>
+    <rect x="224" y="544" width="146" height="68" rx="6"
+          fill="#faf5ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="229" y="549" width="136" height="16" rx="3" fill="#7e22ce" />
+    <text x="234" y="560" fill="#ffffff" font-size="10" font-weight="bold">16-Way Splitter</text>
+    <text x="234" y="578" fill="#334155" font-size="9">Port Iso=24 dB</text>
+    <text x="234" y="592" fill="#0f172a" font-size="9" font-weight="bold">Branches=16</text>
+    <text x="234" y="606" fill="#475569" font-size="9">Shared LO Fan-Out</text>
+  </g>
+  
+  <g>
+    <rect x="400" y="544" width="180" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="405" y="549" width="170" height="16" rx="3" fill="#6d28d9" />
+    <text x="410" y="560" fill="#ffffff" font-size="10" font-weight="bold">lo1_tree_16ch Branches</text>
+    <text x="410" y="578" fill="#334155" font-size="9">LO Buffers</text>
+    <text x="410" y="592" fill="#0f172a" font-size="9" font-weight="bold">Drive nom=+10 dBm</text>
+    <text x="410" y="606" fill="#475569" font-size="9">Coherent Fan-Out</text>
+  </g>
+  
+  <g>
+    <rect x="24" y="628" width="172" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"
+           />
+    <rect x="29" y="633" width="162" height="16" rx="3" fill="#6d28d9" />
+    <text x="34" y="644" fill="#ffffff" font-size="10" font-weight="bold">LO2: lo2_src</text>
+    <text x="34" y="662" fill="#334155" font-size="9">f=4.00 GHz | +10 dBm</text>
+    <text x="34" y="676" fill="#0f172a" font-size="9" font-weight="bold">f_loop=350k | PING-PONG</text>
+    <text x="34" y="690" fill="#475569" font-size="9">t_lock=11.4 us</text>
+  </g>
+  
+  <g>
+    <rect x="224" y="628" width="146" height="68" rx="6"
+          fill="#faf5ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="229" y="633" width="136" height="16" rx="3" fill="#7e22ce" />
+    <text x="234" y="644" fill="#ffffff" font-size="10" font-weight="bold">16-Way Splitter</text>
+    <text x="234" y="662" fill="#334155" font-size="9">Port Iso=24 dB</text>
+    <text x="234" y="676" fill="#0f172a" font-size="9" font-weight="bold">Branches=16</text>
+    <text x="234" y="690" fill="#475569" font-size="9">Shared LO Fan-Out</text>
+  </g>
+  
+  <g>
+    <rect x="400" y="628" width="180" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="405" y="633" width="170" height="16" rx="3" fill="#6d28d9" />
+    <text x="410" y="644" fill="#ffffff" font-size="10" font-weight="bold">lo2_tree_16ch Branches</text>
+    <text x="410" y="662" fill="#334155" font-size="9">LO Buffers</text>
+    <text x="410" y="676" fill="#0f172a" font-size="9" font-weight="bold">Drive nom=+10 dBm</text>
+    <text x="410" y="690" fill="#475569" font-size="9">Coherent Fan-Out</text>
+  </g>
+  
+  <g>
+    <rect x="24" y="712" width="172" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"
+           />
+    <rect x="29" y="717" width="162" height="16" rx="3" fill="#6d28d9" />
+    <text x="34" y="728" fill="#ffffff" font-size="10" font-weight="bold">ADC_CLK: adc_clk_src</text>
+    <text x="34" y="746" fill="#334155" font-size="9">f=5.00 GHz | +10 dBm</text>
+    <text x="34" y="760" fill="#0f172a" font-size="9" font-weight="bold">f_loop=350k | PING-PONG</text>
+    <text x="34" y="774" fill="#475569" font-size="9">t_lock=11.4 us</text>
+  </g>
+  
+  <g>
+    <rect x="224" y="712" width="146" height="68" rx="6"
+          fill="#faf5ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="229" y="717" width="136" height="16" rx="3" fill="#7e22ce" />
+    <text x="234" y="728" fill="#ffffff" font-size="10" font-weight="bold">16-Way Splitter</text>
+    <text x="234" y="746" fill="#334155" font-size="9">Port Iso=24 dB</text>
+    <text x="234" y="760" fill="#0f172a" font-size="9" font-weight="bold">Branches=16</text>
+    <text x="234" y="774" fill="#475569" font-size="9">Shared LO Fan-Out</text>
+  </g>
+  
+  <g>
+    <rect x="400" y="712" width="180" height="68" rx="6"
+          fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"
+           />
+    <rect x="405" y="717" width="170" height="16" rx="3" fill="#6d28d9" />
+    <text x="410" y="728" fill="#ffffff" font-size="10" font-weight="bold">adc_clk_tree_16ch Branches</text>
+    <text x="410" y="746" fill="#334155" font-size="9">LO Buffers</text>
+    <text x="410" y="760" fill="#0f172a" font-size="9" font-weight="bold">Drive nom=+10 dBm</text>
+    <text x="410" y="774" fill="#475569" font-size="9">Coherent Fan-Out</text>
+  </g>
+  
+</svg></div></figure>
+<figure class="report-figure"><figcaption class="figure-caption">Stage-by-Stage RF Level Ladder &amp; ADC Die-Pin Limit (SVG)</figcaption><div class="svg-wrap"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 320" style="max-width:100%;height:auto;">
+<text x="64" y="15" font-size="11" font-weight="700" fill="#0f172a">RF Level Ladder @ 26865.00 MHz (Blk=-5 dBm, RBW=0.2 kHz | Noise@+85C, Blk@-40C)</text>
+<rect x="64" y="42" width="862" height="204" fill="#f8fafc" stroke="#cbd5e1"/>
+<line x1="64" y1="246.0" x2="926" y2="246.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="249.5" font-size="9.5" text-anchor="end" fill="#475569">-160</text>
+<line x1="64" y1="208.9" x2="926" y2="208.9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="212.4" font-size="9.5" text-anchor="end" fill="#475569">-120</text>
+<line x1="64" y1="171.8" x2="926" y2="171.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="175.3" font-size="9.5" text-anchor="end" fill="#475569">-80</text>
+<line x1="64" y1="134.7" x2="926" y2="134.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="138.2" font-size="9.5" text-anchor="end" fill="#475569">-40</text>
+<line x1="64" y1="97.6" x2="926" y2="97.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="101.1" font-size="9.5" text-anchor="end" fill="#475569">+0</text>
+<line x1="64" y1="60.5" x2="926" y2="60.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="56" y="64.0" font-size="9.5" text-anchor="end" fill="#475569">+40</text>
+<text x="14" y="144.0" font-size="10" fill="#334155" font-weight="600" transform="rotate(-90 14 144.0)" text-anchor="middle">Level (dBm)</text>
+<rect x="888.0" y="42" width="54.0" height="204" fill="rgba(124, 58, 237, 0.05)" stroke="rgba(124, 58, 237, 0.25)" stroke-dasharray="3,3"/>
+<line x1="888.0" y1="92.0" x2="942.0" y2="92.0" stroke="#991b1b" stroke-width="1.8" stroke-dasharray="6,3"/>
+<text x="940.0" y="88.0" font-size="8.8" font-weight="600" text-anchor="end" fill="#991b1b">ADC P_FS Nom (+6.1 dBm) | Die-Pin Mgn +18.4 dB</text>
+<polygon points="926.0,103.6 931.0,109.1 926.0,114.6 921.0,109.1" fill="#7c3aed" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="888.0" y1="148.6" x2="942.0" y2="148.6" stroke="#0369a1" stroke-width="1.3" stroke-dasharray="3,3"/>
+<text x="940.0" y="144.6" font-size="8.6" text-anchor="end" fill="#0369a1">ADC NSD@RTBW (-54.9 dBm)</text>
+<line x1="888.0" y1="213.5" x2="942.0" y2="213.5" stroke="#1e40af" stroke-width="1.3" stroke-dasharray="3,3"/>
+<text x="940.0" y="223.5" font-size="8.6" text-anchor="end" fill="#1e40af">ADC NSD@RBW (-124.9 dBm)</text>
+<polyline fill="none" stroke="#0284c7" stroke-width="1.6" stroke-dasharray="3,3" points="64.0,173.2 142.4,173.0 220.7,172.6 299.1,154.7 377.5,159.0 455.8,165.8 534.2,167.1 612.5,170.3 690.9,170.7 769.3,170.8 847.6,152.9 926.0,153.6"/>
+<polyline fill="none" stroke="#2563eb" stroke-width="1.8" stroke-dasharray="5,3" points="64.0,238.1 142.4,237.9 220.7,237.5 299.1,219.6 377.5,223.9 455.8,230.7 534.2,232.0 612.5,235.2 690.9,235.6 769.3,235.7 847.6,217.8 926.0,218.5"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="1.8" stroke-dasharray="6,2,2,2" points="64.0,186.9 142.4,186.7 220.7,186.3 299.1,168.4 377.5,172.7 455.8,179.5 534.2,180.8 612.5,184.0 690.9,184.4 769.3,184.5 847.6,166.6 926.0,167.3"/>
+<polyline fill="none" stroke="#15803d" stroke-width="2.0" stroke-dasharray="2,2" points="64.0,172.0 142.4,172.3 220.7,173.0 299.1,157.5 377.5,161.9 455.8,169.6 534.2,171.3 612.5,177.8 690.9,179.1 769.3,179.8 847.6,163.2 926.0,164.0"/>
+<polyline fill="none" stroke="#16a34a" stroke-width="2.4" points="64.0,217.2 142.4,217.6 220.7,218.3 299.1,202.8 377.5,207.2 455.8,214.9 534.2,216.6 612.5,223.1 690.9,224.3 769.3,225.1 847.6,208.5 926.0,209.3"/>
+<polyline fill="none" stroke="#ea580c" stroke-width="2.6" points="64.0,102.7 142.4,103.1 220.7,103.8 299.1,86.4 377.5,90.8 455.8,98.5 534.2,100.2 612.5,106.7 690.9,108.0 769.3,108.7 847.6,92.1 926.0,92.9"/>
+<rect x="64" y="22" width="9" height="9" rx="2" fill="#ea580c"/>
+<text x="77" y="30" font-size="9.5" fill="#334155">Max Blocker</text>
+<rect x="150" y="22" width="9" height="9" rx="2" fill="#16a34a"/>
+<text x="163" y="30" font-size="9.5" fill="#334155">MDS RBW</text>
+<rect x="212" y="22" width="9" height="9" rx="2" fill="#0d9488"/>
+<text x="225" y="30" font-size="9.5" fill="#334155">ELINT B_det/MDS</text>
+<rect x="322" y="22" width="9" height="9" rx="2" fill="#2563eb"/>
+<text x="335" y="30" font-size="9.5" fill="#334155">Noise RBW</text>
+<rect x="396" y="22" width="9" height="9" rx="2" fill="#0284c7"/>
+<text x="409" y="30" font-size="9.5" fill="#334155">Noise RTBW</text>
+<rect x="476" y="22" width="9" height="9" rx="2" fill="#dc2626"/>
+<text x="489" y="30" font-size="9.5" fill="#334155">Stage IP1dB</text>
+<rect x="562" y="22" width="9" height="9" rx="2" fill="#7e22ce"/>
+<text x="575" y="30" font-size="9.5" fill="#334155">Stage IIP3</text>
+<circle cx="64.0" cy="217.2" r="3.2" fill="#16a34a"/>
+<circle cx="64.0" cy="102.7" r="3.2" fill="#ea580c"/>
+<text x="64.0" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 64.0 260.0)">sa1</text>
+<circle cx="142.4" cy="217.6" r="3.2" fill="#16a34a"/>
+<circle cx="142.4" cy="103.1" r="3.2" fill="#ea580c"/>
+<text x="142.4" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 142.4 260.0)">lim1</text>
+<circle cx="220.7" cy="218.3" r="3.2" fill="#16a34a"/>
+<circle cx="220.7" cy="103.8" r="3.2" fill="#ea580c"/>
+<polygon points="220.7,102.3 216.5,94.3 224.9,94.3" fill="#dc2626"/>
+<polygon points="220.7,84.0 224.9,88.5 220.7,93.0 216.5,88.5" fill="#7e22ce"/>
+<text x="220.7" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 220.7 260.0)">lna1</text>
+<circle cx="299.1" cy="202.8" r="3.2" fill="#16a34a"/>
+<circle cx="299.1" cy="86.4" r="3.2" fill="#ea580c"/>
+<text x="299.1" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 299.1 260.0)">presel_b4</text>
+<circle cx="377.5" cy="207.2" r="3.2" fill="#16a34a"/>
+<circle cx="377.5" cy="90.8" r="3.2" fill="#ea580c"/>
+<polygon points="377.5,92.0 373.3,84.0 381.7,84.0" fill="#dc2626"/>
+<polygon points="377.5,74.7 381.7,79.2 377.5,83.7 373.3,79.2" fill="#7e22ce"/>
+<text x="377.5" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 377.5 260.0)">mix1</text>
+<circle cx="455.8" cy="214.9" r="3.2" fill="#16a34a"/>
+<circle cx="455.8" cy="98.5" r="3.2" fill="#ea580c"/>
+<text x="455.8" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 455.8 260.0)">if1_bpf</text>
+<circle cx="534.2" cy="216.6" r="3.2" fill="#16a34a"/>
+<circle cx="534.2" cy="100.2" r="3.2" fill="#ea580c"/>
+<polygon points="534.2,90.2 530.0,82.2 538.4,82.2" fill="#dc2626"/>
+<polygon points="534.2,71.0 538.4,75.5 534.2,80.0 530.0,75.5" fill="#7e22ce"/>
+<text x="534.2" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 534.2 260.0)">mix2</text>
+<circle cx="612.5" cy="223.1" r="3.2" fill="#16a34a"/>
+<circle cx="612.5" cy="106.7" r="3.2" fill="#ea580c"/>
+<text x="612.5" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 612.5 260.0)">if2_bpf</text>
+<circle cx="690.9" cy="224.3" r="3.2" fill="#16a34a"/>
+<circle cx="690.9" cy="108.0" r="3.2" fill="#ea580c"/>
+<polygon points="690.9,45.0 695.1,49.5 690.9,54.0 686.7,49.5" fill="#7e22ce"/>
+<text x="690.9" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 690.9 260.0)">dsa1</text>
+<circle cx="769.3" cy="225.1" r="3.2" fill="#16a34a"/>
+<circle cx="769.3" cy="108.7" r="3.2" fill="#ea580c"/>
+<polygon points="769.3,88.3 765.1,80.3 773.5,80.3" fill="#dc2626"/>
+<polygon points="769.3,69.1 773.5,73.6 769.3,78.1 765.1,73.6" fill="#7e22ce"/>
+<text x="769.3" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 769.3 260.0)">if2_amp</text>
+<circle cx="847.6" cy="208.5" r="3.2" fill="#16a34a"/>
+<circle cx="847.6" cy="92.1" r="3.2" fill="#ea580c"/>
+<text x="847.6" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 847.6 260.0)">bal1</text>
+<circle cx="926.0" cy="209.3" r="3.2" fill="#16a34a"/>
+<circle cx="926.0" cy="92.9" r="3.2" fill="#ea580c"/>
+<text x="926.0" y="260.0" font-size="9" text-anchor="end" fill="#334155" transform="rotate(-32 926.0 260.0)">ADC / Load</text>
+</svg></div></figure>
+<div style="overflow-x:auto;"><table class="corede-stage-table"><thead><tr><th>Stage</th><th>Fidelity</th><th>P_in MDS (dBm)</th><th>P_in Blk (dBm)</th><th>P_out Blk (dBm)</th><th>P1dB Mgn (dB)</th><th>Pmax Mgn (dB)</th><th>Vpk / Irms Stress</th><th>NF %</th><th>T_sys %</th><th>IIP3 %</th><th>Cum G_T (dB)</th><th>Cum NF (dB)</th><th>Cum IIP3 (dBm)</th><th>DC (W)</th></tr></thead><tbody><tr class="row-antenna_noise"><td>External Antenna T_ant</td><td>ESTIMATED</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td><td>5.7%</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td></tr><tr class="row-stage"><td>sa1</td><td>ESTIMATED</td><td>-128.99</td><td>-5.49</td><td>-5.84</td><td>-</td><td>+55.49 @+85C</td><td>0.185 Vpk / 2.19 mArms @+85C</td><td>0.8%</td><td>0.8%</td><td>0.0%</td><td>-0.84</td><td>0.56</td><td>-</td><td>0.00</td></tr><tr class="row-stage"><td>lim1</td><td>ESTIMATED</td><td>-129.34</td><td>-5.84</td><td>-6.63</td><td>-</td><td>+41.84 @+85C</td><td>0.178 Vpk / 2.08 mArms @+85C</td><td>2.1%</td><td>2.0%</td><td>0.0%</td><td>-1.63</td><td>1.74</td><td>-</td><td>0.00</td></tr><tr class="row-stage"><td>lna1</td><td>SPARAM</td><td>-130.13</td><td>-6.63</td><td>12.12</td><td>+6.47 @+85C</td><td>+24.63 @+85C</td><td>0.169 Vpk / 1.91 mArms @+85C</td><td>7.2%</td><td>6.8%</td><td>28.0%</td><td>+15.13</td><td>4.29</td><td>+11.47</td><td>0.70</td></tr><tr class="row-stage"><td>presel_b4</td><td>ESTIMATED</td><td>-113.38</td><td>12.12</td><td>7.39</td><td>-</td><td>-</td><td>1.286 Vpk / 18.65 mArms @-40C</td><td>0.5%</td><td>0.4%</td><td>0.0%</td><td>+10.39</td><td>4.41</td><td>+11.47</td><td>0.00</td></tr><tr class="row-stage"><td>mix1</td><td>ESTIMATED</td><td>-118.11</td><td>7.39</td><td>-0.97</td><td>+3.54 @-40C</td><td>+12.61 @-40C</td><td>0.753 Vpk / 10.65 mArms @-40C</td><td>4.1%</td><td>3.8%</td><td>69.2%</td><td>+2.03</td><td>5.39</td><td>+6.06</td><td>0.00</td></tr><tr class="row-stage"><td>if1_bpf</td><td>SPARAM</td><td>-126.47</td><td>-0.97</td><td>-2.78</td><td>-</td><td>-</td><td>0.313 Vpk / 3.93 mArms @-40C</td><td>2.1%</td><td>2.0%</td><td>0.0%</td><td>+0.22</td><td>5.82</td><td>+6.06</td><td>0.00</td></tr><tr class="row-stage"><td>mix2</td><td>ESTIMATED</td><td>-128.28</td><td>-2.78</td><td>-9.78</td><td>+15.71 @-40C</td><td>+22.78 @-40C</td><td>0.233 Vpk / 3.30 mArms @-40C</td><td>29.0%</td><td>27.4%</td><td>2.6%</td><td>-6.77</td><td>9.37</td><td>+5.95</td><td>0.00</td></tr><tr class="row-stage"><td>if2_bpf</td><td>ESTIMATED</td><td>-135.28</td><td>-9.78</td><td>-11.12</td><td>-</td><td>-</td><td>0.117 Vpk / 1.27 mArms @-40C</td><td>12.8%</td><td>12.1%</td><td>0.0%</td><td>-8.12</td><td>10.33</td><td>+5.95</td><td>0.00</td></tr><tr class="row-stage"><td>dsa1</td><td>ESTIMATED</td><td>-136.62</td><td>-11.12</td><td>-11.91</td><td>-</td><td>+35.12 @-40C</td><td>0.099 Vpk / 1.11 mArms @-40C</td><td>9.9%</td><td>9.3%</td><td>0.0%</td><td>-8.91</td><td>10.94</td><td>+5.95</td><td>0.00</td></tr><tr class="row-stage"><td>if2_amp</td><td>SPARAM</td><td>-137.41</td><td>-11.91</td><td>5.92</td><td>+26.82 @-40C</td><td>+35.91 @-40C</td><td>0.092 Vpk / 0.99 mArms @-40C</td><td>31.1%</td><td>29.4%</td><td>0.2%</td><td>+8.92</td><td>12.45</td><td>+5.94</td><td>0.80</td></tr><tr class="row-stage"><td>bal1</td><td>ESTIMATED</td><td>-119.58</td><td>5.92</td><td>5.13</td><td>-</td><td>-</td><td>0.609 Vpk / 9.14 mArms @-40C</td><td>0.2%</td><td>0.2%</td><td>0.0%</td><td>+8.14</td><td>12.46</td><td>+5.94</td><td>0.00</td></tr><tr class="row-image_noise"><td>Image-Band Folded Noise</td><td>DERIVED</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td><td>0.2%</td><td>0.2%</td><td>-</td><td>-</td><td>-</td><td>-</td><td>-</td></tr><tr class="row-total"><td>TOTAL CHAIN</td><td>-</td><td>-128.50</td><td>-5.00</td><td>3.14</td><td>-</td><td>-</td><td>-</td><td>100.0%</td><td>100.0%</td><td>100.0%</td><td>+8.14</td><td>12.46</td><td>+5.94</td><td>4.22</td></tr></tbody></table></div>
+</div>
+<div class="section">
+<h2>10. Spur, LPI/EMSEC, Co-Site EW &amp; Multi-Channel Coherence Diagnostics</h2>
+<div class="callout-info"><b>Scenario Identity:</b> Coherence array &#x27;dsn_1bd2943cdb42_array&#x27; matched primary chain, grid &amp; T=(-40.0, 25.0, 85.0)C (id=f76e1b109068).</div>
+<p><b>Spur Plan (P_RF=-5.0 dBm):</b> In-RTBW Spurs=513 (Total=917) | Worst Fixed-Spur SFDR=78.0 dB | Worst Effective SFDR=78.0 dB</p>
+<p><b>LPI / EMSEC Reverse-Isolation Audit:</b> Worst Emission=-32.0 dBm (Limit=-95.0 dBm) | Emitters Checked=45 | OOB S12 Clamped=YES | Unevaluated=adc_b4 (5.00 GHz ADC clock kickback: clock_kickback_dbm unset)</p>
+<p><b>Coherence Array (dsn_1bd2943cdb42_array):</b> Max Total RMS AOA Error=0.333 deg | Calibrated RX Floor=0.139 deg | Min Ambiguity Margin=-137.03 deg | Correlative Ambiguity Hazard=YES</p>
+</div>
+</div>
+</body>
+</html>

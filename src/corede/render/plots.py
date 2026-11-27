@@ -1402,7 +1402,7 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
     fig = go.Figure()
     if lpi_result.emissions:
         labels = [
-            f"{e.state_name}: {e.emitter_id} ({e.freq_hz / 1e9:.2f} GHz)"
+            f"{e.state_name}<br>{e.emitter_id} ({e.freq_hz / 1e9:.2f} GHz)"
             for e in lpi_result.emissions
         ]
         vals = [e.antenna_emission_dbm for e in lpi_result.emissions]
@@ -1430,9 +1430,10 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
                 xref="paper",
                 yref="paper",
                 x=0.01,
-                y=1.08,
+                y=-0.52,
                 showarrow=False,
                 xanchor="left",
+                yanchor="top",
                 font=dict(size=10, color="#b45309"),
             )
         worst_lbl = f"Worst={lpi_result.worst_case_emission_dbm:+.1f} dBm"
@@ -1469,13 +1470,24 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
         fig.update_xaxes(visible=False)
         fig.update_yaxes(visible=False)
         worst_lbl = "No LO / ADC Emitters (N/A)"
-    return _apply_standard_layout(
+    fig = _apply_standard_layout(
         fig,
         title=f"Multi-State LPI Reverse-Isolation Audit ({worst_lbl})",
         x_title="Gain State & Internal Emitter" if lpi_result.emissions else None,
         y_title="Antenna-Port Emission (dBm)" if lpi_result.emissions else None,
-        height=420,
+        height=540,
     )
+    if lpi_result.emissions:
+        fig.update_layout(
+            title=dict(y=0.96),
+            margin=dict(l=72, r=42, t=96, b=195 if lpi_result.unevaluated_emitters else 145),
+            xaxis=dict(
+                tickangle=-40,
+                automargin=True,
+                title=dict(text="Gain State & Internal Emitter", standoff=14),
+            ),
+        )
+    return fig
 
 
 # ---------------------------------------------------------------------------
@@ -1500,7 +1512,7 @@ def plot_cosite_desense_breakdown(
         rows=2,
         cols=1,
         shared_xaxes=False,
-        vertical_spacing=0.16,
+        vertical_spacing=0.22,
         subplot_titles=(
             "Antenna-Referred RBW Noise & Desense Breakdown vs. Tuned RF (dBm)",
             "TX-Emitted Harmonics vs RX-Generated HD2/HD3 & OOB IMD vs. Folded Freq (dBm)",
@@ -1601,7 +1613,7 @@ def plot_cosite_desense_breakdown(
             col=1,
         )
 
-    fig.update_xaxes(title_text=f"Tuned RF Frequency ({freq_unit})", row=1, col=1)
+    fig.update_xaxes(title_text=f"Tuned RF Frequency ({freq_unit})", title_standoff=6, row=1, col=1)
     fig.update_yaxes(title_text="RBW Level (dBm)", row=1, col=1)
     fig.update_xaxes(title_text=f"Folded IF / Spur Frequency ({freq_unit})", row=2, col=1)
     fig.update_yaxes(title_text="Ant-Equiv Spur (dBm)", row=2, col=1)
@@ -1611,7 +1623,7 @@ def plot_cosite_desense_breakdown(
             f"Co-Site Desense & Harmonic Breakdown — {cosite_res.profile_name} "
             f"(POI Loss={cosite_res.poi_loss_frac * 100:.1f}%)"
         ),
-        height=600,
+        height=640,
         margin_t=62,
         legend_bottom=True,
     )

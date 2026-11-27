@@ -620,6 +620,11 @@ def generate_pdr_cdr_report(
     if budget_result is None and spec is not None:
         budget_result = compute_budget(spec, antenna=chain.antenna, adc=chain.adc, max_blocker_dbm=max_blocker_dbm)
 
+    n_channels = (
+        shared_record.array_summary.n_channels if shared_record is not None
+        else channel_array.n_channels if channel_array is not None
+        else None
+    )
     if rail_rollup is not None:
         _check_identity_match(
             "rail_rollup",
@@ -629,9 +634,11 @@ def generate_pdr_cdr_report(
             require_temps=False,
             require_conservatism=False,
         )
+        if n_channels is not None and rail_rollup.channel_multiplier != n_channels:
+            raise ValueError("Precomputed rail_rollup does not match the report's channel count.")
         rollup = rail_rollup
     else:
-        rollup = compute_supply_rail_rollup(chain)
+        rollup = compute_supply_rail_rollup(chain, channel_multiplier=n_channels or 1)
 
     if tornado_result is not None:
         _check_identity_match(
@@ -768,10 +775,7 @@ def generate_pdr_cdr_report(
 
     # Unified compliance evaluation shared with headless API and UI
     if compliance_result is not None:
-        if shared_record is not None and compliance_result.overall_status != shared_record.overall_status:
-            compliance = compliance_result.model_copy(update={"overall_status": shared_record.overall_status})
-        else:
-            compliance = compliance_result
+        compliance = compliance_result
     elif shared_record is not None:
         gov_rows: list[ComplianceRow] = []
         for r in shared_record.target_rows:

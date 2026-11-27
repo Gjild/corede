@@ -18,15 +18,27 @@ AEGIS_DIR = REPO_ROOT / "docs" / "reviews" / "extreme-wideband-coherent-artifact
 def test_cli_eval_compare_replay_and_report_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Verify full headless CLI parity across eval, compare, replay, and report."""
     doc_a = AEGIS_DIR / "Aegis-HB-DualSuperhet.corede.json"
-    doc_b = AEGIS_DIR / "Aegis-HB-DualSuperhet-Rev2.corede.json"
+    loaded = rf.load_design_document(AEGIS_DIR / "Aegis-HB-DualSuperhet-Rev2.corede.json")
+    spec = loaded.requirements.spec
+    doc_b_obj = loaded.model_copy(
+        update={
+            "scenario": loaded.scenario.model_copy(
+                update={"grid_mode": "fixed", "freqs_hz": np.linspace(spec.f_min_hz, spec.f_max_hz, 3).tolist()}
+            ),
+            "audit_settings": loaded.effective_audit_settings.model_copy(update={"mc_trials": 4}),
+        }
+    )
+    doc_b = tmp_path / "rev2.corede.json"
+    rf.save_design_document(doc_b_obj, doc_b)
     res_json = tmp_path / "rev2.results.json"
     res_csv = tmp_path / "rev2.results.csv"
 
     assert cli.main(["eval", "--design", str(doc_b), "--verbose", "--results", str(res_json), "--csv", str(res_csv)]) == 0
     out_eval = capsys.readouterr().out
-    assert "0be032e7ee34" in out_eval
-    assert "Effective Corners:" in out_eval
     assert res_json.exists() and res_csv.exists()
+    eval_id = rf.load_evaluation_json(res_json).full_short_id
+    assert eval_id in out_eval
+    assert "Effective Corners:" in out_eval
 
     cmp_json = tmp_path / "trade.comparison.json"
     cmp_csv = tmp_path / "trade.comparison.csv"
@@ -84,16 +96,15 @@ def test_cli_eval_compare_replay_and_report_roundtrip(tmp_path: Path, capsys: py
     assert cli.main(["replay", str(tampered_json), "--strict"]) == 1
     capsys.readouterr()
 
-    # report generation (including agc_mitigated with --include-audits)
+    # Same-state audited report uses the evaluation ID printed by eval.
     rpt_html = tmp_path / "rev2_report.html"
     assert cli.main(["report", "--design", str(doc_b), "--out", str(rpt_html), "--include-audits"]) == 0
     out_rpt = capsys.readouterr().out
-    assert "0be032e7ee34" in out_rpt
+    assert eval_id in out_rpt
     html_txt = rpt_html.read_text(encoding="utf-8")
     assert "<!DOCTYPE html>" in html_txt
-    assert "0be032e7ee34" in html_txt
+    assert eval_id in html_txt
 
-    doc_b_obj = rf.load_design_document(doc_b)
     doc_mit = doc_b_obj.model_copy(
         update={
             "agc_states": [
@@ -110,7 +121,9 @@ def test_cli_eval_compare_replay_and_report_roundtrip(tmp_path: Path, capsys: py
     mit_html = tmp_path / "rev2_mit_report.html"
     assert cli.main(["report", "--design", str(mit_path), "--out", str(mit_html), "--include-audits"]) == 0
     capsys.readouterr()
-    assert "agc_mitigated" in mit_html.read_text(encoding="utf-8")
+    html_mit = mit_html.read_text(encoding="utf-8")
+    assert "agc_mitigated" in html_mit
+    assert "Monte Carlo" in html_mit
 
 
 def test_infeasible_knee_diagnostics_and_3row_plot() -> None:

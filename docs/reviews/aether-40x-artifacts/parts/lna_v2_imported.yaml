@@ -1,0 +1,57 @@
+id: lna_v2
+name: LNA V2 Imported
+kind: lna
+fidelity: SPARAM
+is_passive: false
+z0_ohm: 50.0
+s2p_path: ../../../../tests/fixtures/lna_v2_full_noise.s2p
+bypassed: false
+dc_power_w: 0.5
+param_provenance:
+  s_params:
+    source: sparam
+    origin: lna_v2_full_noise.s2p
+    freq_span_hz:
+    - 1000000000.0
+    - 18000000000.0
+    is_synthetic: false
+  nf:
+    source: sparam
+    origin: lna_v2_full_noise.s2p
+    freq_span_hz:
+    - 1000000000.0
+    - 18000000000.0
+    is_synthetic: false
+  iip3:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  iip2:
+    source: unknown
+    is_synthetic: false
+    note: Not present in small-signal lna_v2_full_noise.s2p and not provided during
+      import.
+  p1db:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  p_max_cw:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  dc_power:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+gain_db: 17.000051721849218
+nf_db: 1.325
+iip3_dbm: 12.0
+p1db_dbm: 2.0
+p_max_cw_dbm: 20.0
+vswr_in: 1.564102564102564
+vswr_out: 1.380952380952381
+s12_db: -38.416375079047505
+bypass_phase_shift_deg: 0.0
+bias_recovery_time_s: 0.0
+gain_tempco_db_per_c: 0.0
+nf_tempco_db_per_c: 0.0

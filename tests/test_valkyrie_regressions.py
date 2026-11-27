@@ -2,15 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
-import httpx2
 import numpy as np
 import pytest
-from nicegui import core, ui
-from nicegui.testing.general import prepare_simulation
-from nicegui.testing.user import User
 
 from corede.engine import (
     ADC,
@@ -184,35 +179,3 @@ def test_pll_plot_vertical_spacing_no_overlap() -> None:
     )
     fig = plot_pll_phase_noise_mask(lo, f_loop_sweep=[50e3, 100e3, 500e3], scan_trade=trade)
     assert fig.layout.height >= 620
-
-
-def test_stage_drawer_mounts_controls_on_stage_click() -> None:
-    """Clicking a stage card in Design & Ladder must mount populated controls inside the right drawer."""
-    async def _run() -> None:
-        if not core.app.config.has_run_config:
-            prepare_simulation()
-        import corede.ui.app  # noqa: F401
-
-        async with core.app.router.lifespan_context(core.app):
-            async with httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(core.app),
-                base_url="http://test",
-            ) as client:
-                user = User(client)
-                await user.open("/")
-                await user.should_see("Design & Ladder")
-                await user.should_see("Click any stage card to edit")
-                stage_cards = list(user.find(kind=ui.card).elements)
-                lna_card = next(
-                    c for c in stage_cards if c.props.get("data-stage-id") not in (None, "__ant__", "__adc__")
-                )
-                sid = lna_card.props["data-stage-id"]
-                click_listener = next(
-                    el for el in lna_card._event_listeners.values() if el.type == "click"
-                )
-                with lna_card:
-                    click_listener.handler()
-                await user.should_see(f"Edit Stage: {sid}")
-                await user.should_see("Parameter Evidence & Active Solver Source")
-
-    asyncio.run(_run())

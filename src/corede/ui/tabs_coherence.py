@@ -91,7 +91,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ).props("flat dense size=sm no-caps")
 
         with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
-            ui.number("Antennas", value=coh.n_antennas, min=2, max=16, step=1, on_change=lambda e: _upd_coh(n_antennas=max(coh.n_channels, int(e.value or 2))) if e.value is not None else None).props("outlined dense").classes("w-24")
+            ui.number("Antennas", value=coh.n_antennas, min=2, max=max(64, int(coh.n_antennas)), step=1, on_change=lambda e: _upd_coh(n_antennas=max(coh.n_channels, int(e.value or 2))) if e.value is not None else None).props("outlined dense").classes("w-24")
             ui.number("Channels", value=coh.n_channels, min=1, max=coh.n_antennas, step=1, on_change=lambda e: _upd_n_channels(int(e.value or 2)) if e.value is not None else None).props("outlined dense").classes("w-24")
             ui.number("Baseline (m)", value=float(coh.baseline_m), min=0.05, step=0.05, on_change=lambda e: _upd_coh(baseline_m=float(e.value or 0.5)) if e.value is not None else None).props("outlined dense").classes("w-24")
             ui.select({"ganged": "Ganged AGC", "independent": "Independent AGC"}, value=coh.agc_mode, label="AGC Mode", on_change=lambda e: _upd_coh(agc_mode=str(e.value))).props("outlined dense").classes("w-36")
@@ -137,9 +137,12 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             if caches is not None and caches.tdoa_budget is not None:
                 ui.badge(f"TDOA RMS: {float(np.nanmax(caches.tdoa_budget.total_tdoa_rms_ns)):.2f} ns", color="deep-purple").props("outline dense")
             elif not extras_ready:
-                ui.spinner(size="xs")
-                ui.label("Computing TDOA/Scan extras...").classes("text-xs text-slate-500")
-                ctx.on_ensure_domain_async(sl.slot_id, "coherence_extras")
+                error = ctx.on_ensure_domain_async(sl.slot_id, "coherence_extras")
+                if error is None:
+                    ui.spinner(size="xs")
+                    ui.label("Computing TDOA/Scan extras...").classes("text-xs text-slate-500")
+                else:
+                    ui.label(error).classes("text-xs text-red-700")
         if caches is not None and caches.channel_array is not None and sl.last_cascade is not None:
             svg_html = render_multichannel_system_svg(caches.channel_array, result=sl.last_cascade, freq_idx=sl.freq_idx)
             with ui.expansion("Multi-Channel Array & LO/Cal Tree Diagram (SVG)", value=False).classes("w-full mt-2"):

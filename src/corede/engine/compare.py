@@ -29,6 +29,7 @@ from corede.engine.identity import (
     EvaluationIdentity,
     build_chain_digest,
     build_evaluation_identity,
+    canonical_digest,
     collect_chain_file_stamps,
 )
 from corede.engine.models import AuditWarning, Chain, ConservatismConfig, RequirementSpec, RFNode, replace_stage
@@ -274,7 +275,11 @@ def _node_changed_params(node_a: RFNode, node_b: RFNode) -> dict[str, tuple[Any,
             continue
         va = getattr(node_a, field_name)
         vb = getattr(node_b, field_name)
-        if va != vb:
+        if isinstance(va, (BaseModel, list, tuple, dict)) or isinstance(vb, (BaseModel, list, tuple, dict)):
+            changed = canonical_digest(va) != canonical_digest(vb)
+        else:
+            changed = va != vb
+        if changed:
             if isinstance(va, Path):
                 va = str(va)
             if isinstance(vb, Path):
@@ -2059,10 +2064,12 @@ def load_chain_sidecar_json(json_text: str | Path) -> tuple[Chain, dict[str, Any
         else str(json_text)
     )
     parsed = json.loads(raw_str)
-    if not isinstance(parsed, dict) or "chain" not in parsed:
-        raise ValueError("Sidecar JSON must be an object containing a 'chain' key.")
-
-    restored_chain_data = _json_restore(parsed["chain"])
-    chain = Chain.model_validate(restored_chain_data)
-    meta = {k: v for k, v in parsed.items() if k != "chain"}
-    return chain, meta
+    if isinstance(parsed, dict):
+        if "chain" in parsed:
+            meta = {k: v for k, v in parsed.items() if k != "chain"}
+            if meta.get("eval_conditions") is not None and not isinstance(meta["eval_conditions"], dict):
+                raise ValueError("Sidecar eval_conditions must be a JSON object.")
+            return Chain.model_validate(_json_restore(parsed["chain"])), meta
+        if "name" in parsed and "stages" in parsed:
+            return Chain.model_validate(_json_restore(parsed)), {}
+    raise ValueError("Sidecar JSON must be a chain object or an object containing a 'chain' key.")

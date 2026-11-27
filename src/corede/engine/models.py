@@ -2357,6 +2357,22 @@ class AGCState(BaseModel):
         return v
 
 
+def _resolve_state_s2p_paths(data: dict[str, Any], base_dir: Path) -> None:
+    paths = data.get("state_s2p_paths")
+    if paths is None and isinstance(data.get("state_s2p_map"), Mapping):
+        # Older importer output stored basenames next to the primary Touchstone file.
+        paths = data["state_s2p_map"]
+        if data.get("s2p_path") is not None:
+            primary = Path(data["s2p_path"])
+            base_dir = (base_dir / primary).parent
+    if isinstance(paths, Mapping):
+        resolved = {}
+        for state, value in paths.items():
+            path = Path(str(value))
+            resolved[str(state)] = path if path.is_absolute() else (base_dir / path).resolve()
+        data["state_s2p_paths"] = resolved
+
+
 def load_cots_yaml(yaml_path: Path) -> AnyRFNode:
     """Load and validate a COTS RFNode YAML file produced by tools/import_s2p.py."""
     raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
@@ -2373,6 +2389,7 @@ def load_cots_yaml(yaml_path: Path) -> AnyRFNode:
         if not p.is_absolute():
             p = (yaml_path.parent / p).resolve()
         data["s1p_path"] = p
+    _resolve_state_s2p_paths(data, yaml_path.parent)
     from pydantic import TypeAdapter
 
     return TypeAdapter(AnyRFNode).validate_python(data)

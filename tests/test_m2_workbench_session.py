@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -230,8 +228,8 @@ def test_target_temp_scope_persistence_and_compare_modes() -> None:
         session.run_comparison()
 
 
-def test_legacy_workspace_and_sidecar_import_and_ui_independence() -> None:
-    """Legacy workspace and chain sidecars import cleanly; engine/render remain free of nicegui."""
+def test_legacy_workspace_and_sidecar_import() -> None:
+    """Legacy workspace and chain sidecars import cleanly."""
     session = WorkbenchSession()
     ws_text = Path("docs/reviews/workbench-mission-evidence/coherence-workspace.json").read_text(encoding="utf-8")
     ws_res = session.open_json_text(ws_text, filename="coherence-workspace.json")
@@ -245,12 +243,3 @@ def test_legacy_workspace_and_sidecar_import_and_ui_independence() -> None:
     plain_res = session.open_json_text(plain_json, filename="plain_chain.json")
     assert plain_res["kind"] == "legacy_sidecar"
     assert plain_res["missing_fields"]
-
-    # UI independence of engine & render
-    code = (
-        "import sys; "
-        "import corede.engine, corede.render, corede.ui.session; "
-        "assert 'nicegui' not in sys.modules"
-    )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr

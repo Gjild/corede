@@ -1,0 +1,448 @@
+{
+  "suggest_full_span_error": "ValidationError: 1 validation error for Filter\n  Value error, Bandpass Filter requires f_low_hz < f_high_hz. [type=value_error, input_value={'id': 'presel_bank_b1_bp... None, 't_phys_k': None}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.14/v/value_error",
+  "budget": {
+    "b1_hf_vhf": {
+      "external_noise_limited": true,
+      "t_ant_k_range": [
+        24917.345213846056,
+        94904781294.09975
+      ],
+      "max_nf_db_range": [
+        NaN,
+        NaN
+      ],
+      "g_min_db": [
+        -47.622214010086935,
+        18.037525171000652
+      ],
+      "g_max_db": [
+        -18.616628665137043,
+        1.4777265358929452
+      ],
+      "required_agc_dr_db": 16.559798635107708,
+      "nyquist_collisions_hz": [],
+      "elint_b_det_hz": 66666666.66666667,
+      "warnings": [
+        "EXTERNAL_NOISE_EXCEEDS_MDS",
+        "EXTERNAL_NOISE_LIMITED",
+        "GAIN_WINDOW_INVERTED_AGC_REQUIRED",
+        "MASTHEAD_LNA_REQUIRED"
+      ]
+    },
+    "b2_lsc": {
+      "external_noise_limited": true,
+      "t_ant_k_range": [
+        50.0,
+        24917.345213846056
+      ],
+      "max_nf_db_range": [
+        NaN,
+        NaN
+      ],
+      "g_min_db": [
+        18.037525171000652,
+        37.80139542219851
+      ],
+      "g_max_db": [
+        6.445673508840105,
+        6.511513236619539
+      ],
+      "required_agc_dr_db": 31.28988218557897,
+      "nyquist_collisions_hz": [
+        3200000000.0
+      ],
+      "elint_b_det_hz": 66666666.66666667,
+      "warnings": [
+        "EXTERNAL_NOISE_EXCEEDS_MDS",
+        "EXTERNAL_NOISE_LIMITED",
+        "GAIN_WINDOW_INVERTED_AGC_REQUIRED",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "MASTHEAD_LNA_REQUIRED"
+      ]
+    },
+    "b3_xku": {
+      "external_noise_limited": false,
+      "t_ant_k_range": [
+        50.0,
+        50.0
+      ],
+      "max_nf_db_range": [
+        NaN,
+        NaN
+      ],
+      "g_min_db": [
+        32.5387785952002,
+        44.98183427503187
+      ],
+      "g_max_db": [
+        6.505211666602232,
+        6.515771768368026
+      ],
+      "required_agc_dr_db": 38.466062506663846,
+      "nyquist_collisions_hz": [
+        6400000000.0,
+        9600000000.0,
+        12800000000.0,
+        16000000000.0
+      ],
+      "elint_b_det_hz": 66666666.66666667,
+      "warnings": [
+        "EXTERNAL_NOISE_EXCEEDS_MDS",
+        "GAIN_WINDOW_INVERTED_AGC_REQUIRED",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "MASTHEAD_LNA_REQUIRED"
+      ]
+    },
+    "b4_kka": {
+      "external_noise_limited": false,
+      "t_ant_k_range": [
+        50.0,
+        50.0
+      ],
+      "max_nf_db_range": [
+        NaN,
+        NaN
+      ],
+      "g_min_db": [
+        32.5387785952002,
+        32.5387785952002
+      ],
+      "g_max_db": [
+        6.505211666602232,
+        6.505211666602232
+      ],
+      "required_agc_dr_db": 26.033566928597967,
+      "nyquist_collisions_hz": [
+        19200000000.0,
+        22400000000.0,
+        25600000000.0,
+        28800000000.0,
+        32000000000.0,
+        35200000000.0,
+        38400000000.0
+      ],
+      "elint_b_det_hz": 66666666.66666667,
+      "warnings": [
+        "EXTERNAL_NOISE_EXCEEDS_MDS",
+        "GAIN_WINDOW_INVERTED_AGC_REQUIRED",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "MASTHEAD_LNA_REQUIRED"
+      ]
+    }
+  },
+  "masthead_40g": {
+    "feed_loss_max_db": 80.4367353589233,
+    "total_dc_drop_v": 0.275,
+    "masthead_lna_required": true,
+    "warnings": [
+      "MASTHEAD_LNA_REQUIRED"
+    ]
+  },
+  "designs": {
+    "Aether-Band1-HF-Shelter": {
+      "eval_id": "fa0d7f4f7f44",
+      "overall_status": "FAIL",
+      "n_points": 85,
+      "g_t_min_db": -1.5210293057096167,
+      "nf_ieee_max_db": 17.667503146306352,
+      "mds_max_dbm": -55.815985527293904,
+      "elint_mds_max_dbm": null,
+      "sfdr3_min_db": 74.96483579788891,
+      "adc_headroom_db": 36.017429130977085,
+      "aoa_total_max_deg": 4054203.677621582,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "GUIDED_ARRAY_OUT_OF_SCOPE"
+      ]
+    },
+    "Aether-Band1-HF-MastHead": {
+      "eval_id": "b731b223bd54",
+      "overall_status": "FAIL",
+      "n_points": 85,
+      "g_t_min_db": -2.4733198951777915,
+      "nf_ieee_max_db": 14.150594378617162,
+      "mds_max_dbm": -55.81598595779896,
+      "elint_mds_max_dbm": null,
+      "sfdr3_min_db": 74.61822152504867,
+      "adc_headroom_db": 36.298922968957456,
+      "aoa_total_max_deg": 4054203.2758919587,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "GUIDED_ARRAY_OUT_OF_SCOPE"
+      ]
+    },
+    "Aether-Band2-LSC-DirectRF": {
+      "eval_id": "a8bfe3ed3987",
+      "overall_status": "FAIL",
+      "n_points": 154,
+      "g_t_min_db": 20.20600569864854,
+      "nf_ieee_max_db": 4.204981157442619,
+      "mds_max_dbm": -121.57843702014213,
+      "elint_mds_max_dbm": null,
+      "sfdr3_min_db": 95.64826239572116,
+      "adc_headroom_db": 15.886963232446405,
+      "aoa_total_max_deg": 1.5816988476020029,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "DF_AMBIGUITY_JUMP_RISK",
+        "DITHER_BAND_COLLISION",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_SPARAM_EXTRAPOLATED"
+      ]
+    },
+    "Aether-Band2-LSC-Superhet": {
+      "eval_id": "8612eb72be87",
+      "overall_status": "FAIL",
+      "n_points": 168,
+      "g_t_min_db": 11.855767197986069,
+      "nf_ieee_max_db": 8.926014643816737,
+      "mds_max_dbm": -121.54678295519881,
+      "elint_mds_max_dbm": null,
+      "sfdr3_min_db": 92.37088897226235,
+      "adc_headroom_db": 35.82309057986091,
+      "aoa_total_max_deg": 2.038358575962222,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "LO_UNDERDRIVE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION"
+      ]
+    },
+    "Aether-Band2-32Ant16Ch": {
+      "eval_id": "17ed583a6b72",
+      "overall_status": "FAIL",
+      "n_points": 168,
+      "g_t_min_db": 11.855767197986069,
+      "nf_ieee_max_db": 8.926014643816737,
+      "mds_max_dbm": -121.54678295519881,
+      "elint_mds_max_dbm": null,
+      "sfdr3_min_db": 92.37088897226235,
+      "adc_headroom_db": 35.82309057986091,
+      "aoa_total_max_deg": 722.8616842037826,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "DF_AMBIGUITY_JUMP_RISK",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "LO_UNDERDRIVE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION",
+        "TIME_MUX_DF_ACTIVE"
+      ]
+    },
+    "Aether-Band3-XKu-SingleSuperhet": {
+      "eval_id": "a0ec2700a7c2",
+      "overall_status": "PROVISIONAL_EXTRAPOLATED",
+      "n_points": 48,
+      "g_t_min_db": 21.460001952368696,
+      "nf_ieee_max_db": 4.359068658279008,
+      "mds_max_dbm": -136.6058185793093,
+      "elint_mds_max_dbm": -87.78214103965588,
+      "sfdr3_min_db": 100.8674982528046,
+      "adc_headroom_db": 17.55223056782471,
+      "aoa_total_max_deg": 0.28177398730376385,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "DF_AMBIGUITY_JUMP_RISK",
+        "DITHER_BAND_COLLISION",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "LO_UNDERDRIVE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION"
+      ]
+    },
+    "Aether-Band3-XKu-DualSuperhet-Rev1": {
+      "eval_id": "67aeeb01888b",
+      "overall_status": "FAIL",
+      "n_points": 55,
+      "g_t_min_db": 10.81539696331715,
+      "nf_ieee_max_db": 10.158983946526758,
+      "mds_max_dbm": -130.80590329106153,
+      "elint_mds_max_dbm": -81.98222575140812,
+      "sfdr3_min_db": 98.16689561883638,
+      "adc_headroom_db": -2.8506003739794594,
+      "aoa_total_max_deg": 0.2788548069514994,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "ADC_CLIPPING_EXCEEDED",
+        "DF_AMBIGUITY_JUMP_RISK",
+        "DITHER_BAND_COLLISION",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "LO_UNDERDRIVE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION"
+      ]
+    },
+    "Aether-Band3-XKu-DualSuperhet-Rev2-HW": {
+      "eval_id": "6ff628ea4d8d",
+      "overall_status": "FAIL",
+      "n_points": 48,
+      "g_t_min_db": -6.379805220844421,
+      "nf_ieee_max_db": 26.35230826966133,
+      "mds_max_dbm": -114.61257896792696,
+      "elint_mds_max_dbm": -65.78890142827356,
+      "sfdr3_min_db": 92.85585312807197,
+      "adc_headroom_db": 18.33453365484015,
+      "aoa_total_max_deg": 0.2789319275586072,
+      "warnings": [
+        "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+        "DF_AMBIGUITY_JUMP_RISK",
+        "DITHER_BAND_COLLISION",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "LO_UNDERDRIVE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_NOISE_PARAM_EXTRAPOLATED",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "OOB_TABLE_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION"
+      ]
+    },
+    "Aether-Band4-KKa-DualSuperhet": {
+      "eval_id": "e64ebb101da4",
+      "overall_status": "FAIL",
+      "n_points": 49,
+      "g_t_min_db": 5.1562873057416425,
+      "nf_ieee_max_db": 15.099966589630704,
+      "mds_max_dbm": -125.86492064795758,
+      "elint_mds_max_dbm": -77.04124310830417,
+      "sfdr3_min_db": 96.5834576540993,
+      "adc_headroom_db": 18.405802557950082,
+      "aoa_total_max_deg": 0.33318604958452025,
+      "warnings": [
+        "DF_AMBIGUITY_JUMP_RISK",
+        "DITHER_BAND_COLLISION",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "LO_UNDERDRIVE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_NOISE_PARAM_EXTRAPOLATED",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION"
+      ]
+    },
+    "Aether-Band4-24Ant8Ch-TimeMux": {
+      "eval_id": "958363892871",
+      "overall_status": "FAIL",
+      "n_points": 49,
+      "g_t_min_db": 5.1562873057416425,
+      "nf_ieee_max_db": 15.099966589630704,
+      "mds_max_dbm": -125.86492064795758,
+      "elint_mds_max_dbm": -77.04124310830417,
+      "sfdr3_min_db": 96.5834576540993,
+      "adc_headroom_db": 18.405802557950082,
+      "aoa_total_max_deg": 9.638137325549044,
+      "warnings": [
+        "DF_AMBIGUITY_JUMP_RISK",
+        "DITHER_BAND_COLLISION",
+        "GUIDED_ARRAY_OUT_OF_SCOPE",
+        "NYQUIST_DEAD_ZONE_COLLISION",
+        "OOB_NOISE_PARAM_EXTRAPOLATED",
+        "OOB_SPARAM_EXTRAPOLATED",
+        "REACTIVE_MIXER_IMAGE_TERMINATION",
+        "TIME_MUX_DF_ACTIVE"
+      ]
+    }
+  },
+  "leveler_b2": {
+    "old_db": 2.0,
+    "new_db": 0.0,
+    "converged": false,
+    "min_loading_db": -3.993329147516647
+  },
+  "synth_b2": {
+    "feasible": false,
+    "converged": false,
+    "params": {
+      "dsa1.attenuation_db": 31.5,
+      "lna2.gain_db": 33.51085640498404
+    }
+  },
+  "cosite_1p5kw": {
+    "b2_unmit_survivable": false,
+    "b2_unmit_max_desense_db": 109.09494516526486,
+    "b2_unmit_poi_loss": 1.0,
+    "b2_unmit_warnings": [
+      "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+      "CW_THERMAL_BURNOUT",
+      "IN_COMPRESSION_LINEARITY_INVALID",
+      "LIMITER_CLAMPING_ACTIVE",
+      "RECIP_MIX_NF_DEGRADATION",
+      "TX_EMITTED_HARMONIC_INBAND"
+    ],
+    "b2_mit_survivable": false,
+    "b2_mit_max_desense_db": 108.29494494343874,
+    "b2_mit_poi_loss": 0.07999999999999996,
+    "hot_switch_warnings": [
+      "ACTIVE_MISMATCH_NF_UNCERTAINTY",
+      "CW_THERMAL_BURNOUT",
+      "IN_COMPRESSION_LINEARITY_INVALID",
+      "RECIP_MIX_NF_DEGRADATION"
+    ]
+  },
+  "pll_scan_2p5thz": {
+    "no_pp_feasible": 0,
+    "pp_feasible": 0,
+    "pp_max_scan_thz_s": 0.2664535038635758,
+    "b4_scan_thz_s": 0.2664535038635758,
+    "b4_compliant": false
+  },
+  "coherence_stress": {
+    "unbuffered_16way_warnings": [
+      "DF_AMBIGUITY_JUMP_RISK",
+      "LO_UNDERDRIVE",
+      "OOB_NOISE_PARAM_EXTRAPOLATED",
+      "OOB_SPARAM_EXTRAPOLATED",
+      "REACTIVE_MIXER_IMAGE_TERMINATION"
+    ],
+    "post_split_div2_hop_ambig_deg": 180.0,
+    "unisolated_cal_bias_deg": 2.2576906677241584,
+    "indep_agc_phase_deg": 0.0,
+    "b4_tdoa_rms_ns": 10.057637494667421,
+    "b4_tdoa_range_err_m": 3.0152038661993084
+  },
+  "audits_b3_rev2": {
+    "n_spurs": 254,
+    "n_inband_spurs": 129,
+    "worst_fixed_sfdr_db": 78.0,
+    "agc_dwell_frozen_min_clip_db": 2.8923229935401418,
+    "agc_tracking_min_clip_db": 6.842279067315845,
+    "lpi_worst_dbm": -33.33825781665504,
+    "lpi_worst_state": "blocker_survival",
+    "lpi_compliant": false,
+    "deembed_asymmetry": 4.163336342344337e-17,
+    "evb_lna_fidelity": "EVB_MEASURED",
+    "mc_nf_p95_db": 28.402704531804915,
+    "mc_mds_p95_dbm": -112.56218270578337,
+    "tornado_top3": [
+      {
+        "param": "lna1.gain_delta_db",
+        "swing": 2.9905728811811265
+      },
+      {
+        "param": "mix1.conversion_gain_db",
+        "swing": 2.9050459262464763
+      },
+      {
+        "param": "if2_bpf.insertion_loss_db",
+        "swing": 2.893410379305834
+      }
+    ],
+    "rails_16ch_total_input_w": 79.23025955393244,
+    "rails_16ch_warnings": [
+      "SUPPLY_RAIL_OVERCURRENT"
+    ]
+  }
+}

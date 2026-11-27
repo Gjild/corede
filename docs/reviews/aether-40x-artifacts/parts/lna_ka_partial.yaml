@@ -1,0 +1,54 @@
+id: lna_ka_partial
+name: Ka-Band LNA Partial Noise
+kind: lna
+fidelity: SPARAM
+is_passive: false
+z0_ohm: 50.0
+s2p_path: lna_ka_18_40g_partial_noise.s2p
+bypassed: false
+dc_power_w: 0.6
+param_provenance:
+  s_params:
+    source: sparam
+    origin: lna_ka_18_40g_partial_noise.s2p
+    freq_span_hz:
+    - 18000000000.0
+    - 40000000000.0
+    is_synthetic: false
+  nf:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  iip3:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  iip2:
+    source: unknown
+    is_synthetic: false
+    note: Not present in small-signal lna_ka_18_40g_partial_noise.s2p and not provided
+      during import.
+  p1db:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  p_max_cw:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  dc_power:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+gain_db: 18.06179973983887
+nf_db: 2.2
+iip3_dbm: 10.0
+p1db_dbm: 0.0
+p_max_cw_dbm: 18.0
+vswr_in: 1.631578947368421
+vswr_out: 1.4999999999999998
+s12_db: -37.077439286435244
+bypass_phase_shift_deg: 0.0
+bias_recovery_time_s: 0.0
+gain_tempco_db_per_c: 0.0
+nf_tempco_db_per_c: 0.0

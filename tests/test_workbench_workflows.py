@@ -27,6 +27,7 @@ def test_core_warning_and_proof_use_the_same_blocker_scenario() -> None:
     first_id = slot.last_record.full_short_id
     assert "ADC_CLIPPING_EXCEEDED" not in {w.code for w in slot.last_record.warnings}
 
+    session.update_audit_settings(slot.slot_id, mc_trials=4)
     session.update_doc(
         slot.slot_id,
         lambda doc: doc.model_copy(
@@ -71,6 +72,9 @@ def test_out_of_band_comparison_keeps_topology_and_suppresses_rf_in_evidence() -
         diff_result=diff,
     )
     assert not diff.ref_freq_baseline_in_scope
+    assert diff.common_freq_span_hz is None
+    for metric in ("nf_ieee_db", "t_sys_k", "mds_rbw_dbm", "iip3_dbm", "sfdr3_thermal_db"):
+        assert diff.summary_deltas[metric].improved is None
     assert diff.stage_diffs
     assert all(not row.deltas for row in tbl.rows)
     ladder = plot_level_ladder(slot.last_resolved_chain, slot.last_cascade, freq_idx=slot.freq_idx, diff_result=diff)

@@ -36,6 +36,15 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     cosite_plot: ui.plotly | None = None
     pll_plot: ui.plotly | None = None
 
+    def _render_audit_wait(slot_id: str, domain: str, loading: str) -> None:
+        error = ctx.on_ensure_domain_async(slot_id, domain)
+        with ui.row().classes("items-center gap-2 py-2"):
+            if error is None:
+                ui.spinner(size="sm")
+                ui.label(loading).classes("text-xs text-slate-600")
+            else:
+                ui.label(error).classes("text-xs text-red-700")
+
     with ui.tabs(value="spurs").props(
         "dense inline-label align=left"
     ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2") as audit_tabs:
@@ -44,7 +53,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         t_lpi = ui.tab("lpi", label="LPI / EMSEC", icon="visibility_off")
         t_cosite = ui.tab("cosite", label="Co-Site EW & PLL", icon="shield")
 
-    with ui.tab_panels(audit_tabs, value=t_spurs).classes("w-full p-0"):
+    with ui.tab_panels(audit_tabs, value=t_spurs).props("animated=false").classes("w-full p-0"):
         with ui.tab_panel(t_spurs).classes("p-0"):
             @ui.refreshable
             def spurs_summary() -> None:
@@ -52,10 +61,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 if sl is None:
                     return
                 if not session.is_domain_fresh(sl.slot_id, "spurs"):
-                    with ui.row().classes("items-center gap-2 py-2"):
-                        ui.spinner(size="sm")
-                        ui.label("Computing Spurs & Image plan...").classes("text-xs text-slate-600")
-                    ctx.on_ensure_domain_async(sl.slot_id, "spurs")
+                    _render_audit_wait(sl.slot_id, "spurs", "Computing Spurs & Image plan...")
                     return
                 caches = sl.domain_caches
                 sr = caches.spurs
@@ -78,6 +84,9 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 sl = session.active_slot
                 if sl is None:
                     return
+                if ctx.active_workspace == "audits" and subtab_state["value"] == "agc":
+                    if not session.is_domain_fresh(sl.slot_id, "agc"):
+                        _render_audit_wait(sl.slot_id, "agc", "Computing AGC sweep...")
                 doc = sl.doc
                 dsa_ids = [s.id for s in doc.chain.stages if isinstance(s, DSA) and not s.bypassed]
                 with ui.row().classes("w-full items-center gap-2 flex-wrap mb-1"):
@@ -210,10 +219,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 if sl is None:
                     return
                 if not session.is_domain_fresh(sl.slot_id, "lpi"):
-                    with ui.row().classes("items-center gap-2 py-2"):
-                        ui.spinner(size="sm")
-                        ui.label("Computing LPI / EMSEC audit...").classes("text-xs text-slate-600")
-                    ctx.on_ensure_domain_async(sl.slot_id, "lpi")
+                    _render_audit_wait(sl.slot_id, "lpi", "Computing LPI / EMSEC audit...")
                     return
                 caches = sl.domain_caches
                 lr = caches.lpi
@@ -241,8 +247,12 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         value=audit.cosite_profile_name if audit.cosite_profile_name in cosite_profiles else next(iter(cosite_profiles)),
                         label="Co-Site Profile",
                         on_change=lambda e: (
-                            session.apply_cosite_profile_defaults(sl.slot_id, str(e.value)),
-                            ctx.on_slot_mutated(sl.slot_id),
+                            None
+                            if ctx.syncing_controls
+                            else (
+                                session.apply_cosite_profile_defaults(sl.slot_id, str(e.value)),
+                                ctx.on_slot_mutated(sl.slot_id),
+                            )
                         ),
                     ).props("outlined dense").classes("w-72")
                     cpl_in = ui.number(
@@ -317,10 +327,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     )
 
                 if not session.is_domain_fresh(sl.slot_id, "cosite"):
-                    with ui.row().classes("items-center gap-2 py-2"):
-                        ui.spinner(size="sm")
-                        ui.label("Computing Co-Site EW & PLL trade...").classes("text-xs text-slate-600")
-                    ctx.on_ensure_domain_async(sl.slot_id, "cosite")
+                    _render_audit_wait(sl.slot_id, "cosite", "Computing Co-Site EW & PLL trade...")
                     return
                 caches = sl.domain_caches
                 cs = caches.cosite
@@ -352,7 +359,6 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         elif sub == "agc":
             agc_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "agc"):
-                ctx.on_ensure_domain_async(sl.slot_id, "agc")
                 return
             caches = sl.domain_caches
             if agc_plot is not None and caches.agc_tracking is not None and caches.agc_frozen is not None:

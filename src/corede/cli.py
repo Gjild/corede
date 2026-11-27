@@ -71,6 +71,16 @@ def _print_shared_summary(record, *, verbose: bool = False) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI dispatcher for launching the NiceGUI workbench, headless eval, or s2p import."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "import-s2p":
+        from corede.tools.import_s2p import main as import_main
+
+        try:
+            return import_main(argv[1:], prog="corede import-s2p")
+        except (ValueError, OSError, EOFError) as exc:
+            print(f"Error importing Touchstone data: {exc}", file=sys.stderr)
+            return 2
+
     parser = argparse.ArgumentParser(
         prog="corede",
         description=(
@@ -136,8 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_rpt.add_argument("--out", type=Path, required=True, help="Output HTML file path.")
     p_rpt.add_argument("--include-audits", action="store_true", help="Run spurs, AGC, LPI, and Monte Carlo audits.")
 
-    p_imp = sub.add_parser("import-s2p", help="Run the Touchstone .s2p COTS YAML importer.")
-    p_imp.add_argument("import_args", nargs=argparse.REMAINDER, help="Arguments forwarded to corede.tools.import_s2p.")
+    sub.add_parser("import-s2p", help="Run the Touchstone .s2p COTS YAML importer.")
 
     args = parser.parse_args(argv)
     if args.command is None:
@@ -186,6 +195,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.sidecar is not None:
                 raw_text = args.sidecar.read_text(encoding="utf-8")
                 parsed = json.loads(raw_text)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Legacy sidecar must be a JSON object.")
                 ec = parsed.get("eval_conditions") or {}
                 if isinstance(ec, dict) and ec.get("workspace") is not None:
                     conv = import_legacy_workspace(args.sidecar)
@@ -312,7 +323,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"B={mc.worst_b:.2f} {mc.units_value} | Delta(B-A)={mc.worst_delta:+.2f} {mc.units_delta}"
                     )
                 else:
-                    print(f"  {m_name}: Delta unavailable ({mc.unavailable_reason})")
+                    reason = mc.delta_unavailable_reason or "no comparable values"
+                    print(f"  {m_name}: Delta unavailable ({reason})")
             if args.out is not None:
                 export_comparison_json(cmp_rec, args.out)
             if args.csv is not None:
@@ -352,11 +364,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             AGCState,
             ArtifactMaterializer,
             DSA,
-            evaluate_agc_sweep,
+            analyze_spurs,
+            compute_supply_rail_rollup,
+            evaluate_compliance,
             evaluate_design_with_details,
             evaluate_lpi_audit,
-            analyze_spurs,
             load_design_document,
+            resolve_mc_spec_limits,
             run_monte_carlo,
         )
         from corede.render.report import generate_pdr_cdr_report
@@ -384,6 +398,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             spur_res = None
             lpi_res = None
             mc_res = None
+            cfg = doc.scenario.conservatism.model_copy(
+                update={"linearity_mode": doc.scenario.linearity_mode or doc.scenario.conservatism.linearity_mode}
+            )
+            rollup = compute_supply_rail_rollup(report_chain, channel_multiplier=doc.coherence.n_channels)
             if args.include_audits:
                 audit = doc.effective_audit_settings
                 spur_res = analyze_spurs(
@@ -407,21 +425,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                     temp_c=float(casc.evaluated_temp_corners_c[0]),
                     conservatism=doc.scenario.conservatism,
                 )
-                from corede.engine import resolve_mc_spec_limits
-
                 mc_res = run_monte_carlo(
                     report_chain,
                     freqs,
                     n_trials=int(audit.mc_trials),
-                    conservatism=doc.scenario.conservatism,
+                    conservatism=cfg,
                     temp_corners=tuple(casc.evaluated_temp_corners_c),
                     spec_limits=resolve_mc_spec_limits(doc.requirements.spec),
                     include_samples=True,
                     max_blocker_dbm=float(doc.scenario.max_blocker_dbm),
                 )
-            cfg = doc.scenario.conservatism.model_copy(
-                update={"linearity_mode": doc.scenario.linearity_mode or doc.scenario.conservatism.linearity_mode}
-            )
+                reqs = doc.requirements
+                comp = evaluate_compliance(
+                    report_chain,
+                    freqs,
+                    spec=reqs.spec,
+                    cascade_result=casc,
+                    mc_result=mc_res,
+                    rail_rollup=rollup,
+                    spur_result=spur_res,
+                    lpi_result=lpi_res,
+                    conservatism=cfg,
+                    max_blocker_dbm=float(doc.scenario.max_blocker_dbm),
+                    enabled_targets=set(reqs.enabled_targets),
+                    target_temp_scopes_c=reqs.target_temp_scopes_c or None,
+                    coherence_result=coh,
+                    rf_delay_phase_limit_deg=reqs.max_rf_delay_phase_deg,
+                    rf_delay_rtbw_hz=reqs.rf_delay_rtbw_hz,
+                    adc_interface=adc_res,
+                    min_adc_headroom_db=reqs.min_adc_headroom_db,
+                    require_evidenced_for_unqualified_pass=True,
+                    include_diagnostics=True,
+                )
             generate_pdr_cdr_report(
                 report_chain,
                 freqs,
@@ -435,6 +470,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 spur_result=spur_res,
                 lpi_result=lpi_res,
                 mc_result=mc_res,
+                rail_rollup=rollup,
                 coherence_result=coh,
                 channel_array=doc.coherence.to_channel_array(report_chain, array_id=f"{doc.design_id}_array"),
                 adc_interface=adc_res,
@@ -449,11 +485,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
             print(f"Error generating report: {exc}", file=sys.stderr)
             return 2
-
-    if args.command == "import-s2p":
-        from corede.tools.import_s2p import main as import_main
-
-        return int(import_main(args.import_args))
 
     parser.print_help()
     return 0

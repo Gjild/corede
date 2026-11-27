@@ -48,7 +48,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     }
     level_cfg: dict[str, Any] = {
         "stage_id": "",
-        "target_gain_db": 25.0,
+        "target_adc_loading_db": 8.0,
     }
     sweep_controls_ref: dict[str, Any] = {}
     leveler_panel_ref: dict[str, Any] = {}
@@ -118,17 +118,32 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             return
         try:
             freqs = np.asarray(sl.last_record.evaluated_grid_hz, dtype=float)
+            scen = sl.doc.scenario
+            eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
+            eff_temp = float(scen.temp_c) if scen.temp_c is not None else None
             res = level_chain_gain(
                 sl.last_resolved_chain or sl.doc.chain,
                 level_cfg["stage_id"],
                 freqs,
-                target_gain_db=float(level_cfg["target_gain_db"]),
-                conservatism=sl.doc.scenario.conservatism,
+                target_adc_loading_db=float(level_cfg["target_adc_loading_db"]),
+                max_blocker_dbm=float(scen.max_blocker_dbm),
+                temp_c=eff_temp,
+                linearity_mode=eff_lin,
+                conservatism=scen.conservatism,
             )
-            if res.leveled_chain is None:
-                ui.notify(res.message, type="warning")
-                return
-            session.create_preview(sl.slot_id, "Gain Leveler Preview", res.leveled_chain, res.message)
+            min_clip = (
+                float(np.nanmin(res.adc_clipping_margin_db))
+                if res.adc_clipping_margin_db.size
+                else float("nan")
+            )
+            msg = (
+                f"{res.stage_id}.{res.parameter_name}: {res.old_value:.2f} -> {res.new_value:.2f} dB | "
+                f"Min ADC loading {res.min_achieved_loading_db:.2f} dB (target {res.target_adc_loading_db:.1f} dB) | "
+                f"Min clip margin {min_clip:+.2f} dB | Converged={res.converged}"
+            )
+            session.create_preview(sl.slot_id, "Gain Leveler Preview", res.leveled_chain, msg)
+            if not res.converged:
+                ui.notify("Gain leveler did not fully converge; inspect preview before adopting.", type="warning")
             if "refresh" in leveler_panel_ref:
                 leveler_panel_ref["refresh"]()
         except Exception as exc:
@@ -172,7 +187,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         t_sw = ui.tab("sweep", label="1D / 2D Pareto Sweep", icon="tune")
         t_lvl = ui.tab("leveler", label="Gain Leveler & Synthesis", icon="auto_fix_high")
 
-    with ui.tab_panels(opt_tabs, value=t_cmp).classes("w-full p-0"):
+    with ui.tab_panels(opt_tabs, value=t_cmp).props("animated=false").classes("w-full p-0"):
         with ui.tab_panel(t_cmp).classes("p-0"):
             compare_refresh_fn = build_compare_panel(
                 session,
@@ -290,7 +305,16 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         label="Tunable Stage",
                         on_change=lambda e: level_cfg.__setitem__("stage_id", str(e.value)),
                     ).props("outlined dense").classes("w-48")
-                    ui.number("Target Chain Gain (dB)", value=level_cfg["target_gain_db"], step=1.0, on_change=lambda e: level_cfg.__setitem__("target_gain_db", float(e.value or 25.0))).props("outlined dense").classes("w-40")
+                    ui.number(
+                        "Target ADC Noise Loading (dB)",
+                        value=level_cfg["target_adc_loading_db"],
+                        min=0.0,
+                        max=30.0,
+                        step=0.5,
+                        on_change=lambda e: level_cfg.__setitem__(
+                            "target_adc_loading_db", float(e.value if e.value is not None else 8.0)
+                        ),
+                    ).props("outlined dense").classes("w-48")
                     ui.button("Level Gain (Preview)", icon="tune", on_click=_run_leveler).props("unelevated color=primary dense no-caps")
                     ui.button("Synthesize DSA Distribution", icon="auto_fix_high", on_click=_run_synth).props("outline color=deep-purple dense no-caps")
 
@@ -314,6 +338,6 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         elif subtab_state["value"] == "leveler":
             leveler_panel.refresh()
 
-    opt_tabs.on_value_change(lambda e: (subtab_state.__setitem__("value", str(e.value)), refresh()))
+    opt_tabs.on_value_change(lambda e: (subtab_state.__setitem__("value", str(e.value)), ui.timer(0.05, refresh, once=True)))
 
     return refresh

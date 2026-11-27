@@ -919,10 +919,12 @@ def _build_suboctave_bank(
         f_curr = f_hi
 
     if len(breaks) == 1:
+        f_lo_flt = max(1e3, 0.9 * breaks[0][0])
+        f_hi_flt = max(f_lo_flt + 1e3, 1.1 * breaks[0][1])
         flt = ButterworthFilter(
             f"{bank_id}_flt",
-            f_low_hz=max(1e6, 0.9 * breaks[0][0]),
-            f_high_hz=1.1 * breaks[0][1],
+            f_low_hz=f_lo_flt,
+            f_high_hz=f_hi_flt,
             order=5,
             insertion_loss_db=1.5,
         )
@@ -930,10 +932,12 @@ def _build_suboctave_bank(
 
     branches: list[FilterBranch] = []
     for idx, (flo, fhi) in enumerate(breaks):
+        f_lo_flt = max(1e3, 0.92 * flo)
+        f_hi_flt = max(f_lo_flt + 1e3, 1.08 * fhi)
         flt = ButterworthFilter(
             f"{bank_id}_b{idx + 1}_bpf",
-            f_low_hz=max(1e6, 0.92 * flo),
-            f_high_hz=1.08 * fhi,
+            f_low_hz=f_lo_flt,
+            f_high_hz=f_hi_flt,
             order=5,
             insertion_loss_db=1.8,
         )

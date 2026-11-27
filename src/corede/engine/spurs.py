@@ -113,6 +113,7 @@ class SpurPlanResult(BaseModel):
     fixed_spur_sfdr_db: np.ndarray
     effective_sfdr_db: np.ndarray
     worst_inband_spur_dbc: float
+    evaluated_temp_c: float | None = None
     warnings: list[AuditWarning] = Field(default_factory=list)
 
 
@@ -612,6 +613,7 @@ def analyze_spurs(
         fixed_spur_sfdr_db=fixed_spur_sfdr_db,
         effective_sfdr_db=effective_sfdr_db,
         worst_inband_spur_dbc=float(worst_inband_dbc),
+        evaluated_temp_c=float(res.evaluated_temp_corners_c[0]),
         warnings=warnings,
     )
 

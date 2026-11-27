@@ -87,81 +87,38 @@ def test_v1_aegis_artifacts_load_and_replay_under_strict_schema() -> None:
         assert rep.reconciled is True, f"{cmp_path.name}: {rep.discrepancies}"
 
 
-def test_guided_pdr_cdr_report_on_aegis_rev2_and_new_blocker_scenario() -> None:
-    """Guided HTML report succeeds on Aegis-HB-DualSuperhet-Rev2 (.s2p) and aligns p_avail_s_dbm with max_blocker_dbm."""
-    rev2_path = AEGIS_DIR / "Aegis-HB-DualSuperhet-Rev2.corede.json"
-    doc = rf.load_design_document(rev2_path)
-    sess = WorkbenchSession()
-    slot = sess.open_document(doc, evaluate=True)
-    assert slot.last_record is not None
-    assert slot.last_cascade is not None
-    assert slot.last_resolved_chain is not None
-
-    html_doc = generate_pdr_cdr_report(
-        slot.last_resolved_chain,
-        np.asarray(slot.last_record.evaluated_grid_hz, dtype=float),
-        spec=slot.doc.requirements.spec,
-        conservatism=slot.doc.scenario.conservatism,
-        temp_c=slot.doc.scenario.temp_c,
-        temp_corners_c=slot.doc.scenario.temp_corners_c,
-        linearity_mode=slot.doc.scenario.linearity_mode or slot.doc.scenario.conservatism.linearity_mode,
-        p_avail_s_dbm=slot.doc.scenario.effective_p_avail_s_dbm,
-        cascade_result=slot.last_cascade,
-        coherence_result=slot.last_coherence,
-        adc_interface=slot.last_adc_res,
-        ladder_corner_c=slot.doc.reference_view.ladder_corner_c,
-        allow_alternate_phase3_scenarios=True,
-        max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
-        ref_freq_idx=slot.freq_idx,
-        shared_record=slot.last_record,
-    )
-    assert "<!DOCTYPE html>" in html_doc
-    assert "<svg" in html_doc
-    assert "Aegis-HB-DualSuperhet" in html_doc
-    assert '<script src="http' not in html_doc and '<link rel="stylesheet" href="http' not in html_doc
-
-    # Fresh EvaluationScenario with p_avail_s_dbm=None automatically tracks max_blocker_dbm=-15.0
-    scen_new = rf.EvaluationScenario(
+def test_guided_report_tracks_blocker_and_rejects_stale_temperature() -> None:
+    doc = rf.load_design_document(AEGIS_DIR / "Aegis-HB-DualSuperhet-Rev2.corede.json")
+    scenario = rf.EvaluationScenario(
+        freqs_hz=[7.4e9, 7.6e9, 7.8e9],
+        grid_mode="fixed",
         f_min_hz=7.4e9,
         f_max_hz=7.8e9,
         rbw_hz=2e3,
         rtbw_hz=400e6,
         max_blocker_dbm=-15.0,
     )
-    assert scen_new.effective_p_avail_s_dbm == -15.0
-    doc_new = doc.model_copy(update={"scenario": scen_new})
-    rec_new, casc_new, coh_new, adc_new, _ = rf.evaluate_design_with_details(doc_new, mode="guided")
-    assert rec_new.effective_conditions["p_avail_s_dbm"] == -15.0
-    html_new = generate_pdr_cdr_report(
-        rf.ArtifactMaterializer().resolve_chain_artifacts(doc_new.chain, doc_new.artifacts, doc_new.evidence_bindings).model_copy(
-            update={"rbw_hz": scen_new.rbw_hz, "rtbw_hz": scen_new.rtbw_hz, "snr_min_db": scen_new.snr_min_db}
-        ),
-        np.asarray(rec_new.evaluated_grid_hz, dtype=float),
-        spec=doc_new.requirements.spec,
-        conservatism=scen_new.conservatism,
-        temp_c=scen_new.temp_c,
-        temp_corners_c=scen_new.temp_corners_c,
-        linearity_mode=scen_new.linearity_mode or scen_new.conservatism.linearity_mode,
-        p_avail_s_dbm=scen_new.effective_p_avail_s_dbm,
-        cascade_result=casc_new,
-        coherence_result=coh_new,
-        adc_interface=adc_new,
-        allow_alternate_phase3_scenarios=True,
-        max_blocker_dbm=float(scen_new.max_blocker_dbm),
-        shared_record=rec_new,
-    )
-    assert "<!DOCTYPE html>" in html_new
+    session = WorkbenchSession()
+    slot = session.open_document(doc.model_copy(update={"scenario": scenario}), evaluate=True)
+    assert slot.last_record is not None
+    assert slot.last_cascade is not None and slot.last_resolved_chain is not None
+    assert scenario.effective_p_avail_s_dbm == -15.0
+    assert slot.last_record.effective_conditions["p_avail_s_dbm"] == -15.0
 
-    # Negative control: genuinely stale cascade_result (different temperature) must still raise ValueError
+    html_doc, _ = session.build_slot_report_html(slot.slot_id)
+    assert html_doc.startswith("<!DOCTYPE html>")
+    assert slot.last_record.full_short_id in html_doc
+    assert "<svg" in html_doc
+    assert '<script src="http' not in html_doc and '<link rel="stylesheet" href="http' not in html_doc
+
     with pytest.raises(ValueError, match="stale"):
         generate_pdr_cdr_report(
             slot.last_resolved_chain,
             np.asarray(slot.last_record.evaluated_grid_hz, dtype=float),
             spec=slot.doc.requirements.spec,
-            conservatism=slot.doc.scenario.conservatism,
-            temp_c=85.0,
             temp_corners_c=(85.0,),
-            p_avail_s_dbm=slot.doc.scenario.effective_p_avail_s_dbm,
+            p_avail_s_dbm=-15.0,
+            max_blocker_dbm=-15.0,
             cascade_result=slot.last_cascade,
             shared_record=slot.last_record,
         )

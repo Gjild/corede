@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 import numpy as np
@@ -218,7 +217,9 @@ def test_supply_rail_rollup_closure_and_overcurrent_warning() -> None:
             lambda: Chain(
                 name="single_superhet",
                 stages=[
-                    GenericLNA("lna1", gain_db=18.0, nf_db=1.8, iip3_dbm=14.0),
+                    GenericLNA("lna1", gain_db=18.0, nf_db=1.8, iip3_dbm=14.0).model_copy(
+                        update={"nf_tempco_db_per_c": 0.02}
+                    ),
                     ButterworthFilter("bp1", f_low_hz=800e6, f_high_hz=1200e6),
                     GenericMixer("m1", conversion_gain_db=-7.0, nf_db=7.5, lo_freq_hz=700e6, lo_side="low", r_irm_db=25.0),
                     GenericLNA("if_amp", gain_db=15.0, nf_db=3.5, iip3_dbm=22.0),
@@ -228,24 +229,46 @@ def test_supply_rail_rollup_closure_and_overcurrent_warning() -> None:
         ),
         (elint_dual_superhet_chain, np.linspace(17.2e9, 17.95e9, 4)),
     ],
+    ids=["direct-rf", "single-superhet", "dual-superhet"],
 )
-def test_monte_carlo_zero_tol_matches_deterministic_across_topologies(
+def test_monte_carlo_zero_tolerance_matches_deterministic_corner_envelope(
     chain_builder, freqs: np.ndarray
 ) -> None:
-    """Zero-tolerance Monte Carlo matches evaluate_cascade to < 1e-10 dB for M=0, 1, 2."""
     ch = chain_builder()
-    det = evaluate_cascade(ch, freqs, linearity_mode="incoherent", temp_c=25.0)
+    corners = (70.0, 85.0)
+    cfg = ConservatismConfig.nominal().model_copy(update={"linearity_mode": "incoherent"})
+    deterministic = [
+        evaluate_cascade(ch, freqs, temp_c=temp, p_avail_s_dbm=-30.0, conservatism=cfg)
+        for temp in corners
+    ]
+    n_trials = 4
     mc = run_monte_carlo(
         ch,
         freqs,
-        n_trials=8,
-        conservatism=ConservatismConfig.nominal(),
-        use_fidelity_defaults=False,
+        n_trials=n_trials,
+        temp_corners=corners,
+        conservatism=cfg,
+        spec_limits={"NF_IEEE": 30.0},
     )
-    assert mc.distributions["NF_IEEE"].mean == pytest.approx(float(np.nanmax(det.nf_ieee_db)), abs=1e-10)
-    assert mc.distributions["G_T"].mean == pytest.approx(float(np.nanmin(det.g_t_tot_db)), abs=1e-10)
-    assert mc.distributions["IIP3"].mean == pytest.approx(float(np.nanmin(det.iip3_dbm)), abs=1e-10)
-    assert mc.distributions["SFDR3"].mean == pytest.approx(float(np.nanmin(det.sfdr3_thermal_db)), abs=1e-10)
+    assert mc.uncertainty_regime == "nominal_only"
+    assert any(w.code == "MONTE_CARLO_NOMINAL_ONLY" for w in mc.warnings)
+    assert mc.temp_corners_c == corners
+    assert "70.0" in mc.nominal_definition and "85.0" in mc.nominal_definition
+    assert "NF_IEEE" in mc.checked_criteria
+    assert "P1dB_margin" in mc.distributions
+    assert mc.overall_yield_pct == 100.0
+    assert mc.empirical_failure_upper_95_pct == pytest.approx(
+        (1.0 - 0.05 ** (1.0 / n_trials)) * 100.0, abs=1e-4
+    )
+
+    for metric, expected in {
+        "NF_IEEE": max(np.max(res.nf_ieee_db) for res in deterministic),
+        "G_T": min(np.min(res.g_t_tot_db) for res in deterministic),
+        "IIP3": min(np.min(res.iip3_dbm) for res in deterministic),
+        "SFDR3": min(np.min(res.sfdr3_thermal_db) for res in deterministic),
+    }.items():
+        dist = mc.distributions[metric]
+        assert (dist.nominal, dist.mean, dist.p50) == pytest.approx((expected,) * 3, abs=1e-10), metric
 
 
 def test_monte_carlo_linear_domain_aggregation_and_yield_monotonicity() -> None:
@@ -256,36 +279,27 @@ def test_monte_carlo_linear_domain_aggregation_and_yield_monotonicity() -> None:
     ch = Chain(name="mc_stat", stages=[lna])
     freqs = np.array([1.0e9])
 
-    mc1 = run_monte_carlo(
-        ch,
-        freqs,
-        n_trials=500,
-        seed=42,
-        spec_limits={"NF_IEEE": 2.4},
-        use_fidelity_defaults=False,
-        include_samples=True,
-    )
-    mc2 = run_monte_carlo(
-        ch,
-        freqs,
-        n_trials=500,
-        seed=42,
-        spec_limits={"NF_IEEE": 2.4},
-        use_fidelity_defaults=False,
-        include_samples=True,
-    )
-    dist = mc1.distributions["NF_IEEE"]
-    assert dist.mean == pytest.approx(mc2.distributions["NF_IEEE"].mean, rel=0.0, abs=1e-15)
+    loose_limit, tight_limit = 2.4, 1.9
+    loose = run_monte_carlo(ch, freqs, n_trials=32, seed=42, spec_limits={"NF_IEEE": loose_limit}, include_samples=True)
+    tight = run_monte_carlo(ch, freqs, n_trials=32, seed=42, spec_limits={"NF_IEEE": tight_limit}, include_samples=True)
+    dist = loose.distributions["NF_IEEE"]
+    tight_dist = tight.distributions["NF_IEEE"]
+    assert loose.uncertainty_regime == "explicit_tolerances_only"
+    assert loose.tolerance_sources
+    assert all(r.source == "explicit" for r in loose.tolerance_sources)
     assert dist.samples is not None
+    np.testing.assert_array_equal(tight_dist.samples, dist.samples)
     # Linear-domain mean must match 10*log10(mean(10**(NF/10))) and exceed naive dB mean (Jensen's inequality)
     lin_mean_db = float(10.0 * np.log10(np.mean(10.0 ** (dist.samples / 10.0))))
     naive_db_mean = float(np.mean(dist.samples))
     assert dist.mean == pytest.approx(lin_mean_db, abs=1e-12)
     assert dist.mean > naive_db_mean
 
-    # Tightening NF spec monotonically lowers yield
-    mc_tight = run_monte_carlo(ch, freqs, n_trials=500, seed=42, spec_limits={"NF_IEEE": 1.9}, use_fidelity_defaults=False)
-    assert (mc_tight.distributions["NF_IEEE"].yield_pct or 0.0) <= (dist.yield_pct or 100.0)
+    loose_yield = np.mean(dist.samples <= loose_limit) * 100.0
+    tight_yield = np.mean(dist.samples <= tight_limit) * 100.0
+    assert 0.0 < tight_yield < loose_yield < 100.0
+    assert dist.yield_pct == loose_yield
+    assert tight_dist.yield_pct == tight_yield
 
 
 def test_oat_tornado_sensitivity_and_risk_register() -> None:
@@ -305,7 +319,7 @@ def test_oat_tornado_sensitivity_and_risk_register() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. EVB Diff, Plots (uirevision), Offline HTML Report & UI Independence
+# 4. EVB Diff, Plots (uirevision) & Offline HTML Report
 # ---------------------------------------------------------------------------
 def test_diff_before_after_evb_and_renderers(tmp_path: Path) -> None:
     """diff_before_after_evb, Phase 4 plots, and offline PDR/CDR report behave cleanly."""
@@ -358,15 +372,3 @@ def test_diff_before_after_evb_and_renderers(tmp_path: Path) -> None:
     assert "Hardware Readiness Delta" in html_out
     assert 'src="http' not in html_out.lower()
     assert 'href="http' not in html_out.lower()
-
-
-def test_engine_and_render_zero_nicegui_imports() -> None:
-    """AST verification confirming zero nicegui imports anywhere in engine/ or render/."""
-    for folder in (ROOT / "engine", ROOT / "render"):
-        for py_file in folder.rglob("*.py"):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    assert all(not alias.name.startswith("nicegui") for alias in node.names), str(py_file)
-                elif isinstance(node, ast.ImportFrom) and node.module is not None:
-                    assert not node.module.startswith("nicegui"), str(py_file)

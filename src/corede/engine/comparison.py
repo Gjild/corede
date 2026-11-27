@@ -14,22 +14,23 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from corede.engine.cascade import ADCInterfaceResult, CascadeResult
 from corede.engine.coherence import CoherenceResult
-from corede.engine.compare import ChainDiffResult, diff_chains
+from corede.engine.compare import ChainDiffResult, _assemble_chain_diff
 from corede.engine.compliance import ComplianceResult, ComplianceRow
 from corede.engine.document import (
     DesignDocument,
     DesignRequirements,
     EvaluationScenario,
-    json_restore,
     json_safe,
 )
 from corede.engine.evaluation import (
     MetricSeriesRecord,
     SharedEvaluationRecord,
+    _resolve_agc_eval_states,
+    _resolve_evaluation_chain,
     evaluate_design_with_details,
     resolve_evaluation_grid,
 )
-from corede.engine.evidence import ArtifactMaterializer, embed_chain_artifacts
+from corede.engine.evidence import embed_chain_artifacts
 from corede.engine.identity import get_solver_version
 
 _METRIC_REDUCTION: dict[str, Literal["max", "min", "point"]] = {
@@ -140,10 +141,8 @@ def _delta_unit(value_unit: str) -> str:
 def _worst_from_series(
     freqs: list[float],
     vals: list[float | None],
-    temps: list[float],
+    series: MetricSeriesRecord,
     reduction: Literal["max", "min", "point"],
-    *,
-    limiting_temp_override: float | None = None,
 ) -> tuple[float | None, float | None, float | None]:
     valid = [(f, v) for f, v in zip(freqs, vals) if v is not None and math.isfinite(float(v))]
     if not valid:
@@ -154,10 +153,14 @@ def _worst_from_series(
         f_w, v_w = max(valid, key=lambda item: float(item[1]))
     else:
         f_w, v_w = min(valid, key=lambda item: float(item[1]))
-    if limiting_temp_override is not None:
-        t_w: float | None = float(limiting_temp_override)
-    else:
-        t_w = float(temps[0]) if len(temps) == 1 else (float(max(temps)) if temps else None)
+    temps = series.evaluated_temps_c
+    t_w = temps[0] if len(temps) == 1 else None
+    point_temps = series.metadata.get("worst_corner_temp_c")
+    if isinstance(point_temps, list) and len(point_temps) == len(series.freqs_hz):
+        t_w = point_temps[series.freqs_hz.index(f_w)]
+    elif series.metric == "RF_DELAY_PHASE" and temps:
+        # The fixed RF delay has the same phase excursion at every evaluated corner.
+        t_w = max(temps)
     return float(v_w), float(f_w), t_w
 
 
@@ -177,6 +180,8 @@ def _condition_mismatch_reason(
         return f"Reference plane mismatch: '{ma.reference_plane}' vs '{mb.reference_plane}'."
     if ma.units != mb.units:
         return f"Units mismatch: '{ma.units}' vs '{mb.units}'."
+    if metric != "ADC_CLIPPING_HEADROOM" and set(ma.evaluated_temps_c) != set(mb.evaluated_temps_c):
+        return f"Evaluated temperature mismatch: {ma.evaluated_temps_c} vs {mb.evaluated_temps_c} °C."
     ca, cb = rec_a.effective_conditions, rec_b.effective_conditions
     bm_a = ca.get("blocker_eval_mode", "same_state")
     bm_b = cb.get("blocker_eval_mode", "same_state")
@@ -200,7 +205,7 @@ def _condition_mismatch_reason(
         if not math.isclose(float(ca.get("rtbw_hz", 0.0)), float(cb.get("rtbw_hz", 0.0)), rel_tol=1e-9):
             return f"RTBW mismatch: {ca.get('rtbw_hz')} Hz vs {cb.get('rtbw_hz')} Hz."
     elif metric == "ADC_CLIPPING_HEADROOM":
-        if ca.get("headroom_cw_blockers") != cb.get("headroom_cw_blockers"):
+        if json_safe(ca.get("headroom_cw_blockers")) != json_safe(cb.get("headroom_cw_blockers")):
             return "ADC headroom CW stimulus mismatch."
         if ca.get("headroom_barrage_psd_dbm_hz") != cb.get("headroom_barrage_psd_dbm_hz"):
             return "ADC headroom barrage PSD mismatch."
@@ -220,20 +225,8 @@ def _compare_metric_pair(
     mb = rec_b.metrics[metric]
     red = _METRIC_REDUCTION[metric]
 
-    wa, fa, ta = _worst_from_series(
-        ma.freqs_hz,
-        ma.values,
-        ma.evaluated_temps_c,
-        red,
-        limiting_temp_override=ma.metadata.get("limiting_temp_c"),
-    )
-    wb, fb, tb = _worst_from_series(
-        mb.freqs_hz,
-        mb.values,
-        mb.evaluated_temps_c,
-        red,
-        limiting_temp_override=mb.metadata.get("limiting_temp_c"),
-    )
+    wa, fa, ta = _worst_from_series(ma.freqs_hz, ma.values, ma, red)
+    wb, fb, tb = _worst_from_series(mb.freqs_hz, mb.values, mb, red)
 
     cond_err = _condition_mismatch_reason(metric, rec_a, rec_b, ma, mb) if strict_conditions else None
     if cond_err is not None:
@@ -332,12 +325,9 @@ def _compare_metric_pair(
     vals_b: list[float | None] = []
     deltas: list[float | None] = []
 
-    b_freqs = np.asarray(mb.freqs_hz, dtype=float)
+    values_by_freq_b = dict(zip(mb.freqs_hz, mb.values))
     for f_a, v_a in zip(ma.freqs_hz, ma.values):
-        matches = np.flatnonzero(np.isclose(b_freqs, f_a, rtol=1e-9, atol=1.0))
-        if matches.size == 0:
-            continue
-        v_b = mb.values[int(matches[0])]
+        v_b = values_by_freq_b.get(f_a)
         if v_a is None or v_b is None:
             continue
         common_f.append(float(f_a))
@@ -366,20 +356,8 @@ def _compare_metric_pair(
             delta_qualification="incomplete",
         )
 
-    c_wa, c_fa, c_ta = _worst_from_series(
-        common_f,
-        vals_a,
-        ma.evaluated_temps_c,
-        red,
-        limiting_temp_override=ma.metadata.get("limiting_temp_c"),
-    )
-    c_wb, c_fb, c_tb = _worst_from_series(
-        common_f,
-        vals_b,
-        mb.evaluated_temps_c,
-        red,
-        limiting_temp_override=mb.metadata.get("limiting_temp_c"),
-    )
+    c_wa, c_fa, c_ta = _worst_from_series(common_f, vals_a, ma, red)
+    c_wb, c_fb, c_tb = _worst_from_series(common_f, vals_b, mb, red)
     w_delta = float(c_wb - c_wa) if (c_wa is not None and c_wb is not None) else None
 
     return MetricComparison(
@@ -473,9 +451,26 @@ def compare_common_scenario_with_details(
     ChainDiffResult | None,
 ]:
     """Evaluate both designs on one shared grid and return (ComparisonRecord, details_a, details_b, chain_diff)."""
+    snap_a: DesignDocument | None = None
+    snap_b: DesignDocument | None = None
+    if embed_snapshots:
+        arts_a, binds_a, unres_a = embed_chain_artifacts(
+            doc_a.chain, existing_artifacts=doc_a.artifacts, existing_bindings=doc_a.evidence_bindings
+        )
+        arts_b, binds_b, unres_b = embed_chain_artifacts(
+            doc_b.chain, existing_artifacts=doc_b.artifacts, existing_bindings=doc_b.evidence_bindings
+        )
+        if unres_a or unres_b:
+            raise FileNotFoundError(
+                f"Cannot create replayable snapshot due to unresolved external assets: {unres_a + unres_b}"
+            )
+        snap_a = doc_a.model_copy(update={"artifacts": arts_a, "evidence_bindings": binds_a}, deep=True)
+        snap_b = doc_b.model_copy(update={"artifacts": arts_b, "evidence_bindings": binds_b}, deep=True)
+        doc_a, doc_b = snap_a, snap_b
+
     _, grid_a = resolve_evaluation_grid(doc_a.chain, common_scenario)
     _, grid_b = resolve_evaluation_grid(doc_b.chain, common_scenario)
-    shared_grid = np.unique(np.round(np.concatenate([grid_a, grid_b]), decimals=3))
+    shared_grid = np.union1d(grid_a, grid_b)
 
     det_a = evaluate_design_with_details(
         doc_a,
@@ -504,55 +499,38 @@ def compare_common_scenario_with_details(
     chain_diff_obj: ChainDiffResult | None = None
     same_lineage = doc_a.lineage_id == doc_b.lineage_id
     if same_lineage:
-        try:
-            mat = ArtifactMaterializer()
-            ch_a_mat = mat.resolve_chain_artifacts(doc_a.chain, doc_a.artifacts, doc_a.evidence_bindings)
-            ch_b_mat = mat.resolve_chain_artifacts(doc_b.chain, doc_b.artifacts, doc_b.evidence_bindings)
-            sd = diff_chains(
-                ch_a_mat,
-                ch_b_mat,
-                shared_grid,
-                max_blocker_dbm=common_scenario.max_blocker_dbm,
-                conservatism=common_scenario.conservatism,
-            )
-            chain_diff_obj = sd
-            stage_diff_payload = {
-                "added_ids": sd.added_ids,
-                "removed_ids": sd.removed_ids,
-                "bypassed_ids": sd.bypassed_ids,
-                "reordered_ids": sd.reordered_ids,
-                "modified_ids": sd.modified_ids,
-            }
-        except Exception:
-            stage_diff_payload = None
-            chain_diff_obj = None
-
-    snap_a: DesignDocument | None = None
-    snap_b: DesignDocument | None = None
-    if embed_snapshots:
-        arts_a, binds_a, unres_a = embed_chain_artifacts(
-            doc_a.chain, existing_artifacts=doc_a.artifacts, existing_bindings=doc_a.evidence_bindings
+        eval_chain_a = _resolve_evaluation_chain(doc_a, common_scenario)
+        eval_chain_b = _resolve_evaluation_chain(doc_b, common_scenario)
+        sens_chain_a, *_ = _resolve_agc_eval_states(doc_a, eval_chain_a, common_scenario)
+        sens_chain_b, *_ = _resolve_agc_eval_states(doc_b, eval_chain_b, common_scenario)
+        sd = _assemble_chain_diff(
+            sens_chain_a,
+            sens_chain_b,
+            shared_grid,
+            det_a[1],
+            det_b[1],
+            ref_freq_idx=0,
+            max_blocker_dbm=common_scenario.effective_p_avail_s_dbm,
         )
-        arts_b, binds_b, unres_b = embed_chain_artifacts(
-            doc_b.chain, existing_artifacts=doc_b.artifacts, existing_bindings=doc_b.evidence_bindings
-        )
-        if unres_a or unres_b:
-            raise FileNotFoundError(
-                f"Cannot create replayable snapshot due to unresolved external assets: {unres_a + unres_b}"
-            )
-        snap_a = doc_a.model_copy(update={"artifacts": arts_a, "evidence_bindings": binds_a}, deep=True)
-        snap_b = doc_b.model_copy(update={"artifacts": arts_b, "evidence_bindings": binds_b}, deep=True)
+        chain_diff_obj = sd
+        stage_diff_payload = {
+            "added_ids": sd.added_ids,
+            "removed_ids": sd.removed_ids,
+            "bypassed_ids": sd.bypassed_ids,
+            "reordered_ids": sd.reordered_ids,
+            "modified_ids": sd.modified_ids,
+        }
 
     cmp_rec = ComparisonRecord(
         mode="common_scenario",
         replay_capability="replayable" if (snap_a is not None and snap_b is not None) else "inspection_only",
         design_a_id=rec_a.design_id,
         design_a_name=rec_a.design_name,
-        content_revision_a=snap_a.content_revision if snap_a is not None else doc_a.content_revision,
+        content_revision_a=rec_a.content_revision,
         full_evaluation_id_a=rec_a.full_evaluation_id,
         design_b_id=rec_b.design_id,
         design_b_name=rec_b.design_name,
-        content_revision_b=snap_b.content_revision if snap_b is not None else doc_b.content_revision,
+        content_revision_b=rec_b.content_revision,
         full_evaluation_id_b=rec_b.full_evaluation_id,
         effective_conditions_a=dict(rec_a.effective_conditions),
         effective_conditions_b=dict(rec_b.effective_conditions),
@@ -628,20 +606,41 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
             f"got {orig.snapshot_b.content_revision[:12]}."
         )
 
-    replayed = compare_common_scenario(
-        orig.snapshot_a,
-        orig.snapshot_b,
-        common_scenario=orig.common_scenario,
-        governing_targets=orig.governing_targets,
-        decision_note=orig.decision_note,
-        embed_snapshots=True,
-    )
+    mode_a = orig.effective_conditions_a.get("evaluation_mode")
+    mode_b = orig.effective_conditions_b.get("evaluation_mode")
+    if mode_a != mode_b or mode_a not in (None, "guided", "legacy"):
+        raise ValueError("Replayable ComparisonRecord has inconsistent or unsupported evaluation modes.")
+    def _run(mode: Literal["guided", "legacy"]) -> ComparisonRecord:
+        return compare_common_scenario(
+            orig.snapshot_a,
+            orig.snapshot_b,
+            common_scenario=orig.common_scenario,
+            governing_targets=orig.governing_targets,
+            decision_note=orig.decision_note,
+            embed_snapshots=True,
+            mode=mode,
+        )
 
+    replayed = _run(mode_a or "guided")
     cur_ver = get_solver_version()
     ver_changed = cur_ver != orig.solver_version
     if ver_changed:
         discrepancies.append(f"Solver version changed: recorded={orig.solver_version}, replay={cur_ver}.")
+    elif mode_a is None:
+        recorded_ids = (orig.full_evaluation_id_a, orig.full_evaluation_id_b)
+        if recorded_ids != (replayed.full_evaluation_id_a, replayed.full_evaluation_id_b):
+            # Older exports did not record the mode. Their evaluation IDs include it.
+            legacy = _run("legacy")
+            if recorded_ids == (legacy.full_evaluation_id_a, legacy.full_evaluation_id_b):
+                replayed = legacy
+    else:
+        if orig.full_evaluation_id_a != replayed.full_evaluation_id_a:
+            discrepancies.append("Candidate A full evaluation ID mismatch.")
+        if orig.full_evaluation_id_b != replayed.full_evaluation_id_b:
+            discrepancies.append("Candidate B full evaluation ID mismatch.")
 
+    for m_name in sorted(replayed.metrics.keys() - orig.metrics.keys()):
+        discrepancies.append(f"Metric '{m_name}' missing from recorded comparison.")
     for m_name, m_orig in orig.metrics.items():
         m_rep = replayed.metrics.get(m_name)
         if m_rep is None:
@@ -651,6 +650,9 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
             discrepancies.append(
                 f"Metric '{m_name}' delta_available mismatch: {m_orig.delta_available} vs {m_rep.delta_available}."
             )
+        for field in ("metric", "units_value", "units_delta", "reference_plane", "channel_pair", "reduction_kind"):
+            if getattr(m_orig, field) != getattr(m_rep, field):
+                discrepancies.append(f"Metric '{m_name}' {field} mismatch.")
         if not _float_match(m_orig.worst_a, m_rep.worst_a):
             discrepancies.append(f"Metric '{m_name}' worst_a mismatch: {m_orig.worst_a} vs {m_rep.worst_a}.")
         if not _float_match(m_orig.worst_b, m_rep.worst_b):
@@ -690,6 +692,11 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
         ("B", orig.target_rows_b, replayed.target_rows_b),
     ):
         map_r = {r.metric: r for r in rows_r}
+        recorded_metrics = {r.metric for r in rows_o}
+        if len(recorded_metrics) != len(rows_o):
+            discrepancies.append(f"Candidate {label} has duplicate recorded target rows.")
+        for metric in sorted(map_r.keys() - recorded_metrics):
+            discrepancies.append(f"Target row {label}.{metric} missing from recorded comparison.")
         for ro in rows_o:
             rr = map_r.get(ro.metric)
             if rr is None:
@@ -709,6 +716,11 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
                 discrepancies.append(f"Target {label}.{ro.metric} evidence qualification/status mismatch.")
             if ro.evaluated_conditions != rr.evaluated_conditions:
                 discrepancies.append(f"Target {label}.{ro.metric} evaluated_conditions mismatch.")
+            if not _float_match(ro.limit, rr.limit) or ro.operator != rr.operator:
+                discrepancies.append(f"Target {label}.{ro.metric} limit mismatch.")
+            for field in ("extrapolated", "partial_freq_coverage", "partial_temp_coverage", "condition_mismatch"):
+                if getattr(ro, field) != getattr(rr, field):
+                    discrepancies.append(f"Target {label}.{ro.metric} {field} mismatch.")
 
     reconciled = len(discrepancies) == 0
     return ReplayVerificationResult(

@@ -40,12 +40,15 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             return
         audit = sl.doc.effective_audit_settings
         if not session.is_domain_fresh(sl.slot_id, "signoff"):
+            error = ctx.on_ensure_domain_async(sl.slot_id, "signoff")
             with ui.row().classes("items-center gap-2 py-3"):
-                ui.spinner(size="sm")
-                ui.label("Computing Sign-Off audits (Spurs, LPI, Tornado, Monte Carlo)...").classes(
-                    "text-xs text-slate-600"
-                )
-            ctx.on_ensure_domain_async(sl.slot_id, "signoff")
+                if error is None:
+                    ui.spinner(size="sm")
+                    ui.label("Computing Sign-Off audits (Spurs, LPI, Tornado, Monte Carlo)...").classes(
+                        "text-xs text-slate-600"
+                    )
+                else:
+                    ui.label(error).classes("text-xs text-red-700")
             return
         caches = sl.domain_caches
         comp = caches.signoff_compliance

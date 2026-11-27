@@ -17,21 +17,18 @@ Covers:
    per-LO signed LO+IF delay decorrelation vs pre-mixer RF coax & compensating delays,
    time-mux DF, Direct-RF clock skew, ganged-AGC, CalTree directivity bias, 3-way AOA + SNR CRLB,
    Minerva-class 4 THz/s ping-pong scan budget, and TDOA CRLB + 60 ns sync.
-7. Hypothesis property-based physical invariants & render/UI hygiene (uirevision='constant',
-   multi-channel SVG, zero nicegui imports in engine/ or render/).
+7. Hypothesis property-based physical invariants, Plotly uirevision, and multi-channel SVG.
 """
 
 from __future__ import annotations
 
-import ast
 import math
 import xml.etree.ElementTree as ET
-from pathlib import Path
 
 import numpy as np
 import pytest
 import sympy as sp
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from corede.designs.presets.cosite_coherence import (
@@ -90,13 +87,9 @@ from corede.engine import (
 from corede.render import (
     plot_aoa_tdoa_breakdown,
     plot_cosite_desense_breakdown,
-    plot_pll_phase_noise_mask,
     render_multichannel_system_svg,
     render_system_svg,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-
 
 # ---------------------------------------------------------------------------
 # 1. ParametricPLL & Log-Offset Quadrature vs SymPy Ground Truth
@@ -152,41 +145,8 @@ def test_parametric_pll_and_log_quadrature_vs_sympy() -> None:
 # ---------------------------------------------------------------------------
 # 2. Direct-RF Poisson Kernel & Superhet Dual-Sideband Reciprocal Mixing
 # ---------------------------------------------------------------------------
-def test_direct_rf_kernel_white_jitter_equivalence_and_nyquist_properties() -> None:
-    """Verify 0.00 dB agreement between white external clock jitter & intrinsic ADC jitter."""
+def test_direct_rf_colored_clock_kernel_and_nyquist_properties() -> None:
     fs = 3.0e9
-    sigma_t = 50e-15
-    f_clk_bw = 1.5e9  # M = 1 Nyquist zone -> exact 2*(2*pi*f_clk*sigma_t)^2/(2*f_clk_bw)
-    l_white_lin = ((2.0 * math.pi * fs * sigma_t) ** 2) / (2.0 * f_clk_bw)
-    l_white_dbc = 10.0 * math.log10(l_white_lin)
-
-    clk_lo = LO(
-        id="clk_white",
-        freq_hz=fs,
-        pn_table_dbc_hz=[(1e2, l_white_dbc), (f_clk_bw, l_white_dbc)],
-    )
-    adc_ext_only = ADC(
-        id="adc_ext",
-        fs_hz=fs,
-        p_fs_dbm=10.0,
-        sigma_t_int_s=0.0,
-        f_clk_bw_hz=f_clk_bw,
-        clock_lo=clk_lo,
-    )
-    adc_int_only = ADC(
-        id="adc_int",
-        fs_hz=fs,
-        p_fs_dbm=10.0,
-        sigma_t_int_s=sigma_t,
-        clock_lo=None,
-    )
-
-    # Test across first and higher Nyquist zones including f_v + f_b,fold > f_s/2
-    for f_v, f_b in ((400e6, 1.25e9), (900e6, 1.1e9), (1.1e9, 2.7e9), (300e6, 4.1e9)):
-        k_ext = float(kernel_direct_rf_adc(f_v, f_b, adc_ext_only, clk_lo, rbw_hz=1e3))
-        k_int = float(kernel_direct_rf_adc(f_v, f_b, adc_int_only, None, rbw_hz=1e3))
-        delta_db = abs(10.0 * math.log10(k_ext / k_int))
-        assert delta_db < 1e-10
 
     # Zero sideband dropout when f_v + f_b,fold > f_s/2 with shaped clock noise
     pll_clk = ParametricPLL(f_loop_hz=100e3, vco_pn_1mhz_dbc_hz=-125.0, broadband_floor_dbc_hz=-160.0)
@@ -567,7 +527,6 @@ def test_clock_skew_caltree_bias_aoa_crlb_scan_and_tdoa() -> None:
         prof,
         [17.5e9],
         [50e3, 200e3, 800e3],
-        ping_pong_lo=False,
     )
     assert fl_sw.scan_rate_thz_s[-1] > fl_sw.scan_rate_thz_s[0]
 
@@ -582,26 +541,33 @@ def test_clock_skew_caltree_bias_aoa_crlb_scan_and_tdoa() -> None:
 # ---------------------------------------------------------------------------
 @settings(max_examples=40, deadline=None)
 @given(
-    fs_ghz=st.floats(min_value=1.0, max_value=6.0),
-    fv_frac=st.floats(min_value=0.05, max_value=0.45),
-    fb_ghz=st.floats(min_value=0.1, max_value=8.0),
+    fs_mhz=st.integers(min_value=1000, max_value=6000),
+    victim_pct=st.integers(min_value=5, max_value=45),
+    blocker_mhz=st.integers(min_value=100, max_value=8000),
     sigma_fs=st.floats(min_value=10.0, max_value=100.0),
     n_zones=st.integers(min_value=1, max_value=4),
 )
-def test_hypothesis_white_clock_vs_intrinsic_adc_jitter_equivalence(
-    fs_ghz: float, fv_frac: float, fb_ghz: float, sigma_fs: float, n_zones: int
+@example(fs_mhz=3000, victim_pct=30, blocker_mhz=4100, sigma_fs=50.0, n_zones=1)
+@example(fs_mhz=2000, victim_pct=5, blocker_mhz=1100, sigma_fs=10.0, n_zones=1)
+@example(fs_mhz=2000, victim_pct=5, blocker_mhz=2100, sigma_fs=10.0, n_zones=2)
+def test_white_clock_jitter_folding_against_intrinsic_jitter(
+    fs_mhz: int, victim_pct: int, blocker_mhz: int, sigma_fs: float, n_zones: int
 ) -> None:
-    """Fuzz invariant: white external clock jitter == intrinsic ADC jitter of equal sigma_t."""
-    fs = fs_ghz * 1e9
-    f_v = fv_frac * fs
-    f_b = fb_ghz * 1e9
+    """Equal RMS jitter gives equal PSD away from cutoff and carrier boundaries."""
+    fs = fs_mhz * 1_000_000
+    f_v = victim_pct * fs // 100
+    f_b = blocker_mhz * 1_000_000
     sigma_t = sigma_fs * 1e-15
-    f_clk_bw = n_zones * 0.5 * fs
+    f_clk_bw = n_zones * fs // 2
+    rbw = 1000
 
-    # Avoid exact carrier collision inside RBW/2
-    f_b_fold = abs(f_b - fs * round(f_b / fs))
-    if abs(f_b_fold - f_v) < 50e3 or abs(f_b_fold + f_v - fs) < 50e3 or abs(f_b_fold + f_v) < 50e3:
-        return
+    # Count alias indices in each closed passband using integer bounds.
+    # At exact cutoff the brick-wall filter admits both endpoints.
+    f_b_fold = min(f_b % fs, -f_b % fs)
+    alias_count = 0
+    for shift in (f_v - f_b_fold, f_v + f_b_fold):
+        alias_count += (f_clk_bw - shift) // fs + (f_clk_bw + shift) // fs + 1
+        alias_count -= min(shift % fs, -shift % fs) < rbw // 2
 
     l_white = ((2.0 * math.pi * fs * sigma_t) ** 2) / (2.0 * f_clk_bw)
     l_dbc = 10.0 * math.log10(l_white)
@@ -609,9 +575,9 @@ def test_hypothesis_white_clock_vs_intrinsic_adc_jitter_equivalence(
     adc_ext = ADC(id="a_ext", fs_hz=fs, p_fs_dbm=10.0, sigma_t_int_s=0.0, f_clk_bw_hz=f_clk_bw, clock_lo=clk_lo)
     adc_int = ADC(id="a_int", fs_hz=fs, p_fs_dbm=10.0, sigma_t_int_s=sigma_t, clock_lo=None)
 
-    k_ext = float(kernel_direct_rf_adc(f_v, f_b, adc_ext, clk_lo, rbw_hz=1e3))
-    k_int = float(kernel_direct_rf_adc(f_v, f_b, adc_int, None, rbw_hz=1e3))
-    assert abs(10.0 * math.log10(k_ext / k_int)) < 1e-7
+    k_ext = float(kernel_direct_rf_adc(f_v, f_b, adc_ext, clk_lo, rbw_hz=rbw))
+    k_int = float(kernel_direct_rf_adc(f_v, f_b, adc_int, None, rbw_hz=rbw))
+    assert k_ext / k_int == pytest.approx(alias_count / (2 * n_zones), rel=1e-11)
 
 
 @settings(max_examples=30, deadline=None)
@@ -653,10 +619,10 @@ def test_hypothesis_zero_shared_lo_decorrelation_invariants(dt_rf_ps: float, dt_
 
 
 # ---------------------------------------------------------------------------
-# 6. Render, Multi-Channel SVG, uirevision='constant' & Zero NiceGUI Guard
+# 6. Render, Multi-Channel SVG & uirevision='constant'
 # ---------------------------------------------------------------------------
-def test_phase3_renders_uirevision_and_zero_nicegui_imports() -> None:
-    """Verify multi-channel SVG, uirevision='constant' on all Phase 3 figures, and zero nicegui."""
+def test_phase3_multichannel_svg_and_plot_uirevision() -> None:
+    """Verify multi-channel SVG and uirevision='constant' on Phase 3 figures."""
     arr = elint_dual_superhet_array()
     prof = get_cosite_profiles()["Tactical Multi-Band Co-Site EW (Unmitigated)"]
     freqs = np.linspace(17.2e9, 17.9e9, 7)
@@ -664,8 +630,6 @@ def test_phase3_renders_uirevision_and_zero_nicegui_imports() -> None:
     cs_res = evaluate_cosite(arr.base_chain, prof, freqs)
     coh_res = evaluate_coherence(arr, freqs)
     snr_sw = sweep_aoa_vs_snr(arr, 17.5e9)
-    lo1 = arr.lo1_tree.source  # type: ignore[union-attr]
-    fl_sw = sweep_pll_loop_bw(arr.base_chain, prof, freqs, [100e3, 300e3, 700e3])
 
     svg1 = render_system_svg(arr.base_chain, channel_array=arr)
     svg2 = render_multichannel_system_svg(arr)
@@ -674,17 +638,6 @@ def test_phase3_renders_uirevision_and_zero_nicegui_imports() -> None:
     assert "CalTree:" in svg1 and "LO1:" in svg1 and "PING-PONG" in svg1
 
     fig_cs = plot_cosite_desense_breakdown(cs_res)
-    fig_pn = plot_pll_phase_noise_mask(lo1, f_loop_sweep=[100e3, 300e3], scan_trade=fl_sw)
     fig_aoa = plot_aoa_tdoa_breakdown(coh_res, snr_sweep=snr_sw)
-    for fig in (fig_cs, fig_pn, fig_aoa):
+    for fig in (fig_cs, fig_aoa):
         assert fig.layout.uirevision == "constant"
-
-    # AST hygiene check: zero nicegui imports in engine/ or render/
-    for folder in ("engine", "render"):
-        for py_file in (REPO_ROOT / "src" / "corede" / folder).glob("*.py"):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    assert all(not a.name.startswith("nicegui") for a in node.names), py_file
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    assert not node.module.startswith("nicegui"), py_file

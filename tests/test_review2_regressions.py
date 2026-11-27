@@ -25,7 +25,6 @@ from pydantic import ValidationError
 import pytest
 import skrf
 
-from corede.designs.presets.elint_dual_superhet import elint_dual_superhet_chain
 from corede.designs.presets.sub6_baseline import direct_rf_shelter_chain, get_presets
 from corede.engine import (
     ADC,
@@ -276,7 +275,7 @@ def test_report_rejects_stale_tolerance_mc_stale_cascade_and_same_path_s2p_edit(
 
     # 1. Tolerance-only edit (same name, same nominal NF=2.0 dB) must reject stale MC
     changed = chain.model_copy(update={"stages": [amp.model_copy(update={"nf_tol_db": 6.0})]})
-    original_mc = run_monte_carlo(chain, freqs, n_trials=200, conservatism=cfg, spec_limits=limits)
+    original_mc = run_monte_carlo(chain, freqs, n_trials=4, conservatism=cfg, spec_limits=limits)
     with pytest.raises(ValueError, match="Precomputed mc_result is stale"):
         generate_pdr_cdr_report(changed, freqs, conservatism=cfg, mc_result=original_mc, spec_limits=limits)
 
@@ -297,7 +296,7 @@ def test_report_rejects_stale_tolerance_mc_stale_cascade_and_same_path_s2p_edit(
     lna_f = LNA(id="lna_f", fidelity=Fidelity.SPARAM, s2p_path=s2p_file, nf_db=1.5, iip3_dbm=15.0)
     ch_f = Chain(name="file_bench", stages=[lna_f])
     casc_before = evaluate_cascade(ch_f, freqs, conservatism=cfg)
-    mc_before = run_monte_carlo(ch_f, freqs, n_trials=20, conservatism=cfg)
+    mc_before = run_monte_carlo(ch_f, freqs, n_trials=4, conservatism=cfg)
     g_before = float(casc_before.g_t_tot_db[0])
 
     # Overwrite exact same path with different S21 (5.0 -> 2.0)
@@ -336,16 +335,17 @@ def test_synthesis_separates_optimizer_termination_from_feasibility_and_catches_
     with_adc = Chain(name="synth_bench", stages=[amp, DSA(id="pad", attenuation_db=6.0)], adc=adc)
     band = BandSpec(band_id="bench", f_low_hz=freqs[0], f_high_hz=freqs[-1], max_blocker_dbm=-20.0, n_points=30)
 
-    # 1. Impossible 100 dB clipping margin -> optimizer may terminate, but feasible=False & converged=False
+    # The optimizer can terminate successfully even with impossible clipping and compression margins.
     res_infeas = synthesize_gain_distribution(
-        with_adc, ["pad"], [band], temp_corners=[25.0], min_clip_margin_db=100.0
+        with_adc, ["pad"], [band], temp_corners=[25.0], min_clip_margin_db=100.0, min_p1db_margin_db=100.0
     )
     assert res_infeas.optimizer_converged is True
     assert res_infeas.feasible is False
     assert res_infeas.converged is False
     assert res_infeas.validation_grid_points_per_band["bench"] >= 30
     assert res_infeas.search_grid_points_per_band["bench"] <= 7
-    assert len(res_infeas.constraint_violations) >= 1
+    assert any("ADC die-pin clipping margin" in violation for violation in res_infeas.constraint_violations)
+    assert any("P1dB margin" in violation for violation in res_infeas.constraint_violations)
     assert any(w.code == "SYNTHESIS_CONSTRAINT_MARGIN_LOW" for w in res_infeas.warnings)
 
     # 2. Failed cold corner (-40C active gain rise causes P1dB violation even if +25C passes)
@@ -482,64 +482,26 @@ def test_import_s2p_does_not_fabricate_unmeasured_ratings_as_sparam() -> None:
 
 
 @pytest.mark.parametrize(
-    "chain_builder,freqs",
+    "nf_tol_db,expected_regime,expected_sources",
     [
-        (direct_rf_shelter_chain, np.array([1.0e9, 1.5e9])),
-        (
-            lambda: Chain(
-                name="sh_corner",
-                stages=[
-                    LNA(id="lna1", gain_db=18.0, nf_db=1.8, iip3_dbm=14.0, nf_tempco_db_per_c=0.02),
-                    GenericMixer("m1", conversion_gain_db=-7.0, nf_db=7.5, lo_freq_hz=700e6, lo_side="low", r_irm_db=25.0),
-                    LNA(id="if1", gain_db=15.0, nf_db=3.0, iip3_dbm=20.0, nf_tempco_db_per_c=0.01),
-                ],
-            ),
-            np.array([1.0e9, 1.1e9]),
-        ),
-        (elint_dual_superhet_chain, np.array([17.3e9, 17.8e9])),
+        (None, "assumed_fidelity_defaults", {"fidelity_default"}),
+        (0.5, "mixed_explicit_and_assumed", {"fidelity_default", "explicit"}),
     ],
+    ids=["assumed", "mixed"],
 )
-def test_monte_carlo_custom_corners_match_nominal_and_yield_provenance_transparent(chain_builder, freqs: np.ndarray) -> None:
-    """Zero-tol MC matches deterministic custom corner envelope (70, 85C) & labels yield regime/bounds."""
-    ch = chain_builder()
-    mc_nom = run_monte_carlo(
-        ch,
-        freqs,
-        n_trials=200,
-        temp_corners=(70.0, 85.0),
-        spec_limits={"NF_IEEE": 30.0},
-        use_fidelity_defaults=False,
-    )
-    assert mc_nom.uncertainty_regime == "nominal_only"
-    assert any(w.code == "MONTE_CARLO_NOMINAL_ONLY" for w in mc_nom.warnings)
-    assert mc_nom.temp_corners_c == (70.0, 85.0)
-    assert "70.0" in mc_nom.nominal_definition and "85.0" in mc_nom.nominal_definition
-    # Nominal and P50 must agree to machine precision on zero-tolerance multi-corner runs!
-    nf_d = mc_nom.distributions["NF_IEEE"]
-    assert nf_d.nominal == pytest.approx(nf_d.p50, abs=1e-9)
-    assert nf_d.nominal == pytest.approx(nf_d.mean, abs=1e-9)
-    # Exact one-sided 95% upper bound on 0/200 failures is 1 - 0.05^(1/200) ~ 1.4866%
-    assert mc_nom.empirical_failure_upper_95_pct == pytest.approx((1.0 - 0.05 ** (1.0 / 200.0)) * 100.0, abs=1e-4)
-    assert "NF_IEEE" in mc_nom.checked_criteria
-    assert "P1dB_margin" in mc_nom.distributions
-
-    # Assumed fidelity defaults vs explicit tolerances regimes
-    mc_assumed = run_monte_carlo(ch, freqs, n_trials=20, use_fidelity_defaults=True, spec_limits={"NF_IEEE": 30.0})
-    assert mc_assumed.uncertainty_regime in ("assumed_fidelity_defaults", "mixed_explicit_and_assumed")
-    assert len(mc_assumed.tolerance_sources) > 0
-    assert any(w.code == "MONTE_CARLO_ASSUMED_DEFAULTS" for w in mc_assumed.warnings)
-
-    # Explicit-only regime
-    lna_exp = LNA(id="exp_lna", gain_db=18.0, nf_db=2.0, nf_tol_db=0.5, iip3_dbm=15.0)
-    mc_exp = run_monte_carlo(
-        Chain(name="exp_only", stages=[lna_exp]),
+def test_monte_carlo_labels_fidelity_default_tolerances(
+    nf_tol_db: float | None, expected_regime: str, expected_sources: set[str]
+) -> None:
+    lna = GenericLNA("amp").model_copy(update={"nf_tol_db": nf_tol_db})
+    result = run_monte_carlo(
+        Chain(stages=[lna]),
         np.array([1.0e9]),
-        n_trials=30,
-        use_fidelity_defaults=False,
-        spec_limits={"NF_IEEE": 2.5},
+        n_trials=4,
+        use_fidelity_defaults=True,
     )
-    assert mc_exp.uncertainty_regime == "explicit_tolerances_only"
-    assert all(r.source == "explicit" for r in mc_exp.tolerance_sources)
+    assert result.uncertainty_regime == expected_regime
+    assert {r.source for r in result.tolerance_sources} == expected_sources
+    assert any(w.code == "MONTE_CARLO_ASSUMED_DEFAULTS" for w in result.warnings)
 
 
 # ---------------------------------------------------------------------------

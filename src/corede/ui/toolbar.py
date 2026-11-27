@@ -14,6 +14,7 @@ from nicegui import ui
 from corede.designs.presets.elint_dual_superhet import get_elint_presets
 from corede.designs.presets.sub6_baseline import get_presets
 from corede.engine import ConservatismConfig
+from corede.engine.identity import resolve_eval_temp_corners
 from corede.ui.session import OpenDesignSlot, WorkbenchSession
 from corede.ui.workspace_io import WorkspaceDirManager
 
@@ -33,7 +34,7 @@ class WorkbenchUIContext:
     # Callbacks wired by app.py
     on_activate_slot: Callable[[str, bool], None] = lambda sid, ev: None
     on_slot_mutated: Callable[[str], None] = lambda sid: None
-    on_ensure_domain_async: Callable[[str, str], None] = lambda sid, dom: None
+    on_ensure_domain_async: Callable[[str, str], str | None] = lambda sid, dom: None
     on_refresh_display: Callable[[], None] = lambda: None
     on_open_new_design: Callable[[], None] = lambda: None
     on_open_file_dialog: Callable[[], None] = lambda: None
@@ -182,12 +183,12 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         c_mode = _corner_mode_for_slot(sl)
         t_casc = (
             sl.last_cascade.evaluated_temp_corners_c
-            if sl.last_cascade is not None
-            else (scen.temp_corners_c or (float(scen.temp_c or 25.0),))
+            if sl.last_cascade is not None and not sl.result_stale
+            else resolve_eval_temp_corners(scen.temp_c, scen.conservatism, scen.temp_corners_c or None)
         )
         t_coh = (
             sl.last_coherence.evaluated_temp_corners_c
-            if sl.last_coherence is not None
+            if sl.last_coherence is not None and not sl.result_stale
             else (scen.coherence_temp_corners_c or t_casc)
         )
         freqs = (

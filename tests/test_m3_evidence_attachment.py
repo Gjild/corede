@@ -286,12 +286,19 @@ def test_relink_missing_legacy_asset(tmp_path: Path) -> None:
     """Relinking a missing external .s2p asset restores evaluation cleanly."""
     doc = _make_base_doc()
     missing_path = tmp_path / "missing_lna.s2p"
+    s2p_bytes = (_FIXTURES / "lna_v1_full_noise.s2p").read_bytes()
+    missing_path.write_bytes(s2p_bytes)
     lna = doc.chain.stages[0].model_copy(update={"fidelity": rf.Fidelity.SPARAM, "s2p_path": missing_path})
-    broken_doc = doc.model_copy(update={"chain": rf.replace_stage_preserving_id(doc.chain, "lna1", lna)})
+    legacy_chain = rf.replace_stage_preserving_id(doc.chain, "lna1", lna)
+    sidecar = rf.export_chain_sidecar_json(legacy_chain, eval_conditions={"freqs_hz": doc.scenario.freqs_hz})
+    missing_path.unlink()
+    broken_doc, _ = rf.import_legacy_chain_sidecar(sidecar)
+    _, _, unresolved = rf.embed_chain_artifacts(broken_doc.chain)
+    assert any(missing_path.name in path for path in unresolved)
     with pytest.raises(FileNotFoundError):
         rf.evaluate_design(broken_doc)
 
-    s2p_bytes = (_FIXTURES / "lna_v1_full_noise.s2p").read_bytes()
     relinked = rf.relink_stage_artifact(broken_doc, "lna1", "s2p_path", s2p_bytes, "lna_v1_full_noise.s2p")
+    assert len(relinked.artifacts) == len(relinked.evidence_bindings) == 1
     rec = rf.evaluate_design(relinked)
     assert rec.metrics["G_T"].evidence_qualification == "supported"

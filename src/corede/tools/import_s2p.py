@@ -449,12 +449,17 @@ def write_cots_yaml(
     """Serialize a validated RFNode to clean YAML under parts/cots/."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     payload = node.model_dump(mode="json", exclude={"s_params"}, exclude_none=True)
-    if node.s2p_path is not None:
+
+    def _output_relative(path: Path) -> str:
         try:
-            rel = os.path.relpath(node.s2p_path.resolve(), output_path.parent.resolve())
-            payload["s2p_path"] = Path(rel).as_posix()
+            return Path(os.path.relpath(path.resolve(), output_path.parent.resolve())).as_posix()
         except ValueError:
-            payload["s2p_path"] = node.s2p_path.as_posix()
+            return path.resolve().as_posix()
+
+    if node.s2p_path is not None:
+        payload["s2p_path"] = _output_relative(node.s2p_path)
+    if node.state_s2p_paths is not None:
+        payload["state_s2p_paths"] = {state: _output_relative(path) for state, path in node.state_s2p_paths.items()}
     if extra_metadata:
         payload.update(extra_metadata)
     output_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
@@ -494,9 +499,9 @@ def _format_report(report: S2PInspectionReport) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
     """CLI entrypoint for inspecting .s2p files and writing parts/cots/<part>.yaml."""
-    parser = argparse.ArgumentParser(description="Inspect vendor .s2p files and emit validated COTS YAML.")
+    parser = argparse.ArgumentParser(prog=prog, description="Inspect vendor .s2p files and emit validated COTS YAML.")
     parser.add_argument("source", type=Path, help="Path to .s2p file or directory of state-mapped .s2p files.")
     parser.add_argument("--output", "-o", type=Path, default=None, help="Output YAML path (default: the bundled corede/parts/cots/<id>.yaml library).")
     parser.add_argument(
@@ -518,21 +523,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     is_passive = args.kind in ("filter", "switch", "dsa", "balun", "limiter")
     src = args.source
+    state_paths: dict[str, Path] = {}
     if src.is_dir():
-        s2p_files = sorted(src.glob("*.s2p"))
+        s2p_files = sorted(path for path in src.iterdir() if path.is_file() and path.suffix.lower() == ".s2p")
         if not s2p_files:
             raise FileNotFoundError(f"No .s2p files found in directory '{src}'.")
+        state_paths = {path.stem: path for path in s2p_files}
+        if len({state.strip().lower() for state in state_paths}) != len(s2p_files):
+            raise ValueError(f"Directory '{src}' contains duplicate .s2p state names.")
         reports = [inspect_s2p(p, is_passive=is_passive, stage_id=args.node_id) for p in s2p_files]
         primary = reports[0]
         for rep in reports:
             print(_format_report(rep))
-        extra_meta: dict[str, Any] | None = {
-            "state_s2p_map": {rep.path.stem: rep.path.name for rep in reports}
-        }
     else:
         primary = inspect_s2p(src, is_passive=is_passive, stage_id=args.node_id)
         print(_format_report(primary))
-        extra_meta = None
 
     nf_db = args.nf_db
     iip3_dbm = args.iip3_dbm
@@ -567,8 +572,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         p_max_cw_dbm=p_max_cw_dbm,
         dc_power_w=dc_power_w,
     )
+    if state_paths:
+        node = node.model_copy(update={"state_s2p_paths": state_paths})
     out_path = args.output or (_DEFAULT_COTS_DIR / f"{node.id}.yaml")
-    write_cots_yaml(node, out_path, extra_metadata=extra_meta)
+    write_cots_yaml(node, out_path)
     print(f"Wrote validated COTS YAML: {out_path}")
     return 0
 

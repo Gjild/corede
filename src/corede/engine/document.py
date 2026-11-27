@@ -13,7 +13,7 @@ from typing import Any, Literal
 import uuid
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from corede.engine.evidence import (
     EmbeddedArtifact,
@@ -586,6 +586,10 @@ def load_design_document(source: str | Path) -> DesignDocument:
 # ---------------------------------------------------------------------------
 # Legacy Sidecar & Workspace Converters
 # ---------------------------------------------------------------------------
+_LEGACY_FREQUENCIES = TypeAdapter(list[float], config=ConfigDict(allow_inf_nan=False))
+_LEGACY_NUMBER = TypeAdapter(float, config=ConfigDict(allow_inf_nan=False))
+
+
 def import_legacy_chain_sidecar(
     source: str | Path,
     *,
@@ -599,9 +603,8 @@ def import_legacy_chain_sidecar(
     missing: list[str] = []
 
     raw_freqs = ec.get("freqs_hz")
-    if raw_freqs and isinstance(raw_freqs, list) and len(raw_freqs) >= 2:
-        freqs = [float(f) for f in raw_freqs]
-    else:
+    freqs = _LEGACY_FREQUENCIES.validate_python(raw_freqs) if raw_freqs is not None else []
+    if len(freqs) < 2:
         freqs = [1.0e9, 2.0e9]
         missing.append("scenario.freqs_hz")
 
@@ -611,8 +614,11 @@ def import_legacy_chain_sidecar(
         missing.append("scenario.max_blocker_dbm")
     missing.append("requirements.spec")
 
-    temp_c = float(ec.get("temp_c", 25.0))
-    blocker = float(ec.get("max_blocker_dbm", ec.get("p_avail_s_dbm", -30.0)))
+    temp_c = _LEGACY_NUMBER.validate_python(ec.get("temp_c", 25.0))
+    raw_available_power = ec.get("p_avail_s_dbm")
+    available_power = _LEGACY_NUMBER.validate_python(raw_available_power) if raw_available_power is not None else None
+    blocker_default = available_power if available_power is not None else -30.0
+    blocker = _LEGACY_NUMBER.validate_python(ec.get("max_blocker_dbm", blocker_default))
     spec = RequirementSpec(
         name=f"{chain.name} (Imported)",
         f_min_hz=float(freqs[0]),
@@ -633,7 +639,7 @@ def import_legacy_chain_sidecar(
         rtbw_hz=float(chain.rtbw_hz),
         snr_min_db=float(chain.snr_min_db),
         temp_c=temp_c,
-        p_avail_s_dbm=blocker,
+        p_avail_s_dbm=available_power if available_power is not None else blocker,
         max_blocker_dbm=blocker,
         assumption_sources={"import": "legacy_chain_sidecar"},
     )
@@ -762,6 +768,7 @@ def import_legacy_workspace(source: str | Path) -> LegacyWorkspaceConversion:
     # Validate conflicting outer eval_conditions.freqs_hz vs workspace.active_view.freqs_hz
     outer_freqs = ec.get("freqs_hz")
     if outer_freqs is not None:
+        outer_freqs = _LEGACY_FREQUENCIES.validate_python(outer_freqs)
         if len(outer_freqs) != len(ws.active_view.freqs_hz) or not np.allclose(
             np.asarray(outer_freqs, dtype=float),
             np.asarray(ws.active_view.freqs_hz, dtype=float),

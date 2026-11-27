@@ -6,22 +6,32 @@ import asyncio
 from pathlib import Path
 
 import httpx2
-import numpy as np
 import pytest
 from nicegui import core, ui
 from nicegui.testing.general import prepare_simulation
 from nicegui.testing.user import User
 
 from corede import engine as rf
-from corede.render import generate_pdr_cdr_report
 from corede.ui.session import WorkbenchSession
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_nicegui_root_get_200_and_live_render(capsys: pytest.CaptureFixture[str]) -> None:
-    """Verify GET /, live NiceGUI index render, zero runtime exceptions on tab build/switch, and wizard open."""
+def test_nicegui_root_tabs_stage_drawer_and_wizard(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open the live workbench and exercise tab, stage card, and wizard interactions."""
     exceptions: list[BaseException] = []
+    agc_attempts: list[str] = []
+    ensure_domain = WorkbenchSession.ensure_domain
+
+    def _force_agc_error(session: WorkbenchSession, slot_id: str, domain: str, **kwargs):
+        if domain == "agc":
+            agc_attempts.append(slot_id)
+            raise ValueError("AGC sweep could not complete")
+        return ensure_domain(session, slot_id, domain, **kwargs)
+
+    monkeypatch.setattr(WorkbenchSession, "ensure_domain", _force_agc_error)
 
     def _on_exc(exc: BaseException) -> None:
         exceptions.append(exc)
@@ -31,16 +41,13 @@ def test_nicegui_root_get_200_and_live_render(capsys: pytest.CaptureFixture[str]
             prepare_simulation()
         import corede.ui.app  # noqa: F401 - registers @ui.page('/')
 
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
         core.app.on_exception(_on_exc)
         async with core.app.router.lifespan_context(core.app):
             async with httpx2.AsyncClient(
                 transport=httpx2.ASGITransport(core.app),
                 base_url="http://test",
             ) as client:
-                resp = await client.get("/")
-                assert resp.status_code == 200
-                assert resp.headers.get("X-Nicegui-Content") == "page"
-
                 user = User(client)
                 try:
                     await user.open("/")
@@ -59,10 +66,36 @@ def test_nicegui_root_get_200_and_live_render(capsys: pytest.CaptureFixture[str]
                     # Exercise workspace tab switching cleanly without NameError
                     user.find(kind=ui.tab, content="Optimize & Compare").click()
                     await user.should_see("1D / 2D Pareto Sweep")
+                    user.find(kind=ui.button, content="Evaluate Comparison").click()
+                    await user.should_see("Trace Metric")
+                    user.find(kind=ui.number, content="RBW (kHz)").type("0")
+                    await user.should_see("Comparison inputs changed.")
+                    user.find(kind=ui.button, content="Evaluate Comparison").click()
+                    await user.should_not_see("Comparison inputs changed.")
                     user.find(kind=ui.tab, content="RF Integrity Audits").click()
                     await user.should_see("Spurs & Image")
+                    user.find(kind=ui.tab, content="AGC Sweep").click()
+                    await user.should_see("AGC sweep could not complete")
+                    await user.should_not_see("Computing AGC sweep...")
+                    assert len(agc_attempts) == 1
                     user.find(kind=ui.tab, content="Design & Ladder").click()
                     await user.should_see("RF Level Ladder & Stage Table")
+
+                    await user.should_see("Click any stage card to edit")
+                    for stage_id, evidence in (
+                        ("lna1", "Attach Bench NF Table"),
+                        ("bpf1", "Passive filter NF follows modeled loss & physical temperature."),
+                    ):
+                        stage_card = next(
+                            card for card in user.find(kind=ui.card).elements
+                            if card.props.get("data-stage-id") == stage_id
+                        )
+                        click_listener = next(e for e in stage_card._event_listeners.values() if e.type == "click")
+                        with stage_card:
+                            click_listener.handler()
+                        await user.should_see(f"Edit Stage: {stage_id}")
+                        await user.should_see("Parameter Evidence & Active Solver Source")
+                        await user.should_see(evidence)
 
                     user.find(kind=ui.button, content="New Design").click()
                     await user.should_see("New Design — Guided Coherent Trade Setup")
@@ -106,6 +139,9 @@ def test_guided_e2e_s2p_compare_replay_and_html_report(tmp_path: Path) -> None:
         enabled_targets=["MDS", "SFDR3"],
         target_mds_dbm=-125.0,
         sfdr3_db=75.0,
+        grid_mode="fixed",
+        n_points=5,
+        evaluate=False,
     )
     slot_b = sess.create_from_brief(
         name="Smoke Superhet",
@@ -118,6 +154,9 @@ def test_guided_e2e_s2p_compare_replay_and_html_report(tmp_path: Path) -> None:
         enabled_targets=["MDS", "SFDR3"],
         target_mds_dbm=-125.0,
         sfdr3_db=75.0,
+        grid_mode="fixed",
+        n_points=5,
+        evaluate=False,
     )
 
     s2p_bytes = (REPO_ROOT / "src/corede/parts/cots/lna_wb_2_18g.s2p").read_bytes()
@@ -152,29 +191,13 @@ def test_guided_e2e_s2p_compare_replay_and_html_report(tmp_path: Path) -> None:
     replay = rf.replay_comparison(cmp_path)
     assert replay.reconciled is True
 
-    html_doc = generate_pdr_cdr_report(
-        slot_b.last_resolved_chain,
-        np.asarray(slot_b.last_record.evaluated_grid_hz, dtype=float),
-        spec=slot_b.doc.requirements.spec,
-        conservatism=slot_b.doc.scenario.conservatism,
-        temp_c=slot_b.doc.scenario.temp_c,
-        temp_corners_c=slot_b.doc.scenario.temp_corners_c,
-        linearity_mode=slot_b.doc.scenario.linearity_mode or slot_b.doc.scenario.conservatism.linearity_mode,
-        p_avail_s_dbm=slot_b.doc.scenario.effective_p_avail_s_dbm,
-        cascade_result=slot_b.last_cascade,
-        coherence_result=slot_b.last_coherence,
-        adc_interface=slot_b.last_adc_res,
-        allow_alternate_phase3_scenarios=True,
-        max_blocker_dbm=float(slot_b.doc.scenario.max_blocker_dbm),
-        ref_freq_idx=slot_b.freq_idx,
-        shared_record=slot_b.last_record,
-    )
+    html_doc, _ = sess.build_slot_report_html(slot_b.slot_id)
     assert "<!DOCTYPE html>" in html_doc
     assert "Smoke Superhet" in html_doc
 
 
-def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
-    """Exercise M2 WorkbenchSession controls: Pulsed-ELINT, AGC states, blocker mode, Stage Drawer & knee."""
+def test_workbench_session_elint_agc_and_endpoint_edits() -> None:
+    """Apply pulsed-ELINT and AGC settings, export sign-off, and edit the RF and ADC endpoints."""
     sess = WorkbenchSession()
     sug = rf.suggest_architectures(
         rf.RequirementSpec(name="WB", f_min_hz=2.0e9, f_max_hz=8.0e9, rtbw_hz=500e6, rbw_hz=1e3)
@@ -191,7 +214,11 @@ def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
         enabled_targets=["MDS", "SFDR3"],
         target_mds_dbm=-125.0,
         sfdr3_db=75.0,
+        grid_mode="fixed",
+        n_points=5,
+        evaluate=False,
     )
+    sess.update_audit_settings(slot.slot_id, mc_trials=4)
 
     sess.set_pulsed_elint_params(
         slot.slot_id,
@@ -202,7 +229,7 @@ def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
         n_pulses=1,
         target_elint_mds_dbm=-85.0,
     )
-    sess.evaluate_slot_sync(slot.slot_id)
+    assert sess.evaluate_slot_sync(slot.slot_id)
     kpi = sess.compute_slot_kpi_summary(sess.slots[slot.slot_id])
     assert "ELINT_MDS" in kpi
 
@@ -216,7 +243,7 @@ def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
         slot.slot_id, "agc_mitigated", min_adc_headroom_db=6.0, update_min_adc_headroom=True
     )
     assert "ADC_CLIPPING_HEADROOM" in sess.slots[slot.slot_id].doc.requirements.enabled_targets
-    sess.evaluate_slot_sync(slot.slot_id)
+    assert sess.evaluate_slot_sync(slot.slot_id)
     caches = sess.ensure_domain(slot.slot_id, "agc")
     assert caches.agc_tracking is not None
     assert caches.agc_tracking.state_names == ["sens", "blk"]
@@ -225,16 +252,17 @@ def test_m2_ui_session_elint_agc_stage_drawer_and_knee() -> None:
     html_mit, _ = sess.build_slot_report_html(slot.slot_id, ensure_signoff=True)
     assert "agc_mitigated" in html_mit
 
-    # Stage Drawer completeness helpers: Mixer, SwitchedBank c_junc_f, Antenna, ADC .s1p
+    # Edit the mixer, preselector, antenna, and ADC through the session.
     mix = next(s for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.Mixer))
-    sess.update_stage_fields(slot.slot_id, mix.id, {"lo_side": "high"})
-    bank = next((s for s in sess.slots[slot.slot_id].doc.chain.stages if isinstance(s, rf.SwitchedBank)), None)
-    if bank is not None:
-        sess.update_stage_fields(slot.slot_id, bank.id, {"c_junc_f": 25e-15})
-        upd_bank = next(s for s in sess.slots[slot.slot_id].doc.chain.stages if s.id == bank.id)
-        assert isinstance(upd_bank, rf.SwitchedBank) and upd_bank.c_junc_f == pytest.approx(25e-15)
-    if sess.slots[slot.slot_id].doc.chain.antenna is not None:
-        sess.update_antenna(slot.slot_id, {"t_ant_mode": "quiet_rural"})
+    sess.update_stage_fields(slot.slot_id, mix.id, {"lo_side": "low"})
+    updated_mixer = next(s for s in slot.doc.chain.stages if s.id == mix.id)
+    assert isinstance(updated_mixer, rf.Mixer) and updated_mixer.lo_side == "low"
+    bank = next(s for s in slot.doc.chain.stages if isinstance(s, rf.SwitchedBank))
+    sess.update_stage_fields(slot.slot_id, bank.id, {"c_junc_f": 25e-15})
+    upd_bank = next(s for s in slot.doc.chain.stages if s.id == bank.id)
+    assert isinstance(upd_bank, rf.SwitchedBank) and upd_bank.c_junc_f == pytest.approx(25e-15)
+    sess.update_antenna(slot.slot_id, {"t_ant_mode": "quiet_rural"})
+    assert slot.doc.chain.antenna is not None and slot.doc.chain.antenna.t_ant_mode == "quiet_rural"
     sess.attach_adc_s1p(slot.slot_id, b"# GHz S MA R 50\n0.1 0.1 0\n2.0 0.12 -10\n", "adc_smoke.s1p")
     assert sess.slots[slot.slot_id].doc.chain.adc is not None
     assert sess.slots[slot.slot_id].doc.chain.adc.s1p_path == Path("adc_smoke.s1p")

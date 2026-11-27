@@ -739,6 +739,41 @@ def evaluate_compliance(
             affected_stages=sorted({*row_missing_evidence_stages, *row_unverified_source_stages}),
         )
 
+    def _audit_row(
+        metric: str,
+        limit: float,
+        value: float | None,
+        temp: float | None,
+        *,
+        freq: float | None = None,
+        note: str | None = None,
+        missing_inputs: Sequence[str] = (),
+    ) -> ComplianceRow:
+        scope = target_temp_scopes_c.get(metric, req_t_span) if target_temp_scopes_c else req_t_span
+        in_scope = scope is None or (temp is not None and scope[0] - 1e-6 <= temp <= scope[1] + 1e-6)
+        full_scope = scope is None or (temp is not None and max(abs(temp - edge) for edge in scope) <= 1e-6)
+        return _make_row(
+            metric,
+            limit,
+            value,
+            extra_note=note,
+            limiting_freq_hz=freq,
+            limiting_temp_c=temp,
+            row_eval_temps=(temp,) if temp is not None else (),
+            row_temp_full=full_scope,
+            row_cond_mismatch_override=not in_scope,
+            row_missing_evidence_stages=missing_inputs,
+        )
+
+    def _spur_row(metric: str, limit: float, data: np.ndarray) -> ComplianceRow:
+        if not np.array_equal(spur_result.freqs_rf_hz, freqs):
+            return _make_row(
+                metric, limit, None,
+                force_unevaluated_reason="Spur analysis frequencies do not match the compliance grid.",
+            )
+        value, freq, *_ = _scoped_extrema(metric, None, "min", override_arr=data)
+        return _audit_row(metric, limit, value, spur_result.evaluated_temp_c, freq=freq)
+
     # Assemble ordered requirements from RequirementSpec + explicit spec_limits overrides
     req_limits: dict[str, float] = {}
     if spec is not None:
@@ -934,8 +969,7 @@ def evaluate_compliance(
                     )
                 )
             else:
-                val, f_lim, t_lim, r_temps, r_tfull = _scoped_extrema(metric, None, "min", override_arr=spur_result.fixed_spur_sfdr_db)
-                rows.append(_make_row(metric, limit, val, limiting_freq_hz=f_lim, limiting_temp_c=t_lim, row_eval_temps=r_temps, row_temp_full=r_tfull))
+                rows.append(_spur_row(metric, limit, spur_result.fixed_spur_sfdr_db))
         elif metric == "IMAGE_REJECTION":
             if len(mixers) == 0:
                 rows.append(
@@ -956,8 +990,7 @@ def evaluate_compliance(
                     )
                 )
             else:
-                val, f_lim, t_lim, r_temps, r_tfull = _scoped_extrema(metric, None, "min", override_arr=spur_result.image_rejection_db)
-                rows.append(_make_row(metric, limit, val, limiting_freq_hz=f_lim, limiting_temp_c=t_lim, row_eval_temps=r_temps, row_temp_full=r_tfull))
+                rows.append(_spur_row(metric, limit, spur_result.image_rejection_db))
         elif metric == "MAX_LPI":
             if lpi_result is None:
                 rows.append(
@@ -994,7 +1027,14 @@ def evaluate_compliance(
                     else None
                 )
                 rows.append(
-                    _make_row(metric, limit, float(lpi_result.worst_case_emission_dbm), extra_note=extra_lpi)
+                    _audit_row(
+                        metric,
+                        limit,
+                        float(lpi_result.worst_case_emission_dbm),
+                        lpi_result.evaluated_temp_c,
+                        note=extra_lpi,
+                        missing_inputs=lpi_result.unevaluated_emitters,
+                    )
                 )
         elif metric == "MAX_DC_POWER":
             rows.append(

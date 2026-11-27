@@ -96,8 +96,8 @@ def test_estimated_sensitivity_control_2_1_to_2_3_ghz_9pts() -> None:
     assert next(r for r in cmp_tight.target_rows_b if r.metric == "MDS").status == rf.ComplianceStatus.FAIL
 
 
-def test_analytical_290k_matched_pad_unqualified_pass_and_exports() -> None:
-    """Matched 3 dB pad at 290 K (16.85 C), 1 kHz RBW, 10 dB SNR gives -130.98 dBm MDS & unqualified PASS."""
+def test_analytical_pad_vs_estimated_lna_qualification_and_exports() -> None:
+    """Compare a supported 290 K reference with an assumption-qualified LNA."""
     pad = rf.DSA(id="pad3", attenuation_db=3.0, insertion_loss_0db=0.0, vswr=1.0, iip3_dbm=None).model_copy(
         update={
             "fidelity": rf.Fidelity.DATASHEET,
@@ -132,8 +132,8 @@ def test_analytical_290k_matched_pad_unqualified_pass_and_exports() -> None:
         chain=chain,
         requirements=rf.DesignRequirements(
             spec=spec,
-            enabled_targets=["MDS"],
-            target_temp_scopes_c={"MDS": (t_290k_c, t_290k_c)},
+            enabled_targets=["MDS", "SFDR3"],
+            target_temp_scopes_c={"MDS": (t_290k_c, t_290k_c), "SFDR3": (t_290k_c, t_290k_c)},
         ),
         scenario=rf.EvaluationScenario(
             f_min_hz=2.1e9,
@@ -149,12 +149,16 @@ def test_analytical_290k_matched_pad_unqualified_pass_and_exports() -> None:
     rec = rf.evaluate_design(doc)
     assert np.allclose(rec.metrics["G_T"].values, -3.0, atol=1e-6)
     assert np.allclose(rec.metrics["NF_IEEE"].values, 3.0, atol=1e-6)
-    assert np.allclose(rec.metrics["MDS"].values, -130.98, atol=0.05)
+    np.testing.assert_allclose(rec.metrics["MDS"].values, -130.98, rtol=0.0, atol=0.02)
     mds_row = next(r for r in rec.target_rows if r.metric == "MDS")
     assert mds_row.status == rf.ComplianceStatus.PASS
     assert mds_row.evidence_qualification == "supported"
+    assert pad.get_param_provenance("dc_power").source == "datasheet"
+    sfdr_row = next(r for r in rec.target_rows if r.metric == "SFDR3")
+    assert sfdr_row.status == rf.ComplianceStatus.UNEVALUATED
+    assert sfdr_row.note == "No stage defines IIP3 for SFDR3."
 
-    # Verify JSON & CSV exports preserve unrounded values and units
+    # Missing ADC measurements are null in JSON and blank in CSV.
     j_data = json.loads(rf.export_evaluation_json(rec))
     assert j_data["metrics"]["ADC_CLIPPING_HEADROOM"]["values"] == [None]
     c_rows = list(csv.DictReader(io.StringIO(rf.export_evaluation_csv(rec))))
@@ -162,22 +166,28 @@ def test_analytical_290k_matched_pad_unqualified_pass_and_exports() -> None:
     assert adc_csv["value"] == ""
     assert adc_csv["status"] == "UNAVAILABLE"
 
+    estimated = rf.GenericLNA("amp", nf_db=2.0, vswr_in=1.0, vswr_out=1.0)
+    estimated_doc = doc.model_copy(update={"chain": chain.model_copy(update={"stages": [estimated]})})
+    estimated_mds = next(r for r in rf.evaluate_design(estimated_doc).target_rows if r.metric == "MDS")
+    assert estimated_mds.evidence_qualification == "assumption_qualified"
+    assert estimated_mds.status == rf.ComplianceStatus.PROVISIONAL_ESTIMATED
+
 
 def test_coherence_decisive_trade_decision_note_and_portable_replay(tmp_path: Path) -> None:
     """1 ns vs 2 ns RF delay (1.8° vs 3.6° @ 10 MHz RTBW), decision note outside eval ID, and portable replay."""
-    doc_a = _starter_doc("direct_rf", "Candidate A (1ns)")
-    doc_b = _starter_doc("single_superhet", "Candidate B (2ns)")
-    doc_b = doc_b.model_copy(
-        update={"coherence": doc_b.coherence.model_copy(update={"per_channel_rf_delay_s": [0.0, 2.0e-9]})}
-    )
+    def with_delay(doc: rf.DesignDocument, delay_s: float) -> rf.DesignDocument:
+        coherence = doc.coherence.model_copy(update={"per_channel_rf_delay_s": [0.0, delay_s]})
+        return doc.model_copy(update={"coherence": coherence})
 
-    # Dirty unsaved edit on doc_a + non-default common scenario (max_blocker_dbm differs from default)
-    doc_a_dirty = doc_a.model_copy(update={"name": "Candidate A (Dirty)"})
+    doc_a = with_delay(_starter_doc("direct_rf", "Candidate A"), 0.0)
+    doc_b = with_delay(_starter_doc("single_superhet", "Candidate B"), 2.0e-9)
     common_scen = doc_a.scenario.model_copy(update={"max_blocker_dbm": -40.0, "p_avail_s_dbm": -40.0})
 
     sess = WorkbenchSession()
-    sl_a = sess.open_document(doc_a_dirty, evaluate=True)
-    sl_b = sess.open_document(doc_b, evaluate=True)
+    sl_a = sess.open_document(doc_a, saved_revision=doc_a.content_revision, evaluate=False)
+    sl_b = sess.open_document(doc_b, evaluate=False)
+    sess.update_doc(sl_a.slot_id, lambda current: with_delay(current, 1.0e-9))
+    assert sl_a.is_dirty
     sess.compare.source_a = f"doc:{sl_a.slot_id}"
     sess.compare.source_b = f"doc:{sl_b.slot_id}"
     sess.compare.mode = "common_scenario"
@@ -204,19 +214,21 @@ def test_coherence_decisive_trade_decision_note_and_portable_replay(tmp_path: Pa
     assert cmp_with_note.full_evaluation_id_a == id_a_before
     assert cmp_with_note.full_evaluation_id_b == id_b_before
 
-    # Export to path with spaces, save newer revisions under original filenames, and replay from moved file
+    # Export the unsaved trade and then change the open draft.
     spaced_dir = tmp_path / "trade export dir"
     cmp_path = spaced_dir / "trade_decision.comparison.json"
     csv_path = spaced_dir / "trade_decision.comparison.csv"
     rf.export_comparison_json(cmp_with_note, cmp_path)
     rf.export_comparison_csv(cmp_with_note, csv_path)
 
-    # Save newer edits under original names (must not affect moved comparison replay)
-    rf.save_design_document(doc_a.model_copy(update={"name": "Newer A"}), tmp_path / "a.corede.json")
-    rf.save_design_document(doc_b.model_copy(update={"name": "Newer B"}), tmp_path / "b.corede.json")
+    sess.update_doc(sl_a.slot_id, lambda current: with_delay(current, 2.0e-9))
+    updated_trade = sess.run_comparison()
+    assert next(r for r in updated_trade.target_rows_a if r.metric == "RF_DELAY_PHASE").status == rf.ComplianceStatus.FAIL
 
+    # Reopening the moved export still uses the original embedded candidate.
+    moved_path = cmp_path.rename(tmp_path / "moved comparison.json")
     fresh_sess = WorkbenchSession()
-    opened = fresh_sess.open_json_text(cmp_path.read_text(encoding="utf-8"), filename=cmp_path.name)
+    opened = fresh_sess.open_json_text(moved_path.read_text(encoding="utf-8"), filename=moved_path.name)
     assert opened["kind"] == "comparison_replay"
     rep: rf.ReplayVerificationResult = opened["replay"]
     assert rep.reconciled
@@ -225,78 +237,43 @@ def test_coherence_decisive_trade_decision_note_and_portable_replay(tmp_path: Pa
     assert math.isclose(rep.replayed_record.metrics["RF_DELAY_PHASE"].worst_a or 0.0, 1.8, abs_tol=1e-6)
     assert math.isclose(rep.replayed_record.metrics["RF_DELAY_PHASE"].worst_b or 0.0, 3.6, abs_tol=1e-6)
 
-    # Edit A's RF delay to 2 ns -> both fail
-    doc_a_2ns = doc_a.model_copy(
-        update={"coherence": doc_a.coherence.model_copy(update={"per_channel_rf_delay_s": [0.0, 2.0e-9]})}
-    )
-    cmp_both_fail = rf.compare_common_scenario(
-        doc_a_2ns, doc_b, common_scenario=common_scen, governing_targets=doc_a.requirements
-    )
-    assert next(r for r in cmp_both_fail.target_rows_a if r.metric == "RF_DELAY_PHASE").status == rf.ComplianceStatus.FAIL
-
-    # Verify CSV contains target rows, decision_note row, and unrounded numbers
+    # The CSV includes target verdicts, decision, and explicit units.
     csv_rows = list(csv.DictReader(io.StringIO(csv_path.read_text(encoding="utf-8"))))
     assert any(r["row_kind"] == "target" and r["metric"] == "RF_DELAY_PHASE" for r in csv_rows)
     assert any(r["row_kind"] == "decision_note" and r["reduction_kind"] == "select_a" for r in csv_rows)
+    mds_summary = next(r for r in csv_rows if r["row_kind"] == "summary" and r["metric"] == "MDS")
+    assert mds_summary["units_value"] == "dBm"
+    assert mds_summary["units_delta"] == "dB"
 
 
-def test_replay_negative_controls_equal_shift_tamper_and_crossed_nf() -> None:
-    """Equal shifts on A & B fail replay; tampered snapshot fails; inspection-only fails replay; crossed [2,5] vs [5,2]."""
+def test_replay_rejects_shifted_metrics_tampered_snapshot_and_missing_snapshots() -> None:
     doc_a = _starter_doc("direct_rf", "A")
     doc_b = _starter_doc("single_superhet", "B")
-    cmp_rec = rf.compare_common_scenario(
+    comparison = rf.compare_common_scenario(
         doc_a, doc_b, common_scenario=doc_a.scenario, governing_targets=doc_a.requirements
     )
 
-    # 1. Equal shift on both A and B keeps delta identical but must still fail replay reconciliation
-    shifted_nf = cmp_rec.metrics["NF_IEEE"].model_copy(
-        update={
-            "worst_a": (cmp_rec.metrics["NF_IEEE"].worst_a or 0.0) + 1.0,
-            "worst_b": (cmp_rec.metrics["NF_IEEE"].worst_b or 0.0) + 1.0,
-        }
-    )
-    tampered_vals = cmp_rec.model_copy(update={"metrics": {**cmp_rec.metrics, "NF_IEEE": shifted_nf}})
-    rep_shift = rf.replay_comparison(tampered_vals)
-    assert not rep_shift.reconciled
-    assert any("worst_a" in d for d in rep_shift.discrepancies)
+    # Both scores shift by the same amount, so checking only the delta would miss this.
+    nf = comparison.metrics["NF_IEEE"]
+    assert nf.worst_a is not None and nf.worst_b is not None
+    shifted = nf.model_copy(update={"worst_a": nf.worst_a + 1.0, "worst_b": nf.worst_b + 1.0})
+    altered = comparison.model_copy(update={"metrics": {**comparison.metrics, "NF_IEEE": shifted}})
+    replay = rf.replay_comparison(rf.load_comparison_json(rf.export_comparison_json(altered)))
+    assert not replay.reconciled
+    assert any("worst_a" in discrepancy for discrepancy in replay.discrepancies)
 
-    # 2. Tampered snapshot revision fails loudly
-    assert cmp_rec.snapshot_a is not None
-    bad_snap = cmp_rec.model_copy(
-        update={"snapshot_a": cmp_rec.snapshot_a.model_copy(update={"name": "Tampered"})},
-    )
-    # Name alone doesn't alter content_revision; alter scenario inside snapshot_a to break content_revision
-    bad_snap = cmp_rec.model_copy(
-        update={
-            "snapshot_a": cmp_rec.snapshot_a.model_copy(
-                update={"scenario": cmp_rec.snapshot_a.scenario.model_copy(update={"rbw_hz": 2000.0})}
-            )
-        }
-    )
+    snap = comparison.snapshot_a
+    assert snap is not None
+    bad_snap = snap.model_copy(update={"scenario": snap.scenario.model_copy(update={"rbw_hz": 2000.0})})
     with pytest.raises(ValueError, match="content_revision mismatch"):
-        rf.replay_comparison(bad_snap)
+        rf.replay_comparison(comparison.model_copy(update={"snapshot_a": bad_snap}))
 
-    # 3. Inspection-only export cannot replay
-    insp_only = cmp_rec.model_copy(update={"replay_capability": "inspection_only", "snapshot_a": None, "snapshot_b": None})
-    with pytest.raises(ValueError, match="inspection_only"):
-        rf.replay_comparison(insp_only)
-
-    # 4. Crossed NF traces [2, 5] vs [5, 2] -> +3 and -3 dB pointwise deltas, 0 dB worst-value delta, distinct limiting freqs
-    lna_25 = rf.LNA(id="lna1", gain_db=18.0, nf_db=2.0, nf_vs_freq_hz=[(2.1e9, 2.0), (2.3e9, 5.0)], vswr_in=1.0, vswr_out=1.0, iip3_dbm=15.0)
-    lna_52 = rf.LNA(id="lna1", gain_db=18.0, nf_db=2.0, nf_vs_freq_hz=[(2.1e9, 5.0), (2.3e9, 2.0)], vswr_in=1.0, vswr_out=1.0, iip3_dbm=15.0)
-    d1 = doc_a.model_copy(
-        update={
-            "chain": rf.Chain(name="NF25", antenna=rf.Antenna(id="ant", vswr=1.0), stages=[lna_25]),
-            "scenario": doc_a.scenario.model_copy(update={"freqs_hz": [2.1e9, 2.3e9], "grid_mode": "fixed"}),
-        }
+    inspection_only = rf.compare_common_scenario(
+        doc_a, doc_b, common_scenario=doc_a.scenario, governing_targets=doc_a.requirements, embed_snapshots=False
     )
-    d2 = d1.model_copy(update={"chain": rf.Chain(name="NF52", antenna=rf.Antenna(id="ant", vswr=1.0), stages=[lna_52])})
-    cmp_cross = rf.compare_common_scenario(d1, d2, common_scenario=d1.scenario, governing_targets=d1.requirements)
-    nf_c = cmp_cross.metrics["NF_IEEE"]
-    assert np.allclose(nf_c.pointwise_deltas, [3.0, -3.0], atol=1e-6)
-    assert math.isclose(nf_c.worst_delta or 0.0, 0.0, abs_tol=1e-6)
-    assert nf_c.limiting_freq_a_hz == pytest.approx(2.3e9)
-    assert nf_c.limiting_freq_b_hz == pytest.approx(2.1e9)
+    assert inspection_only.replay_capability == "inspection_only"
+    with pytest.raises(ValueError, match="inspection_only"):
+        rf.replay_comparison(inspection_only)
 
 
 def test_html_report_shared_record_parity_and_cli_cwd_spaces(tmp_path: Path) -> None:

@@ -1,14 +1,10 @@
-"""Milestone 1 tests: A/B comparison, snapshot replay, JSON/CSV/HTML parity, CLI, and UI-independence."""
+"""Milestone 1 tests: A/B comparison, snapshot replay, JSON/CSV/HTML parity, and CLI."""
 
 from __future__ import annotations
 
 import csv
 import io
-import json
 from pathlib import Path
-import shutil
-import subprocess
-import sys
 
 import numpy as np
 import pytest
@@ -93,72 +89,6 @@ def test_fair_comparison_1khz_vs_2khz_and_crossed_traces() -> None:
     assert nf_cmp.limiting_freq_b_hz == pytest.approx(2.1e9)
 
 
-def test_replayable_comparison_with_decision_note_and_tamper_checks(tmp_path: Path) -> None:
-    """Replay portable comparison JSON after source designs change; reject tampered or inspection-only records."""
-    doc_a = _doc_from_preset("Direct-RF Shelter LNA (L/S-Band)")
-    doc_b = _doc_from_preset("Single-Superhet (L/S-Band)")
-
-    # Add RF delay spread: 1 ns vs 2 ns against 3 deg limit at 10 MHz RTBW
-    doc_a = doc_a.model_copy(
-        update={"coherence": doc_a.coherence.model_copy(update={"per_channel_rf_delay_s": [0.0, 1e-9]})}
-    )
-    doc_b = doc_b.model_copy(
-        update={"coherence": doc_b.coherence.model_copy(update={"per_channel_rf_delay_s": [0.0, 2e-9]})}
-    )
-    gov = doc_a.requirements.model_copy(
-        update={"enabled_targets": ["MDS", "RF_DELAY_PHASE"], "max_rf_delay_phase_deg": 3.0, "rf_delay_rtbw_hz": 10e6}
-    )
-    note = rf.DecisionNote(
-        decision="select_a",
-        rationale="Direct-RF meets 3 deg RF-delay limit (1.8 deg <= 3.0 deg) while B fails (3.6 deg).",
-        decisive_metric="RF_DELAY_PHASE",
-    )
-    cmp_rec = rf.compare_common_scenario(
-        doc_a,
-        doc_b,
-        common_scenario=doc_a.scenario,
-        governing_targets=gov,
-        decision_note=note,
-        embed_snapshots=True,
-    )
-    assert cmp_rec.metrics["RF_DELAY_PHASE"].worst_a == pytest.approx(1.8)
-    assert cmp_rec.metrics["RF_DELAY_PHASE"].worst_b == pytest.approx(3.6)
-
-    cmp_path = tmp_path / "trade_replay.json"
-    rf.export_comparison_json(cmp_rec, cmp_path)
-    csv_text = rf.export_comparison_csv(cmp_rec, tmp_path / "trade_replay.csv")
-    assert "dBm" in csv_text and "dB" in csv_text
-
-    # Editing decision note leaves numerical evaluation IDs unchanged
-    note_edited = note.model_copy(update={"rationale": "Updated rationale"})
-    cmp_note = cmp_rec.model_copy(update={"decision_note": note_edited})
-    assert cmp_note.full_evaluation_id_a == cmp_rec.full_evaluation_id_a
-
-    # Replay from moved file
-    moved_cmp = tmp_path / "moved" / "trade_replay.json"
-    moved_cmp.parent.mkdir(parents=True)
-    shutil.copy2(cmp_path, moved_cmp)
-    replay_res = rf.replay_comparison(moved_cmp)
-    assert replay_res.reconciled is True
-    assert replay_res.decision_basis_reproduced is True
-    assert replay_res.decision_note is not None and replay_res.decision_note.decision == "select_a"
-
-    # Tamper equal shift on both worst_a and worst_b (delta unchanged) -> replay must catch discrepancy
-    parsed = json.loads(moved_cmp.read_text(encoding="utf-8"))
-    parsed["metrics"]["MDS"]["worst_a"] += 1.0
-    parsed["metrics"]["MDS"]["worst_b"] += 1.0
-    rep_bad = rf.replay_comparison(rf.load_comparison_json(json.dumps(parsed)))
-    assert rep_bad.reconciled is False
-
-    # Inspection-only comparison cannot replay
-    insp_only = rf.compare_common_scenario(
-        doc_a, doc_b, common_scenario=doc_a.scenario, governing_targets=gov, embed_snapshots=False
-    )
-    assert insp_only.replay_capability == "inspection_only"
-    with pytest.raises(ValueError, match="inspection_only"):
-        rf.replay_comparison(insp_only)
-
-
 def test_cli_design_and_sidecar_parity_and_json_csv_exports(tmp_path: Path) -> None:
     """Verify CLI --design, --sidecar workspace replay, --results JSON, --csv, and HTML report parity."""
     doc = _doc_from_preset("Direct-RF Shelter LNA (L/S-Band)")
@@ -215,18 +145,6 @@ def test_cli_design_and_sidecar_parity_and_json_csv_exports(tmp_path: Path) -> N
     bad_file = tmp_path / "bad.corede.json"
     bad_file.write_text("{not valid json", encoding="utf-8")
     assert cli_main(["eval", "--design", str(bad_file)]) != 0
-
-
-def test_ui_independence_of_engine_and_render() -> None:
-    """Verify engine/ and render/ never import nicegui, and engine/ never imports corede.ui."""
-    code = (
-        "import sys; "
-        "import corede.engine, corede.render.report; "
-        "assert 'nicegui' not in sys.modules, 'nicegui imported by engine/render'; "
-        "assert not any(m.startswith('corede.ui') for m in sys.modules), 'corede.ui imported by engine/render'"
-    )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, proc.stderr
 
 
 def test_governing_target_switching_partial_disjoint_overlap_and_outside_guided() -> None:

@@ -5,9 +5,13 @@ Zero NiceGUI imports.
 
 from __future__ import annotations
 
+import atexit
 import base64
+from functools import cache
 import hashlib
+import os
 from pathlib import Path
+import shutil
 import tempfile
 from typing import Any, Literal, Mapping, Sequence
 
@@ -136,19 +140,34 @@ class EvidenceBinding(BaseModel):
     note: str | None = None
 
 
+def _binding_field(binding: EvidenceBinding) -> str | None:
+    return binding.field_name or {"s_params": "s2p_path", "s1p": "s1p_path"}.get(binding.param_group)
+
+
+def _remove_scratch_dir(root: Path, owner_pid: int) -> None:
+    if os.getpid() == owner_pid:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@cache
+def _default_scratch_dir(pid: int) -> Path:
+    root = Path(tempfile.mkdtemp(prefix="corede_artifacts_"))
+    atexit.register(_remove_scratch_dir, root, pid)
+    return root
+
+
 class ArtifactMaterializer:
     """Materializes verified EmbeddedArtifact bytes into a managed scratch directory."""
 
     def __init__(self, scratch_root: Path | str | None = None) -> None:
-        if scratch_root is None:
-            self._scratch_root = Path(tempfile.mkdtemp(prefix="corede_artifacts_"))
-        else:
-            self._scratch_root = Path(scratch_root)
+        self._scratch_root = Path(scratch_root) if scratch_root is not None else None
+        if self._scratch_root is not None:
             self._scratch_root.mkdir(parents=True, exist_ok=True)
 
     @property
     def scratch_root(self) -> Path:
-        return self._scratch_root
+        # Resolved chains keep these paths after their materializer goes out of scope.
+        return self._scratch_root or _default_scratch_dir(os.getpid())
 
     def materialize_artifact(self, artifact: EmbeddedArtifact) -> Path:
         """Verify SHA-256 and write bytes to `<scratch_root>/<sha256><ext>`.
@@ -156,14 +175,23 @@ class ArtifactMaterializer:
         Display metadata (`original_filename`) never influences the destination path.
         """
         raw = artifact.decode_verified_bytes()
-        dest = (self._scratch_root / f"{artifact.sha256}{artifact.extension}").resolve()
-        if dest.parent != self._scratch_root.resolve():
+        root = self.scratch_root.resolve()
+        dest = (root / f"{artifact.sha256}{artifact.extension}").resolve()
+        if dest.parent != root:
             raise ValueError(f"Unsafe scratch destination computed for artifact '{artifact.artifact_id}'.")
         if dest.exists():
             existing_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
             if existing_sha == artifact.sha256:
                 return dest
-        dest.write_bytes(raw)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as scratch_file:
+                temp_path = Path(scratch_file.name)
+                scratch_file.write(raw)
+            os.replace(temp_path, dest)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         return dest
 
     def resolve_chain_artifacts(
@@ -181,9 +209,14 @@ class ArtifactMaterializer:
                         f"EvidenceBinding for stage '{b.stage_id}' ({b.param_group}) references "
                         f"missing artifact_id '{b.artifact_id}'."
                     )
-                f_name = b.field_name or ("s2p_path" if b.param_group == "s_params" else "s1p_path" if b.param_group == "s1p" else "")
+                f_name = _binding_field(b)
                 if f_name:
-                    by_stage_field[(b.stage_id, f_name, b.state_key)] = b
+                    key = (b.stage_id, f_name, b.state_key)
+                    if b.param_group == "nf":
+                        # A Touchstone noise binding describes the primary network's noise block.
+                        by_stage_field.setdefault(key, b)
+                    else:
+                        by_stage_field[key] = b
 
         materialized: dict[str, Path] = {}
 
@@ -260,19 +293,11 @@ def embed_chain_artifacts(
     }
     unresolved: list[str] = []
 
-    def _find_existing(stage_id: str, attr: str, state_key: str | None) -> EvidenceBinding | None:
-        return next(
-            (
-                b
-                for b in bindings_by_key.values()
-                if b.stage_id == stage_id
-                and (b.field_name or b.param_group) == attr
-                and b.state_key == state_key
-                and b.artifact_id is not None
-                and b.artifact_id in artifacts
-            ),
-            None,
-        )
+    bound_fields = {
+        (b.stage_id, _binding_field(b), b.state_key)
+        for b in bindings_by_key.values()
+        if b.artifact_id is not None and b.artifact_id in artifacts
+    }
 
     def _param_group_for(attr: str) -> str:
         if attr in ("s2p_path", "state_s2p_paths", "evb_deembedded_thru"):
@@ -280,6 +305,31 @@ def embed_chain_artifacts(
         if attr == "s1p_path":
             return "s1p"
         return "evb_source"
+
+    def _embed_path(node: RFNode, attr: str, value: Path, state_key: str | None = None) -> None:
+        if (node.id, attr, state_key) in bound_fields:
+            return
+        path = Path(value)
+        if not path.is_file():
+            field = f"{attr}[{state_key}]" if state_key is not None else attr
+            unresolved.append(f"{node.id}.{field}: {value}")
+            return
+        art = EmbeddedArtifact.from_file(path)
+        artifacts[art.artifact_id] = art
+        group = _param_group_for(attr)
+        key = (node.id, group, attr, state_key)
+        previous = bindings_by_key.get(key)
+        bindings_by_key[key] = EvidenceBinding(
+            stage_id=node.id,
+            param_group=group,
+            field_name=attr,
+            state_key=state_key,
+            artifact_id=art.artifact_id,
+            source=previous.source if previous is not None else node.fidelity.value.lower(),
+            applicability=previous.applicability if previous is not None else EvidenceApplicability(),
+            is_synthetic=(node.data_origin == "synthetic_demo"),
+            note=previous.note if previous is not None else None,
+        )
 
     def _visit(node: RFNode) -> None:
         if isinstance(node, SwitchedBank):
@@ -289,82 +339,13 @@ def embed_chain_artifacts(
 
         for attr in KNOWN_ARTIFACT_PATH_FIELDS:
             val = getattr(node, attr, None)
-            if val is None:
-                continue
-            pg = _param_group_for(attr)
-            key = (node.id, pg, attr, None)
-            p = Path(val)
-            if p.exists() and p.is_file():
-                raw_bytes = p.read_bytes()
-                sha = hashlib.sha256(raw_bytes).hexdigest()
-                existing_b = bindings_by_key.get(key) or _find_existing(node.id, attr, None)
-                if (
-                    existing_b is not None
-                    and existing_b.artifact_id is not None
-                    and existing_b.artifact_id in artifacts
-                    and artifacts[existing_b.artifact_id].sha256 == sha
-                ):
-                    continue
-                art = EmbeddedArtifact.from_bytes(
-                    raw_bytes,
-                    artifact_id=f"art_{sha[:12]}",
-                    original_filename=p.name,
-                    extension=p.suffix,
-                )
-                artifacts[art.artifact_id] = art
-                bindings_by_key[key] = EvidenceBinding(
-                    stage_id=node.id,
-                    param_group=pg,
-                    field_name=attr,
-                    artifact_id=art.artifact_id,
-                    source=existing_b.source if existing_b is not None else str(node.fidelity.value).lower(),
-                    applicability=existing_b.applicability if existing_b is not None else EvidenceApplicability(),
-                    is_synthetic=(node.data_origin == "synthetic_demo"),
-                    note=existing_b.note if existing_b is not None else None,
-                )
-            else:
-                existing_b = bindings_by_key.get(key) or _find_existing(node.id, attr, None)
-                if existing_b is None:
-                    unresolved.append(f"{node.id}.{attr}: {val}")
+            if val is not None:
+                _embed_path(node, attr, val)
 
         state_map = getattr(node, "state_s2p_paths", None)
         if isinstance(state_map, dict):
             for sk, sp in state_map.items():
-                key = (node.id, "s_params", "state_s2p_paths", str(sk))
-                p = Path(sp)
-                if p.exists() and p.is_file():
-                    raw_bytes = p.read_bytes()
-                    sha = hashlib.sha256(raw_bytes).hexdigest()
-                    existing_b = bindings_by_key.get(key) or _find_existing(node.id, "state_s2p_paths", str(sk))
-                    if (
-                        existing_b is not None
-                        and existing_b.artifact_id is not None
-                        and existing_b.artifact_id in artifacts
-                        and artifacts[existing_b.artifact_id].sha256 == sha
-                    ):
-                        continue
-                    art = EmbeddedArtifact.from_bytes(
-                        raw_bytes,
-                        artifact_id=f"art_{sha[:12]}",
-                        original_filename=p.name,
-                        extension=p.suffix,
-                    )
-                    artifacts[art.artifact_id] = art
-                    bindings_by_key[key] = EvidenceBinding(
-                        stage_id=node.id,
-                        param_group="s_params",
-                        field_name="state_s2p_paths",
-                        state_key=str(sk),
-                        artifact_id=art.artifact_id,
-                        source=existing_b.source if existing_b is not None else str(node.fidelity.value).lower(),
-                        applicability=existing_b.applicability if existing_b is not None else EvidenceApplicability(),
-                        is_synthetic=(node.data_origin == "synthetic_demo"),
-                        note=existing_b.note if existing_b is not None else None,
-                    )
-                else:
-                    existing_b = bindings_by_key.get(key) or _find_existing(node.id, "state_s2p_paths", str(sk))
-                    if existing_b is None:
-                        unresolved.append(f"{node.id}.state_s2p_paths[{sk}]: {sp}")
+                _embed_path(node, "state_s2p_paths", sp, str(sk))
 
     if chain.antenna is not None:
         _visit(chain.antenna)

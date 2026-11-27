@@ -1,0 +1,54 @@
+id: lna_kband_partial
+name: K-Band Wideband LNA (Partial Noise)
+kind: lna
+fidelity: SPARAM
+is_passive: false
+z0_ohm: 50.0
+s2p_path: lna_kband_partial_noise.s2p
+bypassed: false
+dc_power_w: 0.55
+param_provenance:
+  s_params:
+    source: sparam
+    origin: lna_kband_partial_noise.s2p
+    freq_span_hz:
+    - 6000000000.0
+    - 26500000000.0
+    is_synthetic: false
+  nf:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  iip3:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  iip2:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  p1db:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  p_max_cw:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+  dc_power:
+    source: datasheet
+    origin: cli_or_datasheet
+    is_synthetic: false
+gain_db: 19.719507900624205
+nf_db: 1.8
+iip3_dbm: 15.0
+iip2_dbm: 45.0
+p1db_dbm: 4.0
+p_max_cw_dbm: 18.0
+vswr_in: 1.564102564102564
+vswr_out: 1.4691358024691357
+s12_db: -38.00017532910631
+bypass_phase_shift_deg: 0.0
+bias_recovery_time_s: 0.0
+gain_tempco_db_per_c: 0.0
+nf_tempco_db_per_c: 0.0

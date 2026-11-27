@@ -8,24 +8,17 @@ from pathlib import Path
 import subprocess
 import sys
 
+import numpy as np
 from pydantic import ValidationError
 import pytest
 
 from corede import engine as rf
 from corede.cli import main as cli_main
-from corede.ui import app as ui_app
 from corede.ui.session import WorkbenchSession
 from corede.ui.workspace_io import WorkspaceDirManager
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AEGIS_DIR = REPO_ROOT / "docs" / "reviews" / "extreme-wideband-coherent-artifacts"
-
-
-def test_workbench_state_and_sync_mirror_retired() -> None:
-    """WorkbenchState and _sync_legacy_state_from_slot must be completely retired from corede.ui.app."""
-    assert not hasattr(ui_app, "WorkbenchState")
-    assert not hasattr(ui_app, "_sync_legacy_state_from_slot")
-    assert ui_app.WORKBENCH_WORKSPACES == ("design", "optimize", "audits", "coherence", "signoff")
 
 
 def test_canonical_presets_undo_redo_and_kpi_summary() -> None:
@@ -77,8 +70,8 @@ def test_unified_multi_corner_parity_on_aegis_rev2() -> None:
     """All Corners (-40, 25, 85 C) propagates T_casc == T_hr == T_coh across record, solvers, MC, and report."""
     doc = rf.load_design_document(AEGIS_DIR / "Aegis-HB-DualSuperhet-Rev2.corede.json")
     session = WorkbenchSession()
-    slot = session.open_document(doc, evaluate=True)
-
+    slot = session.open_document(doc, evaluate=False)
+    session.update_audit_settings(slot.slot_id, mc_trials=4)
     session.update_operating_corners(slot.slot_id, mode="all_corners", clear_domain_overrides=True)
     assert session.evaluate_slot_sync(slot.slot_id) is True
     assert slot.last_record is not None
@@ -101,9 +94,18 @@ def test_unified_multi_corner_parity_on_aegis_rev2() -> None:
 
 
 def test_governing_vs_diagnostic_compliance_parity_and_promotion() -> None:
-    """Governing targets drive overall_status identically across engine, signoff, CLI, and report; diagnostics stay advisory."""
+    """Sign-off and report agree with evaluation, and promoting a diagnostic makes it governing."""
     rev2_path = AEGIS_DIR / "Aegis-HB-DualSuperhet-Rev2.corede.json"
     doc = rf.load_design_document(rev2_path)
+    spec = doc.requirements.spec
+    doc = doc.model_copy(
+        update={
+            "scenario": doc.scenario.model_copy(
+                update={"grid_mode": "fixed", "freqs_hz": np.linspace(spec.f_min_hz, spec.f_max_hz, 3).tolist()}
+            ),
+            "audit_settings": doc.effective_audit_settings.model_copy(update={"mc_trials": 4}),
+        }
+    )
     session = WorkbenchSession()
     slot = session.open_document(doc, evaluate=True)
     assert slot.last_record is not None

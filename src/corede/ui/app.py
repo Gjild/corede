@@ -45,6 +45,15 @@ _HEAD_CSS_AND_JS = """
   #corede-stage-cards { display: flex; flex-wrap: wrap; gap: 10px; position: relative; z-index: 2; }
   .corede-stage-threads-host { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
   svg.corede-stage-threads { width: 100%; height: 100%; display: block; }
+  table.corede-rail-table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  table.corede-rail-table th, table.corede-rail-table td {
+    border: 1px solid #e2e8f0; padding: 6px 10px; white-space: nowrap; text-align: right;
+  }
+  table.corede-rail-table th:first-child, table.corede-rail-table td:first-child,
+  table.corede-rail-table th:last-child, table.corede-rail-table td:last-child { text-align: left; }
+  table.corede-rail-table th { background: #f1f5f9; font-weight: 600; color: #1e293b; }
+  table.corede-rail-table tr.row-total td { font-weight: 700; background: #f1f5f9; }
+  table.corede-rail-table tr.row-overcurrent td { background: #fef2f2; color: #991b1b; font-weight: 600; }
 </style>
 <script>
   window.__coredeInitStageThreads = function () {
@@ -68,6 +77,27 @@ _HEAD_CSS_AND_JS = """
     }
     svg.innerHTML = lines.join('');
   };
+  (function () {
+    function patchPlotlyResize() {
+      const p = window.Plotly && window.Plotly.Plots;
+      if (!p || typeof p.resize !== 'function' || p.__coredeSafePatched) return !!p;
+      const origResize = p.resize.bind(p);
+      p.resize = function (gd) {
+        if (!gd || gd.offsetParent === null || gd.clientWidth === 0 || gd.clientHeight === 0) {
+          return Promise.resolve(gd);
+        }
+        return origResize(gd);
+      };
+      p.__coredeSafePatched = true;
+      return true;
+    }
+    if (!patchPlotlyResize()) {
+      const t = setInterval(function () {
+        if (patchPlotlyResize()) clearInterval(t);
+      }, 250);
+      setTimeout(function () { clearInterval(t); }, 15000);
+    }
+  })();
 </script>
 """
 
@@ -135,21 +165,44 @@ def index() -> None:
 
         background_tasks.create(_worker(), name=f"eval-{slot_id}")
 
-    def _ensure_domain_async(slot_id: str, domain: str) -> None:
+    domain_failures: dict[tuple[str, str], tuple[tuple[int, int | None], str]] = {}
+
+    def _ensure_domain_async(slot_id: str, domain: str) -> str | None:
         key = (slot_id, domain)
-        if key in ctx.in_flight_domains or slot_id not in session.slots:
-            return
+        slot = session.slots.get(slot_id)
+        if slot is None or slot.is_evaluating:
+            return None
+        if slot.result_stale or slot.last_record is None:
+            return slot.last_error or "A current design evaluation is required."
+
+        def _request() -> tuple[int, int | None]:
+            reference_idx = slot.freq_idx if domain in {"agc", "coherence_extras"} else None
+            return slot.active_run_token, reference_idx
+
+        request = _request()
+        previous_failure = domain_failures.get(key)
+        if previous_failure is not None and previous_failure[0] == request:
+            return previous_failure[1]
+        if key in ctx.in_flight_domains:
+            return None
+        domain_failures.pop(key, None)
         ctx.in_flight_domains.add(key)
 
         async def _worker() -> None:
+            error = None
             try:
-                await run.io_bound(session.ensure_domain, slot_id, domain)  # type: ignore[arg-type]
-            except Exception:
-                pass
+                caches = await run.io_bound(session.ensure_domain, slot_id, domain, evaluate_if_needed=False)  # type: ignore[arg-type]
+                if caches is not None:
+                    error = caches.errors.get(domain)
+            except Exception as exc:
+                error = str(exc)
             finally:
                 ctx.in_flight_domains.discard(key)
             if getattr(page_client, "is_deleted", False):
                 return
+            if slot_id in session.slots and _request() == request:
+                if not session.is_domain_fresh(slot_id, domain):  # type: ignore[arg-type]
+                    domain_failures[key] = (request, error or "Audit result is unavailable.")
             if session.active_slot_id == slot_id:
                 with page_client:
                     ctx.syncing_controls = True
@@ -159,6 +212,7 @@ def index() -> None:
                         ctx.syncing_controls = False
 
         background_tasks.create(_worker(), name=f"domain-{slot_id}-{domain}")
+        return None
 
     def _activate_slot(slot_id: str, evaluate_if_needed: bool = False) -> None:
         slot = session.switch_slot(slot_id)
@@ -170,11 +224,11 @@ def index() -> None:
     def _on_slot_mutated(slot_id: str) -> None:
         if slot_id not in session.slots:
             return
+        _schedule_slot_eval(slot_id)
         if session.active_slot_id == slot_id:
             _refresh_all(rebuild_drawer=True)
         else:
             ctx.refresh_chrome()
-        _schedule_slot_eval(slot_id)
 
     def _select_stage(stage_id: str | None, reveal: bool = True) -> None:
         sl = session.active_slot

@@ -638,7 +638,7 @@ def render_multichannel_system_svg(
                 "stroke_w": 1.8,
                 "dashed": False,
                 "header_fill": "#15803d" if cal_iso_ok else "#b91c1c",
-                "title": f"CalTree: {ct.id}",
+                "title": (f"CalTree: {ct.id}" if len(f"CalTree: {ct.id}") <= 19 else f"CalTree: {ct.id}"[:18] + "..."),
                 "line1": f"Cpl={ct.coupler.coupling_db:.0f} | D={ct.coupler.directivity_db:.0f} dB",
                 "line2": "ANT ISO SW: ON" if cal_iso_ok else "UNISOLATED ANT",
                 "line3": f"Hdg=+/-{ct.platform_heading_error_deg:.2f} deg",

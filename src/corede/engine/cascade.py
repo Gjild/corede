@@ -4081,6 +4081,7 @@ class LPIAuditResult(BaseModel):
     margin_db: float
     compliant: bool
     audit_status: Literal["evaluated", "unevaluated_missing_inputs", "no_emitters"] = "evaluated"
+    evaluated_temp_c: float | None = None
     unevaluated_emitters: list[str] = Field(default_factory=list)
     warnings: list[AuditWarning] = Field(default_factory=list)
 
@@ -4382,6 +4383,7 @@ def evaluate_lpi_audit(
             margin_db=np.inf if not unevaluated_emitters else float("nan"),
             compliant=not bool(unevaluated_emitters),
             audit_status=audit_status,
+            evaluated_temp_c=float(temp_c if temp_c is not None else T_REF_C),
             unevaluated_emitters=unevaluated_emitters,
             warnings=warnings,
         )
@@ -4413,6 +4415,7 @@ def evaluate_lpi_audit(
         margin_db=max_lpi_dbm - worst.antenna_emission_dbm,
         compliant=compliant,
         audit_status="evaluated",
+        evaluated_temp_c=float(temp_c if temp_c is not None else T_REF_C),
         unevaluated_emitters=unevaluated_emitters,
         warnings=warnings,
     )
