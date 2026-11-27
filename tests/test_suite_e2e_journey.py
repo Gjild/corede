@@ -383,6 +383,8 @@ def test_worked_acceptance_journey_tasks_1_to_7(tmp_path: Path, monkeypatch: pyt
             condition_ids=["cond_lb"],
             bound_kind="lower",
             power_w=20.0,
+            origin="measured",
+            source_ref="Test Fixture",
         ),
     )
     sess.evaluate_suite_slot_sync(ssl.slot_id)
@@ -410,6 +412,7 @@ def test_worked_acceptance_journey_tasks_1_to_7(tmp_path: Path, monkeypatch: pyt
             uncertainty_plus_minus_w=0.3,
             uncertainty_admissible_as_bound=True,
             origin="measured",
+            source_ref="Test Fixture",
         ),
     )
     sess.update_suite(

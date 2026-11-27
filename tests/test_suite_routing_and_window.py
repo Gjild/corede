@@ -286,6 +286,7 @@ def test_simultaneous_tuner_assignment_and_joint_acquisition() -> None:
                         condition_ids=["d1"],
                         outcome="supported",
                         origin="engineering_judgment",
+                        source_ref="Test Fixture",
                         basis_revision=rev,
                     )
                 ]
@@ -328,6 +329,7 @@ def test_window_support_intervals_exclusions_and_conflicts() -> None:
             support_mode="usable_rf_intervals",
             intervals_hz=[rf.FreqIntervalHz(f_min_hz=85e6, f_max_hz=162e6)],
             origin="measured",
+            source_ref="Test Fixture",
             basis_revision=rev,
         ),
         rf.WindowObservation(
@@ -342,6 +344,7 @@ def test_window_support_intervals_exclusions_and_conflicts() -> None:
             support_mode="usable_rf_intervals",
             intervals_hz=[rf.FreqIntervalHz(f_min_hz=144e6, f_max_hz=220e6)],
             origin="measured",
+            source_ref="Test Fixture",
             basis_revision=rev,
         ),
     ]
@@ -381,6 +384,7 @@ def test_window_support_intervals_exclusions_and_conflicts() -> None:
         support_mode="explicit_exclusion",
         centers_hz=[153e6],
         origin="measured",
+        source_ref="Test Fixture",
         basis_revision=rev,
     )
     rec_fail = rf.evaluate_suite(
@@ -510,9 +514,9 @@ def test_review_p1_2_p1_4_p2_1_regressions() -> None:
     rev_a = rf.compute_window_basis_revision(s_seam, instance_id="inst_a", interface_id="if_a", config_id="cfg_1", plane_id="p_ant", criterion="full_path_acq", acquisition_setting="default", condition_ids=["d1"])
     rev_b = rf.compute_window_basis_revision(s_seam, instance_id="inst_b", interface_id="if_b", config_id="cfg_1", plane_id="p_ant", criterion="full_path_acq", acquisition_setting="default", condition_ids=["d1"])
     obs_seam = [
-        rf.WindowObservation(observation_id="w_a", instance_id="inst_a", interface_id="if_a", config_id="cfg_1", plane_id="p_ant", condition_ids=["d1"], criterion="full_path_acq", support_mode="usable_rf_intervals", intervals_hz=[rf.FreqIntervalHz(f_min_hz=85e6, f_max_hz=165e6)], origin="measured", basis_revision=rev_a),
-        rf.WindowObservation(observation_id="w_a_ex", instance_id="inst_a", interface_id="if_a", config_id="cfg_1", plane_id="p_ant", condition_ids=["d1"], criterion="full_path_acq", support_mode="explicit_exclusion", centers_hz=[150e6], origin="measured", basis_revision=rev_a),
-        rf.WindowObservation(observation_id="w_b", instance_id="inst_b", interface_id="if_b", config_id="cfg_1", plane_id="p_ant", condition_ids=["d1"], criterion="full_path_acq", support_mode="usable_rf_intervals", intervals_hz=[rf.FreqIntervalHz(f_min_hz=135e6, f_max_hz=215e6)], origin="measured", basis_revision=rev_b),
+        rf.WindowObservation(observation_id="w_a", instance_id="inst_a", interface_id="if_a", config_id="cfg_1", plane_id="p_ant", condition_ids=["d1"], criterion="full_path_acq", support_mode="usable_rf_intervals", intervals_hz=[rf.FreqIntervalHz(f_min_hz=85e6, f_max_hz=165e6)], origin="measured", source_ref="Test Fixture", basis_revision=rev_a),
+        rf.WindowObservation(observation_id="w_a_ex", instance_id="inst_a", interface_id="if_a", config_id="cfg_1", plane_id="p_ant", condition_ids=["d1"], criterion="full_path_acq", support_mode="explicit_exclusion", centers_hz=[150e6], origin="measured", source_ref="Test Fixture", basis_revision=rev_a),
+        rf.WindowObservation(observation_id="w_b", instance_id="inst_b", interface_id="if_b", config_id="cfg_1", plane_id="p_ant", condition_ids=["d1"], criterion="full_path_acq", support_mode="usable_rf_intervals", intervals_hz=[rf.FreqIntervalHz(f_min_hz=135e6, f_max_hz=215e6)], origin="measured", source_ref="Test Fixture", basis_revision=rev_b),
     ]
     rec_seam = rf.evaluate_suite(s_seam.model_copy(update={"verification_inputs": rf.VerificationInputs(window_observations=obs_seam)}))
     assert next(r for r in rec_seam.governing_rows if r.method == "instantaneous_window").status == rf.ComplianceStatus.PASS

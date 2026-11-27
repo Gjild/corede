@@ -517,8 +517,11 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     "svc_id": def_svc,
                     "iid": def_inst,
                     "ifid": def_if,
-                    "f_lo": (existing_al.eligible_intervals_hz[0].f_min_hz / 1e6) if existing_al else 2000.0,
-                    "f_hi": (existing_al.eligible_intervals_hz[0].f_max_hz / 1e6) if existing_al else 6000.0,
+                    "intervals": (
+                        [{"f_lo": iv.f_min_hz / 1e6, "f_hi": iv.f_max_hz / 1e6} for iv in existing_al.eligible_intervals_hz]
+                        if existing_al
+                        else [{"f_lo": 2000.0, "f_hi": 6000.0}]
+                    ),
                     "role": existing_al.role if existing_al else "primary",
                     "priority": existing_al.priority if existing_al else 1,
                 }
@@ -538,10 +541,42 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         if opts:
                             abox["ifid"] = opts[0]
 
-                    with ui.row().classes("w-full gap-2 mb-1.5"):
-                        ui.number("f_min (MHz)", value=abox["f_lo"], min=0.001, step=50.0, on_change=lambda e: abox.__setitem__("f_lo", e.value)).props("outlined dense").classes("flex-1")
-                        ui.number("f_max (MHz)", value=abox["f_hi"], min=0.001, step=50.0, on_change=lambda e: abox.__setitem__("f_hi", e.value)).props("outlined dense").classes("flex-1")
-                    with ui.row().classes("w-full gap-2 mb-2"):
+                    with ui.row().classes("w-full items-center justify-between mt-1 mb-1"):
+                        ui.label("Eligible Intervals (MHz)").classes("text-xs font-semibold text-slate-700")
+                        ui.button(
+                            "Add Interval",
+                            icon="add",
+                            on_click=lambda: (abox["intervals"].append({"f_lo": 2000.0, "f_hi": 3000.0}), _intervals_ui.refresh()),
+                        ).props("flat dense size=sm no-caps color=primary")
+
+                    @ui.refreshable
+                    def _intervals_ui() -> None:
+                        for iv_idx, iv_row in enumerate(abox["intervals"]):
+                            with ui.row().classes("w-full gap-2 items-center mb-1"):
+                                ui.number(
+                                    f"f_min #{iv_idx + 1} (MHz)",
+                                    value=iv_row["f_lo"],
+                                    min=0.001,
+                                    step=50.0,
+                                    on_change=lambda e, r=iv_row: r.__setitem__("f_lo", e.value),
+                                ).props("outlined dense").classes("flex-1")
+                                ui.number(
+                                    f"f_max #{iv_idx + 1} (MHz)",
+                                    value=iv_row["f_hi"],
+                                    min=0.001,
+                                    step=50.0,
+                                    on_change=lambda e, r=iv_row: r.__setitem__("f_hi", e.value),
+                                ).props("outlined dense").classes("flex-1")
+                                if len(abox["intervals"]) > 1:
+                                    ui.button(
+                                        icon="delete",
+                                        color="negative",
+                                        on_click=lambda k=iv_idx: (abox["intervals"].pop(k), _intervals_ui.refresh()),
+                                    ).props("flat dense round size=xs")
+
+                    _intervals_ui()
+
+                    with ui.row().classes("w-full gap-2 mb-2 mt-1"):
                         ui.select(options=["primary", "diagnostic"], value=abox["role"], label="Role", on_change=lambda e: abox.__setitem__("role", str(e.value))).props("outlined dense").classes("flex-1")
                         ui.number("Priority (int)", value=abox["priority"], step=1, on_change=lambda e: abox.__setitem__("priority", e.value)).props("outlined dense").classes("flex-1")
 
@@ -553,9 +588,14 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             raise ValueError("Allocation ID is required.")
                         if existing_al is None and any(a.allocation_id == aid for a in suite.allocations):
                             raise ValueError(f"Allocation ID '{aid}' already exists.")
-                        iv_pair, err_iv = validate_freq_interval_mhz(abox["f_lo"], abox["f_hi"], "Route interval")
-                        if err_iv or iv_pair is None:
-                            raise ValueError(err_iv or "Invalid route interval.")
+                        parsed_ivs: list[FreqIntervalHz] = []
+                        for iv_idx, iv_row in enumerate(abox["intervals"]):
+                            iv_pair, err_iv = validate_freq_interval_mhz(
+                                iv_row["f_lo"], iv_row["f_hi"], f"Route interval #{iv_idx + 1}"
+                            )
+                            if err_iv or iv_pair is None:
+                                raise ValueError(err_iv or f"Invalid route interval #{iv_idx + 1}.")
+                            parsed_ivs.append(FreqIntervalHz(f_min_hz=iv_pair[0] * 1e6, f_max_hz=iv_pair[1] * 1e6))
                         pri_v, err_pri = parse_required_int(abox["priority"], "Priority")
                         if err_pri or pri_v is None:
                             raise ValueError(err_pri or "Invalid priority.")
@@ -564,12 +604,23 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             service_id=abox["svc_id"],
                             instance_id=abox["iid"],
                             interface_id=abox["ifid"],
-                            eligible_intervals_hz=[FreqIntervalHz(f_min_hz=iv_pair[0] * 1e6, f_max_hz=iv_pair[1] * 1e6)],
+                            eligible_intervals_hz=parsed_ivs,
                             role=abox["role"],  # type: ignore[arg-type]
                             priority=pri_v,
                         )
-                        new_allocs = [a for a in suite.allocations if a.allocation_id != aid] + [new_al]
+                        if existing_al is not None:
+                            new_allocs = [new_al if a.allocation_id == aid else a for a in suite.allocations]
+                        else:
+                            new_allocs = [*suite.allocations, new_al]
                         return suite.model_copy(update={"allocations": new_allocs})
+
+                    def _fmt_spans(spans: list[dict[str, Any]]) -> str:
+                        if not spans:
+                            return "none"
+                        return ", ".join(
+                            f"{sp['f_lo_hz']/1e6:g}–{sp['f_hi_hz']/1e6:g} MHz ({sp.get('instance_id') or 'gap'})"
+                            for sp in spans
+                        )
 
                     def _preview_alloc() -> None:
                         err_lbl.classes(add="hidden")
@@ -581,7 +632,10 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             if pr.blocking_issues:
                                 lines.append("BLOCKING: " + "; ".join(iss.message for iss in pr.blocking_issues))
                             if sd is not None:
-                                lines.append(f"Selected spans: {len(sd.after_selected)} · Uncovered gaps: {len(sd.after_uncovered)}")
+                                lines.append(
+                                    f"Selected: [{_fmt_spans(sd.after_selected)}] · "
+                                    f"Uncovered: [{_fmt_spans(sd.after_uncovered)}]"
+                                )
                             prev_lbl.set_text(" | ".join(lines))
                             prev_lbl.classes(remove="hidden")
                         except Exception as exc:

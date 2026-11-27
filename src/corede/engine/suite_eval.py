@@ -357,6 +357,12 @@ def _compute_window_support_for_path(
         if not _origin_admitted(obs.origin, measured_only=measured_only):
             reasons.append(f"Observation '{obs.observation_id}' origin '{obs.origin}' is inadmissible.")
             continue
+        if not obs.source_ref.strip():
+            reasons.append(
+                f"Observation '{obs.observation_id}' lacks a traceable source citation "
+                "(unverified provenance — add source_ref to govern)."
+            )
+            continue
         rev_key = (obs.criterion, obs.acquisition_setting)
         if rev_key not in expected_rev_cache:
             expected_rev_cache[rev_key] = compute_window_basis_revision(
@@ -693,6 +699,12 @@ def _evaluate_joint_acquisition_for_case(
                 if not _origin_admitted(decl.origin, measured_only=measured_only):
                     notes.append(f"Declaration '{decl.declaration_id}' origin '{decl.origin}' is inadmissible.")
                     continue
+                if not decl.source_ref.strip():
+                    notes.append(
+                        f"Declaration '{decl.declaration_id}' lacks a traceable source citation "
+                        "(unverified provenance — add source_ref to govern)."
+                    )
+                    continue
                 exp_rev = compute_joint_acquisition_basis_revision(
                     suite,
                     case_id=decl.case_id,
@@ -864,6 +876,12 @@ def _evaluate_chassis_power_req(
                 is_nom_admissible = _origin_admitted(e.origin, measured_only=req.measured_only, allow_modeled=True)
                 if not is_bound_admissible and not is_nom_admissible:
                     notes.append(f"Power entry '{e.entry_id}' origin '{e.origin}' is inadmissible.")
+                    continue
+                if not e.source_ref.strip():
+                    notes.append(
+                        f"Power entry '{e.entry_id}' lacks a traceable source citation "
+                        "(unverified provenance — add source_ref to govern)."
+                    )
                     continue
 
                 rk = (e.boundary_id, e.config_id, e.scope_kind, e.owner_id, tuple(sorted(e.covered_owner_ids)), tuple(sorted(e.condition_ids)))
@@ -2223,12 +2241,20 @@ def evaluate_suite(
         is_incomplete = o.basis_revision is None or not o.criterion.strip() or (
             not o.intervals_hz and not o.centers_hz
         )
-        freshness = "incomplete" if is_incomplete else ("fresh" if o.basis_revision == exp_rev else "stale")
+        missing_citation = not o.source_ref.strip()
+        is_stale = (not is_incomplete) and (o.basis_revision != exp_rev)
+        freshness = (
+            "incomplete"
+            if is_incomplete
+            else ("stale" if is_stale else ("unverified_provenance" if missing_citation else "fresh"))
+        )
         used_rows = [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs]
         if is_incomplete:
             rej_reason = "Incomplete draft (missing criterion, intervals/centers, or basis confirmation)"
-        elif freshness == "stale":
+        elif is_stale:
             rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        elif missing_citation:
+            rej_reason = "Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)"
         elif o.origin in ("unknown", "synthetic"):
             rej_reason = f"Origin '{o.origin}' is inadmissible for governing use"
         elif not used_rows:
@@ -2261,12 +2287,20 @@ def evaluate_suite(
             condition_ids=p.condition_ids,
         )
         is_incomplete = p.bound_kind == "unasserted" or p.basis_revision is None
-        freshness = "incomplete" if is_incomplete else ("fresh" if p.basis_revision == exp_rev else "stale")
+        missing_citation = not p.source_ref.strip()
+        is_stale = (not is_incomplete) and (p.basis_revision != exp_rev)
+        freshness = (
+            "incomplete"
+            if is_incomplete
+            else ("stale" if is_stale else ("unverified_provenance" if missing_citation else "fresh"))
+        )
         used_rows = [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs]
         if is_incomplete:
             rej_reason = "Incomplete draft (unasserted bound or missing scope/provenance)"
-        elif freshness == "stale":
+        elif is_stale:
             rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        elif missing_citation:
+            rej_reason = "Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)"
         elif p.origin in ("unknown", "synthetic"):
             rej_reason = f"Origin '{p.origin}' is inadmissible for governing use"
         elif not used_rows:
@@ -2298,12 +2332,20 @@ def evaluate_suite(
             condition_ids=j.condition_ids,
         )
         is_incomplete = j.outcome == "unasserted" or j.basis_revision is None
-        freshness = "incomplete" if is_incomplete else ("fresh" if j.basis_revision == exp_rev else "stale")
+        missing_citation = not j.source_ref.strip()
+        is_stale = (not is_incomplete) and (j.basis_revision != exp_rev)
+        freshness = (
+            "incomplete"
+            if is_incomplete
+            else ("stale" if is_stale else ("unverified_provenance" if missing_citation else "fresh"))
+        )
         used_rows = [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs]
         if is_incomplete:
             rej_reason = "Incomplete draft (unasserted outcome or missing paths/conditions/provenance)"
-        elif freshness == "stale":
+        elif is_stale:
             rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        elif missing_citation:
+            rej_reason = "Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)"
         elif j.origin in ("unknown", "synthetic"):
             rej_reason = f"Origin '{j.origin}' is inadmissible for governing use"
         elif not used_rows:

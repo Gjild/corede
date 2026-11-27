@@ -156,6 +156,7 @@ def _two_rx_suite(*, with_power_subtotal: bool = False) -> rf.SystemSuite:
                 lower_w=20.0,
                 upper_w=24.0,
                 origin="engineering_judgment",
+                source_ref="Test Fixture",
                 basis_revision=hb_rev,
             ),
             rf.ChassisPowerEntry(
@@ -168,6 +169,7 @@ def _two_rx_suite(*, with_power_subtotal: bool = False) -> rf.SystemSuite:
                 bound_kind="nominal",
                 power_w=18.0,
                 origin="engineering_judgment",
+                source_ref="Test Fixture",
                 basis_revision=lb_rev,
             ),
         ]

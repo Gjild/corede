@@ -191,6 +191,21 @@ def build_suite_evidence_panel(
         # 2. Chassis Power Entries CRUD & Revalidation
         # ------------------------------------------------------------------
         def _open_power_dialog(existing: ChassisPowerEntry | None = None) -> None:
+            has_prior_basis = existing is not None and existing.basis_revision is not None
+            prior_exp_rev = (
+                compute_power_basis_revision(
+                    suite,
+                    boundary_id=existing.boundary_id,
+                    config_id=existing.config_id,
+                    scope_kind=existing.scope_kind,
+                    owner_id=existing.owner_id,
+                    covered_owner_ids=existing.covered_owner_ids,
+                    condition_ids=existing.condition_ids,
+                )
+                if existing is not None
+                else None
+            )
+            prior_is_stale = has_prior_basis and (existing.basis_revision != prior_exp_rev)
             p_box: dict[str, Any] = {
                 "entry_id": existing.entry_id if existing else f"pe_{uuid.uuid4().hex[:6]}",
                 "scope_kind": existing.scope_kind if existing else "owner",
@@ -209,6 +224,7 @@ def build_suite_evidence_panel(
                 "applies_env": bool(existing.applies_to_envelope) if existing else False,
                 "origin": existing.origin if existing else "unknown",
                 "source_ref": existing.source_ref if existing else "",
+                "resubmit_new": False,
             }
             with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
                 ui.label("Chassis Power Entry" if existing is None else f"Edit Power Entry: {existing.entry_id}").classes(
@@ -217,6 +233,12 @@ def build_suite_evidence_panel(
                 ui.label(
                     "New entries start unasserted. Governing admission requires an asserted bound, condition(s), origin, and source citation."
                 ).classes("text-[11px] text-slate-600 mb-2")
+                if prior_is_stale and existing is not None:
+                    ui.label(
+                        f"This entry is Stale (prior basis {existing.basis_revision}). "
+                        "Ordinary Save preserves the prior basis; use Revalidate to record an applicability statement "
+                        "or check 'Submit as new observation' below."
+                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 mb-2")
                 err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
                 with ui.row().classes("w-full gap-2 mb-2"):
                     ui.input("Entry ID", value=p_box["entry_id"], on_change=lambda e: p_box.__setitem__("entry_id", str(e.value or ""))).props("outlined dense").classes("flex-1")
@@ -255,6 +277,12 @@ def build_suite_evidence_panel(
                     ui.checkbox("Exact admitted", value=p_box["exact_admitted"], on_change=lambda e: p_box.__setitem__("exact_admitted", bool(e.value))).classes("text-xs")
                     ui.checkbox("Zero-draw declaration", value=p_box["zero_draw"], on_change=lambda e: p_box.__setitem__("zero_draw", bool(e.value))).classes("text-xs")
                     ui.checkbox("Applies to envelope", value=p_box["applies_env"], on_change=lambda e: p_box.__setitem__("applies_env", bool(e.value))).classes("text-xs")
+                if has_prior_basis:
+                    ui.checkbox(
+                        "Submit as new observation on current hardware/scope (resets basis)",
+                        value=False,
+                        on_change=lambda e: p_box.__setitem__("resubmit_new", bool(e.value)),
+                    ).classes("text-xs font-medium text-amber-900 mt-1")
 
                 def _save_power() -> None:
                     err_lbl.classes(add="hidden")
@@ -303,6 +331,21 @@ def build_suite_evidence_panel(
                         missing.append("covered owners")
 
                     is_complete = len(missing) == 0
+                    if not is_complete:
+                        save_basis = None
+                        save_reval = None
+                        save_rec_at = None
+                        auto_basis = False
+                    elif has_prior_basis and not p_box["resubmit_new"]:
+                        save_basis = existing.basis_revision  # type: ignore[union-attr]
+                        save_reval = existing.revalidation_note  # type: ignore[union-attr]
+                        save_rec_at = existing.recorded_at  # type: ignore[union-attr]
+                        auto_basis = False
+                    else:
+                        save_basis = None
+                        save_reval = None
+                        save_rec_at = None
+                        auto_basis = True
                     try:
                         entry = ChassisPowerEntry(
                             entry_id=str(p_box["entry_id"]).strip(),
@@ -323,9 +366,11 @@ def build_suite_evidence_panel(
                             is_zero_draw_declaration=bool(p_box["zero_draw"]),
                             origin=orig,  # type: ignore[arg-type]
                             source_ref=src,
-                            basis_revision=None,
+                            basis_revision=save_basis,
+                            revalidation_note=save_reval,
+                            recorded_at=save_rec_at,
                         )
-                        session.upsert_suite_power_entry(s_slot.slot_id, entry, auto_compute_basis=is_complete)
+                        session.upsert_suite_power_entry(s_slot.slot_id, entry, auto_compute_basis=auto_basis)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
                         if not is_complete:
@@ -358,8 +403,9 @@ def build_suite_evidence_panel(
                     covered_owner_ids=pe.covered_owner_ids,
                     condition_ids=pe.condition_ids,
                 )
-                is_incomplete = pe.bound_kind == "unasserted" or pe.basis_revision is None or not pe.condition_ids
-                is_fresh = (not is_incomplete) and (pe.basis_revision == exp_rev)
+                is_incomplete = pe.bound_kind == "unasserted" or pe.basis_revision is None
+                missing_citation = (not is_incomplete) and (not pe.source_ref.strip())
+                is_stale = (not is_incomplete) and (pe.basis_revision != exp_rev)
                 if pe.bound_kind == "unasserted":
                     val_txt = "unasserted"
                 elif pe.bound_kind == "interval":
@@ -368,8 +414,16 @@ def build_suite_evidence_panel(
                     val_txt = f"{pe.power_w:g} W"
                 if pe.uncertainty_plus_minus_w:
                     val_txt += f" ± {pe.uncertainty_plus_minus_w:g} W"
-                badge_lbl = "Incomplete Draft" if is_incomplete else ("Fresh" if is_fresh else "Stale")
-                badge_col = "grey" if is_incomplete else ("positive" if is_fresh else "orange")
+                if is_incomplete:
+                    badge_lbl, badge_col = "Incomplete Draft", "grey"
+                elif is_stale and missing_citation:
+                    badge_lbl, badge_col = "Stale · Needs Citation", "orange"
+                elif is_stale:
+                    badge_lbl, badge_col = "Stale", "orange"
+                elif missing_citation:
+                    badge_lbl, badge_col = "Needs Citation", "warning"
+                else:
+                    badge_lbl, badge_col = "Fresh", "positive"
                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         ui.badge(badge_lbl, color=badge_col).props("dense")
@@ -378,8 +432,10 @@ def build_suite_evidence_panel(
                         ).classes("text-xs font-medium text-slate-800")
                         if pe.source_ref:
                             ui.label(f"({pe.source_ref})").classes("text-[11px] text-slate-500")
+                        elif not is_incomplete:
+                            ui.label("(cannot govern without source citation)").classes("text-[11px] text-amber-800")
                     with ui.row().classes("items-center gap-1"):
-                        if (not is_incomplete) and (not is_fresh):
+                        if (not is_incomplete) and is_stale and (not missing_citation):
                             ui.button(
                                 "Revalidate",
                                 on_click=lambda e_obj=pe, er=exp_rev: _open_revalidate_dialog(
@@ -407,6 +463,22 @@ def build_suite_evidence_panel(
         # 3. Window Observations CRUD & Revalidation
         # ------------------------------------------------------------------
         def _open_window_dialog(existing: WindowObservation | None = None) -> None:
+            has_prior_basis = existing is not None and existing.basis_revision is not None
+            prior_exp_rev = (
+                compute_window_basis_revision(
+                    suite,
+                    instance_id=existing.instance_id,
+                    interface_id=existing.interface_id,
+                    config_id=existing.config_id,
+                    plane_id=existing.plane_id,
+                    criterion=existing.criterion,
+                    acquisition_setting=existing.acquisition_setting,
+                    condition_ids=existing.condition_ids,
+                )
+                if existing is not None
+                else None
+            )
+            prior_is_stale = has_prior_basis and (existing.basis_revision != prior_exp_rev)
             w_box: dict[str, Any] = {
                 "observation_id": existing.observation_id if existing else f"wo_{uuid.uuid4().hex[:6]}",
                 "instance_id": existing.instance_id if existing else (inst_ids[0] if inst_ids else ""),
@@ -418,9 +490,12 @@ def build_suite_evidence_panel(
                 "support_mode": existing.support_mode if existing else "usable_rf_intervals",
                 "f_lo_mhz": (existing.intervals_hz[0].f_min_hz / 1e6) if existing and existing.intervals_hz else None,
                 "f_hi_mhz": (existing.intervals_hz[0].f_max_hz / 1e6) if existing and existing.intervals_hz else None,
+                "extra_ivs": list(existing.intervals_hz[1:]) if existing and len(existing.intervals_hz) > 1 else [],
+                "centers_hz": list(existing.centers_hz) if existing else [],
                 "obs_win_mhz": (existing.observed_window_hz / 1e6) if existing and existing.observed_window_hz else None,
                 "origin": existing.origin if existing else "unknown",
                 "source_ref": existing.source_ref if existing else "",
+                "resubmit_new": False,
             }
             with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
                 ui.label("Window Observation" if existing is None else f"Edit Window Observation: {existing.observation_id}").classes(
@@ -429,6 +504,12 @@ def build_suite_evidence_panel(
                 ui.label(
                     "New observations start unasserted. Governing admission requires criterion, interval, window width, condition(s), origin, and citation."
                 ).classes("text-[11px] text-slate-600 mb-2")
+                if prior_is_stale and existing is not None:
+                    ui.label(
+                        f"This observation is Stale (prior basis {existing.basis_revision}). "
+                        "Ordinary Save preserves the prior basis; use Revalidate to record an applicability statement "
+                        "or check 'Submit as new observation' below."
+                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 mb-2")
                 err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
                 ui.input("Observation ID", value=w_box["observation_id"], on_change=lambda e: w_box.__setitem__("observation_id", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                 with ui.row().classes("w-full gap-2 mb-2"):
@@ -453,6 +534,12 @@ def build_suite_evidence_panel(
                 with ui.row().classes("w-full gap-2 mb-2"):
                     ui.select(options=_ORIGIN_OPTIONS, value=w_box["origin"], label="Origin", on_change=lambda e: w_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("w-48")
                     ui.input("Source Citation", value=w_box["source_ref"], on_change=lambda e: w_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                if has_prior_basis:
+                    ui.checkbox(
+                        "Submit as new observation on current hardware/scope (resets basis)",
+                        value=False,
+                        on_change=lambda e: w_box.__setitem__("resubmit_new", bool(e.value)),
+                    ).classes("text-xs font-medium text-amber-900 mt-1")
 
                 def _save_win() -> None:
                     err_lbl.classes(add="hidden")
@@ -471,7 +558,9 @@ def build_suite_evidence_panel(
                             err_lbl.set_text(err_iv or "Invalid interval.")
                             err_lbl.classes(remove="hidden")
                             return
-                        ivs = [FreqIntervalHz(f_min_hz=pair[0] * 1e6, f_max_hz=pair[1] * 1e6)]
+                        ivs = [FreqIntervalHz(f_min_hz=pair[0] * 1e6, f_max_hz=pair[1] * 1e6), *w_box["extra_ivs"]]
+                    elif w_box["extra_ivs"]:
+                        ivs = list(w_box["extra_ivs"])
                     if win_v is not None and win_v <= 0.0:
                         err_lbl.set_text("Window (MHz) must be > 0.")
                         err_lbl.classes(remove="hidden")
@@ -484,8 +573,8 @@ def build_suite_evidence_panel(
                     missing: list[str] = []
                     if not crit:
                         missing.append("criterion")
-                    if not ivs:
-                        missing.append("frequency interval")
+                    if not ivs and not w_box["centers_hz"]:
+                        missing.append("frequency interval/centers")
                     if win_v is None:
                         missing.append("window width")
                     if not cids:
@@ -495,6 +584,21 @@ def build_suite_evidence_panel(
                     if not src:
                         missing.append("source citation")
                     is_complete = len(missing) == 0
+                    if not is_complete:
+                        save_basis = None
+                        save_reval = None
+                        save_rec_at = None
+                        auto_basis = False
+                    elif has_prior_basis and not w_box["resubmit_new"]:
+                        save_basis = existing.basis_revision  # type: ignore[union-attr]
+                        save_reval = existing.revalidation_note  # type: ignore[union-attr]
+                        save_rec_at = existing.recorded_at  # type: ignore[union-attr]
+                        auto_basis = False
+                    else:
+                        save_basis = None
+                        save_reval = None
+                        save_rec_at = None
+                        auto_basis = True
 
                     try:
                         obs = WindowObservation(
@@ -508,11 +612,14 @@ def build_suite_evidence_panel(
                             observed_window_hz=(win_v * 1e6 if win_v is not None else None),
                             support_mode=w_box["support_mode"],
                             intervals_hz=ivs,
+                            centers_hz=list(w_box["centers_hz"]),
                             origin=orig,  # type: ignore[arg-type]
                             source_ref=src,
-                            basis_revision=None,
+                            basis_revision=save_basis,
+                            revalidation_note=save_reval,
+                            recorded_at=save_rec_at,
                         )
-                        session.upsert_suite_window_observation(s_slot.slot_id, obs, auto_compute_basis=is_complete)
+                        session.upsert_suite_window_observation(s_slot.slot_id, obs, auto_compute_basis=auto_basis)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
                         if not is_complete:
@@ -547,17 +654,28 @@ def build_suite_evidence_panel(
                     condition_ids=wo.condition_ids,
                 )
                 is_incomplete = wo.basis_revision is None or not wo.criterion.strip() or (not wo.intervals_hz and not wo.centers_hz)
-                is_fresh = (not is_incomplete) and (wo.basis_revision == exp_rev)
-                badge_lbl = "Incomplete Draft" if is_incomplete else ("Fresh" if is_fresh else "Stale")
-                badge_col = "grey" if is_incomplete else ("positive" if is_fresh else "orange")
+                missing_citation = (not is_incomplete) and (not wo.source_ref.strip())
+                is_stale = (not is_incomplete) and (wo.basis_revision != exp_rev)
+                if is_incomplete:
+                    badge_lbl, badge_col = "Incomplete Draft", "grey"
+                elif is_stale and missing_citation:
+                    badge_lbl, badge_col = "Stale · Needs Citation", "orange"
+                elif is_stale:
+                    badge_lbl, badge_col = "Stale", "orange"
+                elif missing_citation:
+                    badge_lbl, badge_col = "Needs Citation", "warning"
+                else:
+                    badge_lbl, badge_col = "Fresh", "positive"
                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         ui.badge(badge_lbl, color=badge_col).props("dense")
                         ui.label(
                             f"{wo.observation_id} · {wo.instance_id}/{wo.interface_id} ({wo.support_mode}, {wo.origin})"
                         ).classes("text-xs text-slate-800")
+                        if not is_incomplete and missing_citation:
+                            ui.label("(cannot govern without source citation)").classes("text-[11px] text-amber-800")
                     with ui.row().classes("items-center gap-1"):
-                        if (not is_incomplete) and (not is_fresh):
+                        if (not is_incomplete) and is_stale and (not missing_citation):
                             ui.button(
                                 "Revalidate",
                                 on_click=lambda w_obj=wo, er=exp_rev: _open_revalidate_dialog(
@@ -592,6 +710,20 @@ def build_suite_evidence_panel(
         path_pair_opts = {f"{iid}|{ifid}": f"{iid} / {ifid}" for iid, ifid in avail_path_pairs}
 
         def _open_joint_dialog(existing: JointAcquisitionDeclaration | None = None) -> None:
+            has_prior_basis = existing is not None and existing.basis_revision is not None
+            prior_exp_rev = (
+                compute_joint_acquisition_basis_revision(
+                    suite,
+                    case_id=existing.case_id,
+                    config_id=existing.config_id,
+                    path_pairs=existing.path_pairs,
+                    shared_resource_ids=existing.shared_resource_ids,
+                    condition_ids=existing.condition_ids,
+                )
+                if existing is not None
+                else None
+            )
+            prior_is_stale = has_prior_basis and (existing.basis_revision != prior_exp_rev)
             case_opts = {c.case_id: f"{c.case_id}: {c.label}" for c in sim_cases} or {
                 c.case_id: f"{c.case_id}: {c.label}" for c in suite.brief.cases
             }
@@ -608,6 +740,7 @@ def build_suite_evidence_panel(
                 "outcome": existing.outcome if existing else "unasserted",
                 "origin": existing.origin if existing else "unknown",
                 "source_ref": existing.source_ref if existing else "",
+                "resubmit_new": False,
             }
             with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
                 ui.label(
@@ -618,6 +751,12 @@ def build_suite_evidence_panel(
                 ui.label(
                     "New declarations start unasserted. Specify the case, configuration, conditions, path pairs, outcome, origin, and citation."
                 ).classes("text-[11px] text-slate-600 mb-2")
+                if prior_is_stale and existing is not None:
+                    ui.label(
+                        f"This declaration is Stale (prior basis {existing.basis_revision}). "
+                        "Ordinary Save preserves the prior basis; use Revalidate to record an applicability statement "
+                        "or check 'Submit as new declaration' below."
+                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 mb-2")
                 err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
                 ui.input("Declaration ID", value=j_box["declaration_id"], on_change=lambda e: j_box.__setitem__("declaration_id", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                 with ui.row().classes("w-full gap-2 mb-2"):
@@ -644,6 +783,12 @@ def build_suite_evidence_panel(
                     ).props("outlined dense").classes("flex-1")
                     ui.select(options=_ORIGIN_OPTIONS, value=j_box["origin"], label="Origin", on_change=lambda e: j_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("flex-1")
                 ui.input("Source Citation / Evidence Ref", value=j_box["source_ref"], on_change=lambda e: j_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
+                if has_prior_basis:
+                    ui.checkbox(
+                        "Submit as new declaration on current hardware/scope (resets basis)",
+                        value=False,
+                        on_change=lambda e: j_box.__setitem__("resubmit_new", bool(e.value)),
+                    ).classes("text-xs font-medium text-amber-900 mt-1")
 
                 def _save_joint() -> None:
                     err_lbl.classes(add="hidden")
@@ -664,6 +809,21 @@ def build_suite_evidence_panel(
                     if not src:
                         missing.append("source citation")
                     is_complete = len(missing) == 0
+                    if not is_complete:
+                        save_basis = None
+                        save_reval = None
+                        save_rec_at = None
+                        auto_basis = False
+                    elif has_prior_basis and not j_box["resubmit_new"]:
+                        save_basis = existing.basis_revision  # type: ignore[union-attr]
+                        save_reval = existing.revalidation_note  # type: ignore[union-attr]
+                        save_rec_at = existing.recorded_at  # type: ignore[union-attr]
+                        auto_basis = False
+                    else:
+                        save_basis = None
+                        save_reval = None
+                        save_rec_at = None
+                        auto_basis = True
                     try:
                         decl = JointAcquisitionDeclaration(
                             declaration_id=str(j_box["declaration_id"]).strip(),
@@ -675,9 +835,11 @@ def build_suite_evidence_panel(
                             outcome=out_v,  # type: ignore[arg-type]
                             origin=orig,  # type: ignore[arg-type]
                             source_ref=src,
-                            basis_revision=None,
+                            basis_revision=save_basis,
+                            revalidation_note=save_reval,
+                            recorded_at=save_rec_at,
                         )
-                        session.upsert_suite_joint_declaration(s_slot.slot_id, decl, auto_compute_basis=is_complete)
+                        session.upsert_suite_joint_declaration(s_slot.slot_id, decl, auto_compute_basis=auto_basis)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
                         if not is_complete:
@@ -713,18 +875,29 @@ def build_suite_evidence_panel(
                         shared_resource_ids=jd.shared_resource_ids,
                         condition_ids=jd.condition_ids,
                     )
-                    is_incomplete = jd.outcome == "unasserted" or jd.basis_revision is None or not jd.condition_ids or not jd.path_pairs
-                    is_fresh = (not is_incomplete) and (jd.basis_revision == exp_rev)
-                    badge_lbl = "Incomplete Draft" if is_incomplete else ("Fresh" if is_fresh else "Stale")
-                    badge_col = "grey" if is_incomplete else ("positive" if is_fresh else "orange")
+                    is_incomplete = jd.outcome == "unasserted" or jd.basis_revision is None
+                    missing_citation = (not is_incomplete) and (not jd.source_ref.strip())
+                    is_stale = (not is_incomplete) and (jd.basis_revision != exp_rev)
+                    if is_incomplete:
+                        badge_lbl, badge_col = "Incomplete Draft", "grey"
+                    elif is_stale and missing_citation:
+                        badge_lbl, badge_col = "Stale · Needs Citation", "orange"
+                    elif is_stale:
+                        badge_lbl, badge_col = "Stale", "orange"
+                    elif missing_citation:
+                        badge_lbl, badge_col = "Needs Citation", "warning"
+                    else:
+                        badge_lbl, badge_col = "Fresh", "positive"
                     with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
                         with ui.row().classes("items-center gap-1.5 flex-wrap"):
                             ui.badge(badge_lbl, color=badge_col).props("dense")
                             ui.label(f"{jd.declaration_id} · {jd.case_id} · {jd.outcome} ({jd.origin})").classes("text-xs text-slate-800")
                             if jd.source_ref:
                                 ui.label(f"({jd.source_ref})").classes("text-[11px] text-slate-500")
+                            elif not is_incomplete:
+                                ui.label("(cannot govern without source citation)").classes("text-[11px] text-amber-800")
                         with ui.row().classes("items-center gap-1"):
-                            if (not is_incomplete) and (not is_fresh):
+                            if (not is_incomplete) and is_stale and (not missing_citation):
                                 ui.button(
                                     "Revalidate",
                                     on_click=lambda j_obj=jd, er=exp_rev: _open_revalidate_dialog(

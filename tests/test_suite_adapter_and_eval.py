@@ -90,9 +90,9 @@ def test_chassis_power_completeness_uncertainty_and_conflicts() -> None:
     """Two 10 W + 3 W = 23 W; uncertainty ±0.3 W opens 20 W; conflict leaves disputed scope open."""
     base = _suite_for_power([], max_power_w=25.0)
     entries = [
-        _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_a", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=10.0, origin="measured")),
-        _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_b", scope_kind="owner", boundary_id="cb1", owner_id="i_b", config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=10.0, origin="measured")),
-        _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_r", scope_kind="owner", boundary_id="cb1", owner_id="res_1", config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=3.0, origin="measured")),
+        _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_a", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=10.0, origin="measured", source_ref="Test Fixture")),
+        _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_b", scope_kind="owner", boundary_id="cb1", owner_id="i_b", config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=10.0, origin="measured", source_ref="Test Fixture")),
+        _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_r", scope_kind="owner", boundary_id="cb1", owner_id="res_1", config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=3.0, origin="measured", source_ref="Test Fixture")),
     ]
     rec = rf.evaluate_suite(base.model_copy(update={"verification_inputs": rf.VerificationInputs(chassis_power_entries=entries)}))
     assert rec.overall_status == rf.ComplianceStatus.PASS
@@ -113,6 +113,7 @@ def test_chassis_power_completeness_uncertainty_and_conflicts() -> None:
             uncertainty_plus_minus_w=0.3,
             uncertainty_admissible_as_bound=True,
             origin="measured",
+            source_ref="Test Fixture",
         ),
     )
     for lim, exp in ((20.0, rf.ComplianceStatus.UNEVALUATED), (20.3, rf.ComplianceStatus.PASS), (19.6, rf.ComplianceStatus.FAIL)):
@@ -122,12 +123,12 @@ def test_chassis_power_completeness_uncertainty_and_conflicts() -> None:
     # Conflicting bounds: 20 W whole-boundary upper vs 23 W ledger lower
     wb_20 = _stamp_power(
         base,
-        rf.ChassisPowerEntry(entry_id="wb20", scope_kind="whole_boundary", boundary_id="cb1", covered_owner_ids=["i_a", "i_b", "res_1"], config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=20.0, origin="measured"),
+        rf.ChassisPowerEntry(entry_id="wb20", scope_kind="whole_boundary", boundary_id="cb1", covered_owner_ids=["i_a", "i_b", "res_1"], config_id="cfg1", condition_ids=["d1"], bound_kind="upper", power_w=20.0, origin="measured", source_ref="Test Fixture"),
     )
     led_lo = [
-        _stamp_power(base, rf.ChassisPowerEntry(entry_id="la", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=10.0, origin="measured")),
-        _stamp_power(base, rf.ChassisPowerEntry(entry_id="lb", scope_kind="owner", boundary_id="cb1", owner_id="i_b", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=10.0, origin="measured")),
-        _stamp_power(base, rf.ChassisPowerEntry(entry_id="lr", scope_kind="owner", boundary_id="cb1", owner_id="res_1", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=3.0, origin="measured")),
+        _stamp_power(base, rf.ChassisPowerEntry(entry_id="la", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=10.0, origin="measured", source_ref="Test Fixture")),
+        _stamp_power(base, rf.ChassisPowerEntry(entry_id="lb", scope_kind="owner", boundary_id="cb1", owner_id="i_b", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=10.0, origin="measured", source_ref="Test Fixture")),
+        _stamp_power(base, rf.ChassisPowerEntry(entry_id="lr", scope_kind="owner", boundary_id="cb1", owner_id="res_1", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=3.0, origin="measured", source_ref="Test Fixture")),
     ]
     rec_conf = rf.evaluate_suite(_suite_for_power([wb_20, *led_lo], max_power_w=25.0))
     assert rec_conf.overall_status == rf.ComplianceStatus.UNEVALUATED
@@ -356,13 +357,13 @@ def test_shared_config_different_conditions_and_envelope_power_rules() -> None:
     )
     base = _suite_for_power([], max_power_w=15.0, cases=[env_case], case_cond_scopes={"c_env": ["env"]})
     # i_a=10W in d1, i_b=10W in d2 -> sum is 20W > 15W, but in DIFFERENT dwells, so must NOT fail!
-    e_d1 = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e1", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=10.0, origin="measured"))
-    e_d2 = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e2", scope_kind="owner", boundary_id="cb1", owner_id="i_b", config_id="cfg1", condition_ids=["d2"], bound_kind="lower", power_w=10.0, origin="measured"))
+    e_d1 = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e1", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=10.0, origin="measured", source_ref="Test Fixture"))
+    e_d2 = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e2", scope_kind="owner", boundary_id="cb1", owner_id="i_b", config_id="cfg1", condition_ids=["d2"], bound_kind="lower", power_w=10.0, origin="measured", source_ref="Test Fixture"))
     rec_diff = rf.evaluate_suite(_suite_for_power([e_d1, e_d2], max_power_w=15.0, cases=[env_case], case_cond_scopes={"c_env": ["env"]}))
     assert rec_diff.overall_status == rf.ComplianceStatus.UNEVALUATED
 
     # A single admissible 18 W point lower bound inside the envelope CAN fail 15 W
-    e_pt = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_pt", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=18.0, origin="measured"))
+    e_pt = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_pt", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=18.0, origin="measured", source_ref="Test Fixture"))
     rec_fail = rf.evaluate_suite(_suite_for_power([e_pt], max_power_w=15.0, cases=[env_case], case_cond_scopes={"c_env": ["env"]}))
     assert rec_fail.overall_status == rf.ComplianceStatus.FAIL
 
@@ -531,6 +532,7 @@ def test_review_p1_3_p1_5_p2_2_regressions() -> None:
         exact_admitted=True,
         power_w=40.0,
         origin="measured",
+        source_ref="Test Fixture",
         basis_revision=p_rev,
     )
     s_exp_base = base.model_copy(

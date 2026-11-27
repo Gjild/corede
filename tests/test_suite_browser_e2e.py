@@ -214,6 +214,32 @@ def _click_btn(user: User, label: str, *, index: int = -1) -> Any:
     return btn
 
 
+def _click_btn_in_row(user: User, row_substring: str, btn_label: str) -> Any:
+    def _has_label(el: Any) -> bool:
+        if isinstance(el, ui.label) and row_substring in (el.text or ""):
+            return True
+        return any(_has_label(ch) for ch in getattr(el, "default_slot", None).children) if hasattr(el, "default_slot") else False
+
+    def _find_btn(el: Any) -> Any | None:
+        if isinstance(el, ui.button) and el.text == btn_label:
+            return el
+        if hasattr(el, "default_slot"):
+            for ch in el.default_slot.children:
+                found = _find_btn(ch)
+                if found is not None:
+                    return found
+        return None
+
+    for row in sorted(user.find(kind=ui.row).elements, key=lambda r: r.id, reverse=True):
+        if _has_label(row):
+            btn = _find_btn(row)
+            if btn is not None:
+                with btn:
+                    next(e for e in btn._event_listeners.values() if e.type == "click").handler(None)
+                return btn
+    raise AssertionError(f"Button '{btn_label}' not found in row matching '{row_substring}'")
+
+
 def test_br05_strict_form_parsing_invariants() -> None:
     """BR-05: 0 is preserved, blank is None, non-integer priority and reversed intervals are rejected."""
     assert parse_optional_float(0, "SNR") == (0.0, None)
@@ -604,6 +630,390 @@ def test_br03_br04_post_wizard_case_config_route_authoring_and_spec_import(
                     _click_btn(user, "Save Allocation")
                     await asyncio.sleep(0.2)
                     assert any(a.service_id == "field_svc" for a in ssl.suite.allocations)
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_rt01_editing_stale_evidence_preserves_stale_basis_until_explicit_revalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RT-01: Editing citation/note on stale Power/Window/Joint entries keeps them Stale until Revalidate."""
+    suite = _make_br_fixture_suite(simultaneous=True)
+    # Add cited, valid entries, then mutate hardware so all three become Stale
+    p_rev = rf.compute_power_basis_revision(
+        suite,
+        boundary_id="b_chassis",
+        config_id="cfg_1",
+        scope_kind="owner",
+        owner_id="inst_a",
+        covered_owner_ids=[],
+        condition_ids=["cond_nom"],
+    )
+    w_rev = rf.compute_window_basis_revision(
+        suite,
+        instance_id="inst_a",
+        interface_id="if_a",
+        config_id="cfg_1",
+        plane_id="p_ant",
+        criterion="centered_flatness",
+        acquisition_setting="default",
+        condition_ids=["cond_nom"],
+    )
+    j_rev = rf.compute_joint_acquisition_basis_revision(
+        suite,
+        case_id="c_sim",
+        config_id="cfg_1",
+        path_pairs=[("inst_a", "if_a"), ("inst_b", "if_b")],
+        shared_resource_ids=[],
+        condition_ids=["cond_sim"],
+    )
+    stale_suite = suite.model_copy(
+        update={
+            "verification_inputs": rf.VerificationInputs(
+                chassis_power_entries=[
+                    rf.ChassisPowerEntry(
+                        entry_id="pe_stale",
+                        scope_kind="owner",
+                        boundary_id="b_chassis",
+                        owner_id="inst_a",
+                        config_id="cfg_1",
+                        condition_ids=["cond_nom"],
+                        bound_kind="upper",
+                        power_w=20.0,
+                        origin="measured",
+                        source_ref="Measured before LNA change",
+                        basis_revision="stale_pwr_rev",
+                    )
+                ],
+                window_observations=[
+                    rf.WindowObservation(
+                        observation_id="wo_stale",
+                        instance_id="inst_a",
+                        interface_id="if_a",
+                        config_id="cfg_1",
+                        plane_id="p_ant",
+                        condition_ids=["cond_nom"],
+                        criterion="centered_flatness",
+                        observed_window_hz=20.0e6,
+                        support_mode="usable_rf_intervals",
+                        intervals_hz=[rf.FreqIntervalHz(f_min_hz=1.9e9, f_max_hz=4.1e9)],
+                        origin="measured",
+                        source_ref="Bench window log",
+                        basis_revision="stale_win_rev",
+                    )
+                ],
+                joint_acquisition_declarations=[
+                    rf.JointAcquisitionDeclaration(
+                        declaration_id="ja_stale",
+                        case_id="c_sim",
+                        config_id="cfg_1",
+                        path_pairs=[("inst_a", "if_a"), ("inst_b", "if_b")],
+                        condition_ids=["cond_sim"],
+                        outcome="supported",
+                        origin="engineering_judgment",
+                        source_ref="Bench joint check",
+                        basis_revision="stale_jnt_rev",
+                    )
+                ],
+            )
+        }
+    )
+    assert p_rev != "stale_pwr_rev" and w_rev != "stale_win_rev" and j_rev != "stale_jnt_rev"
+    suite_path = tmp_path / "rt01_stale.corede-suite.json"
+    rf.save_system_suite(stale_suite, suite_path)
+
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("rt01_stale.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("Edit", retries=15)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+
+                    # 1. Ordinary Edit on stale Power Entry (edit citation only) -> MUST stay Stale & UNEVALUATED!
+                    _click_btn_in_row(user, "pe_stale", "Edit")
+                    await user.should_see("Save Power Entry", retries=10)
+                    await user.should_see("Ordinary Save preserves the prior basis", retries=10)
+                    src_inp = next(
+                        i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Ref"
+                    )
+                    src_inp.set_value("Measured before LNA change, page 1")
+                    _click_btn(user, "Save Power Entry")
+                    await asyncio.sleep(0.25)
+
+                    pe_after = ssl.suite.verification_inputs.chassis_power_entries[0]
+                    assert pe_after.source_ref == "Measured before LNA change, page 1"
+                    assert pe_after.basis_revision == "stale_pwr_rev"
+                    assert pe_after.revalidation_note is None
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert ssl.last_record is not None
+                    assert (
+                        next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status
+                        == rf.ComplianceStatus.UNEVALUATED
+                    )
+                    pwr_led = next(o for o in ssl.last_record.observation_ledger if o["id"] == "pe_stale")
+                    assert pwr_led["freshness"] == "stale"
+                    assert pwr_led["revalidation_note"] is None
+
+                    # 2. Ordinary Edit on stale Window & Joint entries -> MUST stay Stale!
+                    _click_btn_in_row(user, "wo_stale", "Edit")
+                    await user.should_see("Save Observation", retries=10)
+                    _click_btn(user, "Save Observation")
+                    await asyncio.sleep(0.2)
+                    assert ssl.suite.verification_inputs.window_observations[0].basis_revision == "stale_win_rev"
+
+                    _click_btn_in_row(user, "ja_stale", "Edit")
+                    await user.should_see("Save Joint Declaration", retries=10)
+                    _click_btn(user, "Save Joint Declaration")
+                    await asyncio.sleep(0.2)
+                    assert ssl.suite.verification_inputs.joint_acquisition_declarations[0].basis_revision == "stale_jnt_rev"
+
+                    # 3. Explicit Revalidate with justification restores PASS and records revalidation_note
+                    _click_btn_in_row(user, "pe_stale", "Revalidate")
+                    await user.should_see("Confirm Revalidation", retries=10)
+                    ta = next(
+                        t
+                        for t in user.find(kind=ui.textarea).elements
+                        if "Applicability Justification" in (t.props.get("label") or "")
+                    )
+                    ta.set_value("DC bias unchanged; 20 W upper bound still holds.")
+                    _click_btn(user, "Confirm Revalidation")
+                    await asyncio.sleep(0.25)
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert (
+                        next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status
+                        == rf.ComplianceStatus.PASS
+                    )
+                    pwr_led2 = next(o for o in ssl.last_record.observation_ledger if o["id"] == "pe_stale")
+                    assert pwr_led2["freshness"] == "fresh"
+                    assert pwr_led2["revalidation_note"] == "DC bias unchanged; 20 W upper bound still holds."
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_rt02_legacy_uncited_evidence_cannot_govern_until_citation_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RT-02: Legacy suite with uncited measured 20 W upper bound stays UNEVALUATED until source_ref is authored."""
+    suite = _make_br_fixture_suite(simultaneous=False)
+    p_rev = rf.compute_power_basis_revision(
+        suite,
+        boundary_id="b_chassis",
+        config_id="cfg_1",
+        scope_kind="owner",
+        owner_id="inst_a",
+        covered_owner_ids=[],
+        condition_ids=["cond_nom"],
+    )
+    legacy_suite = suite.model_copy(
+        update={
+            "verification_inputs": rf.VerificationInputs(
+                chassis_power_entries=[
+                    rf.ChassisPowerEntry(
+                        entry_id="pe_legacy_uncited",
+                        scope_kind="owner",
+                        boundary_id="b_chassis",
+                        owner_id="inst_a",
+                        config_id="cfg_1",
+                        condition_ids=["cond_nom"],
+                        bound_kind="upper",
+                        power_w=20.0,
+                        origin="measured",
+                        source_ref="",
+                        basis_revision=p_rev,
+                    )
+                ]
+            )
+        }
+    )
+    suite_path = tmp_path / "rt02_legacy.corede-suite.json"
+    rf.save_system_suite(legacy_suite, suite_path)
+
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("rt02_legacy.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("Needs Citation", retries=15)
+                    await user.should_see("cannot govern without source citation", retries=15)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert ssl.last_record is not None
+                    assert (
+                        next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status
+                        == rf.ComplianceStatus.UNEVALUATED
+                    )
+                    led = next(o for o in ssl.last_record.observation_ledger if o["id"] == "pe_legacy_uncited")
+                    assert led["freshness"] == "unverified_provenance"
+                    assert "citation" in (led["rejection_reason"] or "").lower()
+                    html_out = generate_suite_report(ssl.last_record)
+                    assert "unverified_provenance" in html_out
+
+                    # Edit via UI to add a traceable citation -> now governs and PASSES
+                    _click_btn(user, "Edit", index=0)
+                    await user.should_see("Save Power Entry", retries=10)
+                    src_inp = next(
+                        i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Ref"
+                    )
+                    src_inp.set_value("Bench Power Meter Log #7")
+                    _click_btn(user, "Save Power Entry")
+                    await asyncio.sleep(0.25)
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert (
+                        next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status
+                        == rf.ComplianceStatus.PASS
+                    )
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_rt03_disjoint_allocation_intervals_preserved_on_priority_edit_with_exact_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RT-03: Editing priority on a disjoint multi-interval allocation preserves all intervals and exact coverage."""
+    base = _make_br_fixture_suite(simultaneous=False)
+    disjoint_suite = base.model_copy(
+        update={
+            "brief": base.brief.model_copy(
+                update={
+                    "services": [
+                        base.brief.services[0].model_copy(
+                            update={
+                                "required_intervals_hz": [
+                                    rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.0e9),
+                                    rf.FreqIntervalHz(f_min_hz=4.0e9, f_max_hz=6.2e9),
+                                ]
+                            }
+                        )
+                    ]
+                }
+            ),
+            "allocations": [
+                rf.Allocation(
+                    allocation_id="al_disjoint",
+                    service_id="svc_main",
+                    instance_id="inst_a",
+                    interface_id="if_a",
+                    eligible_intervals_hz=[
+                        rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.0e9),
+                        rf.FreqIntervalHz(f_min_hz=4.0e9, f_max_hz=6.2e9),
+                    ],
+                    priority=1,
+                )
+            ],
+        }
+    )
+    suite_path = tmp_path / "rt03_disjoint.corede-suite.json"
+    rf.save_system_suite(disjoint_suite, suite_path)
+
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("rt03_disjoint.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="System").click()
+                    await user.should_see("Allocation al_disjoint", retries=15)
+
+                    # Open Edit Allocation dialog
+                    _click_btn_in_row(user, "Allocation al_disjoint", "Edit")
+                    await user.should_see("Edit Allocation: al_disjoint", retries=10)
+                    await user.should_see("f_min #2 (MHz)", retries=10)
+
+                    # Change ONLY priority from 1 to 0
+                    pri_num = next(
+                        n for n in user.find(kind=ui.number).elements if n.props.get("label") == "Priority (int)"
+                    )
+                    pri_num.set_value(0)
+                    _click_btn(user, "Preview Routing")
+                    await user.should_see("Valid=True", retries=10)
+                    await user.should_see("4000–6200 MHz", retries=10)
+                    _click_btn(user, "Save Allocation")
+                    await asyncio.sleep(0.25)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+                    al = next(a for a in ssl.suite.allocations if a.allocation_id == "al_disjoint")
+                    assert al.priority == 0
+                    assert [(iv.f_min_hz, iv.f_max_hz) for iv in al.eligible_intervals_hz] == [
+                        (2.0e9, 3.0e9),
+                        (4.0e9, 6.2e9),
+                    ]
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert ssl.last_record is not None
+                    assert (
+                        next(
+                            r
+                            for r in ssl.last_record.governing_rows
+                            if r.method == "allocated_centers"
+                        ).status
+                        == rf.ComplianceStatus.PASS
+                    )
                 finally:
                     if user.client is not None:
                         user.client.delete()
