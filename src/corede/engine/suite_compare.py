@@ -251,9 +251,14 @@ def compare_suites(
     *,
     brief_from: Literal["a", "b"] = "a",
     decision_note: SuiteDecisionNote | None = None,
+    frozen_brief_override: SuiteBrief | None = None,
 ) -> SuiteComparisonRecord:
     """Compare two SystemSuite candidates against a frozen brief."""
-    frozen_brief = (suite_a.brief if brief_from == "a" else suite_b.brief).model_copy(deep=True)
+    frozen_brief = (
+        frozen_brief_override.model_copy(deep=True)
+        if frozen_brief_override is not None
+        else (suite_a.brief if brief_from == "a" else suite_b.brief).model_copy(deep=True)
+    )
     frozen_brief_id = canonical_digest(frozen_brief.model_dump(mode="python"))
 
     cand_a = _prepare_candidate_against_brief(suite_a, frozen_brief)
@@ -261,6 +266,35 @@ def compare_suites(
 
     rec_a = evaluate_suite(cand_a)
     rec_b = evaluate_suite(cand_b)
+
+    # Identify decisive candidate-specific limiting coordinates and cross-evaluate full records
+    extra_for_a: dict[str, list[float]] = {}
+    extra_for_b: dict[str, list[float]] = {}
+    extra_coords_by_req: dict[str, list[float]] = {}
+    init_rows_a = {r.parent_requirement_id: r for r in rec_a.governing_rows + rec_a.diagnostic_rows}
+    init_rows_b = {r.parent_requirement_id: r for r in rec_b.governing_rows + rec_b.diagnostic_rows}
+
+    for req in frozen_brief.requirements:
+        if req.method != "sampled_target":
+            continue
+        rid = req.requirement_id
+        ra0 = init_rows_a.get(rid)
+        rb0 = init_rows_b.get(rid)
+        tr_a0 = {t.temp_c: {p.freq_hz for p in t.points} for t in rec_a.sample_traces if t.requirement_id == rid}
+        tr_b0 = {t.temp_c: {p.freq_hz for p in t.points} for t in rec_b.sample_traces if t.requirement_id == rid}
+        if ra0 and ra0.limiting_freq_hz is not None and ra0.limiting_temp_c is not None:
+            if ra0.limiting_temp_c in tr_b0 and ra0.limiting_freq_hz not in tr_b0[ra0.limiting_temp_c]:
+                extra_for_b.setdefault(req.service_id, []).append(ra0.limiting_freq_hz)
+                extra_coords_by_req.setdefault(rid, []).append(ra0.limiting_freq_hz)
+        if rb0 and rb0.limiting_freq_hz is not None and rb0.limiting_temp_c is not None:
+            if rb0.limiting_temp_c in tr_a0 and rb0.limiting_freq_hz not in tr_a0[rb0.limiting_temp_c]:
+                extra_for_a.setdefault(req.service_id, []).append(rb0.limiting_freq_hz)
+                extra_coords_by_req.setdefault(rid, []).append(rb0.limiting_freq_hz)
+
+    if extra_for_a:
+        rec_a = evaluate_suite(cand_a, extra_eval_coords_by_service=extra_for_a)
+    if extra_for_b:
+        rec_b = evaluate_suite(cand_b, extra_eval_coords_by_service=extra_for_b)
 
     rows_a = {r.parent_requirement_id: r for r in rec_a.governing_rows + rec_a.diagnostic_rows}
     rows_b = {r.parent_requirement_id: r for r in rec_b.governing_rows + rec_b.diagnostic_rows}
@@ -295,24 +329,7 @@ def compare_suites(
 
         tr_a = {(t.temp_c): {p.freq_hz: p for p in t.points} for t in rec_a.sample_traces if t.requirement_id == rid}
         tr_b = {(t.temp_c): {p.freq_hz: p for p in t.points} for t in rec_b.sample_traces if t.requirement_id == rid}
-
-        extra_coords: list[float] = []
-        # Cross-evaluate decisive limiting coordinate if present on one candidate and absent on the other
-        for lim_f, lim_t, target_cand, target_rec, target_tr, is_target_b in (
-            (ra.limiting_freq_hz if ra else None, ra.limiting_temp_c if ra else None, cand_b, rec_b, tr_b, True),
-            (rb.limiting_freq_hz if rb else None, rb.limiting_temp_c if rb else None, cand_a, rec_a, tr_a, False),
-        ):
-            if lim_f is not None and lim_t is not None:
-                if lim_t in target_tr and lim_f not in target_tr[lim_t]:
-                    pt_new, updated_rec = _cross_evaluate_extra_point(
-                        target_cand, target_rec, req.service_id, rid, req.metric, lim_f, lim_t
-                    )
-                    target_tr[lim_t][lim_f] = pt_new
-                    extra_coords.append(lim_f)
-                    if is_target_b:
-                        rec_b = updated_rec
-                    else:
-                        rec_a = updated_rec
+        extra_coords = extra_coords_by_req.get(rid, [])
 
         paired_pts: list[SuitePairedPointDelta] = []
         miss_reasons: set[str] = set()
@@ -423,6 +440,105 @@ def create_suite_replay_bundle(comparison: SuiteComparisonRecord, suite_a: Syste
     )
 
 
+def _reconcile_suite_record(
+    label: str,
+    exp: SuiteEvaluationRecord,
+    act: SuiteEvaluationRecord,
+    *,
+    rtol: float,
+    atol: float,
+    solver_changed: bool,
+    discrepancies: list[str],
+) -> None:
+    if not solver_changed and exp.suite_run_id != act.suite_run_id:
+        discrepancies.append(f"{label} suite_run_id mismatch: expected={exp.suite_run_id}, actual={act.suite_run_id}.")
+    if exp.overall_status != act.overall_status:
+        discrepancies.append(f"{label} overall_status mismatch: expected={exp.overall_status.value}, actual={act.overall_status.value}.")
+    if exp.evaluated_case_ids != act.evaluated_case_ids or exp.omitted_required_case_ids != act.omitted_required_case_ids:
+        discrepancies.append(f"{label} evaluated/omitted case scope mismatch.")
+    if exp.effective_member_inputs != act.effective_member_inputs:
+        discrepancies.append(f"{label} effective_member_inputs mismatch.")
+    if exp.observation_digests != act.observation_digests:
+        discrepancies.append(f"{label} observation_digests mismatch.")
+    if exp.member_eval_ids != act.member_eval_ids:
+        discrepancies.append(f"{label} member_eval_ids mismatch.")
+
+    # Routing summaries
+    if set(exp.routing_by_service) != set(act.routing_by_service):
+        discrepancies.append(
+            f"{label} routing_by_service keys differ: {sorted(set(exp.routing_by_service) ^ set(act.routing_by_service))}."
+        )
+    else:
+        for sid, er in exp.routing_by_service.items():
+            ar = act.routing_by_service[sid]
+            if er.model_dump(mode="python") != ar.model_dump(mode="python"):
+                discrepancies.append(f"{label} routing summary mismatch for service '{sid}'.")
+
+    # Governing, diagnostic, exploratory rows
+    for grp_name, e_list, a_list in (
+        ("governing_rows", exp.governing_rows, act.governing_rows),
+        ("diagnostic_rows", exp.diagnostic_rows, act.diagnostic_rows),
+        ("exploratory_rows", exp.exploratory_rows, act.exploratory_rows),
+    ):
+        e_map = {r.row_id: r for r in e_list}
+        a_map = {r.row_id: r for r in a_list}
+        if set(e_map) != set(a_map):
+            discrepancies.append(f"{label} {grp_name} keys differ: {sorted(set(e_map) ^ set(a_map))}.")
+            continue
+        for rid, er in e_map.items():
+            ar = a_map[rid]
+            if (
+                er.status != ar.status
+                or er.qualification != ar.qualification
+                or er.scope_label != ar.scope_label
+                or er.evidence_refs != ar.evidence_refs
+                or er.limiting_freq_hz != ar.limiting_freq_hz
+                or er.limiting_temp_c != ar.limiting_temp_c
+                or er.limiting_condition_id != ar.limiting_condition_id
+            ):
+                discrepancies.append(f"{label} {grp_name}['{rid}'] metadata/status/scope mismatch.")
+            for fld in ("value", "limit", "signed_margin"):
+                ev, av = getattr(er, fld), getattr(ar, fld)
+                if (ev is None) != (av is None):
+                    discrepancies.append(f"{label} {grp_name}['{rid}'].{fld} availability mismatch.")
+                elif ev is not None and av is not None and not math.isclose(ev, av, rel_tol=rtol, abs_tol=atol):
+                    discrepancies.append(f"{label} {grp_name}['{rid}'].{fld} mismatch: {ev} vs {av}.")
+
+    # Sample traces (exact coordinates, statuses, values)
+    e_tr = {(t.service_id, t.requirement_id, t.metric, t.temp_c): t for t in exp.sample_traces}
+    a_tr = {(t.service_id, t.requirement_id, t.metric, t.temp_c): t for t in act.sample_traces}
+    if set(e_tr) != set(a_tr):
+        discrepancies.append(f"{label} sample_traces keys differ.")
+    else:
+        for k, et in e_tr.items():
+            at = a_tr[k]
+            if [p.freq_hz for p in et.points] != [p.freq_hz for p in at.points]:
+                discrepancies.append(f"{label} sample_trace {k} exact grid coordinates differ.")
+                continue
+            for ep, ap in zip(et.points, at.points):
+                if (ep.status != ap.status or ep.plane_mapped != ap.plane_mapped
+                        or ep.instance_id != ap.instance_id or ep.interface_id != ap.interface_id):
+                    discrepancies.append(f"{label} sample_trace {k} @ {ep.freq_hz} Hz status/route mismatch.")
+                elif (ep.value is None) != (ap.value is None):
+                    discrepancies.append(f"{label} sample_trace {k} @ {ep.freq_hz} Hz value availability mismatch.")
+                elif ep.value is not None and ap.value is not None and not math.isclose(ep.value, ap.value, rel_tol=rtol, abs_tol=atol):
+                    discrepancies.append(f"{label} sample_trace {k} @ {ep.freq_hz} Hz value mismatch.")
+
+    # Seam & power summaries
+    if len(exp.seam_summaries) != len(act.seam_summaries):
+        discrepancies.append(f"{label} seam_summaries count mismatch.")
+    else:
+        for es, as_ in zip(exp.seam_summaries, act.seam_summaries):
+            if (es.requirement_id, es.seam_freq_hz, es.status) != (as_.requirement_id, as_.seam_freq_hz, as_.status):
+                discrepancies.append(f"{label} seam_summary mismatch on '{es.requirement_id}' @ {es.seam_freq_hz}.")
+    if len(exp.power_summaries) != len(act.power_summaries):
+        discrepancies.append(f"{label} power_summaries count mismatch.")
+    else:
+        for ep, ap in zip(exp.power_summaries, act.power_summaries):
+            if (ep.requirement_id, ep.case_id, ep.condition_id, ep.status) != (ap.requirement_id, ap.case_id, ap.condition_id, ap.status):
+                discrepancies.append(f"{label} power_summary mismatch on '{ep.requirement_id}' ({ep.case_id}:{ep.condition_id}).")
+
+
 def replay_suite_bundle(
     bundle: SuiteReplayBundle,
     *,
@@ -439,22 +555,35 @@ def replay_suite_bundle(
             f"Solver revision changed: expected={bundle.solver_code_revision}, actual={actual_rev}."
         )
 
+    exp = bundle.expected_comparison
+    bundle_brief_digest = canonical_digest(bundle.frozen_brief.model_dump(mode="python"))
+    exp_brief_digest = canonical_digest(exp.frozen_brief.model_dump(mode="python"))
+    src_brief = bundle.snapshot_a.brief if exp.brief_from == "a" else bundle.snapshot_b.brief
+    src_brief_digest = canonical_digest(src_brief.model_dump(mode="python"))
+
+    if bundle_brief_digest != exp.frozen_brief_id or bundle_brief_digest != exp_brief_digest:
+        discrepancies.append("Bundle frozen_brief differs from expected_comparison frozen_brief / frozen_brief_id.")
+    if bundle_brief_digest != src_brief_digest:
+        discrepancies.append("Bundle frozen_brief differs from source candidate snapshot brief.")
+
     recomputed = compare_suites(
         bundle.snapshot_a,
         bundle.snapshot_b,
-        brief_from=bundle.expected_comparison.brief_from,
-        decision_note=bundle.expected_comparison.decision_note,
+        brief_from=exp.brief_from,
+        decision_note=exp.decision_note,
+        frozen_brief_override=bundle.frozen_brief,
     )
-    # Force frozen_brief check
-    if recomputed.frozen_brief_id != bundle.expected_comparison.frozen_brief_id:
-        discrepancies.append("Frozen brief ID mismatch between bundle and snapshots.")
+    if recomputed.frozen_brief_id != exp.frozen_brief_id:
+        discrepancies.append("Frozen brief ID mismatch between bundle and expected comparison.")
 
-    exp = bundle.expected_comparison
     if not solver_changed:
         if recomputed.run_id_a != exp.run_id_a:
             discrepancies.append(f"Run ID A mismatch: expected={exp.run_id_a}, actual={recomputed.run_id_a}.")
         if recomputed.run_id_b != exp.run_id_b:
             discrepancies.append(f"Run ID B mismatch: expected={exp.run_id_b}, actual={recomputed.run_id_b}.")
+
+    _reconcile_suite_record("Record A", exp.record_a, recomputed.record_a, rtol=rtol, atol=atol, solver_changed=solver_changed, discrepancies=discrepancies)
+    _reconcile_suite_record("Record B", exp.record_b, recomputed.record_b, rtol=rtol, atol=atol, solver_changed=solver_changed, discrepancies=discrepancies)
 
     # Reconcile aligned rows
     exp_rows = {r.parent_requirement_id: r for r in exp.aligned_rows}

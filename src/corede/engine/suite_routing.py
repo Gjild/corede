@@ -185,6 +185,10 @@ def _classify_allocation_eligibility(
         return "unresolved", f"unknown_interface:{alloc.interface_id}"
     if iface.unresolved_attachment is not None:
         return "unresolved", f"unresolved_attachment:{iface.interface_id}"
+    if iface.target_instance_id not in (None, alloc.instance_id) or (
+        iface.internal_attachment is not None and iface.internal_attachment.instance_id != alloc.instance_id
+    ):
+        return "ineligible", f"interface_instance_mismatch:{iface.interface_id}"
 
     mode = config.instance_modes.get(alloc.instance_id)
     avail = config.interface_availability.get(alloc.interface_id)
@@ -194,6 +198,12 @@ def _classify_allocation_eligibility(
         return "unresolved", f"missing_instance_mode:{alloc.instance_id}"
     if avail is None or avail == "unresolved":
         return "unresolved", f"unresolved_interface_availability:{alloc.interface_id}"
+    if iface.driver_resource_id is not None:
+        drv_mode = config.resource_modes.get(iface.driver_resource_id)
+        if drv_mode in ("standby", "off"):
+            return "ineligible", f"driver_inactive:{iface.driver_resource_id}"
+        if drv_mode is None:
+            return "unresolved", f"missing_driver_mode:{iface.driver_resource_id}"
     return "eligible", None
 
 

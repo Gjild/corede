@@ -8,7 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Mapping, Sequence
 import uuid
 
@@ -651,10 +653,30 @@ def serialize_system_suite(suite: SystemSuite) -> str:
 
 
 def save_system_suite(suite: SystemSuite, path: Path | str) -> Path:
-    """Write a SystemSuite to disk (.corede-suite.json)."""
+    """Atomically write a SystemSuite to disk (.corede-suite.json) via temp file + fsync + os.replace."""
     p = Path(path)
+    raw_json = serialize_system_suite(suite)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(serialize_system_suite(suite), encoding="utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(raw_json)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, p)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     return p
 
 

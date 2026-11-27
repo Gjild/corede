@@ -18,6 +18,7 @@ from corede.engine.suite_adapter import (
     SamplePointEval,
     collect_exact_member_breakpoints_hz,
     evaluate_member_exact_samples,
+    resolve_chain_embedded_only,
 )
 from corede.engine.suite_codec import (
     compute_authoring_checkpoint,
@@ -223,9 +224,30 @@ class SuiteEvaluationRecord(BaseModel):
     sample_traces: list[SuiteSampleTrace] = Field(default_factory=list)
     seam_summaries: list[SuiteSeamSummary] = Field(default_factory=list)
     power_summaries: list[SuitePowerScopeSummary] = Field(default_factory=list)
+    effective_member_inputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
     member_eval_ids: dict[str, list[str]] = Field(default_factory=dict)
     observation_digests: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+def _condition_attrs_match(
+    cond: OperatingCondition,
+    entry_match: Mapping[str, Any],
+) -> bool:
+    """Verify typed operating attributes in ``entry_match`` against ``cond``."""
+    for k, v in entry_match.items():
+        if k == "temp_c":
+            if cond.temp_c is not None and float(v) != float(cond.temp_c):
+                return False
+            if cond.temp_span_c is not None and not (cond.temp_span_c[0] <= float(v) <= cond.temp_span_c[1]):
+                return False
+        elif k in ("supply_v", "dwell_label", "tuning_activity", "load_profile"):
+            c_val = getattr(cond, k, None)
+            if c_val is not None and v != c_val:
+                return False
+        elif k in cond.parameters and cond.parameters[k] != v:
+            return False
+    return True
 
 
 def _condition_matches_entry(
@@ -247,23 +269,7 @@ def _condition_matches_entry(
     if not id_ok:
         return False
 
-    if cond.kind == "bounded_envelope" and is_power_envelope_entry is False:
-        # Power envelope checks require explicit applies_to_envelope=True; handled by caller
-        pass
-
-    for k, v in entry_match.items():
-        if k == "temp_c":
-            if cond.temp_c is not None and float(v) != float(cond.temp_c):
-                return False
-            if cond.temp_span_c is not None and not (cond.temp_span_c[0] <= float(v) <= cond.temp_span_c[1]):
-                return False
-        elif k in ("supply_v", "dwell_label", "tuning_activity", "load_profile"):
-            c_val = getattr(cond, k, None)
-            if c_val is not None and v != c_val:
-                return False
-        elif k in cond.parameters and cond.parameters[k] != v:
-            return False
-    return True
+    return _condition_attrs_match(cond, entry_match)
 
 
 def _origin_admitted(origin: str, *, measured_only: bool, allow_modeled: bool = False) -> bool:
@@ -346,7 +352,10 @@ def _compute_window_support_for_path(
                     f"Observation '{obs.observation_id}' observed_window_hz ({obs.observed_window_hz:.3e}) < required ({w_req:.3e})."
                 )
                 continue
-            grp_key = (obs.acquisition_setting, obs.jointly_usable_group)
+            grp_key = (
+                obs.acquisition_setting,
+                obs.jointly_usable_group if obs.jointly_usable_group is not None else f"__solo_{obs.observation_id}",
+            )
             for iv in obs.intervals_hz:
                 usable_groups.setdefault(grp_key, []).append((iv.f_min_hz, iv.f_max_hz))
         elif obs.support_mode == "verified_centers":
@@ -359,11 +368,21 @@ def _compute_window_support_for_path(
             for iv in obs.intervals_hz:
                 usable_groups.setdefault((f"__direct_{obs.observation_id}", None), []).append((iv.f_min_hz, iv.f_max_hz))
         elif obs.support_mode == "explicit_exclusion":
+            if obs.observed_window_hz is not None and obs.observed_window_hz > w_req:
+                reasons.append(
+                    f"Exclusion '{obs.observation_id}' applies to wider window ({obs.observed_window_hz:.3e} Hz > {w_req:.3e} Hz)."
+                )
+                continue
             for iv in obs.intervals_hz:
                 excluded_ivs.append((iv.f_min_hz, iv.f_max_hz))
             for f in obs.centers_hz:
                 excluded_ivs.append((f, f))
         elif obs.support_mode == "exhaustive_support_bound":
+            if obs.observed_window_hz is not None and obs.observed_window_hz > w_req:
+                reasons.append(
+                    f"Exhaustive bound '{obs.observation_id}' applies to wider window ({obs.observed_window_hz:.3e} Hz > {w_req:.3e} Hz)."
+                )
+                continue
             has_exhaustive_bound = True
             for iv in obs.intervals_hz:
                 lo_c = iv.f_min_hz + half_w
@@ -461,10 +480,11 @@ def _evaluate_window_for_service(
     has_exclusion = False
     has_pending = False
 
-    # Group owned spans by physical path
-    spans_by_path: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    for sp in routing.selected_spans:
-        spans_by_path.setdefault((sp.instance_id, sp.interface_id), []).append((sp.f_lo_hz, sp.f_hi_hz))
+    # Group owned atoms (point and open_span) by physical path so endpoints never leak across routes
+    atoms_by_path: dict[tuple[str, str], list[Any]] = {}
+    for atom in routing.atoms:
+        if atom.status == "owned" and atom.instance_id is not None and atom.interface_id is not None:
+            atoms_by_path.setdefault((atom.instance_id, atom.interface_id), []).append(atom)
 
     for cid in ws.required_condition_ids:
         if routing.has_uncovered:
@@ -477,34 +497,85 @@ def _evaluate_window_for_service(
         cond_supported: list[tuple[float, float]] = []
         cond_excluded: list[tuple[float, float]] = []
         cond_disputed: list[tuple[float, float]] = []
+        cond_pending: list[tuple[float, float]] = []
 
-        for (iid, ifid), path_spans in sorted(spans_by_path.items()):
-            sup, exc, disp, refs, rsn = _compute_window_support_for_path(
-                suite, case, svc, config_id, iid, ifid, cid, path_spans
+        for (iid, ifid), path_atoms in sorted(atoms_by_path.items()):
+            path_closed_ivs = [(a.f_lo_hz, a.f_hi_hz) for a in path_atoms]
+            sup_raw, exc_raw, _, refs, rsn = _compute_window_support_for_path(
+                suite, case, svc, config_id, iid, ifid, cid, path_closed_ivs
             )
-            cond_supported.extend(sup)
-            cond_excluded.extend(exc)
-            cond_disputed.extend(disp)
             all_obs_refs.extend(refs)
             all_reasons.extend(rsn)
 
-        sup_u = normalize_intervals_union(cond_supported)
-        exc_u = normalize_intervals_union(cond_excluded)
-        disp_u = normalize_intervals_union(cond_disputed)
+            for atom in path_atoms:
+                if atom.kind == "point":
+                    f_pt = atom.f_lo_hz
+                    in_sup = any(lo <= f_pt <= hi for lo, hi in sup_raw)
+                    in_exc = any(lo <= f_pt <= hi for lo, hi in exc_raw)
+                    if in_sup and in_exc:
+                        cond_disputed.append((f_pt, f_pt))
+                    elif in_exc:
+                        cond_excluded.append((f_pt, f_pt))
+                    elif in_sup:
+                        cond_supported.append((f_pt, f_pt))
+                    else:
+                        cond_pending.append((f_pt, f_pt))
+                else:
+                    a_lo, a_hi = atom.f_lo_hz, atom.f_hi_hz
+                    # Only positive-width intersections affect open_span
+                    s_ivs = [
+                        (max(a_lo, lo), min(a_hi, hi))
+                        for lo, hi in sup_raw
+                        if max(a_lo, lo) < min(a_hi, hi)
+                    ]
+                    e_ivs = [
+                        (max(a_lo, lo), min(a_hi, hi))
+                        for lo, hi in exc_raw
+                        if max(a_lo, lo) < min(a_hi, hi)
+                    ]
+                    e_pts = [
+                        lo
+                        for lo, hi in exc_raw
+                        if lo == hi and a_lo < lo < a_hi
+                    ]
+                    d_ivs = [
+                        (d_lo, d_hi)
+                        for d_lo, d_hi in intersect_intervals(s_ivs, e_ivs)
+                        if d_lo < d_hi
+                    ]
+                    for f_pt in e_pts:
+                        if any(lo <= f_pt <= hi for lo, hi in s_ivs):
+                            cond_disputed.append((f_pt, f_pt))
+                        else:
+                            cond_excluded.append((f_pt, f_pt))
+                    pure_e = [
+                        (x_lo, x_hi)
+                        for x_lo, x_hi in _subtract_intervals(e_ivs, d_ivs)
+                        if x_lo < x_hi
+                    ]
+                    pure_s = [
+                        (x_lo, x_hi)
+                        for x_lo, x_hi in _subtract_intervals(s_ivs, d_ivs)
+                        if x_lo < x_hi
+                    ]
+                    rem = _subtract_intervals([(a_lo, a_hi)], [*pure_s, *pure_e, *d_ivs])
+                    rem_pos = [(r_lo, r_hi) for r_lo, r_hi in rem if r_lo < r_hi]
+                    cond_supported.extend(pure_s)
+                    cond_excluded.extend(pure_e)
+                    cond_disputed.extend(d_ivs)
+                    cond_pending.extend(rem_pos)
 
-        # Undisputed exclusions
-        pure_exc = _subtract_intervals(exc_u, disp_u)
+        sup_u = normalize_intervals_union(cond_supported)
+        pure_exc = normalize_intervals_union(cond_excluded)
+        disp_u = normalize_intervals_union(cond_disputed)
+        pending_ivs = normalize_intervals_union(cond_pending)
+
         if pure_exc:
             has_exclusion = True
         if disp_u:
             has_pending = True
             all_reasons.append(f"Conflicting window support and exclusion at condition '{cid}'.")
-
-        # Check if sup_u covers all owned intervals
-        owned_union = normalize_intervals_union([sp_iv for ivs in spans_by_path.values() for sp_iv in ivs])
-        uncovered_by_sup = _subtract_intervals(owned_union, sup_u)
-        pending_ivs = _subtract_intervals(uncovered_by_sup, pure_exc)
-        if pending_ivs or not owned_union:
+        if pending_ivs or not atoms_by_path:
             has_pending = True
 
         per_cond[cid] = {
@@ -614,6 +685,13 @@ def _evaluate_joint_acquisition_for_case(
 
     if has_conflict:
         return ComplianceStatus.FAIL, "Admissible joint acquisition conflict on required path combination.", sorted(set(refs))
+    incomplete_svcs = [s.service_id for s in case_svcs if not routings[s.service_id].is_fully_allocated]
+    if incomplete_svcs:
+        return (
+            ComplianceStatus.UNEVALUATED,
+            f"Joint acquisition incomplete because service(s) have uncovered or unresolved centers: {', '.join(incomplete_svcs)}.",
+            sorted(set(refs)),
+        )
     if not all_covered:
         msg = "; ".join(sorted(set(notes))) or "Joint acquisition declaration missing or incomplete for required combinations."
         return ComplianceStatus.UNEVALUATED, msg, sorted(set(refs))
@@ -727,9 +805,23 @@ def _evaluate_chassis_power_req(
                     continue
                 if cond.kind == "bounded_envelope" and not e.applies_to_envelope:
                     # Point observation inside an envelope cannot contribute to an upper bound across the envelope;
-                    # however, a single admissible lower bound at a point inside the envelope CAN establish failure.
-                    is_point_in_env = any(c_id in cond.covers_condition_ids for c_id in e.condition_ids)
-                    if not (is_point_in_env and e.bound_kind in ("lower", "interval", "exact")):
+                    # however, a single admissible lower bound at a point inside the envelope CAN establish failure
+                    # provided its typed operating attributes match both the envelope and the matched child condition.
+                    matched_children = [
+                        conds_by_id[c_id]
+                        for c_id in e.condition_ids
+                        if c_id in cond.covers_condition_ids and c_id in conds_by_id
+                    ]
+                    if not (matched_children and e.bound_kind in ("lower", "interval", "exact")):
+                        continue
+                    if not _condition_attrs_match(cond, e.condition_match):
+                        continue
+                    if not any(
+                        _condition_attrs_match(child, e.condition_match)
+                        and (child.temp_c is None or cond.temp_span_c is None or (cond.temp_span_c[0] <= child.temp_c <= cond.temp_span_c[1]))
+                        and (child.supply_v is None or cond.supply_v is None or child.supply_v == cond.supply_v)
+                        for child in matched_children
+                    ):
                         continue
                 elif not _condition_matches_entry(cond, e.condition_ids, e.condition_match, conds_by_id, is_power_envelope_entry=True):
                     continue
@@ -916,6 +1008,7 @@ def evaluate_suite(
     *,
     case_ids: Sequence[str] | None = None,
     scratch_root: str | None = None,
+    extra_eval_coords_by_service: Mapping[str, Sequence[float]] | None = None,
 ) -> SuiteEvaluationRecord:
     """Evaluate a captured SystemSuite snapshot and return the canonical SuiteEvaluationRecord."""
     snap = suite.model_copy(deep=True)
@@ -1144,10 +1237,10 @@ def evaluate_suite(
         cfg = configs_by_id.get(cfg_id) if cfg_id is not None else None
         rf_state = cfg.instance_rf_states.get(instance_id) if cfg is not None else None
 
-        rbw = svc.rbw_hz if svc.rbw_hz is not None else def_obj.design.scenario.rbw_hz
-        rtbw = svc.rtbw_hz if svc.rtbw_hz is not None else def_obj.design.scenario.rtbw_hz
-        snr = svc.ref_snr_db if svc.ref_snr_db is not None else def_obj.design.scenario.snr_min_db
-        lin_mode = svc.linearity_mode or def_obj.design.scenario.linearity_mode or def_obj.design.scenario.conservatism.linearity_mode
+        rbw = svc.rbw_hz
+        rtbw = svc.rtbw_hz
+        snr = svc.ref_snr_db
+        lin_mode = svc.linearity_mode
         try:
             bundle = evaluate_member_exact_samples(
                 def_obj,
@@ -1170,7 +1263,13 @@ def evaluate_suite(
             ) from exc
 
         member_eval_cache[ck] = bundle
-        effective_member_inputs[f"{svc.service_id}:{instance_id}"] = bundle.resolved_inputs
+        eff_entry = dict(bundle.resolved_inputs)
+        eff_entry["service_id"] = svc.service_id
+        eff_entry["case_id"] = case.case_id
+        eff_entry["instance_id"] = instance_id
+        eff_entry["required_plane_id"] = svc.required_plane_id
+        eff_entry["native_plane_id"] = inst.native_plane_id
+        effective_member_inputs[f"{svc.service_id}:{instance_id}"] = eff_entry
         if bundle.member_eval_ids:
             all_member_eval_ids.setdefault(instance_id, []).extend(bundle.member_eval_ids.values())
         return bundle
@@ -1212,36 +1311,42 @@ def evaluate_suite(
             active_scoped = [c for c in scoped_cases if c in eval_case_set]
             if not active_scoped:
                 continue
-            sub_req = req.model_copy(
-                update={"case_condition_scopes": {c: req.case_condition_scopes[c] for c in active_scoped}}
-            )
-            p_st, p_rsn, p_val, p_mgn, p_lcase, p_lcond, p_sums, p_refs = _evaluate_chassis_power_req(
-                snap, sub_req, cases_by_id, assignments_by_case
-            )
-            power_summaries.extend(p_sums)
-            _add_row(
-                SuiteComplianceRow(
-                    row_id=req.requirement_id,
-                    parent_requirement_id=req.requirement_id,
-                    method="chassis_power",
-                    scope_label=req.label,
-                    case_id=p_lcase or (active_scoped[0] if len(active_scoped) == 1 else None),
-                    condition_ids=sorted({cid for c in active_scoped for cid in req.case_condition_scopes[c]}),
-                    role="diagnostic" if req.role == "diagnostic" else "governing",
-                    status=p_st,
-                    reason=p_rsn,
-                    qualification="provisional" if p_st == ComplianceStatus.PROVISIONAL_ESTIMATED else (
-                        "supported" if p_st in (ComplianceStatus.PASS, ComplianceStatus.FAIL) else "incomplete"
+            for group_role, group_cases in (
+                ("required", [c for c in active_scoped if cases_by_id[c].role == "required"]),
+                ("exploratory", [c for c in active_scoped if cases_by_id[c].role == "exploratory"]),
+            ):
+                if not group_cases:
+                    continue
+                sub_req = req.model_copy(
+                    update={"case_condition_scopes": {c: req.case_condition_scopes[c] for c in group_cases}}
+                )
+                p_st, p_rsn, p_val, p_mgn, p_lcase, p_lcond, p_sums, p_refs = _evaluate_chassis_power_req(
+                    snap, sub_req, cases_by_id, assignments_by_case
+                )
+                power_summaries.extend(p_sums)
+                _add_row(
+                    SuiteComplianceRow(
+                        row_id=req.requirement_id if group_role == "required" else f"{req.requirement_id}:exploratory",
+                        parent_requirement_id=req.requirement_id,
+                        method="chassis_power",
+                        scope_label=req.label,
+                        case_id=p_lcase or (group_cases[0] if len(group_cases) == 1 else None),
+                        condition_ids=sorted({cid for c in group_cases for cid in req.case_condition_scopes[c]}),
+                        role="diagnostic" if req.role == "diagnostic" else "governing",
+                        status=p_st,
+                        reason=p_rsn,
+                        qualification="provisional" if p_st == ComplianceStatus.PROVISIONAL_ESTIMATED else (
+                            "supported" if p_st in (ComplianceStatus.PASS, ComplianceStatus.FAIL) else "incomplete"
+                        ),
+                        value=p_val,
+                        limit=req.max_power_w,
+                        unit="W",
+                        signed_margin=p_mgn,
+                        limiting_condition_id=p_lcond,
+                        evidence_refs=p_refs,
                     ),
-                    value=p_val,
-                    limit=req.max_power_w,
-                    unit="W",
-                    signed_margin=p_mgn,
-                    limiting_condition_id=p_lcond,
-                    evidence_refs=p_refs,
-                ),
-                "required",
-            )
+                    group_role,  # type: ignore[arg-type]
+                )
             continue
 
         if isinstance(req, SampledTargetRequirement):
@@ -1264,9 +1369,7 @@ def evaluate_suite(
                 def_obj = defs_by_id[insts_by_id[iid].definition_id]
                 rf_state = cfg.instance_rf_states.get(iid) if cfg is not None else None
                 try:
-                    ch_resolved = materializer.resolve_chain_artifacts(
-                        def_obj.design.chain, def_obj.design.artifacts, def_obj.design.evidence_bindings
-                    )
+                    ch_resolved = resolve_chain_embedded_only(def_obj, snap.unresolved_assets, materializer)
                     if rf_state is not None:
                         st_obj = next((s for s in def_obj.design.agc_states if s.name == rf_state), None)
                         if st_obj is not None:
@@ -1284,6 +1387,8 @@ def evaluate_suite(
                 for lo, hi in scope_ivs:
                     if lo < hi:
                         opt_refs.extend([lo + 0.25 * (hi - lo), lo + 0.75 * (hi - lo)])
+            if extra_eval_coords_by_service and svc.service_id in extra_eval_coords_by_service:
+                opt_refs.extend(float(f) for f in extra_eval_coords_by_service[svc.service_id])
 
             plan = generate_requirement_sample_plan(
                 svc,
@@ -1874,6 +1979,11 @@ def evaluate_suite(
         for j in sorted(snap.verification_inputs.joint_acquisition_declarations, key=lambda x: x.declaration_id)
     ]
 
+    if extra_eval_coords_by_service:
+        effective_member_inputs["__extra_eval_coords__"] = {
+            k: sorted(set(float(f) for f in v)) for k, v in sorted(extra_eval_coords_by_service.items()) if v
+        }
+
     run_id = compute_suite_run_id(
         snap,
         evaluated_case_ids=eval_case_ids,
@@ -1900,6 +2010,7 @@ def evaluate_suite(
         sample_traces=sample_traces,
         seam_summaries=seam_summaries,
         power_summaries=power_summaries,
+        effective_member_inputs=effective_member_inputs,
         member_eval_ids={k: sorted(set(v)) for k, v in sorted(all_member_eval_ids.items())},
         observation_digests=obs_digests,
         warnings=sorted(set(warnings)),

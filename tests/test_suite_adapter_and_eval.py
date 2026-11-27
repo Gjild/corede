@@ -365,3 +365,202 @@ def test_shared_config_different_conditions_and_envelope_power_rules() -> None:
     e_pt = _stamp_power(base, rf.ChassisPowerEntry(entry_id="e_pt", scope_kind="owner", boundary_id="cb1", owner_id="i_a", config_id="cfg1", condition_ids=["d1"], bound_kind="lower", power_w=18.0, origin="measured"))
     rec_fail = rf.evaluate_suite(_suite_for_power([e_pt], max_power_w=15.0, cases=[env_case], case_cond_scopes={"c_env": ["env"]}))
     assert rec_fail.overall_status == rf.ComplianceStatus.FAIL
+
+
+def test_review_p1_3_p1_5_p2_2_regressions() -> None:
+    """Regressions for missing brief inputs, measured_only gating, dual-mixer noise, power envelope & exploratory."""
+    presets = get_presets()
+    ch, spec, _ = presets["Direct-RF Shelter LNA (L/S-Band)"]
+    doc = rf.DesignDocument(
+        name="Rx",
+        chain=ch.model_copy(update={"stages": [rf.GenericLNA("lna_s", gain_db=18.0, nf_db=2.0, iip3_dbm=12.0)]}),
+        requirements=rf.DesignRequirements(spec=spec),
+        scenario=rf.EvaluationScenario(f_min_hz=1e9, f_max_hz=2e9),
+    )
+    base = rf.SystemSuite(
+        name="Adapter Regression",
+        brief=rf.SuiteBrief(
+            physical_planes=[rf.PhysicalRFPlane(plane_id="p1", label="P1")],
+            chassis_boundary=rf.ChassisBoundary(boundary_id="b1", label="B1"),
+            cases=[rf.OperatingCase(case_id="c1", label="C1", sampled_temp_corners_c=[25.0])],
+            services=[
+                rf.Service(
+                    service_id="s1",
+                    case_id="c1",
+                    label="S1",
+                    required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=1.2e9, f_max_hz=1.8e9)],
+                    required_plane_id="p1",
+                    sample_grid=rf.SampleGridSpec(explicit_freqs_hz=[1.5e9]),
+                    rbw_hz=1e3,
+                    rtbw_hz=20e6,
+                    ref_snr_db=10.0,
+                    linearity_mode="coherent",
+                    source_noise_basis=rf.SourceNoiseBasis(source_mode="nominal_50ohm", noise_mode="nominal_290k"),
+                )
+            ],
+            requirements=[
+                rf.SampledTargetRequirement(requirement_id="r_mds", label="MDS", service_id="s1", metric="MDS", limit=-100.0, admit_estimated=True),
+                rf.SampledTargetRequirement(requirement_id="r_sfdr", label="SFDR3", service_id="s1", metric="SFDR3", limit=50.0, admit_estimated=True),
+            ],
+        ),
+        designs=[rf.ReceiverDefinition(definition_id="d1", label="D1", design=doc)],
+        instances=[rf.ReceiverInstance(instance_id="i1", definition_id="d1", label="I1", native_plane_id="p1", chassis_membership="included")],
+        interfaces=[rf.SystemInterface(interface_id="if1", label="IF1", target_instance_id="i1", direct_plane_correspondence={"p1": "p1"})],
+        configurations=[rf.OperatingConfiguration(config_id="cfg1", label="Cfg", instance_modes={"i1": "active"}, interface_availability={"if1": "available"})],
+        case_assignments=[rf.CaseAssignment(case_id="c1", config_id="cfg1")],
+        allocations=[rf.Allocation(allocation_id="a1", service_id="s1", instance_id="i1", interface_id="if1", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=1.2e9, f_max_hz=1.8e9)], priority=1)],
+    )
+
+    # P1-3a: Missing rbw_hz / ref_snr_db / linearity_mode leaves MDS/SFDR3 UNEVALUATED
+    svc_missing = base.brief.services[0].model_copy(update={"rbw_hz": None, "ref_snr_db": None, "linearity_mode": None})
+    s_missing = base.model_copy(update={"brief": base.brief.model_copy(update={"services": [svc_missing]})})
+    rec_missing = rf.evaluate_suite(s_missing)
+    assert all(r.status == rf.ComplianceStatus.UNEVALUATED for r in rec_missing.governing_rows if r.method == "sampled_target")
+
+    # P1-3b: measured_only=True on datasheet-only chain returns UNEVALUATED
+    s_meas = base.model_copy(
+        update={
+            "brief": base.brief.model_copy(
+                update={
+                    "requirements": [
+                        rf.SampledTargetRequirement(requirement_id="r_mds", label="MDS", service_id="s1", metric="MDS", limit=-100.0, measured_only=True)
+                    ]
+                }
+            )
+        }
+    )
+    rec_meas = rf.evaluate_suite(s_meas)
+    assert next(r for r in rec_meas.governing_rows if r.row_id == "r_mds").status == rf.ComplianceStatus.UNEVALUATED
+
+    # P1-3c: Dual-conversion chain with brief_explicit lacking im2_sig/im2_im1 leaves MDS UNEVALUATED
+    from pathlib import Path
+    aegis_dual = Path(__file__).resolve().parents[1] / "tests" / "historical_artifacts" / "extreme-wideband-coherent-artifacts" / "Aegis-HB-DualSuperhet-Rev2.corede.json"
+    doc_dual = rf.load_design_document(aegis_dual)
+    s_dual = base.model_copy(
+        update={
+            "brief": base.brief.model_copy(
+                update={
+                    "services": [
+                        base.brief.services[0].model_copy(
+                            update={
+                                "required_intervals_hz": [rf.FreqIntervalHz(f_min_hz=6.0e9, f_max_hz=6.5e9)],
+                                "sample_grid": rf.SampleGridSpec(explicit_freqs_hz=[6.2e9]),
+                                "source_noise_basis": rf.SourceNoiseBasis(
+                                    source_mode="nominal_50ohm",
+                                    noise_mode="brief_explicit",
+                                    t_ant_leaves_k={"sig_sig": 290.0, "sig_im1": 290.0},
+                                ),
+                            }
+                        )
+                    ]
+                }
+            ),
+            "designs": [rf.ReceiverDefinition(definition_id="d1", label="D1", design=doc_dual)],
+            "allocations": [
+                rf.Allocation(allocation_id="a1", service_id="s1", instance_id="i1", interface_id="if1", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=6.0e9, f_max_hz=6.5e9)], priority=1)
+            ],
+        }
+    )
+    rec_dual = rf.evaluate_suite(s_dual)
+    assert next(r for r in rec_dual.governing_rows if r.row_id == "r_mds").status == rf.ComplianceStatus.UNEVALUATED
+
+    # P1-5a: 30 W lower bound at 99 C / 24 V inside 0..70 C envelope child is rejected (stays UNEVALUATED)
+    c_env = rf.OperatingCondition(condition_id="c_env", label="Env", kind="bounded_envelope", temp_span_c=(0.0, 70.0), supply_v=12.0, covers_condition_ids=["c_hot"])
+    c_hot = rf.OperatingCondition(condition_id="c_hot", label="Hot", kind="steady_dwell", temp_c=25.0, supply_v=12.0)
+    p_req = rf.ChassisPowerRequirement(
+        requirement_id="r_pwr",
+        label="Power",
+        boundary_id="b1",
+        max_power_w=25.0,
+        case_condition_scopes={"c1": ["c_env"]},
+    )
+    p_entry_bad = rf.ChassisPowerEntry(
+        entry_id="pe_bad",
+        scope_kind="whole_boundary",
+        boundary_id="b1",
+        covered_owner_ids=["i1"],
+        config_id="cfg1",
+        condition_ids=["c_hot"],
+        condition_match={"temp_c": 99.0, "supply_v": 24.0},
+        bound_kind="lower",
+        power_w=30.0,
+        origin="measured",
+    )
+    s_pwr_base = base.model_copy(
+        update={
+            "brief": base.brief.model_copy(
+                update={
+                    "cases": [base.brief.cases[0].model_copy(update={"conditions": [c_env, c_hot]})],
+                    "requirements": [p_req],
+                }
+            ),
+        }
+    )
+    p_rev = rf.compute_power_basis_revision(
+        s_pwr_base,
+        boundary_id="b1",
+        config_id="cfg1",
+        scope_kind="whole_boundary",
+        owner_id=None,
+        covered_owner_ids=["i1"],
+        condition_ids=["c_hot"],
+    )
+    s_pwr = s_pwr_base.model_copy(
+        update={"verification_inputs": rf.VerificationInputs(chassis_power_entries=[p_entry_bad.model_copy(update={"basis_revision": p_rev})])}
+    )
+    rec_pwr = rf.evaluate_suite(s_pwr)
+    assert next(r for r in rec_pwr.governing_rows if r.row_id == "r_pwr").status == rf.ComplianceStatus.UNEVALUATED
+
+    # P1-5b: Exploratory-only ChassisPowerRequirement routes to exploratory_rows and does NOT fail overall_status
+    c_exp = base.brief.cases[0].model_copy(update={"case_id": "c_exp", "role": "exploratory", "conditions": [c_hot]})
+    p_req_exp = rf.ChassisPowerRequirement(
+        requirement_id="r_pwr_exp",
+        label="Exp Power",
+        boundary_id="b1",
+        max_power_w=25.0,
+        case_condition_scopes={"c_exp": ["c_hot"]},
+    )
+    p_entry_fail = rf.ChassisPowerEntry(
+        entry_id="pe_fail",
+        scope_kind="whole_boundary",
+        boundary_id="b1",
+        covered_owner_ids=["i1"],
+        config_id="cfg1",
+        condition_ids=["c_hot"],
+        bound_kind="exact",
+        exact_admitted=True,
+        power_w=40.0,
+        origin="measured",
+        basis_revision=p_rev,
+    )
+    s_exp_base = base.model_copy(
+        update={
+            "brief": base.brief.model_copy(
+                update={
+                    "cases": [base.brief.cases[0], c_exp],
+                    "requirements": [base.brief.requirements[0], p_req_exp],
+                }
+            ),
+            "case_assignments": [rf.CaseAssignment(case_id="c1", config_id="cfg1"), rf.CaseAssignment(case_id="c_exp", config_id="cfg1")],
+        }
+    )
+    p_rev_exp = rf.compute_power_basis_revision(
+        s_exp_base,
+        boundary_id="b1",
+        config_id="cfg1",
+        scope_kind="whole_boundary",
+        owner_id=None,
+        covered_owner_ids=["i1"],
+        condition_ids=["c_hot"],
+    )
+    s_exp = s_exp_base.model_copy(
+        update={"verification_inputs": rf.VerificationInputs(chassis_power_entries=[p_entry_fail.model_copy(update={"basis_revision": p_rev_exp})])}
+    )
+    rec_exp = rf.evaluate_suite(s_exp)
+    assert any(r.parent_requirement_id == "r_pwr_exp" and r.status == rf.ComplianceStatus.FAIL for r in rec_exp.exploratory_rows)
+    assert all(r.parent_requirement_id != "r_pwr_exp" for r in rec_exp.governing_rows)
+
+    # P2-2: effective_member_inputs populated
+    rec_ok = rf.evaluate_suite(base)
+    assert rec_ok.effective_member_inputs
+    assert any(v.get("rbw_hz") == 1e3 and v.get("required_plane_id") == "p1" for v in rec_ok.effective_member_inputs.values())

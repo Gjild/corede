@@ -12,8 +12,12 @@ import uuid
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from corede.engine.document import DesignDocument
-from corede.engine.evidence import EvidenceOrigin
-from corede.engine.models import SwitchedBank
+from corede.engine.evidence import (
+    KNOWN_ARTIFACT_PATH_FIELDS,
+    EvidenceOrigin,
+    _binding_field,
+)
+from corede.engine.models import RFNode, SwitchedBank
 
 ElectricalMode = Literal["active", "standby", "off"]
 InterfaceAvailability = Literal["available", "unavailable", "unresolved"]
@@ -179,18 +183,34 @@ class SourceNoiseBasis(BaseModel):
     noise_mode: Literal["brief_explicit", "member_antenna", "nominal_290k", "unset"] = "member_antenna"
     t_ant_signal_k: float | None = Field(default=None, ge=0.0)
     t_ant_image_k: float | None = Field(default=None, ge=0.0)
+    t_ant_leaves_k: dict[str, float] | None = None
     stimulus_mode: Literal["brief_explicit", "cleared", "member_blocker_authorized"] = "cleared"
     p_avail_s_dbm: float | None = None
 
     @model_validator(mode="after")
     def _validate_basis(self) -> SourceNoiseBasis:
+        if self.t_ant_leaves_k is not None:
+            valid_leaves = {"sig_sig", "sig_im1", "im2_sig", "im2_im1"}
+            for k, v in self.t_ant_leaves_k.items():
+                if k not in valid_leaves:
+                    raise ValueError(
+                        f"SourceNoiseBasis.t_ant_leaves_k has unknown leaf '{k}'; allowed: {sorted(valid_leaves)}."
+                    )
+                if not (math.isfinite(float(v)) and float(v) >= 0.0):
+                    raise ValueError(f"SourceNoiseBasis.t_ant_leaves_k['{k}'] must be finite >= 0 K.")
         if self.source_mode == "brief_explicit":
             if self.gamma_s_real is None or self.gamma_s_imag is None:
                 raise ValueError("SourceNoiseBasis with source_mode='brief_explicit' requires gamma_s_real and gamma_s_imag.")
             if abs(complex(self.gamma_s_real, self.gamma_s_imag)) >= 1.0:
                 raise ValueError("SourceNoiseBasis brief_explicit gamma_s must satisfy |Gamma_s| < 1.")
-        if self.noise_mode == "brief_explicit" and self.t_ant_signal_k is None:
-            raise ValueError("SourceNoiseBasis with noise_mode='brief_explicit' requires t_ant_signal_k.")
+        if self.noise_mode == "brief_explicit":
+            has_sig = self.t_ant_signal_k is not None or (
+                self.t_ant_leaves_k is not None and "sig_sig" in self.t_ant_leaves_k
+            )
+            if not has_sig:
+                raise ValueError(
+                    "SourceNoiseBasis with noise_mode='brief_explicit' requires t_ant_signal_k or t_ant_leaves_k['sig_sig']."
+                )
         if self.stimulus_mode == "brief_explicit" and self.p_avail_s_dbm is None:
             raise ValueError("SourceNoiseBasis with stimulus_mode='brief_explicit' requires p_avail_s_dbm.")
         return self
@@ -607,6 +627,52 @@ class UnresolvedAssetEntry(BaseModel):
     reason: str = "missing_asset"
 
 
+def find_unbound_machine_locators(
+    def_obj: ReceiverDefinition,
+    unresolved_assets: list[UnresolvedAssetEntry],
+) -> list[tuple[str, str, str | None, str]]:
+    """Return any (stage_id, field_name, state_key, locator) not bound to embedded bytes or UnresolvedAssetEntry."""
+    doc = def_obj.design
+    bound_keys = {
+        (b.stage_id, _binding_field(b), b.state_key)
+        for b in doc.evidence_bindings
+        if b.artifact_id is not None and b.artifact_id in doc.artifacts
+    }
+    unresolved_keys = {
+        (u.stage_id, u.field_name, u.state_key)
+        for u in unresolved_assets
+        if u.definition_id == def_obj.definition_id
+    }
+    unbound: list[tuple[str, str, str | None, str]] = []
+
+    def _visit(node: RFNode) -> None:
+        if isinstance(node, SwitchedBank):
+            for br in node.branches:
+                for sub in br.stages:
+                    _visit(sub)
+        for attr in KNOWN_ARTIFACT_PATH_FIELDS:
+            val = getattr(node, attr, None)
+            if val is not None:
+                key = (node.id, attr, None)
+                if key not in bound_keys and key not in unresolved_keys:
+                    unbound.append((node.id, attr, None, str(val)))
+        smap = getattr(node, "state_s2p_paths", None)
+        if isinstance(smap, dict):
+            for sk, sp in smap.items():
+                key = (node.id, "state_s2p_paths", str(sk))
+                if key not in bound_keys and key not in unresolved_keys:
+                    unbound.append((node.id, "state_s2p_paths", str(sk), str(sp)))
+
+    ch = doc.chain
+    if ch.antenna is not None:
+        _visit(ch.antenna)
+    for st in ch.stages:
+        _visit(st)
+    if ch.adc is not None:
+        _visit(ch.adc)
+    return unbound
+
+
 def _collect_chain_stage_ids(def_obj: ReceiverDefinition) -> set[str]:
     chain = def_obj.design.chain
     ids: set[str] = set()
@@ -787,6 +853,7 @@ class SystemSuite(BaseModel):
                         f"OperatingConfiguration '{cfg.config_id}' references unknown interface_id '{ifid}'."
                     )
 
+        ifaces_by_id = {x.interface_id: x for x in self.interfaces}
         for alloc in self.allocations:
             if alloc.service_id not in service_ids:
                 raise ValueError(f"Allocation '{alloc.allocation_id}' references unknown service_id '{alloc.service_id}'.")
@@ -797,6 +864,19 @@ class SystemSuite(BaseModel):
             if alloc.interface_id not in iface_ids:
                 raise ValueError(
                     f"Allocation '{alloc.allocation_id}' references unknown interface_id '{alloc.interface_id}'."
+                )
+            iface = ifaces_by_id[alloc.interface_id]
+            connected_insts: set[str] = set()
+            if iface.target_instance_id is not None:
+                connected_insts.add(iface.target_instance_id)
+            if iface.internal_attachment is not None:
+                connected_insts.add(iface.internal_attachment.instance_id)
+            if iface.unresolved_attachment is not None:
+                connected_insts.add(iface.unresolved_attachment.instance_id)
+            if connected_insts != {alloc.instance_id}:
+                raise ValueError(
+                    f"Allocation '{alloc.allocation_id}' assigns instance '{alloc.instance_id}' to interface "
+                    f"'{alloc.interface_id}', which connects {sorted(connected_insts) or ['<none>']}."
                 )
 
         for ho in self.handoffs:
@@ -811,6 +891,17 @@ class SystemSuite(BaseModel):
             if ua.definition_id not in def_ids:
                 raise ValueError(
                     f"UnresolvedAssetEntry references unknown definition_id '{ua.definition_id}'."
+                )
+
+        for def_obj in self.designs:
+            unbound = find_unbound_machine_locators(def_obj, self.unresolved_assets)
+            if unbound:
+                desc = ", ".join(
+                    f"{sid}.{fld}{f'[{sk}]' if sk else ''}={loc}" for sid, fld, sk, loc in unbound
+                )
+                raise ValueError(
+                    f"Definition '{def_obj.definition_id}' contains unbound machine-consumed asset locator(s): {desc}. "
+                    "Embed the asset bytes via import_design_into_suite/attach_asset_to_suite_definition or record an explicit UnresolvedAssetEntry."
                 )
 
         return self

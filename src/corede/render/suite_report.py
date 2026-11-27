@@ -135,8 +135,36 @@ def generate_suite_report(
     )
 
     member_refs = "".join(
-        f"<li><code>{html.escape(iid)}</code>: {', '.join(html.escape(e[:12]) for e in eids)}</li>"
+        f"<li><code>{html.escape(iid)}</code>: {', '.join(html.escape(e) for e in eids)}</li>"
         for iid, eids in record.member_eval_ids.items()
+    )
+
+    cond_trs = []
+    for k, vals in sorted(record.effective_member_inputs.items()):
+        if k == "__extra_eval_coords__":
+            continue
+        rbw_s = f"{vals['rbw_hz'] / 1e3:.3g} kHz" if vals.get("rbw_hz") is not None else "unset"
+        rtbw_s = f"{vals['rtbw_hz'] / 1e6:.3g} MHz" if vals.get("rtbw_hz") is not None else "unset"
+        snr_s = f"{vals['snr_min_db']} dB" if vals.get("snr_min_db") is not None else "unset"
+        lin_s = str(vals.get("linearity_mode") or "unset")
+        tc_s = ", ".join(str(t) for t in (vals.get("temp_corners_c") or [])) or "none"
+        pl_s = f"native={vals.get('native_plane_id', '?')} -> req={vals.get('required_plane_id', '?')}"
+        cond_trs.append(
+            f"<tr><td><code>{html.escape(k)}</code></td>"
+            f"<td>{html.escape(str(vals.get('case_id', '—')))}</td>"
+            f"<td>{html.escape(pl_s)}</td>"
+            f"<td>{html.escape(rbw_s)} / {html.escape(rtbw_s)} / {html.escape(snr_s)}</td>"
+            f"<td>{html.escape(lin_s)}</td>"
+            f"<td>{html.escape(tc_s)}</td>"
+            f"<td>{html.escape(str(vals.get('rf_state_name') or 'base'))}</td>"
+            f"<td>{html.escape(str(vals.get('source_mode', '?')))} / {html.escape(str(vals.get('noise_mode', '?')))}</td></tr>"
+        )
+    cond_table = (
+        "<table><thead><tr><th>Service : Instance</th><th>Case</th><th>Physical Planes</th>"
+        "<th>RBW / RTBW / SNR</th><th>Linearity</th><th>Corners (C)</th><th>RF State</th><th>Source / Noise</th>"
+        "</tr></thead><tbody>" + "\n".join(cond_trs) + "</tbody></table>"
+        if cond_trs
+        else "<p class='muted'>No member evaluations recorded.</p>"
     )
 
     html_doc = f"""<!DOCTYPE html>
@@ -178,8 +206,8 @@ def generate_suite_report(
       <div>Verdict: {_badge(record.overall_status)} &nbsp; Cases: {html.escape(', '.join(record.evaluated_case_ids))}</div>
     </div>
     <div class="meta">
-      <div>Suite Run ID: <code>{html.escape(record.suite_run_id[:16])}</code></div>
-      <div>Authoring Snapshot: <code>{html.escape(record.authoring_checkpoint[:16])}</code></div>
+      <div>Suite Run ID: <code>{html.escape(record.suite_run_id)}</code></div>
+      <div>Authoring Snapshot: <code>{html.escape(record.authoring_checkpoint)}</code></div>
       <div>Solver: <code>{html.escape(record.solver_code_revision)}</code></div>
     </div>
   </div>
@@ -202,11 +230,15 @@ def generate_suite_report(
     {power_rows}
   </div>
   <div class="section">
-    <h2>5. Diagnostic &amp; Exploratory Rows</h2>
+    <h2>5. Resolved Member Conditions &amp; Physical Planes</h2>
+    {cond_table}
+  </div>
+  <div class="section">
+    <h2>6. Diagnostic &amp; Exploratory Rows</h2>
     {_fmt_row_table(record.diagnostic_rows + record.exploratory_rows)}
   </div>
   <div class="section">
-    <h2>6. Member Evaluation References</h2>
+    <h2>7. Member Evaluation References</h2>
     <ul>{member_refs or '<li class="muted">None.</li>'}</ul>
   </div>
 </div>

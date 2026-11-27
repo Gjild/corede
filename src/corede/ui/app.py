@@ -376,10 +376,21 @@ def index() -> None:
             ssl = session.active_suite_slot
             try:
                 if ctx.workspace_io is not None:
-                    written = session.save_suite_to_workspace(ssl.slot_id, ctx.workspace_io)
-                    ctx.refresh_chrome()
-                    _refresh_active_workspace()
-                    ui.notify(f"Saved suite '{ssl.suite.name}' to {written.name}", type="positive")
+                    async def _do_async_save(sid: str = ssl.slot_id) -> None:
+                        try:
+                            written = await session.save_suite_to_workspace_async(sid, ctx.workspace_io)  # type: ignore[arg-type]
+                            if getattr(page_client, "is_deleted", False):
+                                return
+                            with page_client:
+                                ctx.refresh_chrome()
+                                _refresh_active_workspace()
+                                ui.notify(f"Saved suite '{ssl.suite.name}' to {written.name}", type="positive")
+                        except Exception as exc:
+                            if not getattr(page_client, "is_deleted", False):
+                                with page_client:
+                                    ui.notify(f"Suite save error: {exc}", type="negative")
+
+                    background_tasks.create(_do_async_save(), name=f"suite-save-{ssl.slot_id}")
                 else:
                     raw_json, fname, prep_cp = session.prepare_suite_save(ssl.slot_id)
                     session.mark_suite_saved(ssl.slot_id, prep_cp, filename=fname)

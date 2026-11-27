@@ -303,6 +303,7 @@ class OpenDesignSlot:
     domain_caches: SlotDomainCaches = field(default_factory=SlotDomainCaches)
     parent_suite_slot_id: str | None = None
     parent_definition_id: str | None = None
+    suite_drill_context: dict[str, Any] | None = None
 
     @property
     def is_evaluating(self) -> bool:
@@ -2951,6 +2952,48 @@ class WorkbenchSession:
 
         return self.update_suite(suite_slot_id, _apply, remember_undo=True)
 
+    def _build_drill_context(self, s_slot: OpenSuiteSlot, definition_id: str) -> dict[str, Any]:
+        suite = s_slot.suite
+        insts = [i for i in suite.instances if i.definition_id == definition_id]
+        inst_ids = {i.instance_id for i in insts}
+        active_case = next(
+            (c for c in suite.brief.cases if c.case_id == s_slot.active_case_id),
+            suite.brief.cases[0] if suite.brief.cases else None,
+        )
+        svcs = [
+            s
+            for s in suite.brief.services
+            if (active_case is None or s.case_id == active_case.case_id)
+            and any(a.service_id == s.service_id and a.instance_id in inst_ids for a in suite.allocations)
+        ]
+        planes = sorted({s.required_plane_id for s in svcs}) or sorted({i.native_plane_id for i in insts})
+        eff_conds = []
+        if s_slot.last_record is not None:
+            for k, v in s_slot.last_record.effective_member_inputs.items():
+                if any(k.endswith(f":{iid}") for iid in inst_ids):
+                    eff_conds.append(v)
+        return {
+            "suite_name": suite.name,
+            "definition_id": definition_id,
+            "affected_instances": [i.instance_id for i in insts],
+            "case_id": active_case.case_id if active_case else None,
+            "case_label": active_case.label if active_case else None,
+            "temp_corners_c": list(active_case.sampled_temp_corners_c) if active_case else [],
+            "planes": planes,
+            "services": [
+                {
+                    "service_id": s.service_id,
+                    "rbw_hz": s.rbw_hz,
+                    "rtbw_hz": s.rtbw_hz,
+                    "ref_snr_db": s.ref_snr_db,
+                    "linearity_mode": s.linearity_mode,
+                    "required_plane_id": s.required_plane_id,
+                }
+                for s in svcs
+            ],
+            "effective_member_inputs": eff_conds,
+        }
+
     def drill_into_suite_member(
         self,
         suite_slot_id: str,
@@ -2963,11 +3006,13 @@ class WorkbenchSession:
         def_obj = next((d for d in s_slot.suite.designs if d.definition_id == definition_id), None)
         if def_obj is None:
             raise KeyError(f"Unknown definition_id '{definition_id}'.")
+        drill_ctx = self._build_drill_context(s_slot, definition_id)
         if s_slot.drilled_member_slot_id and s_slot.drilled_member_slot_id in self.slots:
             m_slot = self.slots[s_slot.drilled_member_slot_id]
             m_slot.doc = def_obj.design
             m_slot.parent_definition_id = definition_id
             m_slot.parent_suite_slot_id = suite_slot_id
+            m_slot.suite_drill_context = drill_ctx
             self.mark_stale(m_slot.slot_id)
             self.active_slot_id = m_slot.slot_id
         else:
@@ -2979,6 +3024,7 @@ class WorkbenchSession:
             )
             m_slot.parent_suite_slot_id = suite_slot_id
             m_slot.parent_definition_id = definition_id
+            m_slot.suite_drill_context = drill_ctx
             s_slot.drilled_member_slot_id = m_slot.slot_id
         s_slot.drilled_definition_id = definition_id
         return m_slot
@@ -3025,6 +3071,28 @@ class WorkbenchSession:
             filename=written.name,
             workspace_rel_path=str(written.relative_to(ws_io.root).as_posix()),
         )
+        return written
+
+    async def save_suite_to_workspace_async(
+        self,
+        slot_id: str,
+        ws_io: WorkspaceDirManager,
+        *,
+        rel_path: str | None = None,
+        writer_fn: Any = None,
+    ) -> Path:
+        """Capture prepared snapshot and persist via request-ordered serialized atomic write."""
+        sl = self.suite_slots[slot_id]
+        raw_json, fname, prepared_checkpoint = self.prepare_suite_save(slot_id)
+        target_rel = rel_path or sl.workspace_rel_path or fname
+        written = await ws_io.atomic_write_text_serialized(target_rel, raw_json, writer_fn=writer_fn)
+        if slot_id in self.suite_slots:
+            self.mark_suite_saved(
+                slot_id,
+                prepared_checkpoint,
+                filename=written.name,
+                workspace_rel_path=str(written.relative_to(ws_io.root).as_posix()),
+            )
         return written
 
     def build_suite_report_html(self, slot_id: str) -> tuple[str, str]:

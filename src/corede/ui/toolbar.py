@@ -196,9 +196,30 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             if sl_active is not None and sl_active.parent_suite_slot_id and sl_active.parent_definition_id:
                 ps_slot = session.suite_slots.get(sl_active.parent_suite_slot_id)
                 if ps_slot is not None:
-                    aff = [i.instance_id for i in ps_slot.suite.instances if i.definition_id == sl_active.parent_definition_id]
+                    dctx = sl_active.suite_drill_context or {}
+                    aff = dctx.get("affected_instances") or [
+                        i.instance_id for i in ps_slot.suite.instances if i.definition_id == sl_active.parent_definition_id
+                    ]
+                    case_lbl = dctx.get("case_id") or "—"
+                    planes_lbl = ", ".join(dctx.get("planes") or []) or "—"
+                    svcs_info = dctx.get("services") or []
+                    cond_bits = []
+                    if svcs_info:
+                        s0 = svcs_info[0]
+                        if s0.get("rbw_hz") is not None:
+                            cond_bits.append(f"RBW={s0['rbw_hz']/1e3:.3g}kHz")
+                        if s0.get("rtbw_hz") is not None:
+                            cond_bits.append(f"RTBW={s0['rtbw_hz']/1e6:.3g}MHz")
+                        if s0.get("ref_snr_db") is not None:
+                            cond_bits.append(f"SNR={s0['ref_snr_db']}dB")
+                        if s0.get("linearity_mode") is not None:
+                            cond_bits.append(f"Lin={s0['linearity_mode']}")
+                    if dctx.get("temp_corners_c"):
+                        cond_bits.append(f"T={dctx['temp_corners_c']}°C")
+                    cond_str = f" | {' '.join(cond_bits)}" if cond_bits else ""
                     ui.badge(
-                        f"Suite Member: {ps_slot.suite.name} › {sl_active.parent_definition_id} (Instances: {', '.join(aff)})",
+                        f"Suite Member: {ps_slot.suite.name} › {sl_active.parent_definition_id} "
+                        f"(Instances: {', '.join(aff)} | Case: {case_lbl} | Plane: {planes_lbl}{cond_str})",
                         color="indigo",
                     ).props("outline dense").classes("ml-2")
 

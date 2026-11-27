@@ -243,3 +243,74 @@ def test_superseded_suite_runs_error_retention_and_post_capture_dirty() -> None:
     t3 = sess.begin_suite_evaluation(sl.slot_id)
     sess.close_suite_slot(sl.slot_id)
     assert sess.commit_suite_evaluation(t3, good_rec) is False
+
+
+def test_review_p2_2_drill_context_and_p2_3_async_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify drill-down carries suite context and async workspace suite save preserves order & dirty."""
+    import asyncio
+    from corede.ui import workspace_io as ws_io
+
+    doc = rf.load_design_document(AEGIS_DIR / "Aegis-LB-DirectRF.corede.json")
+    suite = rf.SystemSuite(
+        name="Async Save Suite",
+        brief=rf.SuiteBrief(
+            physical_planes=[rf.PhysicalRFPlane(plane_id="p1", label="P1")],
+            cases=[rf.OperatingCase(case_id="c1", label="C1", sampled_temp_corners_c=[25.0])],
+            services=[
+                rf.Service(
+                    service_id="s1",
+                    case_id="c1",
+                    label="S1",
+                    required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=1e9, f_max_hz=2e9)],
+                    required_plane_id="p1",
+                    sample_grid=rf.SampleGridSpec(explicit_freqs_hz=[1.5e9]),
+                    rbw_hz=1e3,
+                    rtbw_hz=20e6,
+                    ref_snr_db=10.0,
+                    linearity_mode="coherent",
+                )
+            ],
+            requirements=[
+                rf.SampledTargetRequirement(requirement_id="r_mds", label="MDS", service_id="s1", metric="MDS", limit=-100.0, admit_estimated=True)
+            ],
+        ),
+        designs=[rf.ReceiverDefinition(definition_id="d1", label="D1", design=doc)],
+        instances=[rf.ReceiverInstance(instance_id="i1", definition_id="d1", label="I1", native_plane_id="p1")],
+        interfaces=[rf.SystemInterface(interface_id="if1", label="IF1", target_instance_id="i1", direct_plane_correspondence={"p1": "p1"})],
+        configurations=[rf.OperatingConfiguration(config_id="cfg1", label="Cfg", instance_modes={"i1": "active"}, interface_availability={"if1": "available"})],
+        case_assignments=[rf.CaseAssignment(case_id="c1", config_id="cfg1")],
+        allocations=[rf.Allocation(allocation_id="a1", service_id="s1", instance_id="i1", interface_id="if1", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=1e9, f_max_hz=2e9)], priority=1)],
+    )
+    sess = WorkbenchSession()
+    sl = sess.open_suite(suite, evaluate=True)
+
+    # P2-2: drill_into_suite_member populates suite_drill_context
+    dsl = sess.drill_into_suite_member(sl.slot_id, "d1")
+    assert dsl.suite_drill_context is not None
+    assert dsl.suite_drill_context["case_id"] == "c1"
+    assert "p1" in dsl.suite_drill_context["planes"]
+    assert dsl.suite_drill_context["effective_member_inputs"]
+
+    # P2-3: Async workspace save preserves FIFO order and post-capture dirty flag
+    ws_mgr = ws_io.WorkspaceDirManager(tmp_path)
+    orig_write = ws_io.WorkspaceDirManager.atomic_write_text
+
+    def slow_write(self_mgr: ws_io.WorkspaceDirManager, rel_or_name: str | Path, content: str) -> Path:
+        import time
+        if "FirstEdit" in content:
+            time.sleep(0.05)
+        return orig_write(self_mgr, rel_or_name, content)
+
+    monkeypatch.setattr(ws_io.WorkspaceDirManager, "atomic_write_text", slow_write)
+
+    async def _run_saves() -> None:
+        sess.update_suite(sl.slot_id, lambda s: s.model_copy(update={"name": "FirstEdit"}))
+        t1 = asyncio.create_task(sess.save_suite_to_workspace_async(sl.slot_id, ws_mgr, rel_path="async_suite.corede-suite.json"))
+        sess.update_suite(sl.slot_id, lambda s: s.model_copy(update={"name": "SecondEdit"}))
+        t2 = asyncio.create_task(sess.save_suite_to_workspace_async(sl.slot_id, ws_mgr, rel_path="async_suite.corede-suite.json"))
+        await asyncio.gather(t1, t2)
+
+    asyncio.run(_run_saves())
+    reloaded = rf.load_system_suite(tmp_path / "async_suite.corede-suite.json")
+    assert reloaded.name == "SecondEdit"
+    assert sl.is_dirty is False

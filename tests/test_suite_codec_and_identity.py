@@ -227,7 +227,12 @@ def test_import_source_context_and_workspace_containment(tmp_path: Path) -> None
 def test_portable_captured_bytes_and_three_tier_identity(tmp_path: Path) -> None:
     """Relocating suite after modifying original disk file keeps digests/values/run_id; rename keeps run_id."""
     s2p_src = tmp_path / "orig.s2p"
-    shutil.copy2(S2P_FIXTURE, s2p_src)
+    s2p_src.write_text(
+        "# Hz S MA R 50\n"
+        "50000000 0.0 0.0 0.9 0.0 0.9 0.0 0.0 0.0\n"
+        "1000000000 0.0 0.0 0.9 0.0 0.9 0.0 0.0 0.0\n",
+        encoding="utf-8",
+    )
     suite = _minimal_suite()
     suite_att = rf.attach_asset_to_suite_definition(
         suite,
@@ -248,6 +253,9 @@ def test_portable_captured_bytes_and_three_tier_identity(tmp_path: Path) -> None
     rec2 = rf.evaluate_suite(reloaded)
     assert rec1.suite_run_id == rec2.suite_run_id
     assert rec1.governing_rows[0].value == rec2.governing_rows[0].value
+    pt1 = rec1.sample_traces[0].points[0]
+    pt2 = rec2.sample_traces[0].points[0]
+    assert pt1.value is not None and pt1.value == pytest.approx(pt2.value)
 
     # Label/rename edit changes authoring_checkpoint, preserves suite_run_id
     renamed = reloaded.model_copy(
@@ -265,3 +273,28 @@ def test_portable_captured_bytes_and_three_tier_identity(tmp_path: Path) -> None
     changed_lim = renamed.model_copy(update={"brief": renamed.brief.model_copy(update={"requirements": [new_req]})})
     rec_lim = rf.evaluate_suite(changed_lim)
     assert rec_lim.suite_run_id != rec2.suite_run_id
+
+
+def test_review_p1_1_unbound_locator_and_p2_3_atomic_save(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject unbound machine-consumed locators on SystemSuite and preserve file on save failure."""
+    base = _minimal_suite()
+    doc0 = base.designs[0].design
+    bad_stage = doc0.chain.stages[0].model_copy(update={"s2p_path": str(S2P_FIXTURE)})
+    bad_doc = doc0.model_copy(update={"chain": doc0.chain.model_copy(update={"stages": [bad_stage, *doc0.chain.stages[1:]]})})
+    bad_data = base.model_dump(mode="python")
+    bad_data["designs"][0]["design"] = bad_doc.model_dump(mode="python")
+    with pytest.raises(ValueError, match=r"unbound|captured"):
+        rf.SystemSuite.model_validate(bad_data)
+
+    # P2-3: Atomic save_system_suite preserves prior file on failure
+    dest = tmp_path / "atomic.corede-suite.json"
+    rf.save_system_suite(base, dest)
+    orig_bytes = dest.read_bytes()
+
+    def _fail_replace(src: object, dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("corede.engine.suite_codec.os.replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        rf.save_system_suite(base.model_copy(update={"name": "Corrupted"}), dest)
+    assert dest.read_bytes() == orig_bytes

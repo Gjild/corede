@@ -215,3 +215,151 @@ def test_export_record_label_invariance_and_omitted_band_comparison(tmp_path: Pa
     row_ac = next(r for r in cmp_omit.aligned_rows if r.method == "allocated_centers")
     assert row_ac.row_a is not None and row_ac.row_a.status == rf.ComplianceStatus.PASS
     assert row_ac.row_b is not None and row_ac.row_b.status == rf.ComplianceStatus.FAIL
+
+
+def test_review_p1_6_p1_7_p2_2_regressions(tmp_path: Path) -> None:
+    """Regressions for cross-evaluation governing update, strict replay, and report metadata."""
+    from corede.designs.presets.sub6_baseline import get_presets
+
+    base = _working_two_receiver_suite()
+    # Freeze a 2-point explicit grid [2.0 GHz, 8.0 GHz] with MDS limit -120.0 dBm
+    brief_2pt = base.brief.model_copy(
+        update={
+            "services": [
+                base.brief.services[0].model_copy(
+                    update={
+                        "sample_grid": rf.SampleGridSpec(explicit_freqs_hz=[2.0e9, 8.0e9]),
+                        "linearity_mode": "coherent",
+                        "window_spec": None,
+                    }
+                )
+            ],
+            "requirements": [
+                rf.SampledTargetRequirement(
+                    requirement_id="req_mds",
+                    label="WB MDS",
+                    service_id="svc_wb",
+                    metric="MDS",
+                    limit=-120.0,
+                    admit_estimated=True,
+                )
+            ],
+        }
+    )
+
+    # Candidate A splits at 5.0 GHz (making 5.0 GHz A's decisive limiting coordinate on HB)
+    ch_p, spec_p, _ = get_presets()["Direct-RF Shelter LNA (L/S-Band)"]
+    ant_50 = ch_p.antenna.model_copy(update={"vswr": 1.0})
+    doc_a_lo = rf.DesignDocument(
+        name="A Lo",
+        chain=ch_p.model_copy(update={"antenna": ant_50, "stages": [rf.GenericLNA(id="lna_a_lo", name="A Lo", gain_db=25.0, nf_db=2.0, iip3_dbm=10.0, vswr_in=1.0, vswr_out=1.0)]}),
+        requirements=rf.DesignRequirements(spec=spec_p),
+        scenario=rf.EvaluationScenario(f_min_hz=2.0e9, f_max_hz=8.0e9),
+    )
+    doc_a_hi = rf.DesignDocument(
+        name="A Hi",
+        chain=ch_p.model_copy(update={"antenna": ant_50, "stages": [rf.GenericLNA(id="lna_a_hi", name="A Hi", gain_db=20.0, nf_db=12.0, iip3_dbm=10.0, vswr_in=1.0, vswr_out=1.0)]}),
+        requirements=rf.DesignRequirements(spec=spec_p),
+        scenario=rf.EvaluationScenario(f_min_hz=2.0e9, f_max_hz=8.0e9),
+    )
+    sa_lim = base.model_copy(
+        update={
+            "brief": brief_2pt,
+            "designs": [
+                rf.ReceiverDefinition(definition_id="def_lb", label="A Lo", design=doc_a_lo),
+                rf.ReceiverDefinition(definition_id="def_hb", label="A Hi", design=doc_a_hi),
+            ],
+            "allocations": [
+                base.allocations[0].model_copy(update={"eligible_intervals_hz": [rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.7e9)]}),
+                base.allocations[1].model_copy(update={"eligible_intervals_hz": [rf.FreqIntervalHz(f_min_hz=3.7e9, f_max_hz=8.0e9)]}),
+            ],
+            "handoffs": [],
+        }
+    )
+
+    # Candidate B uses a single continuous allocation [2.0 GHz, 8.0 GHz] with a good LNA + 3-point S2P dip (-60 dB at 5.0 GHz)
+    doc_b = rf.DesignDocument(
+        name="B Dip",
+        chain=ch_p.model_copy(
+            update={
+                "antenna": ant_50,
+                "stages": [
+                    rf.GenericLNA(id="lna_good", name="Good LNA", gain_db=15.0, nf_db=1.5, iip3_dbm=10.0, vswr_in=1.0, vswr_out=1.0),
+                    rf.Filter(id="att_dip", name="Dip", insertion_loss_db=0.0, f_low_hz=1e9, f_high_hz=10e9),
+                ]
+            }
+        ),
+        requirements=rf.DesignRequirements(spec=spec_p),
+        scenario=rf.EvaluationScenario(f_min_hz=2.0e9, f_max_hz=8.0e9),
+    )
+    sb_raw = base.model_copy(
+        update={
+            "brief": brief_2pt,
+            "designs": [rf.ReceiverDefinition(definition_id="def_lb", label="B", design=doc_b)],
+            "instances": [base.instances[0]],
+            "interfaces": [base.interfaces[0]],
+            "configurations": [
+                base.configurations[0].model_copy(
+                    update={"instance_modes": {"inst_lb": "active"}, "interface_availability": {"if_lb": "available"}}
+                )
+            ],
+            "allocations": [
+                base.allocations[0].model_copy(update={"eligible_intervals_hz": [rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=8.0e9)]})
+            ],
+            "handoffs": [],
+        }
+    )
+    s2p_dip = (
+        b"# Hz S MA R 50\n"
+        b"2000000000 0.0 0.0 1.0 0.0 1.0 0.0 0.0 0.0\n"
+        b"3600000000 0.0 0.0 1.0 0.0 1.0 0.0 0.0 0.0\n"
+        b"3800000000 0.0 0.0 1.0 179.9 1.0 179.9 0.0 0.0\n"
+        b"8000000000 0.0 0.0 1.0 179.9 1.0 179.9 0.0 0.0\n"
+    )
+    sb_split = rf.attach_asset_to_suite_definition(
+        sb_raw,
+        "def_lb",
+        "att_dip",
+        "s2p_path",
+        s2p_dip,
+        "dip.s2p",
+        evidence_origin="measured",
+    )
+    rec_b_pre = rf.evaluate_suite(sb_split)
+    assert next(r for r in rec_b_pre.governing_rows if r.row_id == "req_mds").status in (
+        rf.ComplianceStatus.PASS,
+        rf.ComplianceStatus.PROVISIONAL_ESTIMATED,
+    )
+
+    # P1-6: Cross-evaluation adds A's decisive 5.0 GHz coordinate -> B's governing row, aligned row, and run_id_b update to FAIL
+    cmp_cross = rf.compare_suites(sa_lim, sb_split, brief_from="b")
+    r_mds_cmp = next(r for r in cmp_cross.aligned_rows if r.parent_requirement_id == "req_mds")
+    assert r_mds_cmp.row_b is not None and r_mds_cmp.row_b.status == rf.ComplianceStatus.FAIL
+    assert cmp_cross.run_id_b != rec_b_pre.suite_run_id
+
+    # P1-7: Mutating frozen_brief or clearing routing_by_service in bundle makes replay reconciled=False
+    bundle = rf.create_suite_replay_bundle(cmp_cross, sa_lim, sb_split)
+    assert rf.replay_suite_bundle(bundle).reconciled is True
+
+    bad_brief_bundle = bundle.model_copy(
+        update={"frozen_brief": bundle.frozen_brief.model_copy(update={"engineering_question": "Tampered"})}
+    )
+    assert rf.replay_suite_bundle(bad_brief_bundle).reconciled is False
+
+    bad_routing_bundle = bundle.model_copy(
+        update={
+            "expected_comparison": bundle.expected_comparison.model_copy(
+                update={
+                    "record_a": bundle.expected_comparison.record_a.model_copy(update={"routing_by_service": {}})
+                }
+            )
+        }
+    )
+    assert rf.replay_suite_bundle(bad_routing_bundle).reconciled is False
+
+    # P2-2: HTML report contains full suite_run_id, full authoring_checkpoint, and evaluated conditions section
+    rec_a = rf.evaluate_suite(sa_lim)
+    html = generate_suite_report(rec_a)
+    assert rec_a.suite_run_id in html
+    assert rec_a.authoring_checkpoint in html
+    assert "Resolved Member Conditions &amp; Physical Planes" in html or "Resolved Member Conditions & Physical Planes" in html

@@ -33,6 +33,7 @@ from corede.engine.suite_models import (
     ReceiverDefinition,
     SourceNoiseBasis,
     UnresolvedAssetEntry,
+    find_unbound_machine_locators,
 )
 
 
@@ -53,6 +54,7 @@ class SamplePointEval:
         "open_unverified_source",
         "open_synthetic",
         "open_unverified_origin",
+        "open_measured_method_unavailable",
         "open_ambiguous_warning",
         "open_missing_input",
         "open_unresolved_asset",
@@ -176,8 +178,23 @@ def detect_omitted_bank_nonlinearity(chain: Chain, freqs_rf_hz: np.ndarray) -> n
     return mask
 
 
+def resolve_chain_embedded_only(
+    def_obj: ReceiverDefinition,
+    unresolved_assets: Sequence[UnresolvedAssetEntry],
+    materializer: ArtifactMaterializer,
+) -> Chain:
+    """Resolve chain artifacts strictly from embedded bytes; forbid unbound live disk locators."""
+    unbound = find_unbound_machine_locators(def_obj, list(unresolved_assets))
+    if unbound:
+        desc = ", ".join(f"{sid}.{fld}={loc}" for sid, fld, _, loc in unbound)
+        raise ValueError(f"Unbound machine-consumed locator(s) on '{def_obj.definition_id}': {desc}.")
+    doc = def_obj.design
+    return materializer.resolve_chain_artifacts(doc.chain, doc.artifacts, doc.evidence_bindings)
+
+
 def _resolve_chain_for_state(
     def_obj: ReceiverDefinition,
+    unresolved_assets: Sequence[UnresolvedAssetEntry],
     rf_state_name: str | None,
     materializer: ArtifactMaterializer,
     rbw_hz: float,
@@ -185,7 +202,7 @@ def _resolve_chain_for_state(
     snr_min_db: float,
 ) -> tuple[Chain | None, str | None]:
     doc = def_obj.design
-    chain = materializer.resolve_chain_artifacts(doc.chain, doc.artifacts, doc.evidence_bindings)
+    chain = resolve_chain_embedded_only(def_obj, unresolved_assets, materializer)
     if rf_state_name is not None:
         by_name = {s.name: s for s in doc.agc_states}
         if rf_state_name not in by_name:
@@ -274,10 +291,10 @@ def evaluate_member_exact_samples(
     unresolved_assets: Sequence[UnresolvedAssetEntry],
     freqs_hz: Sequence[float],
     temp_corners_c: Sequence[float],
-    rbw_hz: float,
-    rtbw_hz: float,
-    snr_min_db: float,
-    linearity_mode: Literal["coherent", "incoherent"],
+    rbw_hz: float | None,
+    rtbw_hz: float | None,
+    snr_min_db: float | None,
+    linearity_mode: Literal["coherent", "incoherent"] | None,
     source_noise_basis: SourceNoiseBasis,
     rf_state_name: str | None = None,
     materializer: ArtifactMaterializer | None = None,
@@ -308,8 +325,21 @@ def evaluate_member_exact_samples(
             open_reason=f"Unresolved asset(s): {msg}",
         )
 
+    eff_rbw_for_chain = float(rbw_hz) if rbw_hz is not None else 1e3
+    eff_rtbw_for_chain = float(rtbw_hz) if rtbw_hz is not None else 20e6
+    eff_snr_for_chain = float(snr_min_db) if snr_min_db is not None else 10.0
+    eff_lin_for_chain: Literal["coherent", "incoherent"] = linearity_mode or "coherent"
+
     mat = materializer or ArtifactMaterializer()
-    chain, state_err = _resolve_chain_for_state(def_obj, rf_state_name, mat, rbw_hz, rtbw_hz, snr_min_db)
+    chain, state_err = _resolve_chain_for_state(
+        def_obj,
+        unresolved_assets,
+        rf_state_name,
+        mat,
+        eff_rbw_for_chain,
+        eff_rtbw_for_chain,
+        eff_snr_for_chain,
+    )
     if state_err is not None or chain is None:
         samples = {}
         for tc in temp_corners_c:
@@ -344,17 +374,49 @@ def evaluate_member_exact_samples(
     elif source_noise_basis.source_mode == "member_antenna" and chain.antenna is None:
         missing_basis_reasons.append("brief requires member_antenna source, but chain has no antenna")
 
+    n_mix = sum(1 for st in chain.stages if isinstance(st, Mixer) and not st.bypassed)
     t_ant_ov: float | None = None
     t_ant_im_ov: float | None = None
+    t_ant_leaves_ov: dict[str, float] | None = None
     if source_noise_basis.noise_mode == "unset":
         missing_basis_reasons.append("antenna noise basis is unset")
     elif source_noise_basis.noise_mode == "brief_explicit":
-        t_ant_ov = float(source_noise_basis.t_ant_signal_k)  # type: ignore[arg-type]
-        if source_noise_basis.t_ant_image_k is not None:
-            t_ant_im_ov = float(source_noise_basis.t_ant_image_k)
+        leaf_map = dict(source_noise_basis.t_ant_leaves_k or {})
+        sig_sig = leaf_map.get("sig_sig", source_noise_basis.t_ant_signal_k)
+        if sig_sig is None:
+            missing_basis_reasons.append("brief_explicit noise_mode missing signal temperature (sig_sig)")
+        else:
+            t_ant_ov = float(sig_sig)
+            t_ant_leaves_ov = {"sig_sig": float(sig_sig)}
+        if n_mix >= 1:
+            sig_im1 = leaf_map.get("sig_im1", source_noise_basis.t_ant_image_k)
+            if sig_im1 is None:
+                missing_basis_reasons.append(
+                    "brief_explicit noise_mode missing first-mixer image temperature (t_ant_image_k / sig_im1)"
+                )
+            else:
+                t_ant_im_ov = float(sig_im1)
+                if t_ant_leaves_ov is not None:
+                    t_ant_leaves_ov["sig_im1"] = float(sig_im1)
+        if n_mix >= 2:
+            im2_sig = leaf_map.get("im2_sig")
+            im2_im1 = leaf_map.get("im2_im1")
+            if im2_sig is None or im2_im1 is None:
+                missing_basis_reasons.append(
+                    "brief_explicit noise_mode missing second-mixer image leaf temperature(s) (im2_sig, im2_im1)"
+                )
+            elif t_ant_leaves_ov is not None:
+                t_ant_leaves_ov["im2_sig"] = float(im2_sig)
+                t_ant_leaves_ov["im2_im1"] = float(im2_im1)
     elif source_noise_basis.noise_mode == "nominal_290k":
         t_ant_ov = float(T0_K)
         t_ant_im_ov = float(T0_K)
+        t_ant_leaves_ov = {
+            "sig_sig": float(T0_K),
+            "sig_im1": float(T0_K),
+            "im2_sig": float(T0_K),
+            "im2_im1": float(T0_K),
+        }
     elif source_noise_basis.noise_mode == "member_antenna" and chain.antenna is None:
         missing_basis_reasons.append("brief requires member_antenna noise, but chain has no antenna")
 
@@ -363,20 +425,21 @@ def evaluate_member_exact_samples(
     elif source_noise_basis.stimulus_mode == "member_blocker_authorized":
         p_avail = float(def_obj.design.scenario.max_blocker_dbm)
     else:
-        # Cleared optional stimulus: small-signal cascade uses -100 dBm baseline without falling back to blocker power
         p_avail = -100.0
 
     resolved_inputs = {
-        "rbw_hz": float(rbw_hz),
-        "rtbw_hz": float(rtbw_hz),
-        "snr_min_db": float(snr_min_db),
+        "rbw_hz": float(rbw_hz) if rbw_hz is not None else None,
+        "rtbw_hz": float(rtbw_hz) if rtbw_hz is not None else None,
+        "snr_min_db": float(snr_min_db) if snr_min_db is not None else None,
         "linearity_mode": linearity_mode,
         "rf_state_name": rf_state_name,
         "source_mode": source_noise_basis.source_mode,
         "noise_mode": source_noise_basis.noise_mode,
+        "t_ant_leaves_k": t_ant_leaves_ov,
         "stimulus_mode": source_noise_basis.stimulus_mode,
         "p_avail_s_dbm": p_avail,
         "temp_corners_c": [float(t) for t in temp_corners_c],
+        "measured_only": measured_only,
     }
 
     if missing_basis_reasons:
@@ -428,8 +491,9 @@ def evaluate_member_exact_samples(
             p_avail_s_dbm=p_avail,
             t_ant_k=t_ant_ov,
             t_ant_im_k=t_ant_im_ov,
+            t_ant_leaves_k=t_ant_leaves_ov,
             gamma_s=gamma_s_ov,
-            linearity_mode=linearity_mode,
+            linearity_mode=eff_lin_for_chain,
             temp_c=tc_f,
         )
         if not np.array_equal(res.freqs_rf_hz, freqs_arr):
@@ -466,7 +530,25 @@ def evaluate_member_exact_samples(
                 val_out: float | None = raw_val if val_finite else None
 
                 # Determine status with strict validity & evidence gating
-                if osc_bad:
+                missing_mds = [
+                    x
+                    for x, val in (("rbw_hz", rbw_hz), ("ref_snr_db", snr_min_db))
+                    if val is None
+                ]
+                missing_sfdr = [
+                    x
+                    for x, val in (("rbw_hz", rbw_hz), ("linearity_mode", linearity_mode))
+                    if val is None
+                ]
+                if metric == "MDS" and missing_mds:
+                    status = "open_missing_input"
+                    reason = f"Missing brief acquisition input(s) for MDS: {', '.join(missing_mds)}."
+                    val_out = None
+                elif metric == "SFDR3" and missing_sfdr:
+                    status = "open_missing_input"
+                    reason = f"Missing brief acquisition input(s) for SFDR3: {', '.join(missing_sfdr)}."
+                    val_out = None
+                elif osc_bad:
                     status = "invalid"
                     reason = "Oscillation hazard at evaluated termination."
                 elif metric == "SFDR3" and res.iip3_missing_stages:
@@ -499,9 +581,12 @@ def evaluate_member_exact_samples(
                 elif has_unverified_legacy_nf:
                     status = "open_unverified_origin"
                     reason = "Bench NF evidence has unverified/unknown origin."
-                elif measured_only and has_estimated:
-                    status = "open_unverified_origin"
-                    reason = "Requirement mandates measured-only basis; estimated inputs present."
+                elif measured_only:
+                    status = "open_measured_method_unavailable"
+                    reason = (
+                        "Sampled adapter supplies modeled results; measured-only MDS/SFDR3 "
+                        "requires a measured verification method."
+                    )
                 else:
                     status = "admissible"
                     reason = "Estimated model basis" if has_estimated else "Supported model basis"
