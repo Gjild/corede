@@ -1,0 +1,79 @@
+# Corede browser project implementation review
+
+Reviewed November 27, 2026 at `cb8098b`. This is a follow-up to the original browser review and the proposed RF engineer project workflow. The walkthrough used local historical Aegis receiver files and controlled evidence inputs. The findings assess authoring, evaluation presentation, and the review workflow. Installed hardware acceptance requires evidence from the actual project. [Original review](system_suite_ux_review.md) · [Project workflow](coherent_receiver_project_workflow.md) · [Five-phase rework plan](../browser_uiux_rework_plan.md)
+
+## Verdict
+
+**The browser now supports a useful end-to-end trade for a simple suite assembled from existing, portable receiver designs. The full project workflow is still blocked.** I created a 2–8 GHz suite in Playwright, edited and undid an embedded stage, repaired a saved routing tie, moved a crossover, compared real alternatives, recorded a deferral, exported the package, reopened it and ran strict replay. Starting a new receiver inside the suite crashed before the dialog opened. Adding a second case and a service left the system with no browser route to assign or allocate them. Two evidence entry points produced governing passes from their defaults alone.
+
+The first release priority is evidence admission. A fully reproducible report can still describe a pass the engineer never substantiated. Next, repair the receiver creation and import paths and make case, configuration, instance, and route authoring complete after the wizard.
+
+## What worked in the live browser
+
+| Step | Observed outcome |
+| --- | --- |
+| Start and set up | The landing page showed a clear **New SystemSuite** action. The wizard accepted two portable Aegis receiver uploads. I confirmed direct input-plane correspondence, created 2–6 and 6–8 GHz routes, and reached the result in roughly 0.6 s from the create action on this fixture. |
+| Evaluate and inspect | The project bar showed the selected case and service. The browser distinguished allocated-center PASS from open MDS, chassis and phase-continuity checks. It showed exactly which route owned the crossover, flagged missing power as **Upper: Unknown**, and explained why the MDS plot had no admissible mapped samples. |
+| Edit and recover | I bypassed HB `lna1`, pressed **Undo**, then saved from the suite. The persisted embedded LNA was unbypassed. A separate saved draft with an exact priority tie reopened in **Draft Repair Mode**. Fixing priority in **Move Crossover** restored evaluation. |
+| Refine and compare | The browser moved the baseline seam from 6.0 to 6.2 GHz, forked the suite, and moved the alternative seam to 5.9 GHz. The exported comparison captured both distinct seams and run IDs against the frozen A brief. |
+| Record, export and reopen | A deferral and its rationale survived comparison JSON, offline HTML, and a replay bundle. After a fresh browser load I imported the bundle and ran strict replay. It reconciled with zero discrepancies. A browser-exported result reopened as a read-only artifact. The CLI independently agreed on the saved browser-authored baseline run ID and replay result. |
+| Narrow layout | At 768 × 900, the tested Evaluate page fit the viewport. Its governing table fit the 666 px table region. The suite tabs remained visible. The evidence cards still appeared above the run summary and governing results, which left the first decision-bearing rows below the initial viewport. |
+
+The earlier findings on missing suite creation, member Undo divergence, unreadable tied drafts, zero-filled unknown power, missing suite trade actions, and result artifact intake have materially improved in the tested paths. Fine-grained evidence intake and later system edits remain the limiting steps. [Original findings](system_suite_ux_review.md#findings)
+
+## Blocking and high-priority findings
+
+### P0 · BR-01 · Evidence defaults can create governing PASS without evidence
+
+**Live browser.** In a controlled suite with one included chassis owner and a 25 W limit, the initial run was `UNEVALUATED`. I clicked **Add Power Entry** and **Save Power Entry** without providing a value, choosing its origin, or entering a citation. The form authored a measured 20 W upper bound with an empty source. The next run and exported record reported **PASS**, a complete upper bound of 20 W, and +5 W margin. The observation ledger labeled the source measured and fresh. In a separate simultaneous-acquisition control with two selected tuners and the required condition already configured, tuner assignment passed and joint acquisition was open. A single click on **Add Joint Declaration** changed joint acquisition and the overall verdict to PASS. The browser generated supporting engineering judgment with the citation “Browser declaration.” There was no declaration form.
+
+**Why it matters.** Default values become affirmative observations. The new provenance ledger makes those observations look reviewed and applicable. A related source path allows a stale record to be restamped with a generic browser revalidation note. This needs an explicit statement of continued applicability. [Power entry defaults and commit](../../src/corede/ui/suite_evidence.py#L140) · [Joint declaration and restamp](../../src/corede/ui/suite_evidence.py#L401) · [Evidence admission and staleness](../corede_system_suite_spec.md#35-evidence-and-governing-results)
+
+**Acceptance.** New entries start with no asserted bound, evidence origin, source or joint outcome. Allow incomplete evidence to be saved for repair. Governing use requires explicit user-authored values, an applicable basis and traceable provenance. Joint intake must show the case, configuration, required conditions, selected paths, shared resources, decision and source before committing. Revalidating changed hardware must capture why the observation still applies. Rerun both controls and verify that an untouched form leaves the requirement open.
+
+### P1 · BR-02 · New Receiver and Add Preset throw before an engineer can build a receiver
+
+**Live browser and server traceback.** Selecting **New Receiver** from the new suite's Receivers tab never opened the dialog. The estimated-starter cards accessed `SuggestedArchitecture.notes`, which the model does not define. The same dialog builder serves the system entry point. Separately, **Add Preset** on the wizard's Receivers step left the list empty and produced `'tuple' object has no attribute 'model_copy'`. The wizard hadn't unpacked the preset's chain, spec and grid.
+
+**Acceptance.** Open New Receiver in an ordinary suite and successfully complete each offered mode, including an empty chain and a translating starter. Exercise Add Preset in the suite wizard. Assert the receiver appears with its expected scenario and can be edited, saved, reopened and installed. Report starter generation and import failures in the visible dialog. [Starter card adapter](../../src/corede/ui/stage_editor.py#L575) · [Starter result fields](../../src/corede/engine/budget.py#L858) · [Wizard preset callback](../../src/corede/ui/suite_wizard.py#L425)
+
+### P1 · BR-03 · A new case and service cannot be completed after the wizard
+
+**Live browser and source.** I added a Field Case and Field Service in Brief. System then displayed “Config 'cfg_steady' for Case 'field_case'” and the existing receiver mode fields. That text came from a fallback to the first configuration, without a case assignment. The new service's result showed a full coverage gap. The browser offers editing modes on an existing configuration and moving a crossover between existing allocations, with no general action to create/assign configurations or add/edit a service's eligible routes. Crossover editing requires at least two existing allocations. The same part of the UI lacks authoring controls for shared system resources and general interface creation. The receiver-creation session path creates no allocation, and its optional direct mapping is written in the opposite direction from the wizard and System checkbox when the native and required IDs differ.
+
+**Why it matters.** Even with the New Receiver crash fixed, the common follow-up decisions of adding a mission case, commissioning a spare receiver, creating a selector configuration, or modeling a shared resource still require Python or file editing. The fallback UI can make the engineer believe an unassigned case already uses a configuration.
+
+**Acceptance.** Starting with the browser-authored baseline, add a second case and service, create or choose its configuration, set resource and interface availability, add routes to new or existing instances, and evaluate it. Show **Unassigned** until an assignment exists. Provide general add/edit/remove operations, safe handling of references, and a preview of selected ownership, affected cases, and exact ties. Check plane mappings with distinct native and required IDs end to end. [Configuration and route rendering](../../src/corede/ui/suite_system.py#L213) · [Receiver creation and mapping](../../src/corede/ui/session.py#L4387) · [Routing contract](../corede_system_suite_spec.md#23-brief-configurations-and-routes)
+
+### P1 · BR-04 · Imported spec clauses can be lost or silently scoped
+
+**Live browser.** I imported a table row with an unknown phase-continuity method and original text specifying a 4° limit at high temperature. The Brief kept a shortened unmapped label and omitted the original text and supplied service. The Evaluate matrix still showed only the power criterion and overall **PASS** in the control. The result record did not tell a reviewer that brief intake remained incomplete. Converting the row manually to an External Obligation is available.
+
+**Source and impact.** Recognized MDS/SFDR3 rows are immediately made governing on `svc_ids[0]` with estimates admitted. There is no preview to confirm unit, service, scope, or evidence policy. The manual add form also silently limits a new chassis requirement to the first case and first condition. On a multi-case project, an entered source requirement can disappear from review or seem satisfied at the wrong scope. [Spec table import](../../src/corede/ui/suite_brief.py#L415) · [Manual requirement mapping](../../src/corede/ui/suite_brief.py#L347) · [Project brief acceptance](coherent_receiver_project_workflow.md#1-translate-the-incoming-specification-into-an-executable-brief)
+
+**Acceptance.** Preserve original clauses, source and input fields verbatim. Preview and explicitly confirm the typed scope, units, limits, conditions and evidence policy before a row governs. Provide an edit path for each requirement and show unresolved spec interpretation in Evaluate, Review and exports. Keep a clear distinction between the verdict for configured checks and incomplete mapping of the source brief.
+
+### P1 · BR-05 · Wizard authoring silently changes a valid numerical input
+
+**Live browser and source.** I entered a reference SNR of 0 dB in the Suite wizard. The saved suite held 10 dB and both member contexts reported 10 dB. The callback uses a truthiness fallback that replaces numeric zero. The new-service form contains the same pattern. Priority fields also substitute defaults for zero and cast numeric input to integer. The wizard interval builder silently expands a reversed/equal upper endpoint into a small positive interval. Those additional cases were identified from the source.
+
+**Acceptance.** Separate blank input from zero. Preserve every accepted value exactly at the supported authored precision. Reject reversed ranges and noninteger priorities next to the field and leave the prior draft unchanged. Add a final resolved-input preview and browser assertions against the serialized suite and the exact evaluation inputs, including zero, negative priority, fractional seam and invalid interval cases. [Wizard construction](../../src/corede/ui/suite_wizard.py#L121) · [Reference SNR field](../../src/corede/ui/suite_wizard.py#L360) · [Route entry fields](../../src/corede/ui/suite_wizard.py#L488) · [Service field](../../src/corede/ui/suite_brief.py#L259)
+
+### P1 · BR-06 · A missing receiver file dependency prevents a repairable draft
+
+**Live browser.** I uploaded a valid receiver document that referenced a missing relative Touchstone file. The wizard listed the receiver. **Create Draft Now** failed because the unresolved asset referenced an unknown receiver definition ID. The import minted an ID for the unresolved asset, then the wizard minted a second ID for the embedded definition. The same allocation pattern is present in the workspace import branch of the wizard. Portable receiver files without that condition imported successfully.
+
+**Acceptance.** Assign the definition ID once and use it for all bindings. Create the draft and show the exact member, stage, field and locator needing resolution. Save, reload, attach the file explicitly through the browser and confirm the dependent check updates. Unrelated checks should remain available throughout. [Wizard member IDs](../../src/corede/ui/suite_wizard.py#L291) · [Upload import](../../src/corede/ui/suite_wizard.py#L457) · [Reference validation](../../src/corede/engine/suite_models.py#L953)
+
+### P2 · BR-07 · The acceptance suite skips the controls that exposed the failures
+
+The full test suite passed **278 tests**. The worked journey exercises substantial session, engine and export behavior. Its ASGI walkthrough opens a prebuilt suite and switches tabs. The tests named for the worked journey and browser/CLI parity construct their suites in Python. These checks provide coverage of the back end and basic navigation. They do not exercise real browser callbacks, form serialization, wizard error recovery, or a blank-start receiver build. [Worked journey](../../tests/test_suite_e2e_journey.py#L254) · [Parity test](../../tests/test_suite_e2e_journey.py#L542) · [ASGI tab walkthrough](../../tests/test_suite_e2e_journey.py#L630) · [Planned live gate](../browser_uiux_rework_plan.md#4-verification-commands--mandatory-quality-gates)
+
+**Acceptance.** Add the live Playwright journey to the release gate. Start with the project hub, author the brief and one translating receiver, add a second case/configuration/service/route, and follow a failure back to its input. Verify the saved suite, governing record, and reviewed artifacts after user interaction. Put negative tests for untouched evidence, unsupported joint operation, ambiguous spec import, an unresolved asset, and valid zero values alongside the successful trade and replay. Fail on unexpected server exceptions as well as browser errors. Native browser callbacks can fail while browser JavaScript reports zero errors.
+
+## Verification scope
+
+- Live Playwright sessions used local Brave/Chromium at 1440 × 960 and 768 × 900 with a disposable workspace. The 2–8 GHz system used historical reference receivers. The power and simultaneous-acquisition controls began with deliberate open obligations. The controls test UI behavior and verdict propagation.
+- `uv run --offline --no-sync pytest -q` passed **278 tests in 47.03 s** on the host. The five locked fixture hashes verified. The benchmark test and locked fixtures have no diffs from the prior review baseline.
+- CLI evaluation of the actual browser-saved suite matched run `0d018d775e70`. The browser-exported trade carried 6200 and 5900 MHz seams, the captured deferral, and distinct run IDs. Browser and CLI strict replay independently reconciled it with zero discrepancies.
+- The walkthrough prioritized new-project authoring, evidence admission, recovery, and the review loop. It did not cover every optional receiver audit or conduct an RF engineer usability study with a private installed system. The receiver creation blocker prevented a from-empty, in-suite receiver build in this pass.

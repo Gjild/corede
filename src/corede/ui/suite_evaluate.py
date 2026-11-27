@@ -505,28 +505,53 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         fig_p = plot_suite_chassis_power(rec)
                         plot_refs["power"] = ui.plotly(fig_p).classes("w-full h-80")
 
+        @ui.refreshable
+        def suite_incomplete_brief_banner() -> None:
+            cur_slot = session.active_suite_slot
+            if cur_slot is None:
+                return
+            clauses = list(cur_slot.suite.brief.unmapped_clauses)
+            if not clauses:
+                return
+            with ui.card().classes("w-full p-2.5 bg-amber-50 border border-amber-300"):
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
+                    ui.label(
+                        f"Incomplete Brief Mapping: {len(clauses)} unmapped/unconfirmed source clause(s) remain outside configured requirement checks."
+                    ).classes("text-xs font-bold text-amber-900")
+                    ui.button(
+                        "Review Unmapped Clauses in Brief",
+                        icon="edit_note",
+                        on_click=lambda: ctx.on_focus_suite_object("brief", {}),
+                    ).props("outline dense size=sm no-caps color=warning")
+                for cl in clauses[:3]:
+                    ui.label(
+                        f"• {cl.clause_id}: {cl.raw_text}" + (f" (src={cl.source_ref})" if cl.source_ref else "")
+                    ).classes("text-[11px] text-amber-900 ml-2")
+
+        suite_status_bar()
+        suite_incomplete_brief_banner()
+        suite_findings_panel()
+        suite_diagram_panel()
+        suite_plot_controls_and_cards()
+        suite_members_panel()
+
         refresh_evidence_fn = build_suite_evidence_panel(
             ctx,
             on_mutated=lambda sid: ctx.on_schedule_suite_eval(sid),
         )
 
-        suite_status_bar()
-        suite_members_panel()
-        suite_findings_panel()
-        suite_diagram_panel()
-        suite_plot_controls_and_cards()
-
         ctx.suite_status_refreshers[:] = [suite_status_bar.refresh]
 
         def _refresh_results_in_place() -> None:
             suite_status_bar.refresh()
-            suite_members_panel.refresh()
+            suite_incomplete_brief_banner.refresh()
             suite_findings_panel.refresh()
             suite_diagram_panel.refresh()
             if plot_refs["sampled"] is not None or plot_refs["power"] is not None:
                 _update_plots()
             else:
                 suite_plot_controls_and_cards.refresh()
+            suite_members_panel.refresh()
             refresh_evidence_fn()
 
         ctx.suite_result_refreshers[:] = [_refresh_results_in_place]

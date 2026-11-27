@@ -1,6 +1,8 @@
 """SystemSuite Evidence & Repair Editors (Power entries, Window observations, Joint acquisitions, Assets, Attachments) (UX-08).
 
 Zero RF physics math: delegates strictly to ``WorkbenchSession`` and ``corede.engine``.
+Every new observation starts unasserted (no fabricated values, origins, or citations);
+incomplete drafts may be saved for repair but never govern until completed with provenance.
 """
 
 from __future__ import annotations
@@ -20,7 +22,16 @@ from corede.engine import (
     compute_power_basis_revision,
     compute_window_basis_revision,
 )
+from corede.ui.form_parsing import parse_optional_float, validate_freq_interval_mhz
 from corede.ui.toolbar import WorkbenchUIContext
+
+_ORIGIN_OPTIONS: dict[str, str] = {
+    "unknown": "Unknown / Unset (incomplete)",
+    "measured": "Measured",
+    "modeled": "Modeled",
+    "engineering_judgment": "Engineering Judgment",
+    "synthetic": "Synthetic (test-only)",
+}
 
 
 def build_suite_evidence_panel(
@@ -46,6 +57,48 @@ def build_suite_evidence_panel(
         inst_ids = [i.instance_id for i in suite.instances]
         iface_ids = [x.interface_id for x in suite.interfaces]
         plane_ids = [p.plane_id for p in suite.brief.physical_planes]
+        res_ids = [r.resource_id for r in suite.resources]
+
+        def _open_revalidate_dialog(
+            *,
+            kind_label: str,
+            entry_id: str,
+            scope_summary: str,
+            old_rev: str | None,
+            new_rev: str,
+            on_confirm: Callable[[str], None],
+        ) -> None:
+            r_box = {"note": ""}
+            with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
+                ui.label(f"Revalidate {kind_label}: {entry_id}").classes("text-sm font-bold text-slate-900 mb-1")
+                ui.label(f"Scope: {scope_summary}").classes("text-xs text-slate-700 mb-1")
+                ui.label(
+                    f"Prior basis: {old_rev or 'none'} -> Current basis: {new_rev}"
+                ).classes("text-[11px] font-mono text-slate-600 mb-2")
+                err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
+                ui.textarea(
+                    "Applicability Justification (required)",
+                    placeholder="Explain why this prior evidence still applies after the hardware/scope edit...",
+                    on_change=lambda e: r_box.__setitem__("note", str(e.value or "")),
+                ).props("outlined rows=3").classes("w-full mb-2")
+
+                def _confirm() -> None:
+                    note = r_box["note"].strip()
+                    if not note:
+                        err_lbl.set_text("An explicit applicability justification is required to revalidate stale evidence.")
+                        err_lbl.classes(remove="hidden")
+                        return
+                    on_confirm(note)
+                    dlg.close()
+                    on_mutated(s_slot.slot_id)
+                    ui.notify(f"Revalidated {entry_id}.", type="positive")
+
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                    ui.button("Confirm Revalidation", icon="verified", on_click=_confirm).props(
+                        "unelevated color=primary dense no-caps"
+                    )
+            dlg.open()
 
         # ------------------------------------------------------------------
         # 1. Unresolved Assets & Broken Attachments Repair Queue
@@ -142,40 +195,60 @@ def build_suite_evidence_panel(
                 "entry_id": existing.entry_id if existing else f"pe_{uuid.uuid4().hex[:6]}",
                 "scope_kind": existing.scope_kind if existing else "owner",
                 "owner_id": existing.owner_id if existing else (owner_ids[0] if owner_ids else ""),
+                "covered_owner_ids": list(existing.covered_owner_ids) if existing else list(owner_ids),
                 "config_id": existing.config_id if existing else (cfg_ids[0] if cfg_ids else ""),
-                "condition_ids": list(existing.condition_ids) if existing else ([cond_ids[0]] if cond_ids else []),
-                "bound_kind": existing.bound_kind if existing else "upper",
-                "power_w": existing.power_w if existing and existing.power_w is not None else 20.0,
-                "lower_w": existing.lower_w if existing and existing.lower_w is not None else 18.0,
-                "upper_w": existing.upper_w if existing and existing.upper_w is not None else 22.0,
-                "uncertainty_w": existing.uncertainty_plus_minus_w if existing and existing.uncertainty_plus_minus_w is not None else 0.0,
+                "condition_ids": list(existing.condition_ids) if existing else [],
+                "bound_kind": existing.bound_kind if existing else "unasserted",
+                "power_w": existing.power_w if existing else None,
+                "lower_w": existing.lower_w if existing else None,
+                "upper_w": existing.upper_w if existing else None,
+                "uncertainty_w": existing.uncertainty_plus_minus_w if existing else None,
                 "unc_admissible": bool(existing.uncertainty_admissible_as_bound) if existing else False,
                 "exact_admitted": bool(existing.exact_admitted) if existing else False,
                 "zero_draw": bool(existing.is_zero_draw_declaration) if existing else False,
                 "applies_env": bool(existing.applies_to_envelope) if existing else False,
-                "origin": existing.origin if existing else "measured",
+                "origin": existing.origin if existing else "unknown",
                 "source_ref": existing.source_ref if existing else "",
             }
             with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
-                ui.label("Chassis Power Entry" if existing is None else f"Edit Power Entry: {existing.entry_id}").classes("text-sm font-bold mb-2")
+                ui.label("Chassis Power Entry" if existing is None else f"Edit Power Entry: {existing.entry_id}").classes(
+                    "text-sm font-bold mb-1"
+                )
+                ui.label(
+                    "New entries start unasserted. Governing admission requires an asserted bound, condition(s), origin, and source citation."
+                ).classes("text-[11px] text-slate-600 mb-2")
+                err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
                 with ui.row().classes("w-full gap-2 mb-2"):
                     ui.input("Entry ID", value=p_box["entry_id"], on_change=lambda e: p_box.__setitem__("entry_id", str(e.value or ""))).props("outlined dense").classes("flex-1")
                     ui.select({"owner": "Owner", "whole_boundary": "Whole Boundary"}, value=p_box["scope_kind"], label="Scope", on_change=lambda e: p_box.__setitem__("scope_kind", str(e.value))).props("outlined dense").classes("w-36")
                 with ui.row().classes("w-full gap-2 mb-2"):
                     if owner_ids:
-                        ui.select(options=owner_ids, value=p_box["owner_id"] if p_box["owner_id"] in owner_ids else owner_ids[0], label="Owner ID", on_change=lambda e: p_box.__setitem__("owner_id", str(e.value))).props("outlined dense").classes("flex-1")
+                        ui.select(options=owner_ids, value=p_box["owner_id"] if p_box["owner_id"] in owner_ids else owner_ids[0], label="Owner ID (owner scope)", on_change=lambda e: p_box.__setitem__("owner_id", str(e.value))).props("outlined dense").classes("flex-1")
+                        ui.select(options=owner_ids, value=p_box["covered_owner_ids"], multiple=True, label="Covered Owners (whole)", on_change=lambda e: p_box.__setitem__("covered_owner_ids", list(e.value or []))).props("outlined dense").classes("flex-1")
                     if cfg_ids:
                         ui.select(options=cfg_ids, value=p_box["config_id"] if p_box["config_id"] in cfg_ids else cfg_ids[0], label="Config", on_change=lambda e: p_box.__setitem__("config_id", str(e.value))).props("outlined dense").classes("flex-1")
                 if cond_ids:
-                    ui.select(options=cond_ids, value=p_box["condition_ids"], multiple=True, label="Conditions", on_change=lambda e: p_box.__setitem__("condition_ids", list(e.value or []))).props("outlined dense").classes("w-full mb-2")
+                    ui.select(options=cond_ids, value=p_box["condition_ids"], multiple=True, label="Conditions (required for governing use)", on_change=lambda e: p_box.__setitem__("condition_ids", list(e.value or []))).props("outlined dense").classes("w-full mb-2")
                 with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.select(options=["upper", "lower", "interval", "nominal", "exact"], value=p_box["bound_kind"], label="Bound Kind", on_change=lambda e: p_box.__setitem__("bound_kind", str(e.value))).props("outlined dense").classes("w-32")
-                    ui.number("Power (W)", value=p_box["power_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("power_w", float(e.value or 0.0))).props("outlined dense").classes("w-28")
-                    ui.number("Lower (W)", value=p_box["lower_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("lower_w", float(e.value or 0.0))).props("outlined dense").classes("w-28")
-                    ui.number("Upper (W)", value=p_box["upper_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("upper_w", float(e.value or 0.0))).props("outlined dense").classes("w-28")
+                    ui.select(
+                        options={
+                            "unasserted": "Unasserted (draft)",
+                            "upper": "Upper",
+                            "lower": "Lower",
+                            "interval": "Interval",
+                            "nominal": "Nominal",
+                            "exact": "Exact",
+                        },
+                        value=p_box["bound_kind"],
+                        label="Bound Kind",
+                        on_change=lambda e: p_box.__setitem__("bound_kind", str(e.value)),
+                    ).props("outlined dense").classes("w-40")
+                    ui.number("Power (W)", value=p_box["power_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("power_w", e.value)).props("outlined dense clearable").classes("w-28")
+                    ui.number("Lower (W)", value=p_box["lower_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("lower_w", e.value)).props("outlined dense clearable").classes("w-28")
+                    ui.number("Upper (W)", value=p_box["upper_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("upper_w", e.value)).props("outlined dense clearable").classes("w-28")
                 with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.number("Uncertainty ± (W)", value=p_box["uncertainty_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("uncertainty_w", float(e.value or 0.0))).props("outlined dense").classes("w-36")
-                    ui.select(options=["measured", "modeled", "engineering_judgment", "synthetic", "unknown"], value=p_box["origin"], label="Origin", on_change=lambda e: p_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("flex-1")
+                    ui.number("Uncertainty ± (W)", value=p_box["uncertainty_w"], min=0.0, step=0.1, on_change=lambda e: p_box.__setitem__("uncertainty_w", e.value)).props("outlined dense clearable").classes("w-36")
+                    ui.select(options=_ORIGIN_OPTIONS, value=p_box["origin"], label="Origin", on_change=lambda e: p_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("flex-1")
                 ui.input("Source Citation / Ref", value=p_box["source_ref"], on_change=lambda e: p_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                 with ui.row().classes("w-full gap-2 flex-wrap"):
                     ui.checkbox("Uncertainty admissible as bound", value=p_box["unc_admissible"], on_change=lambda e: p_box.__setitem__("unc_admissible", bool(e.value))).classes("text-xs")
@@ -184,34 +257,85 @@ def build_suite_evidence_panel(
                     ui.checkbox("Applies to envelope", value=p_box["applies_env"], on_change=lambda e: p_box.__setitem__("applies_env", bool(e.value))).classes("text-xs")
 
                 def _save_power() -> None:
+                    err_lbl.classes(add="hidden")
+                    bk = str(p_box["bound_kind"])
+                    pwr_v, err_p = parse_optional_float(p_box["power_w"], "Power (W)")
+                    lo_v, err_lo = parse_optional_float(p_box["lower_w"], "Lower (W)")
+                    hi_v, err_hi = parse_optional_float(p_box["upper_w"], "Upper (W)")
+                    unc_v, err_u = parse_optional_float(p_box["uncertainty_w"], "Uncertainty ± (W)")
+                    for err_msg in (err_p, err_lo, err_hi, err_u):
+                        if err_msg:
+                            err_lbl.set_text(err_msg)
+                            err_lbl.classes(remove="hidden")
+                            return
+                    if any(v is not None and v < 0.0 for v in (pwr_v, lo_v, hi_v, unc_v)):
+                        err_lbl.set_text("Power and uncertainty values must be >= 0 W.")
+                        err_lbl.classes(remove="hidden")
+                        return
+                    if lo_v is not None and hi_v is not None and lo_v > hi_v:
+                        err_lbl.set_text(f"Lower ({lo_v:g} W) cannot exceed Upper ({hi_v:g} W).")
+                        err_lbl.classes(remove="hidden")
+                        return
+
+                    src = str(p_box["source_ref"]).strip()
+                    orig = str(p_box["origin"])
+                    cids = list(p_box["condition_ids"])
+                    cov_owners = list(p_box["covered_owner_ids"]) if p_box["scope_kind"] == "whole_boundary" else []
+
+                    missing: list[str] = []
+                    if bk == "unasserted":
+                        missing.append("bound_kind")
+                    elif bk == "interval" and (lo_v is None or hi_v is None):
+                        missing.append("lower/upper watts")
+                        bk = "unasserted"
+                    elif bk in ("upper", "lower", "nominal", "exact") and pwr_v is None:
+                        missing.append("power_w")
+                        bk = "unasserted"
+                    if bk == "exact" and not p_box["exact_admitted"]:
+                        missing.append("exact_admitted")
+                    if not cids:
+                        missing.append("condition(s)")
+                    if orig == "unknown":
+                        missing.append("origin")
+                    if not src:
+                        missing.append("source citation")
+                    if p_box["scope_kind"] == "whole_boundary" and not cov_owners:
+                        missing.append("covered owners")
+
+                    is_complete = len(missing) == 0
                     try:
-                        bk = p_box["bound_kind"]
-                        unc_val = float(p_box["uncertainty_w"]) if float(p_box["uncertainty_w"]) > 0.0 else None
                         entry = ChassisPowerEntry(
                             entry_id=str(p_box["entry_id"]).strip(),
                             scope_kind=p_box["scope_kind"],
                             boundary_id=boundary_id,
                             owner_id=p_box["owner_id"] if p_box["scope_kind"] == "owner" else None,
-                            covered_owner_ids=owner_ids if p_box["scope_kind"] == "whole_boundary" else [],
+                            covered_owner_ids=cov_owners,
                             config_id=p_box["config_id"],
-                            condition_ids=list(p_box["condition_ids"]),
+                            condition_ids=cids,
                             applies_to_envelope=bool(p_box["applies_env"]),
-                            bound_kind=bk,
-                            power_w=(float(p_box["power_w"]) if bk in ("upper", "lower", "nominal", "exact") else None),
-                            lower_w=(float(p_box["lower_w"]) if bk == "interval" else None),
-                            upper_w=(float(p_box["upper_w"]) if bk == "interval" else None),
-                            uncertainty_plus_minus_w=unc_val,
+                            bound_kind=bk,  # type: ignore[arg-type]
+                            power_w=(pwr_v if bk in ("upper", "lower", "nominal", "exact") else None),
+                            lower_w=(lo_v if bk == "interval" else None),
+                            upper_w=(hi_v if bk == "interval" else None),
+                            uncertainty_plus_minus_w=(unc_v if unc_v is not None and unc_v > 0.0 else None),
                             uncertainty_admissible_as_bound=bool(p_box["unc_admissible"]),
                             exact_admitted=bool(p_box["exact_admitted"]),
                             is_zero_draw_declaration=bool(p_box["zero_draw"]),
-                            origin=p_box["origin"],
-                            source_ref=str(p_box["source_ref"]).strip(),
+                            origin=orig,  # type: ignore[arg-type]
+                            source_ref=src,
+                            basis_revision=None,
                         )
-                        session.upsert_suite_power_entry(s_slot.slot_id, entry, auto_compute_basis=True)
+                        session.upsert_suite_power_entry(s_slot.slot_id, entry, auto_compute_basis=is_complete)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
+                        if not is_complete:
+                            ui.notify(
+                                f"Saved '{entry.entry_id}' as incomplete draft (missing: {', '.join(missing)}). It will not govern.",
+                                type="warning",
+                            )
                     except Exception as exc:
-                        ui.notify(f"Invalid power entry: {exc}", type="negative")
+                        err_lbl.set_text(f"Invalid power entry: {exc}")
+                        err_lbl.classes(remove="hidden")
 
                 with ui.row().classes("w-full justify-end gap-2 mt-3"):
                     ui.button("Cancel", on_click=dlg.close).props("flat dense")
@@ -234,29 +358,39 @@ def build_suite_evidence_panel(
                     covered_owner_ids=pe.covered_owner_ids,
                     condition_ids=pe.condition_ids,
                 )
-                is_fresh = pe.basis_revision == exp_rev
-                val_txt = (
-                    f"{pe.lower_w:g}–{pe.upper_w:g} W"
-                    if pe.bound_kind == "interval"
-                    else f"{pe.power_w:g} W"
-                )
+                is_incomplete = pe.bound_kind == "unasserted" or pe.basis_revision is None or not pe.condition_ids
+                is_fresh = (not is_incomplete) and (pe.basis_revision == exp_rev)
+                if pe.bound_kind == "unasserted":
+                    val_txt = "unasserted"
+                elif pe.bound_kind == "interval":
+                    val_txt = f"{pe.lower_w:g}–{pe.upper_w:g} W"
+                else:
+                    val_txt = f"{pe.power_w:g} W"
                 if pe.uncertainty_plus_minus_w:
                     val_txt += f" ± {pe.uncertainty_plus_minus_w:g} W"
+                badge_lbl = "Incomplete Draft" if is_incomplete else ("Fresh" if is_fresh else "Stale")
+                badge_col = "grey" if is_incomplete else ("positive" if is_fresh else "orange")
                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                        ui.badge("Fresh" if is_fresh else "Stale", color="positive" if is_fresh else "orange").props("dense")
+                        ui.badge(badge_lbl, color=badge_col).props("dense")
                         ui.label(
                             f"{pe.entry_id} · {pe.owner_id or pe.scope_kind} · {pe.bound_kind} {val_txt} · {pe.origin}"
                         ).classes("text-xs font-medium text-slate-800")
                         if pe.source_ref:
                             ui.label(f"({pe.source_ref})").classes("text-[11px] text-slate-500")
                     with ui.row().classes("items-center gap-1"):
-                        if not is_fresh:
+                        if (not is_incomplete) and (not is_fresh):
                             ui.button(
                                 "Revalidate",
-                                on_click=lambda eid=pe.entry_id: (
-                                    session.revalidate_suite_power_entry(s_slot.slot_id, eid, note="Revalidated in browser"),
-                                    on_mutated(s_slot.slot_id),
+                                on_click=lambda e_obj=pe, er=exp_rev: _open_revalidate_dialog(
+                                    kind_label="Power Entry",
+                                    entry_id=e_obj.entry_id,
+                                    scope_summary=f"{e_obj.owner_id or e_obj.scope_kind} ({e_obj.bound_kind}, cfg={e_obj.config_id})",
+                                    old_rev=e_obj.basis_revision,
+                                    new_rev=er,
+                                    on_confirm=lambda note, eid=e_obj.entry_id: session.revalidate_suite_power_entry(
+                                        s_slot.slot_id, eid, note=note
+                                    ),
                                 ),
                             ).props("flat dense size=sm no-caps color=warning")
                         ui.button("Edit", on_click=lambda e_obj=pe: _open_power_dialog(e_obj)).props("flat dense size=sm no-caps")
@@ -279,17 +413,23 @@ def build_suite_evidence_panel(
                 "interface_id": existing.interface_id if existing else (iface_ids[0] if iface_ids else ""),
                 "config_id": existing.config_id if existing else (cfg_ids[0] if cfg_ids else ""),
                 "plane_id": existing.plane_id if existing else (plane_ids[0] if plane_ids else ""),
-                "condition_ids": list(existing.condition_ids) if existing else ([cond_ids[0]] if cond_ids else []),
-                "criterion": existing.criterion if existing else "centered_20mhz_flatness",
+                "condition_ids": list(existing.condition_ids) if existing else [],
+                "criterion": existing.criterion if existing else "",
                 "support_mode": existing.support_mode if existing else "usable_rf_intervals",
-                "f_lo_mhz": (existing.intervals_hz[0].f_min_hz / 1e6) if existing and existing.intervals_hz else 2000.0,
-                "f_hi_mhz": (existing.intervals_hz[0].f_max_hz / 1e6) if existing and existing.intervals_hz else 6000.0,
-                "obs_win_mhz": (existing.observed_window_hz / 1e6) if existing and existing.observed_window_hz else 20.0,
-                "origin": existing.origin if existing else "engineering_judgment",
+                "f_lo_mhz": (existing.intervals_hz[0].f_min_hz / 1e6) if existing and existing.intervals_hz else None,
+                "f_hi_mhz": (existing.intervals_hz[0].f_max_hz / 1e6) if existing and existing.intervals_hz else None,
+                "obs_win_mhz": (existing.observed_window_hz / 1e6) if existing and existing.observed_window_hz else None,
+                "origin": existing.origin if existing else "unknown",
                 "source_ref": existing.source_ref if existing else "",
             }
             with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
-                ui.label("Window Observation").classes("text-sm font-bold mb-2")
+                ui.label("Window Observation" if existing is None else f"Edit Window Observation: {existing.observation_id}").classes(
+                    "text-sm font-bold mb-1"
+                )
+                ui.label(
+                    "New observations start unasserted. Governing admission requires criterion, interval, window width, condition(s), origin, and citation."
+                ).classes("text-[11px] text-slate-600 mb-2")
+                err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
                 ui.input("Observation ID", value=w_box["observation_id"], on_change=lambda e: w_box.__setitem__("observation_id", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                 with ui.row().classes("w-full gap-2 mb-2"):
                     if inst_ids:
@@ -305,16 +445,57 @@ def build_suite_evidence_panel(
                         ui.select(options=cond_ids, value=w_box["condition_ids"], multiple=True, label="Conditions", on_change=lambda e: w_box.__setitem__("condition_ids", list(e.value or []))).props("outlined dense").classes("flex-1")
                 with ui.row().classes("w-full gap-2 mb-2"):
                     ui.select(options=["usable_rf_intervals", "verified_centers", "explicit_exclusion", "exhaustive_support_bound"], value=w_box["support_mode"], label="Support Mode", on_change=lambda e: w_box.__setitem__("support_mode", str(e.value))).props("outlined dense").classes("flex-1")
-                    ui.input("Criterion", value=w_box["criterion"], on_change=lambda e: w_box.__setitem__("criterion", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                    ui.input("Criterion", value=w_box["criterion"], placeholder="e.g. centered_flatness", on_change=lambda e: w_box.__setitem__("criterion", str(e.value or ""))).props("outlined dense").classes("flex-1")
                 with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.number("f_lo (MHz)", value=w_box["f_lo_mhz"], min=0.001, step=50.0, on_change=lambda e: w_box.__setitem__("f_lo_mhz", float(e.value or 100.0))).props("outlined dense").classes("flex-1")
-                    ui.number("f_hi (MHz)", value=w_box["f_hi_mhz"], min=0.001, step=50.0, on_change=lambda e: w_box.__setitem__("f_hi_mhz", float(e.value or 1000.0))).props("outlined dense").classes("flex-1")
-                    ui.number("Window (MHz)", value=w_box["obs_win_mhz"], min=0.001, step=1.0, on_change=lambda e: w_box.__setitem__("obs_win_mhz", float(e.value or 20.0))).props("outlined dense").classes("w-32")
+                    ui.number("f_lo (MHz)", value=w_box["f_lo_mhz"], min=0.001, step=50.0, on_change=lambda e: w_box.__setitem__("f_lo_mhz", e.value)).props("outlined dense clearable").classes("flex-1")
+                    ui.number("f_hi (MHz)", value=w_box["f_hi_mhz"], min=0.001, step=50.0, on_change=lambda e: w_box.__setitem__("f_hi_mhz", e.value)).props("outlined dense clearable").classes("flex-1")
+                    ui.number("Window (MHz)", value=w_box["obs_win_mhz"], min=0.001, step=1.0, on_change=lambda e: w_box.__setitem__("obs_win_mhz", e.value)).props("outlined dense clearable").classes("w-32")
                 with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.select(options=["measured", "modeled", "engineering_judgment", "synthetic", "unknown"], value=w_box["origin"], label="Origin", on_change=lambda e: w_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("w-44")
+                    ui.select(options=_ORIGIN_OPTIONS, value=w_box["origin"], label="Origin", on_change=lambda e: w_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("w-48")
                     ui.input("Source Citation", value=w_box["source_ref"], on_change=lambda e: w_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("flex-1")
 
                 def _save_win() -> None:
+                    err_lbl.classes(add="hidden")
+                    lo_v, err_lo = parse_optional_float(w_box["f_lo_mhz"], "f_lo (MHz)")
+                    hi_v, err_hi = parse_optional_float(w_box["f_hi_mhz"], "f_hi (MHz)")
+                    win_v, err_w = parse_optional_float(w_box["obs_win_mhz"], "Window (MHz)")
+                    for err_msg in (err_lo, err_hi, err_w):
+                        if err_msg:
+                            err_lbl.set_text(err_msg)
+                            err_lbl.classes(remove="hidden")
+                            return
+                    ivs: list[FreqIntervalHz] = []
+                    if lo_v is not None or hi_v is not None:
+                        pair, err_iv = validate_freq_interval_mhz(lo_v, hi_v, "Window interval")
+                        if err_iv or pair is None:
+                            err_lbl.set_text(err_iv or "Invalid interval.")
+                            err_lbl.classes(remove="hidden")
+                            return
+                        ivs = [FreqIntervalHz(f_min_hz=pair[0] * 1e6, f_max_hz=pair[1] * 1e6)]
+                    if win_v is not None and win_v <= 0.0:
+                        err_lbl.set_text("Window (MHz) must be > 0.")
+                        err_lbl.classes(remove="hidden")
+                        return
+
+                    crit = str(w_box["criterion"]).strip()
+                    src = str(w_box["source_ref"]).strip()
+                    orig = str(w_box["origin"])
+                    cids = list(w_box["condition_ids"])
+                    missing: list[str] = []
+                    if not crit:
+                        missing.append("criterion")
+                    if not ivs:
+                        missing.append("frequency interval")
+                    if win_v is None:
+                        missing.append("window width")
+                    if not cids:
+                        missing.append("condition(s)")
+                    if orig == "unknown":
+                        missing.append("origin")
+                    if not src:
+                        missing.append("source citation")
+                    is_complete = len(missing) == 0
+
                     try:
                         obs = WindowObservation(
                             observation_id=str(w_box["observation_id"]).strip(),
@@ -322,24 +503,26 @@ def build_suite_evidence_panel(
                             interface_id=w_box["interface_id"],
                             config_id=w_box["config_id"],
                             plane_id=w_box["plane_id"],
-                            condition_ids=list(w_box["condition_ids"]),
-                            criterion=str(w_box["criterion"]).strip(),
-                            observed_window_hz=float(w_box["obs_win_mhz"]) * 1e6,
+                            condition_ids=cids,
+                            criterion=crit,
+                            observed_window_hz=(win_v * 1e6 if win_v is not None else None),
                             support_mode=w_box["support_mode"],
-                            intervals_hz=[
-                                FreqIntervalHz(
-                                    f_min_hz=float(w_box["f_lo_mhz"]) * 1e6,
-                                    f_max_hz=float(w_box["f_hi_mhz"]) * 1e6,
-                                )
-                            ],
-                            origin=w_box["origin"],
-                            source_ref=str(w_box["source_ref"]).strip(),
+                            intervals_hz=ivs,
+                            origin=orig,  # type: ignore[arg-type]
+                            source_ref=src,
+                            basis_revision=None,
                         )
-                        session.upsert_suite_window_observation(s_slot.slot_id, obs, auto_compute_basis=True)
+                        session.upsert_suite_window_observation(s_slot.slot_id, obs, auto_compute_basis=is_complete)
                         dlg.close()
                         on_mutated(s_slot.slot_id)
+                        if not is_complete:
+                            ui.notify(
+                                f"Saved '{obs.observation_id}' as incomplete draft (missing: {', '.join(missing)}). It will not govern.",
+                                type="warning",
+                            )
                     except Exception as exc:
-                        ui.notify(f"Invalid window observation: {exc}", type="negative")
+                        err_lbl.set_text(f"Invalid window observation: {exc}")
+                        err_lbl.classes(remove="hidden")
 
                 with ui.row().classes("w-full justify-end gap-2 mt-2"):
                     ui.button("Cancel", on_click=dlg.close).props("flat dense")
@@ -363,20 +546,29 @@ def build_suite_evidence_panel(
                     acquisition_setting=wo.acquisition_setting,
                     condition_ids=wo.condition_ids,
                 )
-                is_fresh = wo.basis_revision == exp_rev
+                is_incomplete = wo.basis_revision is None or not wo.criterion.strip() or (not wo.intervals_hz and not wo.centers_hz)
+                is_fresh = (not is_incomplete) and (wo.basis_revision == exp_rev)
+                badge_lbl = "Incomplete Draft" if is_incomplete else ("Fresh" if is_fresh else "Stale")
+                badge_col = "grey" if is_incomplete else ("positive" if is_fresh else "orange")
                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                        ui.badge("Fresh" if is_fresh else "Stale", color="positive" if is_fresh else "orange").props("dense")
+                        ui.badge(badge_lbl, color=badge_col).props("dense")
                         ui.label(
                             f"{wo.observation_id} · {wo.instance_id}/{wo.interface_id} ({wo.support_mode}, {wo.origin})"
                         ).classes("text-xs text-slate-800")
                     with ui.row().classes("items-center gap-1"):
-                        if not is_fresh:
+                        if (not is_incomplete) and (not is_fresh):
                             ui.button(
                                 "Revalidate",
-                                on_click=lambda oid=wo.observation_id: (
-                                    session.revalidate_suite_window_observation(s_slot.slot_id, oid, note="Revalidated in browser"),
-                                    on_mutated(s_slot.slot_id),
+                                on_click=lambda w_obj=wo, er=exp_rev: _open_revalidate_dialog(
+                                    kind_label="Window Observation",
+                                    entry_id=w_obj.observation_id,
+                                    scope_summary=f"{w_obj.instance_id}/{w_obj.interface_id} @ {w_obj.plane_id}",
+                                    old_rev=w_obj.basis_revision,
+                                    new_rev=er,
+                                    on_confirm=lambda note, oid=w_obj.observation_id: session.revalidate_suite_window_observation(
+                                        s_slot.slot_id, oid, note=note
+                                    ),
                                 ),
                             ).props("flat dense size=sm no-caps color=warning")
                         ui.button("Edit", on_click=lambda w_obj=wo: _open_window_dialog(w_obj)).props("flat dense size=sm no-caps")
@@ -390,37 +582,128 @@ def build_suite_evidence_panel(
                         ).props("flat dense round size=xs")
 
         # ------------------------------------------------------------------
-        # 4. Joint Acquisition Declarations
+        # 4. Joint Acquisition Declarations (Explicit Intake Dialog + Revalidation)
         # ------------------------------------------------------------------
         sim_cases = [c for c in suite.brief.cases if c.acquisition_mode == "simultaneous_independent"]
+        avail_path_pairs: list[tuple[str, str]] = []
+        for ifc in suite.interfaces:
+            if ifc.target_instance_id:
+                avail_path_pairs.append((ifc.target_instance_id, ifc.interface_id))
+        path_pair_opts = {f"{iid}|{ifid}": f"{iid} / {ifid}" for iid, ifid in avail_path_pairs}
+
+        def _open_joint_dialog(existing: JointAcquisitionDeclaration | None = None) -> None:
+            case_opts = {c.case_id: f"{c.case_id}: {c.label}" for c in sim_cases} or {
+                c.case_id: f"{c.case_id}: {c.label}" for c in suite.brief.cases
+            }
+            def_cid = existing.case_id if existing else (sim_cases[0].case_id if sim_cases else (suite.brief.cases[0].case_id if suite.brief.cases else ""))
+            def_ca = next((ca.config_id for ca in suite.case_assignments if ca.case_id == def_cid), None)
+            def_cfg = existing.config_id if existing else (def_ca or (cfg_ids[0] if cfg_ids else ""))
+            j_box: dict[str, Any] = {
+                "declaration_id": existing.declaration_id if existing else f"ja_{uuid.uuid4().hex[:6]}",
+                "case_id": def_cid,
+                "config_id": def_cfg,
+                "condition_ids": list(existing.condition_ids) if existing else [],
+                "path_keys": [f"{a}|{b}" for a, b in existing.path_pairs] if existing else [],
+                "shared_resource_ids": list(existing.shared_resource_ids) if existing else [],
+                "outcome": existing.outcome if existing else "unasserted",
+                "origin": existing.origin if existing else "unknown",
+                "source_ref": existing.source_ref if existing else "",
+            }
+            with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
+                ui.label(
+                    "Joint Acquisition Declaration"
+                    if existing is None
+                    else f"Edit Joint Declaration: {existing.declaration_id}"
+                ).classes("text-sm font-bold mb-1")
+                ui.label(
+                    "New declarations start unasserted. Specify the case, configuration, conditions, path pairs, outcome, origin, and citation."
+                ).classes("text-[11px] text-slate-600 mb-2")
+                err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
+                ui.input("Declaration ID", value=j_box["declaration_id"], on_change=lambda e: j_box.__setitem__("declaration_id", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
+                with ui.row().classes("w-full gap-2 mb-2"):
+                    if case_opts:
+                        ui.select(options=case_opts, value=j_box["case_id"], label="Simultaneous Case", on_change=lambda e: j_box.__setitem__("case_id", str(e.value))).props("outlined dense").classes("flex-1")
+                    if cfg_ids:
+                        ui.select(options=cfg_ids, value=j_box["config_id"] if j_box["config_id"] in cfg_ids else cfg_ids[0], label="Configuration", on_change=lambda e: j_box.__setitem__("config_id", str(e.value))).props("outlined dense").classes("flex-1")
+                if cond_ids:
+                    ui.select(options=cond_ids, value=j_box["condition_ids"], multiple=True, label="Required Conditions", on_change=lambda e: j_box.__setitem__("condition_ids", list(e.value or []))).props("outlined dense").classes("w-full mb-2")
+                if path_pair_opts:
+                    ui.select(options=path_pair_opts, value=j_box["path_keys"], multiple=True, label="Selected Simultaneous Paths", on_change=lambda e: j_box.__setitem__("path_keys", list(e.value or []))).props("outlined dense").classes("w-full mb-2")
+                if res_ids:
+                    ui.select(options=res_ids, value=j_box["shared_resource_ids"], multiple=True, label="Shared Resources Involved", on_change=lambda e: j_box.__setitem__("shared_resource_ids", list(e.value or []))).props("outlined dense").classes("w-full mb-2")
+                with ui.row().classes("w-full gap-2 mb-2"):
+                    ui.select(
+                        options={
+                            "unasserted": "Unasserted (draft)",
+                            "supported": "Supported",
+                            "conflict": "Conflict",
+                        },
+                        value=j_box["outcome"],
+                        label="Decision / Outcome",
+                        on_change=lambda e: j_box.__setitem__("outcome", str(e.value)),
+                    ).props("outlined dense").classes("flex-1")
+                    ui.select(options=_ORIGIN_OPTIONS, value=j_box["origin"], label="Origin", on_change=lambda e: j_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("flex-1")
+                ui.input("Source Citation / Evidence Ref", value=j_box["source_ref"], on_change=lambda e: j_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
+
+                def _save_joint() -> None:
+                    err_lbl.classes(add="hidden")
+                    out_v = str(j_box["outcome"])
+                    orig = str(j_box["origin"])
+                    src = str(j_box["source_ref"]).strip()
+                    cids = list(j_box["condition_ids"])
+                    pairs = [tuple(k.split("|", 1)) for k in j_box["path_keys"] if "|" in k]
+                    missing: list[str] = []
+                    if out_v == "unasserted":
+                        missing.append("decision/outcome")
+                    if not cids:
+                        missing.append("condition(s)")
+                    if not pairs:
+                        missing.append("path pair(s)")
+                    if orig == "unknown":
+                        missing.append("origin")
+                    if not src:
+                        missing.append("source citation")
+                    is_complete = len(missing) == 0
+                    try:
+                        decl = JointAcquisitionDeclaration(
+                            declaration_id=str(j_box["declaration_id"]).strip(),
+                            case_id=str(j_box["case_id"]),
+                            config_id=str(j_box["config_id"]),
+                            path_pairs=[(a, b) for a, b in pairs],
+                            shared_resource_ids=list(j_box["shared_resource_ids"]),
+                            condition_ids=cids,
+                            outcome=out_v,  # type: ignore[arg-type]
+                            origin=orig,  # type: ignore[arg-type]
+                            source_ref=src,
+                            basis_revision=None,
+                        )
+                        session.upsert_suite_joint_declaration(s_slot.slot_id, decl, auto_compute_basis=is_complete)
+                        dlg.close()
+                        on_mutated(s_slot.slot_id)
+                        if not is_complete:
+                            ui.notify(
+                                f"Saved '{decl.declaration_id}' as incomplete draft (missing: {', '.join(missing)}). It will not govern.",
+                                type="warning",
+                            )
+                    except Exception as exc:
+                        err_lbl.set_text(f"Invalid joint declaration: {exc}")
+                        err_lbl.classes(remove="hidden")
+
+                with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                    ui.button("Save Joint Declaration", on_click=_save_joint).props("unelevated color=primary dense")
+            dlg.open()
+
         if sim_cases or suite.verification_inputs.joint_acquisition_declarations:
             with ui.card().classes("w-full p-3"):
                 with ui.row().classes("w-full items-center justify-between mb-1"):
                     ui.label("Simultaneous Joint Acquisition Declarations").classes("text-sm font-bold text-slate-800")
                     if sim_cases and cfg_ids:
-                        def _add_joint_decl() -> None:
-                            c0 = sim_cases[0]
-                            pairs = [(i.instance_id, f"if_{i.instance_id}") for i in suite.instances[:2]]
-                            # Use actual interfaces attached to instances when present
-                            act_pairs = []
-                            for i in suite.instances:
-                                match_if = next((x.interface_id for x in suite.interfaces if x.target_instance_id == i.instance_id), None)
-                                if match_if:
-                                    act_pairs.append((i.instance_id, match_if))
-                            decl = JointAcquisitionDeclaration(
-                                declaration_id=f"ja_{uuid.uuid4().hex[:6]}",
-                                case_id=c0.case_id,
-                                config_id=cfg_ids[0],
-                                path_pairs=act_pairs or pairs,
-                                condition_ids=[cd.condition_id for cd in c0.conditions[:1]],
-                                outcome="supported",
-                                origin="engineering_judgment",
-                                source_ref="Browser declaration",
-                            )
-                            session.upsert_suite_joint_declaration(s_slot.slot_id, decl, auto_compute_basis=True)
-                            on_mutated(s_slot.slot_id)
-
-                        ui.button("Add Joint Declaration", icon="add", on_click=_add_joint_decl).props("outline dense size=sm no-caps color=primary")
+                        ui.button("Add Joint Declaration", icon="add", on_click=lambda: _open_joint_dialog(None)).props(
+                            "outline dense size=sm no-caps color=primary"
+                        )
+                if not suite.verification_inputs.joint_acquisition_declarations:
+                    ui.label("No joint acquisition declarations authored.").classes("text-xs text-slate-500")
                 for jd in suite.verification_inputs.joint_acquisition_declarations:
                     exp_rev = compute_joint_acquisition_basis_revision(
                         suite,
@@ -430,20 +713,32 @@ def build_suite_evidence_panel(
                         shared_resource_ids=jd.shared_resource_ids,
                         condition_ids=jd.condition_ids,
                     )
-                    is_fresh = jd.basis_revision == exp_rev
-                    with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1"):
-                        with ui.row().classes("items-center gap-1.5"):
-                            ui.badge("Fresh" if is_fresh else "Stale", color="positive" if is_fresh else "orange").props("dense")
+                    is_incomplete = jd.outcome == "unasserted" or jd.basis_revision is None or not jd.condition_ids or not jd.path_pairs
+                    is_fresh = (not is_incomplete) and (jd.basis_revision == exp_rev)
+                    badge_lbl = "Incomplete Draft" if is_incomplete else ("Fresh" if is_fresh else "Stale")
+                    badge_col = "grey" if is_incomplete else ("positive" if is_fresh else "orange")
+                    with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1 flex-wrap gap-2"):
+                        with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                            ui.badge(badge_lbl, color=badge_col).props("dense")
                             ui.label(f"{jd.declaration_id} · {jd.case_id} · {jd.outcome} ({jd.origin})").classes("text-xs text-slate-800")
+                            if jd.source_ref:
+                                ui.label(f"({jd.source_ref})").classes("text-[11px] text-slate-500")
                         with ui.row().classes("items-center gap-1"):
-                            if not is_fresh:
+                            if (not is_incomplete) and (not is_fresh):
                                 ui.button(
                                     "Revalidate",
-                                    on_click=lambda jid=jd.declaration_id: (
-                                        session.revalidate_suite_joint_declaration(s_slot.slot_id, jid, note="Revalidated in browser"),
-                                        on_mutated(s_slot.slot_id),
+                                    on_click=lambda j_obj=jd, er=exp_rev: _open_revalidate_dialog(
+                                        kind_label="Joint Declaration",
+                                        entry_id=j_obj.declaration_id,
+                                        scope_summary=f"{j_obj.case_id} / {j_obj.config_id} ({len(j_obj.path_pairs)} paths)",
+                                        old_rev=j_obj.basis_revision,
+                                        new_rev=er,
+                                        on_confirm=lambda note, jid=j_obj.declaration_id: session.revalidate_suite_joint_declaration(
+                                            s_slot.slot_id, jid, note=note
+                                        ),
                                     ),
                                 ).props("flat dense size=sm no-caps color=warning")
+                            ui.button("Edit", on_click=lambda j_obj=jd: _open_joint_dialog(j_obj)).props("flat dense size=sm no-caps")
                             ui.button(
                                 icon="delete",
                                 color="negative",

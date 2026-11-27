@@ -377,8 +377,10 @@ class BriefClauseDraft(BaseModel):
     source_ref: str | None = None
     raw_text: str = Field(min_length=1)
     proposed_method: str | None = None
+    proposed_service_id: str | None = None
     ambiguity_note: str | None = None
     status: Literal["unmapped", "needs_confirmation", "deferred"] = "unmapped"
+    raw_fields: dict[str, str] = Field(default_factory=dict)
 
 
 class DerivedAllocationRef(BaseModel):
@@ -573,7 +575,7 @@ class WindowObservation(BaseModel):
     condition_ids: list[str] = Field(default_factory=list)
     condition_match: dict[str, Any] = Field(default_factory=dict)
     acquisition_setting: str = "default"
-    criterion: str = Field(min_length=1)
+    criterion: str = ""
     observed_window_hz: float | None = Field(default=None, gt=0.0)
     support_mode: Literal[
         "verified_centers",
@@ -613,7 +615,7 @@ class ChassisPowerEntry(BaseModel):
     condition_ids: list[str] = Field(default_factory=list)
     condition_match: dict[str, Any] = Field(default_factory=dict)
     applies_to_envelope: bool = False
-    bound_kind: Literal["upper", "lower", "interval", "nominal", "exact"]
+    bound_kind: Literal["unasserted", "upper", "lower", "interval", "nominal", "exact"] = "unasserted"
     power_w: float | None = Field(default=None, ge=0.0)
     lower_w: float | None = Field(default=None, ge=0.0)
     upper_w: float | None = Field(default=None, ge=0.0)
@@ -631,6 +633,8 @@ class ChassisPowerEntry(BaseModel):
     def _validate_power_entry(self) -> ChassisPowerEntry:
         if self.scope_kind == "owner" and not self.owner_id:
             raise ValueError("ChassisPowerEntry with scope_kind='owner' requires owner_id.")
+        if self.bound_kind == "unasserted":
+            return self
         if self.bound_kind == "interval":
             if self.lower_w is None or self.upper_w is None:
                 raise ValueError("ChassisPowerEntry with bound_kind='interval' requires lower_w and upper_w.")
@@ -659,7 +663,7 @@ class JointAcquisitionDeclaration(BaseModel):
     shared_resource_ids: list[str] = Field(default_factory=list)
     condition_ids: list[str] = Field(default_factory=list)
     condition_match: dict[str, Any] = Field(default_factory=dict)
-    outcome: Literal["supported", "conflict"]
+    outcome: Literal["unasserted", "supported", "conflict"] = "unasserted"
     origin: EvidenceOrigin = "unknown"
     source_ref: str = ""
     basis_revision: str | None = None

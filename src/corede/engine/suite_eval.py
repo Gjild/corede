@@ -253,6 +253,7 @@ class SuiteEvaluationRecord(BaseModel):
     member_eval_ids: dict[str, list[str]] = Field(default_factory=dict)
     observation_digests: list[dict[str, Any]] = Field(default_factory=list)
     observation_ledger: list[dict[str, Any]] = Field(default_factory=list)
+    unmapped_brief_clauses: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     export_context: SuiteExportContext | None = None
 
@@ -682,6 +683,9 @@ def _evaluate_joint_acquisition_for_case(
         for combo in combos:
             combo_supported = False
             for decl in suite.verification_inputs.joint_acquisition_declarations:
+                if decl.outcome == "unasserted":
+                    notes.append(f"Declaration '{decl.declaration_id}' has unasserted outcome (incomplete draft).")
+                    continue
                 if decl.case_id != case.case_id or decl.config_id != config_id:
                     continue
                 if not _condition_matches_entry(cond, decl.condition_ids, decl.condition_match, conds_by_id):
@@ -828,6 +832,9 @@ def _evaluate_chassis_power_req(
             notes: list[str] = []
 
             for e in suite.verification_inputs.chassis_power_entries:
+                if e.bound_kind == "unasserted":
+                    notes.append(f"Power entry '{e.entry_id}' has no asserted bound (incomplete draft).")
+                    continue
                 if e.boundary_id != boundary_id or e.config_id != cfg_id:
                     continue
                 if cond.kind == "bounded_envelope" and not e.applies_to_envelope:
@@ -2213,13 +2220,21 @@ def evaluate_suite(
             acquisition_setting=o.acquisition_setting,
             condition_ids=o.condition_ids,
         )
-        freshness = "fresh" if o.basis_revision == exp_rev else "stale"
-        used_rows = [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs]
-        rej_reason = (
-            "Basis revision mismatch (stale — requires revalidation)"
-            if freshness == "stale"
-            else ("Not referenced by any evaluated requirement scope" if not used_rows else None)
+        is_incomplete = o.basis_revision is None or not o.criterion.strip() or (
+            not o.intervals_hz and not o.centers_hz
         )
+        freshness = "incomplete" if is_incomplete else ("fresh" if o.basis_revision == exp_rev else "stale")
+        used_rows = [r.row_id for r in all_eval_rows if o.observation_id in r.evidence_refs]
+        if is_incomplete:
+            rej_reason = "Incomplete draft (missing criterion, intervals/centers, or basis confirmation)"
+        elif freshness == "stale":
+            rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        elif o.origin in ("unknown", "synthetic"):
+            rej_reason = f"Origin '{o.origin}' is inadmissible for governing use"
+        elif not used_rows:
+            rej_reason = "Not referenced by any evaluated requirement scope"
+        else:
+            rej_reason = None
         obs_ledger.append(
             {
                 "id": o.observation_id,
@@ -2230,6 +2245,7 @@ def evaluate_suite(
                 "freshness": freshness,
                 "basis_revision": o.basis_revision,
                 "expected_basis_revision": exp_rev,
+                "revalidation_note": o.revalidation_note,
                 "used_by_rows": used_rows,
                 "rejection_reason": rej_reason,
             }
@@ -2244,13 +2260,19 @@ def evaluate_suite(
             covered_owner_ids=p.covered_owner_ids,
             condition_ids=p.condition_ids,
         )
-        freshness = "fresh" if p.basis_revision == exp_rev else "stale"
+        is_incomplete = p.bound_kind == "unasserted" or p.basis_revision is None
+        freshness = "incomplete" if is_incomplete else ("fresh" if p.basis_revision == exp_rev else "stale")
         used_rows = [r.row_id for r in all_eval_rows if p.entry_id in r.evidence_refs]
-        rej_reason = (
-            "Basis revision mismatch (stale — requires revalidation)"
-            if freshness == "stale"
-            else ("Not referenced by any evaluated requirement scope" if not used_rows else None)
-        )
+        if is_incomplete:
+            rej_reason = "Incomplete draft (unasserted bound or missing scope/provenance)"
+        elif freshness == "stale":
+            rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        elif p.origin in ("unknown", "synthetic"):
+            rej_reason = f"Origin '{p.origin}' is inadmissible for governing use"
+        elif not used_rows:
+            rej_reason = "Not referenced by any evaluated requirement scope"
+        else:
+            rej_reason = None
         obs_ledger.append(
             {
                 "id": p.entry_id,
@@ -2261,6 +2283,7 @@ def evaluate_suite(
                 "freshness": freshness,
                 "basis_revision": p.basis_revision,
                 "expected_basis_revision": exp_rev,
+                "revalidation_note": p.revalidation_note,
                 "used_by_rows": used_rows,
                 "rejection_reason": rej_reason,
             }
@@ -2274,13 +2297,19 @@ def evaluate_suite(
             shared_resource_ids=j.shared_resource_ids,
             condition_ids=j.condition_ids,
         )
-        freshness = "fresh" if j.basis_revision == exp_rev else "stale"
+        is_incomplete = j.outcome == "unasserted" or j.basis_revision is None
+        freshness = "incomplete" if is_incomplete else ("fresh" if j.basis_revision == exp_rev else "stale")
         used_rows = [r.row_id for r in all_eval_rows if j.declaration_id in r.evidence_refs]
-        rej_reason = (
-            "Basis revision mismatch (stale — requires revalidation)"
-            if freshness == "stale"
-            else ("Not referenced by any evaluated requirement scope" if not used_rows else None)
-        )
+        if is_incomplete:
+            rej_reason = "Incomplete draft (unasserted outcome or missing paths/conditions/provenance)"
+        elif freshness == "stale":
+            rej_reason = "Basis revision mismatch (stale — requires revalidation)"
+        elif j.origin in ("unknown", "synthetic"):
+            rej_reason = f"Origin '{j.origin}' is inadmissible for governing use"
+        elif not used_rows:
+            rej_reason = "Not referenced by any evaluated requirement scope"
+        else:
+            rej_reason = None
         obs_ledger.append(
             {
                 "id": j.declaration_id,
@@ -2291,9 +2320,29 @@ def evaluate_suite(
                 "freshness": freshness,
                 "basis_revision": j.basis_revision,
                 "expected_basis_revision": exp_rev,
+                "revalidation_note": j.revalidation_note,
                 "used_by_rows": used_rows,
                 "rejection_reason": rej_reason,
             }
+        )
+
+    unmapped_clauses_dump = [
+        {
+            "clause_id": cl.clause_id,
+            "source_ref": cl.source_ref,
+            "raw_text": cl.raw_text,
+            "proposed_method": cl.proposed_method,
+            "proposed_service_id": cl.proposed_service_id,
+            "ambiguity_note": cl.ambiguity_note,
+            "status": cl.status,
+            "raw_fields": dict(cl.raw_fields),
+        }
+        for cl in snap.brief.unmapped_clauses
+    ]
+    if unmapped_clauses_dump:
+        warnings.append(
+            f"Brief intake incomplete: {len(unmapped_clauses_dump)} unmapped specification clause(s) "
+            "remain outside configured requirement checks."
         )
 
     return SuiteEvaluationRecord(
@@ -2318,5 +2367,6 @@ def evaluate_suite(
         member_eval_ids={k: sorted(set(v)) for k, v in sorted(all_member_eval_ids.items())},
         observation_digests=obs_digests,
         observation_ledger=obs_ledger,
+        unmapped_brief_clauses=unmapped_clauses_dump,
         warnings=sorted(set(warnings)),
     )

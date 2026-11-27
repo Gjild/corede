@@ -1,0 +1,612 @@
+"""Browser-callback E2E acceptance tests for BR-01 through BR-07 (NiceGUI User + ASGI).
+
+Exercises real NiceGUI dialogs, form serialization, wizard error recovery,
+evidence admission gates, post-wizard System authoring, spec clause import,
+and zero-server-exception assertions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import httpx2
+from nicegui import core, ui
+from nicegui.testing.general import prepare_simulation
+from nicegui.testing.user import User
+import pytest
+
+import corede.engine as rf
+from corede.designs.presets.sub6_baseline import get_presets
+from corede.render import generate_suite_report
+from corede.ui.form_parsing import (
+    parse_optional_float,
+    parse_required_float,
+    parse_required_int,
+    parse_temp_corners,
+    validate_freq_interval_mhz,
+)
+from corede.ui.session import WorkbenchSession
+from corede.ui.workspace_io import WorkspaceDirManager
+
+
+def _make_br_fixture_suite(*, simultaneous: bool = False) -> rf.SystemSuite:
+    presets = get_presets()
+    ch, spec, _ = presets["Direct-RF Shelter LNA (L/S-Band)"]
+    doc_a = rf.DesignDocument(
+        name="Receiver A",
+        chain=ch.model_copy(deep=True),
+        requirements=rf.DesignRequirements(spec=spec),
+        scenario=rf.EvaluationScenario(f_min_hz=2.0e9, f_max_hz=4.0e9, rbw_hz=1e3, rtbw_hz=20e6, snr_min_db=10.0),
+    )
+    doc_b = rf.DesignDocument(
+        name="Receiver B",
+        chain=ch.model_copy(deep=True),
+        requirements=rf.DesignRequirements(spec=spec),
+        scenario=rf.EvaluationScenario(f_min_hz=4.0e9, f_max_hz=6.0e9, rbw_hz=1e3, rtbw_hz=20e6, snr_min_db=10.0),
+    )
+    cases = [
+        rf.OperatingCase(
+            case_id="c_main",
+            label="Steady Dwell",
+            role="required",
+            acquisition_mode="separate_dwells",
+            sampled_temp_corners_c=[25.0],
+            conditions=[rf.OperatingCondition(condition_id="cond_nom", label="Nominal", temp_c=25.0)],
+        )
+    ]
+    services = [
+        rf.Service(
+            service_id="svc_main",
+            case_id="c_main",
+            label="Main 2-4 GHz",
+            required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=4.0e9)],
+            required_plane_id="p_ant",
+            sample_grid=rf.SampleGridSpec(ranges=[rf.FreqGridRange(f_min_hz=2.0e9, f_max_hz=4.0e9, n_points=5)]),
+            window_spec=rf.WindowSpec(
+                occupied_width_hz=20.0e6,
+                acceptance_criterion="centered_flatness",
+                required_condition_ids=["cond_nom"],
+            ),
+            rbw_hz=1e3,
+            rtbw_hz=20e6,
+            ref_snr_db=10.0,
+        )
+    ]
+    allocs = [
+        rf.Allocation(
+            allocation_id="al_a",
+            service_id="svc_main",
+            instance_id="inst_a",
+            interface_id="if_a",
+            eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=4.0e9)],
+            priority=1,
+        )
+    ]
+    assigns = [rf.CaseAssignment(case_id="c_main", config_id="cfg_1")]
+    if simultaneous:
+        cases.append(
+            rf.OperatingCase(
+                case_id="c_sim",
+                label="Simultaneous",
+                role="required",
+                acquisition_mode="simultaneous_independent",
+                sampled_temp_corners_c=[25.0],
+                conditions=[rf.OperatingCondition(condition_id="cond_sim", label="Sim Dwell", temp_c=25.0)],
+            )
+        )
+        services.extend(
+            [
+                rf.Service(
+                    service_id="svc_sim_a",
+                    case_id="c_sim",
+                    label="Sim A",
+                    required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.0e9)],
+                    required_plane_id="p_ant",
+                    joint_acquisition_condition_ids=["cond_sim"],
+                ),
+                rf.Service(
+                    service_id="svc_sim_b",
+                    case_id="c_sim",
+                    label="Sim B",
+                    required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=4.0e9, f_max_hz=5.0e9)],
+                    required_plane_id="p_ant",
+                    joint_acquisition_condition_ids=["cond_sim"],
+                ),
+            ]
+        )
+        allocs.extend(
+            [
+                rf.Allocation(
+                    allocation_id="al_sim_a",
+                    service_id="svc_sim_a",
+                    instance_id="inst_a",
+                    interface_id="if_a",
+                    eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.0e9)],
+                    priority=1,
+                ),
+                rf.Allocation(
+                    allocation_id="al_sim_b",
+                    service_id="svc_sim_b",
+                    instance_id="inst_b",
+                    interface_id="if_b",
+                    eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=4.0e9, f_max_hz=5.0e9)],
+                    priority=1,
+                ),
+            ]
+        )
+        assigns.append(rf.CaseAssignment(case_id="c_sim", config_id="cfg_1"))
+
+    return rf.SystemSuite(
+        name="BR Acceptance Suite",
+        brief=rf.SuiteBrief(
+            engineering_question="Verify browser authoring and evidence admission.",
+            physical_planes=[rf.PhysicalRFPlane(plane_id="p_ant", label="Antenna Connector")],
+            chassis_boundary=rf.ChassisBoundary(boundary_id="b_chassis", label="Main Chassis"),
+            cases=cases,
+            services=services,
+            requirements=[
+                rf.ChassisPowerRequirement(
+                    requirement_id="req_pwr",
+                    label="Chassis <= 25 W",
+                    boundary_id="b_chassis",
+                    max_power_w=25.0,
+                    case_condition_scopes={"c_main": ["cond_nom"]},
+                )
+            ],
+        ),
+        designs=[
+            rf.ReceiverDefinition(definition_id="def_a", label="Rx A", design=doc_a),
+            rf.ReceiverDefinition(definition_id="def_b", label="Rx B", design=doc_b),
+        ],
+        instances=[
+            rf.ReceiverInstance(
+                instance_id="inst_a",
+                definition_id="def_a",
+                label="Inst A",
+                native_plane_id="p_ant",
+                chassis_membership="included",
+            ),
+            rf.ReceiverInstance(
+                instance_id="inst_b",
+                definition_id="def_b",
+                label="Inst B",
+                native_plane_id="p_ant",
+                chassis_membership="excluded",
+            ),
+        ],
+        interfaces=[
+            rf.SystemInterface(
+                interface_id="if_a",
+                label="IF A",
+                target_instance_id="inst_a",
+                exposed_plane_ids=["p_ant"],
+                direct_plane_correspondence={"p_ant": "p_ant"},
+            ),
+            rf.SystemInterface(
+                interface_id="if_b",
+                label="IF B",
+                target_instance_id="inst_b",
+                exposed_plane_ids=["p_ant"],
+                direct_plane_correspondence={"p_ant": "p_ant"},
+            ),
+        ],
+        configurations=[
+            rf.OperatingConfiguration(
+                config_id="cfg_1",
+                label="Steady Config",
+                instance_modes={"inst_a": "active", "inst_b": "active"},
+                interface_availability={"if_a": "available", "if_b": "available"},
+            )
+        ],
+        case_assignments=assigns,
+        allocations=allocs,
+    )
+
+
+def _click_btn(user: User, label: str, *, index: int = -1) -> Any:
+    matches = [b for b in user.find(kind=ui.button).elements if b.text == label]
+    assert matches, f"Button '{label}' not found"
+    btn = matches[index]
+    with btn:
+        next(e for e in btn._event_listeners.values() if e.type == "click").handler(None)
+    return btn
+
+
+def test_br05_strict_form_parsing_invariants() -> None:
+    """BR-05: 0 is preserved, blank is None, non-integer priority and reversed intervals are rejected."""
+    assert parse_optional_float(0, "SNR") == (0.0, None)
+    assert parse_optional_float("", "SNR") == (None, None)
+    assert parse_required_float(0.0, "SNR") == (0.0, None)
+    assert parse_required_int(0, "Priority") == (0, None)
+    assert parse_required_int(-3, "Priority") == (-3, None)
+    assert parse_required_int(1.5, "Priority")[1] is not None
+    assert parse_required_int("1.5", "Priority")[1] is not None
+    assert validate_freq_interval_mhz(6000.0, 5000.0, "Band")[1] is not None
+    assert validate_freq_interval_mhz(6000.0, 6000.0, "Band")[1] is not None
+    assert validate_freq_interval_mhz(6000.0, 6000.5, "Band") == ((6000.0, 6000.5), None)
+    assert parse_temp_corners("-40, 0, 85") == ([-40.0, 0.0, 85.0], None)
+
+
+def test_br01_evidence_defaults_leave_requirements_open_and_require_explicit_revalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BR-01: Untouched Power/Window/Joint dialogs save incomplete drafts and keep checks UNEVALUATED."""
+    suite = _make_br_fixture_suite(simultaneous=True)
+    suite_path = tmp_path / "br01_control.corede-suite.json"
+    rf.save_system_suite(suite, suite_path)
+
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("br01_control.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await asyncio.sleep(0.1)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+
+                    # 1. Power Entry untouched -> must NOT pass!
+                    _click_btn(user, "Add Power Entry")
+                    await user.should_see("Save Power Entry", retries=10)
+                    _click_btn(user, "Save Power Entry")
+                    await asyncio.sleep(0.25)
+                    assert len(ssl.suite.verification_inputs.chassis_power_entries) == 1
+                    pe0 = ssl.suite.verification_inputs.chassis_power_entries[0]
+                    assert pe0.bound_kind == "unasserted"
+                    assert pe0.basis_revision is None
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert ssl.last_record is not None
+                    assert next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status == rf.ComplianceStatus.UNEVALUATED
+                    assert any(o["id"] == pe0.entry_id and o["freshness"] == "incomplete" for o in ssl.last_record.observation_ledger)
+
+                    # 2. Window Observation untouched -> must remain UNEVALUATED
+                    _click_btn(user, "Add Window Observation")
+                    await user.should_see("Save Observation", retries=10)
+                    _click_btn(user, "Save Observation")
+                    await asyncio.sleep(0.25)
+                    assert len(ssl.suite.verification_inputs.window_observations) == 1
+                    wo0 = ssl.suite.verification_inputs.window_observations[0]
+                    assert wo0.basis_revision is None
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert next(r for r in ssl.last_record.governing_rows if r.method == "instantaneous_window").status == rf.ComplianceStatus.UNEVALUATED
+
+                    # 3. Joint Declaration opens explicit dialog; untouched -> must remain UNEVALUATED
+                    _click_btn(user, "Add Joint Declaration")
+                    await user.should_see("Save Joint Declaration", retries=10)
+                    _click_btn(user, "Save Joint Declaration")
+                    await asyncio.sleep(0.25)
+                    assert len(ssl.suite.verification_inputs.joint_acquisition_declarations) == 1
+                    jd0 = ssl.suite.verification_inputs.joint_acquisition_declarations[0]
+                    assert jd0.outcome == "unasserted"
+                    assert jd0.basis_revision is None
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert next(r for r in ssl.last_record.governing_rows if r.method == "joint_acquisition").status == rf.ComplianceStatus.UNEVALUATED
+
+                    # 4. Author explicit complete power bound -> PASS, then mutate hardware -> Stale -> explicit Revalidation
+                    sess.upsert_suite_power_entry(
+                        ssl.slot_id,
+                        rf.ChassisPowerEntry(
+                            entry_id=pe0.entry_id,
+                            scope_kind="owner",
+                            boundary_id="b_chassis",
+                            owner_id="inst_a",
+                            config_id="cfg_1",
+                            condition_ids=["cond_nom"],
+                            bound_kind="upper",
+                            power_w=20.0,
+                            origin="measured",
+                            source_ref="Lab Log #42",
+                        ),
+                        auto_compute_basis=True,
+                    )
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status == rf.ComplianceStatus.PASS
+
+                    # Mutate def_a hardware -> power entry becomes Stale
+                    m_a = sess.drill_into_suite_member(ssl.slot_id, "def_a", evaluate=False)
+                    lna = next(s for s in m_a.doc.chain.stages if isinstance(s, rf.LNA))
+                    sess.update_stage_scalar_datasheet(m_a.slot_id, lna.id, {"nf_db": float(lna.nf_db) + 0.2})
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status == rf.ComplianceStatus.UNEVALUATED
+                    user.find(kind=ui.tab, content="System").click()
+                    await asyncio.sleep(0.05)
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("Revalidate", retries=15)
+                    _click_btn(user, "Revalidate")
+                    await user.should_see("Confirm Revalidation", retries=10)
+                    # Empty note must be rejected
+                    _click_btn(user, "Confirm Revalidation")
+                    await user.should_see("An explicit applicability justification is required", retries=10)
+                    # Provide justification
+                    ta = next(t for t in user.find(kind=ui.textarea).elements if "Applicability Justification" in (t.props.get("label") or ""))
+                    ta.set_value("LNA bias unchanged; measured 20.0 W still applies.")
+                    _click_btn(user, "Confirm Revalidation")
+                    await asyncio.sleep(0.25)
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert next(r for r in ssl.last_record.governing_rows if r.row_id == "req_pwr").status == rf.ComplianceStatus.PASS
+                    ledger_pe = next(o for o in ssl.last_record.observation_ledger if o["id"] == pe0.entry_id)
+                    assert ledger_pe["revalidation_note"] == "LNA bias unchanged; measured 20.0 W still applies."
+                    html_out = generate_suite_report(ssl.last_record)
+                    assert "LNA bias unchanged; measured 20.0 W still applies." in html_out
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_br02_br05_br06_wizard_presets_zero_values_validation_and_missing_asset_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BR-02/05/06: Wizard Add Preset, Ref SNR=0, missing-asset definition_id alignment, and New Receiver starter."""
+    # Create a design referencing a missing relative .s2p file
+    presets = get_presets()
+    ch, spec, _ = presets["Direct-RF Shelter LNA (L/S-Band)"]
+    missing_s2p_ch = ch.model_copy(
+        update={
+            "stages": [
+                s.model_copy(update={"s2p_path": "missing_lna_measurement.s2p"}) if idx == 0 else s
+                for idx, s in enumerate(ch.stages)
+            ]
+        }
+    )
+    missing_doc = rf.DesignDocument(
+        name="Rx Missing Asset",
+        chain=missing_s2p_ch,
+        requirements=rf.DesignRequirements(spec=spec),
+        scenario=rf.EvaluationScenario(f_min_hz=2.0e9, f_max_hz=4.0e9),
+    )
+    missing_json_p = tmp_path / "rx_missing.corede.json"
+    rf.save_design_document(missing_doc, missing_json_p)
+
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    _click_btn(user, "New SystemSuite")
+                    await user.should_see("New SystemSuite — Project Setup Wizard", retries=10)
+                    _click_btn(user, "Next")
+                    await user.should_see("Ref SNR (dB)", retries=10)
+
+                    # Set Ref SNR = 0 and reversed band f_min=6000, f_max=5000
+                    nums = user.find(kind=ui.number).elements
+                    snr_num = next(n for n in nums if n.props.get("label") == "Ref SNR (dB)")
+                    fmin_num = next(n for n in nums if n.props.get("label") == "f_min (MHz)")
+                    fmax_num = next(n for n in nums if n.props.get("label") == "f_max (MHz)")
+                    snr_num.set_value(0)
+                    fmin_num.set_value(6000)
+                    fmax_num.set_value(5000)
+                    _click_btn(user, "Next")
+                    await user.should_see("must be strictly less than", retries=10)
+
+                    # Fix band (re-query elements after _wizard_body.refresh()) and advance to Step 3
+                    nums2 = user.find(kind=ui.number).elements
+                    next(n for n in nums2 if n.props.get("label") == "f_min (MHz)").set_value(2000)
+                    next(n for n in nums2 if n.props.get("label") == "f_max (MHz)").set_value(8000)
+                    _click_btn(user, "Next")
+                    await user.should_see("Add Preset", retries=10)
+
+                    # BR-02: Add Preset must unpack tuple cleanly
+                    _click_btn(user, "Add Preset")
+                    await asyncio.sleep(0.1)
+                    # BR-06: Add workspace design with missing .s2p -> same definition_id
+                    _click_btn(user, "Add from Workspace")
+                    await user.should_see("missing asset(s)", retries=10)
+
+                    _click_btn(user, "Next")
+                    await user.should_see("Confirm Physical Plane Correspondence", retries=10)
+                    # Set priority 0 and -1, fractional seam 6000.5
+                    s4_nums = user.find(kind=ui.number).elements
+                    pri_nums = [n for n in s4_nums if n.props.get("label") == "Priority"]
+                    pri_nums[0].set_value(0)
+                    pri_nums[1].set_value(-1)
+                    seam_num = next(n for n in s4_nums if n.props.get("label") == "Seam (MHz)")
+                    seam_num.set_value(6000.5)
+
+                    _click_btn(user, "Create Draft Now")
+                    await asyncio.sleep(0.25)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+                    assert ssl.suite.brief.services[0].ref_snr_db == 0.0
+                    assert sorted(a.priority for a in ssl.suite.allocations) == [-1, 0]
+                    assert ssl.suite.handoffs[0].seam_freq_hz == 6000.5e6
+                    assert len(ssl.suite.unresolved_assets) == 1
+                    ua = ssl.suite.unresolved_assets[0]
+                    assert ua.definition_id in {d.definition_id for d in ssl.suite.designs}
+
+                    # Save & reopen in fresh session, then attach .s2p to resolve
+                    ws = WorkspaceDirManager(tmp_path)
+                    saved_p = sess.save_suite_to_workspace(ssl.slot_id, ws)
+                    fresh = WorkbenchSession()
+                    reopened = fresh.open_suite(rf.load_system_suite(saved_p), evaluate=True)
+                    assert len(reopened.suite.unresolved_assets) == 1
+                    s2p_bytes = (
+                        b"# MHz S MA R 50\n"
+                        b"1000 0.1 0 5.0 0 0.01 0 0.1 0\n"
+                        b"5000 0.1 0 5.0 0 0.01 0 0.1 0\n"
+                    )
+                    fresh.attach_asset_to_suite_slot(
+                        reopened.slot_id,
+                        ua.definition_id,
+                        ua.stage_id,
+                        ua.field_name,
+                        s2p_bytes,
+                        "measured_lna.s2p",
+                        state_key=ua.state_key,
+                        evidence_origin="measured",
+                    )
+                    assert reopened.suite.unresolved_assets == []
+
+                    # BR-02 & BR-03: Open New Receiver dialog in System -> starter + empty with distinct plane
+                    user.find(kind=ui.tab, content="System").click()
+                    await user.should_see("New Receiver", retries=10)
+                    _click_btn(user, "New Receiver")
+                    await user.should_see("Create & Open Receiver", retries=10)
+                    # Set distinct native plane & check direct_map
+                    np_inp = next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Native Plane ID")
+                    np_inp.set_value("p_lna_in")
+                    dm_chk = next(c for c in user.find(kind=ui.checkbox).elements if "Confirm direct same-plane correspondence" in (c.text or ""))
+                    dm_chk.set_value(True)
+                    _click_btn(user, "Create & Open Receiver")
+                    await asyncio.sleep(0.5)
+                    errs = [l.text for l in user.find(kind=ui.label).elements if "failed" in (l.text or "").lower() or "error" in (l.text or "").lower()]
+                    matches_if = [
+                        ix
+                        for ix in ssl.suite.interfaces
+                        if ix.direct_plane_correspondence.get("p_lna_in") == "p_ant"
+                    ]
+                    assert matches_if, f"errs={errs}, designs={len(ssl.suite.designs)}, Interfaces: {[(x.interface_id, x.direct_plane_correspondence) for x in ssl.suite.interfaces]}"
+                    assert matches_if[0].direct_plane_correspondence == {"p_lna_in": "p_ant"}
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_br03_br04_post_wizard_case_config_route_authoring_and_spec_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BR-03/04: Spec clause preview/verbatim retention, Unassigned case warning, Config/Resource/Route CRUD."""
+    suite = _make_br_fixture_suite(simultaneous=False)
+    suite_path = tmp_path / "br03_04.corede-suite.json"
+    rf.save_system_suite(suite, suite_path)
+    sess = WorkbenchSession()
+    exceptions: list[BaseException] = []
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        import corede.ui.app as ui_app
+
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: sess)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("br03_04.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+
+                    ssl = sess.active_suite_slot
+                    assert ssl is not None
+
+                    # 1. BR-04: Import spec table -> unconfirmed clauses stay verbatim in unmapped_clauses
+                    user.find(kind=ui.tab, content="Brief").click()
+                    await user.should_see("Import Spec Table", retries=10)
+                    _click_btn(user, "Import Spec Table")
+                    await user.should_see("Import Rows", retries=10)
+                    _click_btn(user, "Import Rows")
+                    await asyncio.sleep(0.2)
+                    assert len(ssl.suite.brief.unmapped_clauses) == 2
+                    assert any("4 deg max phase continuity at +70 C" in c.raw_text for c in ssl.suite.brief.unmapped_clauses)
+                    assert len(ssl.suite.brief.requirements) == 1  # untouched!
+
+                    # Verify Evaluate shows Incomplete Brief Mapping & puts Matrix before Evidence
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    await user.should_see("Incomplete Brief Mapping", retries=10)
+                    sess.evaluate_suite_slot_sync(ssl.slot_id)
+                    assert ssl.last_record is not None
+                    assert len(ssl.last_record.unmapped_brief_clauses) == 2
+                    html_rep = generate_suite_report(ssl.last_record)
+                    assert "4 deg max phase continuity at +70 C" in html_rep
+
+                    # 2. BR-03: Add second Case & Service (without CaseAssignment) -> System shows Unassigned
+                    sess.update_suite(
+                        ssl.slot_id,
+                        lambda s: s.model_copy(
+                            update={
+                                "brief": s.brief.model_copy(
+                                    update={
+                                        "cases": [
+                                            *s.brief.cases,
+                                            rf.OperatingCase(
+                                                case_id="field_case",
+                                                label="Field Case",
+                                                sampled_temp_corners_c=[25.0],
+                                                conditions=[rf.OperatingCondition(condition_id="c_fld", label="Field", temp_c=25.0)],
+                                            ),
+                                        ],
+                                        "services": [
+                                            *s.brief.services,
+                                            rf.Service(
+                                                service_id="field_svc",
+                                                case_id="field_case",
+                                                label="Field Service",
+                                                required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.0e9)],
+                                                required_plane_id="p_ant",
+                                                ref_snr_db=0.0,
+                                            ),
+                                        ],
+                                    }
+                                )
+                            }
+                        ),
+                    )
+                    ssl.active_case_id = "field_case"
+                    ssl.active_service_id = "field_svc"
+                    user.find(kind=ui.tab, content="System").click()
+                    await user.should_see("Unassigned", retries=10)
+                    await user.should_see("has no assigned configuration", retries=10)
+
+                    # Create new configuration & assign to field_case via System dialog
+                    _click_btn(user, "New Config")
+                    await user.should_see("Save Configuration", retries=10)
+                    _click_btn(user, "Save Configuration")
+                    await asyncio.sleep(0.2)
+                    assert any(ca.case_id == "field_case" and ca.config_id is not None for ca in ssl.suite.case_assignments)
+
+                    # Add Route / Allocation for field_svc via System dialog
+                    _click_btn(user, "Add Route / Allocation")
+                    await user.should_see("Save Allocation", retries=10)
+                    _click_btn(user, "Preview Routing")
+                    await user.should_see("Valid=True", retries=10)
+                    _click_btn(user, "Save Allocation")
+                    await asyncio.sleep(0.2)
+                    assert any(a.service_id == "field_svc" for a in ssl.suite.allocations)
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())
+    assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"

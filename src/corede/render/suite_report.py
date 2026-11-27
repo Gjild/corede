@@ -198,6 +198,9 @@ def _fmt_observation_ledger(record: SuiteEvaluationRecord) -> str:
     for obs in record.observation_ledger:
         used = ", ".join(str(x) for x in (obs.get("used_by_rows") or [])) or "none"
         rej = str(obs.get("rejection_reason") or "—")
+        reval = obs.get("revalidation_note")
+        if reval:
+            rej = f"{rej} | Revalidation: {reval}" if rej != "—" else f"Revalidation: {reval}"
         trs.append(
             f"<tr>"
             f"<td><code>{html.escape(str(obs.get('id', '')))}</code></td>"
@@ -217,6 +220,33 @@ def _fmt_observation_ledger(record: SuiteEvaluationRecord) -> str:
         "</tr></thead><tbody>"
         + "\n".join(trs)
         + "</tbody></table>"
+    )
+
+
+def _fmt_unmapped_clauses(record: SuiteEvaluationRecord) -> str:
+    if not record.unmapped_brief_clauses:
+        return ""
+    trs: list[str] = []
+    for cl in record.unmapped_brief_clauses:
+        trs.append(
+            f"<tr>"
+            f"<td><code>{html.escape(str(cl.get('clause_id', '')))}</code></td>"
+            f"<td>{html.escape(str(cl.get('source_ref') or '—'))}</td>"
+            f"<td>{html.escape(str(cl.get('status') or 'unmapped'))}</td>"
+            f"<td>{html.escape(str(cl.get('proposed_service_id') or '—'))}</td>"
+            f"<td>{html.escape(str(cl.get('raw_text') or ''))}</td>"
+            f"<td>{html.escape(str(cl.get('ambiguity_note') or '—'))}</td>"
+            f"</tr>"
+        )
+    return (
+        "<div class='callout-warn'>"
+        f"<strong>Incomplete Brief Mapping:</strong> {len(record.unmapped_brief_clauses)} unmapped or unconfirmed "
+        "specification clause(s) remain outside configured requirement checks."
+        "<table><thead><tr>"
+        "<th>Clause ID</th><th>Source Ref</th><th>Status</th><th>Service</th><th>Original Clause Text</th><th>Note</th>"
+        "</tr></thead><tbody>"
+        + "\n".join(trs)
+        + "</tbody></table></div>"
     )
 
 
@@ -390,6 +420,7 @@ def generate_suite_report(
     </div>
   </div>
   {stale_banner}
+  {_fmt_unmapped_clauses(record)}
   {decision_html}
   <div class="section">
     <h2>1. Decision Context &amp; Architecture</h2>

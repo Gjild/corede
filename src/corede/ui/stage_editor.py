@@ -492,6 +492,7 @@ def open_new_receiver_in_suite_dialog(
         "mode": "starter",
         "label": f"Receiver {len(suite.designs) + 1}",
         "include_adc": True,
+        "native_plane_id": req_plane or "p_ant",
         "direct_map": False,
         "f_lo_mhz": f_lo_mhz,
         "f_hi_mhz": f_hi_mhz,
@@ -509,11 +510,21 @@ def open_new_receiver_in_suite_dialog(
             ui.label(f"New Receiver in Suite — {suite.name}").classes("text-base font-bold text-slate-900")
             ui.button(icon="close", on_click=dlg.close).props("flat dense round size=sm")
 
-        ui.input(
-            "Receiver Label",
-            value=box["label"],
-            on_change=lambda e: box.__setitem__("label", str(e.value or "")),
-        ).props("outlined dense").classes("w-full mb-2")
+        err_banner = ui.label("").classes(
+            "w-full text-xs text-red-800 bg-red-50 border border-red-200 rounded p-2 mb-2 hidden"
+        )
+
+        with ui.row().classes("w-full gap-2 mb-2 items-center flex-wrap"):
+            ui.input(
+                "Receiver Label",
+                value=box["label"],
+                on_change=lambda e: box.__setitem__("label", str(e.value or "")),
+            ).props("outlined dense").classes("flex-1")
+            ui.input(
+                "Native Plane ID",
+                value=box["native_plane_id"],
+                on_change=lambda e: box.__setitem__("native_plane_id", str(e.value or "")),
+            ).props("outlined dense").classes("w-40")
 
         ui.checkbox(
             f"Confirm direct same-plane correspondence to '{req_plane}'" if req_plane else "Confirm direct same-plane correspondence",
@@ -528,14 +539,24 @@ def open_new_receiver_in_suite_dialog(
             t_copy = ui.tab("copy_slot", label=f"Copy Open Design ({len(standalone_slots)})")
 
         def _compute_starters() -> None:
+            from corede.ui.form_parsing import parse_required_float, validate_freq_interval_mhz
+
             try:
+                iv_pair, err_iv = validate_freq_interval_mhz(box["f_lo_mhz"], box["f_hi_mhz"], "Starter Band")
+                if err_iv or iv_pair is None:
+                    raise ValueError(err_iv or "Invalid band.")
+                rtbw_v, err_rtbw = parse_required_float(box["rtbw_mhz"], "RTBW (MHz)", gt=0.0)
+                rbw_v, err_rbw = parse_required_float(box["rbw_khz"], "RBW (kHz)", gt=0.0)
+                snr_v, err_snr = parse_required_float(box["snr_db"], "Ref SNR (dB)")
+                if err_rtbw or err_rbw or err_snr or rtbw_v is None or rbw_v is None or snr_v is None:
+                    raise ValueError(err_rtbw or err_rbw or err_snr or "Invalid starter parameters.")
                 spec = RequirementSpec(
                     name=str(box["label"] or "Starter"),
-                    f_min_hz=float(box["f_lo_mhz"]) * 1e6,
-                    f_max_hz=float(box["f_hi_mhz"]) * 1e6,
-                    rtbw_hz=float(box["rtbw_mhz"]) * 1e6,
-                    rbw_hz=float(box["rbw_khz"]) * 1e3,
-                    ref_snr_db=float(box["snr_db"]),
+                    f_min_hz=iv_pair[0] * 1e6,
+                    f_max_hz=iv_pair[1] * 1e6,
+                    rtbw_hz=rtbw_v * 1e6,
+                    rbw_hz=rbw_v * 1e3,
+                    ref_snr_db=snr_v,
                 )
                 sugs = suggest_architectures(spec)
                 b_res = compute_budget(spec)
@@ -552,16 +573,16 @@ def open_new_receiver_in_suite_dialog(
         with ui.tab_panels(tabs, value=t_start).classes("w-full pt-2"):
             with ui.tab_panel(t_start).classes("p-1"):
                 with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
-                    ui.number("f_min (MHz)", value=box["f_lo_mhz"], on_change=lambda e: box.__setitem__("f_lo_mhz", float(e.value or 2000.0))).props("outlined dense").classes("w-28")
-                    ui.number("f_max (MHz)", value=box["f_hi_mhz"], on_change=lambda e: box.__setitem__("f_hi_mhz", float(e.value or 4000.0))).props("outlined dense").classes("w-28")
-                    ui.number("RTBW (MHz)", value=box["rtbw_mhz"], on_change=lambda e: box.__setitem__("rtbw_mhz", float(e.value or 20.0))).props("outlined dense").classes("w-28")
-                    ui.number("RBW (kHz)", value=box["rbw_khz"], on_change=lambda e: box.__setitem__("rbw_khz", float(e.value or 1.0))).props("outlined dense").classes("w-28")
+                    ui.number("f_min (MHz)", value=box["f_lo_mhz"], on_change=lambda e: box.__setitem__("f_lo_mhz", e.value)).props("outlined dense").classes("w-28")
+                    ui.number("f_max (MHz)", value=box["f_hi_mhz"], on_change=lambda e: box.__setitem__("f_hi_mhz", e.value)).props("outlined dense").classes("w-28")
+                    ui.number("RTBW (MHz)", value=box["rtbw_mhz"], on_change=lambda e: box.__setitem__("rtbw_mhz", e.value)).props("outlined dense").classes("w-28")
+                    ui.number("RBW (kHz)", value=box["rbw_khz"], on_change=lambda e: box.__setitem__("rbw_khz", e.value)).props("outlined dense").classes("w-28")
                     ui.button("Refresh Starters", on_click=lambda: (_compute_starters(), starter_box.refresh())).props("outline dense size=sm no-caps")
 
                 @ui.refreshable
                 def starter_box() -> None:
                     if box.get("error"):
-                        ui.label(box["error"]).classes("text-xs text-red-700")
+                        ui.label(box["error"]).classes("text-xs text-red-700 bg-red-50 border border-red-200 rounded p-1.5 mb-2")
                         return
                     bb = box.get("budget_band")
                     if bb is not None:
@@ -580,8 +601,12 @@ def open_new_receiver_in_suite_dialog(
                             "click", lambda i=idx: (box.__setitem__("selected_arch_idx", i), starter_box.refresh())
                         ):
                             ui.label(f"{sug.title} ({len(sug.chain.stages)} stages)").classes("text-xs font-bold text-slate-900")
-                            for note in sug.notes[:2]:
-                                ui.label(note).classes("text-[11px] text-slate-600")
+                            if sug.conversion_path:
+                                ui.label(sug.conversion_path).classes("text-[11px] text-slate-700")
+                            if sug.rationale:
+                                ui.label(sug.rationale).classes("text-[11px] text-slate-600")
+                            for note in sug.applicability_notes[:2]:
+                                ui.label(note).classes("text-[11px] text-amber-800")
 
                 starter_box()
 
@@ -615,10 +640,14 @@ def open_new_receiver_in_suite_dialog(
         tabs.on_value_change(lambda e: box.__setitem__("mode", str(e.value)))
 
         def _commit() -> None:
+            err_banner.classes(add="hidden")
             try:
                 mode = str(box["mode"])
+                nat_plane = str(box["native_plane_id"]).strip() or (req_plane or "p_native")
                 map_plane = req_plane if box["direct_map"] else None
                 if mode == "starter":
+                    if box.get("error"):
+                        raise ValueError(str(box["error"]))
                     sugs = box.get("suggestions") or []
                     if not sugs:
                         raise ValueError("No starter architecture generated.")
@@ -641,6 +670,7 @@ def open_new_receiver_in_suite_dialog(
                         mode="starter",
                         label=str(box["label"] or sug.title),
                         starter_doc=starter_doc,
+                        native_plane_id=nat_plane,
                         direct_map_to_plane_id=map_plane,
                     )
                 elif mode == "empty":
@@ -649,6 +679,7 @@ def open_new_receiver_in_suite_dialog(
                         mode="empty",
                         label=str(box["label"] or "Empty Receiver"),
                         include_adc=bool(box["include_adc"]),
+                        native_plane_id=nat_plane,
                         direct_map_to_plane_id=map_plane,
                     )
                 elif mode == "preset":
@@ -657,6 +688,7 @@ def open_new_receiver_in_suite_dialog(
                         mode="preset",
                         label=str(box["label"] or box["preset_name"]),
                         preset_name=str(box["preset_name"]),
+                        native_plane_id=nat_plane,
                         direct_map_to_plane_id=map_plane,
                     )
                 elif mode == "copy_slot":
@@ -665,11 +697,14 @@ def open_new_receiver_in_suite_dialog(
                         mode="copy_slot",
                         label=str(box["label"] or "Copied Receiver"),
                         source_slot_id=box["copy_slot_id"],
+                        native_plane_id=nat_plane,
                         direct_map_to_plane_id=map_plane,
                     )
                 else:
                     return
             except Exception as exc:
+                err_banner.set_text(f"Create receiver failed: {exc}")
+                err_banner.classes(remove="hidden")
                 ui.notify(f"Create receiver failed: {exc}", type="negative")
                 return
             dlg.close()

@@ -483,6 +483,36 @@ def _safe_suite_filename(name: str) -> str:
     return f"{clean or 'suite'}.corede-suite.json"
 
 
+def build_preset_design_document(preset_name: str, *, label: str | None = None) -> DesignDocument:
+    """Unpack a bundled preset tuple ``(chain, spec, freqs)`` into a complete ``DesignDocument``."""
+    from corede.designs.presets.elint_dual_superhet import get_elint_presets
+    from corede.designs.presets.sub6_baseline import get_presets
+
+    all_presets = {**get_presets(), **get_elint_presets()}
+    if preset_name not in all_presets:
+        raise KeyError(f"Unknown preset '{preset_name}'.")
+    ch, spec, freqs = all_presets[preset_name]
+    f_list = [float(f) for f in freqs]
+    return DesignDocument(
+        name=(label or preset_name).strip() or preset_name,
+        chain=ch.model_copy(deep=True),
+        coherence=CoherenceSetup(n_antennas=2, n_channels=2),
+        requirements=DesignRequirements(spec=spec),
+        scenario=EvaluationScenario(
+            freqs_hz=f_list,
+            grid_mode="fixed",
+            f_min_hz=float(f_list[0]),
+            f_max_hz=float(f_list[-1]),
+            rbw_hz=float(ch.rbw_hz),
+            rtbw_hz=float(ch.rtbw_hz),
+            snr_min_db=float(ch.snr_min_db),
+            temp_c=float(spec.temp_nom_c),
+            max_blocker_dbm=-30.0,
+            assumption_sources={"preset": preset_name},
+        ),
+    )
+
+
 class WorkbenchSession:
     """Multi-document session manager for guided coherent trade studies and SystemSuites."""
 
@@ -4341,32 +4371,7 @@ class WorkbenchSession:
         elif mode == "preset":
             if not preset_name:
                 raise ValueError("preset_name is required when mode='preset'.")
-            from corede.designs.presets.elint_dual_superhet import get_elint_presets
-            from corede.designs.presets.sub6_baseline import get_presets
-
-            all_presets = {**get_presets(), **get_elint_presets()}
-            if preset_name not in all_presets:
-                raise KeyError(f"Unknown preset '{preset_name}'.")
-            ch, spec, freqs = all_presets[preset_name]
-            f_list = [float(f) for f in freqs]
-            doc = DesignDocument(
-                name=clean_label,
-                chain=ch.model_copy(deep=True),
-                coherence=CoherenceSetup(n_antennas=2, n_channels=2),
-                requirements=DesignRequirements(spec=spec),
-                scenario=EvaluationScenario(
-                    freqs_hz=f_list,
-                    grid_mode="fixed",
-                    f_min_hz=float(f_list[0]),
-                    f_max_hz=float(f_list[-1]),
-                    rbw_hz=float(ch.rbw_hz),
-                    rtbw_hz=float(ch.rtbw_hz),
-                    snr_min_db=float(ch.snr_min_db),
-                    temp_c=float(spec.temp_nom_c),
-                    max_blocker_dbm=-30.0,
-                    assumption_sources={"preset": preset_name},
-                ),
-            )
+            doc = build_preset_design_document(preset_name, label=clean_label)
         elif mode == "copy_slot":
             if not source_slot_id or source_slot_id not in self.slots:
                 raise KeyError("Valid source_slot_id is required when mode='copy_slot'.")
@@ -4409,20 +4414,21 @@ class WorkbenchSession:
                         chassis_membership=chassis_membership,
                     )
                 )
-                if direct_map_to_plane_id is not None:
-                    existing_if_ids = {ix.interface_id for ix in new_ifaces}
-                    ifid = f"if_{did}"
-                    while ifid in existing_if_ids:
-                        ifid = f"if_{uuid.uuid4().hex[:6]}"
-                    new_ifaces.append(
-                        SystemInterface(
-                            interface_id=ifid,
-                            label=f"{clean_label} RF Input",
-                            target_instance_id=iid,
-                            exposed_plane_ids=[direct_map_to_plane_id],
-                            direct_plane_correspondence={direct_map_to_plane_id: nat_plane},
-                        )
+                existing_if_ids = {ix.interface_id for ix in new_ifaces}
+                ifid = f"if_{did}"
+                while ifid in existing_if_ids:
+                    ifid = f"if_{uuid.uuid4().hex[:6]}"
+                corr = {nat_plane: direct_map_to_plane_id} if direct_map_to_plane_id is not None else {}
+                exp_planes = [direct_map_to_plane_id] if direct_map_to_plane_id is not None else [nat_plane]
+                new_ifaces.append(
+                    SystemInterface(
+                        interface_id=ifid,
+                        label=f"{clean_label} RF Input",
+                        target_instance_id=iid,
+                        exposed_plane_ids=exp_planes,
+                        direct_plane_correspondence=corr,
                     )
+                )
             return s.model_copy(
                 update={
                     "brief": new_brief,

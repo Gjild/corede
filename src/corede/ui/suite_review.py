@@ -442,6 +442,17 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             f"Run ID: {r_rec.suite_run_id} · Authoring Snapshot: {r_rec.authoring_checkpoint} · Solver: {r_rec.solver_code_revision}"
                         ).classes("text-xs font-mono text-slate-700 mb-2")
 
+                        if r_rec.unmapped_brief_clauses:
+                            with ui.card().classes("w-full p-2 bg-amber-50 border border-amber-300 mb-2"):
+                                ui.label(
+                                    f"Incomplete Brief Mapping: {len(r_rec.unmapped_brief_clauses)} unmapped specification clause(s) remain outside configured checks."
+                                ).classes("text-xs font-bold text-amber-900")
+                                for cl in r_rec.unmapped_brief_clauses:
+                                    ui.label(
+                                        f"• {cl.get('clause_id', '')}: {cl.get('raw_text', '')}"
+                                        + (f" (src={cl.get('source_ref')})" if cl.get("source_ref") else "")
+                                    ).classes("text-[11px] text-amber-900 ml-2")
+
                         g_cols = [
                             {"name": "id", "label": "Row", "field": "id", "align": "left"},
                             {"name": "lbl", "label": "Label", "field": "lbl", "align": "left"},
@@ -491,7 +502,10 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     "kind": o.get("kind", ""),
                                     "origin": o.get("origin", ""),
                                     "fresh": o.get("freshness", ""),
-                                    "rej": o.get("rejection_reason") or "used",
+                                    "rej": (
+                                        (o.get("rejection_reason") or "used")
+                                        + (f" | Revalidation: {o.get('revalidation_note')}" if o.get("revalidation_note") else "")
+                                    ),
                                 }
                                 for o in r_rec.observation_ledger
                             ]

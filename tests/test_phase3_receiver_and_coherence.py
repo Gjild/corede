@@ -71,7 +71,7 @@ def test_in_suite_translating_receiver_switched_bank_cots_and_section_grouping()
     )
     assert any(d.definition_id == did_starter for d in ssl.suite.designs)
     assert len(ssl.suite.interfaces) == 1
-    assert "plane_ant" in ssl.suite.interfaces[0].direct_plane_correspondence
+    assert "plane_ant" in ssl.suite.interfaces[0].direct_plane_correspondence.values()
 
     # 2. Empty receiver built manually with SwitchedBank, SurgeArrestor, BiasTee, COTS, Placeholder
     _, did_empty = sess.create_receiver_in_suite(
