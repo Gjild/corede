@@ -22,6 +22,9 @@ from corede.render.plots import (
     plot_tornado_risk,
 )
 from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_limits
+from corede.render.suite_diagram import render_suite_svg
+from corede.render.suite_plots import plot_suite_chassis_power, plot_suite_sampled_metric
+from corede.render.suite_report import generate_suite_report
 from corede.render.system_diagram import render_multichannel_system_svg, render_system_svg
 from corede.render.tables import (
     StageTableData,
@@ -45,6 +48,7 @@ __all__ = [
     "format_supply_rail_table_html",
     "format_supply_rail_table_text",
     "generate_pdr_cdr_report",
+    "generate_suite_report",
     "plot_agc_sweep",
     "plot_aoa_tdoa_breakdown",
     "plot_bottleneck_breakdown",
@@ -59,11 +63,14 @@ __all__ = [
     "plot_pll_phase_noise_mask",
     "plot_sfdr_waterfall",
     "plot_spur_map",
+    "plot_suite_chassis_power",
+    "plot_suite_sampled_metric",
     "plot_sweep_1d",
     "plot_sweep_2d",
     "plot_tornado_risk",
     "render_chain_svg",
     "render_multichannel_system_svg",
+    "render_suite_svg",
     "render_system_svg",
     "resolve_report_spec_limits",
 ]

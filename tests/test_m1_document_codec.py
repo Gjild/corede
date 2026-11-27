@@ -191,7 +191,7 @@ def test_legacy_chain_sidecar_and_workspace_conversion(tmp_path: Path) -> None:
     assert "scenario.freqs_hz" in missing
     assert doc_plain.chain.name == chain.name
 
-    ws_path = Path("docs/reviews/workbench-mission-evidence/coherence-workspace.json")
+    ws_path = Path("tests/historical_artifacts/workbench-mission-evidence/coherence-workspace.json")
     conv = rf.import_legacy_workspace(ws_path)
     assert conv.active.scenario.max_blocker_dbm == -26.0
     assert conv.baseline.design_id != conv.active.design_id

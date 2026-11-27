@@ -231,7 +231,7 @@ def test_target_temp_scope_persistence_and_compare_modes() -> None:
 def test_legacy_workspace_and_sidecar_import() -> None:
     """Legacy workspace and chain sidecars import cleanly."""
     session = WorkbenchSession()
-    ws_text = Path("docs/reviews/workbench-mission-evidence/coherence-workspace.json").read_text(encoding="utf-8")
+    ws_text = Path("tests/historical_artifacts/workbench-mission-evidence/coherence-workspace.json").read_text(encoding="utf-8")
     ws_res = session.open_json_text(ws_text, filename="coherence-workspace.json")
     assert ws_res["kind"] == "legacy_workspace"
     conv = ws_res["conversion"]

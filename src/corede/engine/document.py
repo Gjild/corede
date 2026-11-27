@@ -467,6 +467,12 @@ class DesignDocument(BaseModel):
         scen_dump = self.scenario.model_dump(mode="python")
         if scen_dump.get("blocker_eval_mode") == "same_state":
             scen_dump.pop("blocker_eval_mode", None)
+        bindings_dump = []
+        for b in self.evidence_bindings:
+            bd = b.model_dump(mode="python")
+            if bd.get("evidence_origin") is None:
+                bd.pop("evidence_origin", None)
+            bindings_dump.append(bd)
         payload: dict[str, Any] = {
             "format_version": self.format_version,
             "design_id": self.design_id,
@@ -476,7 +482,7 @@ class DesignDocument(BaseModel):
             "requirements": req_dump,
             "scenario": scen_dump,
             "artifacts_sha": {k: v.sha256 for k, v in sorted(self.artifacts.items())},
-            "evidence_bindings": self.evidence_bindings,
+            "evidence_bindings": bindings_dump,
         }
         if self.audit_settings is not None:
             payload["audit_settings"] = self.audit_settings

@@ -18,7 +18,7 @@ from corede.ui.session import WorkbenchSession
 from corede.ui.workspace_io import WorkspaceDirManager
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AEGIS_DIR = REPO_ROOT / "docs" / "reviews" / "extreme-wideband-coherent-artifacts"
+AEGIS_DIR = REPO_ROOT / "tests" / "historical_artifacts" / "extreme-wideband-coherent-artifacts"
 
 
 def test_canonical_presets_undo_redo_and_kpi_summary() -> None:

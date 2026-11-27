@@ -46,6 +46,9 @@ class WorkbenchUIContext:
     on_select_stage: Callable[[str | None, bool], None] = lambda sid, rev: None
     on_switch_workspace: Callable[[str], None] = lambda ws: None
     on_download_report: Callable[[], None] = lambda: None
+    on_schedule_suite_eval: Callable[[str], None] = lambda sid: None
+    on_drill_into_suite_member: Callable[[str, str], None] = lambda sid, did: None
+    on_activate_suite_slot: Callable[[str], None] = lambda sid: None
 
     def refresh_chrome(self) -> None:
         for fn in self.refresh_hooks:
@@ -173,6 +176,31 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                         icon="close",
                         on_click=lambda s=sid: ctx.on_confirm_close_slot(s),
                     ).props("flat dense round size=xs").classes("text-white/80" if is_act else "text-slate-500")
+
+            if session.suite_slots:
+                ui.label("Suites:").classes("text-[11px] font-semibold text-indigo-700 ml-2 mr-1")
+                for ssid, ssl in session.suite_slots.items():
+                    is_s_act = ssid == session.active_suite_slot_id
+                    s_lbl = f"{ssl.suite.name}{' •' if ssl.is_dirty else ''}"
+                    s_cls = "bg-indigo-600 text-white" if is_s_act else "bg-indigo-50 text-indigo-900 hover:bg-indigo-100"
+                    with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {s_cls}"):
+                        ui.button(
+                            s_lbl,
+                            on_click=lambda s=ssid: ctx.on_activate_suite_slot(s),
+                        ).props("flat dense size=sm no-caps").classes(
+                            "text-white font-semibold" if is_s_act else "text-indigo-900"
+                        )
+                        if ssl.is_evaluating:
+                            ui.spinner(size="xs", color="white" if is_s_act else "primary")
+
+            if sl_active is not None and sl_active.parent_suite_slot_id and sl_active.parent_definition_id:
+                ps_slot = session.suite_slots.get(sl_active.parent_suite_slot_id)
+                if ps_slot is not None:
+                    aff = [i.instance_id for i in ps_slot.suite.instances if i.definition_id == sl_active.parent_definition_id]
+                    ui.badge(
+                        f"Suite Member: {ps_slot.suite.name} › {sl_active.parent_definition_id} (Instances: {', '.join(aff)})",
+                        color="indigo",
+                    ).props("outline dense").classes("ml-2")
 
     @ui.refreshable
     def scenario_bar() -> None:

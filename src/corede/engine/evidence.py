@@ -124,6 +124,9 @@ class EvidenceApplicability(BaseModel):
     note: str | None = None
 
 
+EvidenceOrigin = Literal["measured", "modeled", "synthetic", "engineering_judgment", "unknown"]
+
+
 class EvidenceBinding(BaseModel):
     """Per-parameter evidence binding linking a stage parameter group to an artifact or source."""
 
@@ -137,6 +140,7 @@ class EvidenceBinding(BaseModel):
     source: str = "estimated"
     applicability: EvidenceApplicability = Field(default_factory=EvidenceApplicability)
     is_synthetic: bool = False
+    evidence_origin: EvidenceOrigin | None = None
     note: str | None = None
 
 

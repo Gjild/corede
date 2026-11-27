@@ -5,10 +5,12 @@ Zero NiceGUI imports and zero RF physics math.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Literal
 import uuid
 
@@ -25,12 +27,40 @@ class WorkspaceFileEntry:
 
     rel_path: str
     name: str
-    kind: Literal["design", "comparison", "results", "sidecar"]
+    kind: Literal[
+        "design",
+        "suite",
+        "suite_result",
+        "suite_comparison",
+        "suite_replay",
+        "comparison",
+        "results",
+        "sidecar",
+    ]
     size_bytes: int
 
 
-def _classify_json_kind(path: Path) -> Literal["design", "comparison", "results", "sidecar"]:
+def _classify_json_kind(
+    path: Path,
+) -> Literal[
+    "design",
+    "suite",
+    "suite_result",
+    "suite_comparison",
+    "suite_replay",
+    "comparison",
+    "results",
+    "sidecar",
+]:
     n = path.name.lower()
+    if n.endswith(".corede-suite.json"):
+        return "suite"
+    if n.endswith(".suite-result.json"):
+        return "suite_result"
+    if n.endswith(".suite-comparison.json"):
+        return "suite_comparison"
+    if n.endswith(".suite-replay.json"):
+        return "suite_replay"
     if n.endswith(".corede.json"):
         return "design"
     if n.endswith(".comparison.json"):
@@ -50,6 +80,25 @@ class WorkspaceDirManager:
         if not raw.is_dir():
             raise NotADirectoryError(f"Workspace path is not a directory: {raw}")
         self.root: Path = raw.resolve(strict=True)
+        self._guard = threading.Lock()
+        self._sync_locks: dict[Path, threading.Lock] = {}
+        self._async_locks: dict[Path, asyncio.Lock] = {}
+
+    def _sync_lock_for(self, target: Path) -> threading.Lock:
+        with self._guard:
+            lk = self._sync_locks.get(target)
+            if lk is None:
+                lk = threading.Lock()
+                self._sync_locks[target] = lk
+            return lk
+
+    def _async_lock_for(self, target: Path) -> asyncio.Lock:
+        with self._guard:
+            lk = self._async_locks.get(target)
+            if lk is None:
+                lk = asyncio.Lock()
+                self._async_locks[target] = lk
+            return lk
 
     def resolve_safe_path(self, rel_or_name: str | Path) -> Path:
         """Resolve ``rel_or_name`` strictly inside ``self.root``, rejecting traversal & escaping symlinks."""
@@ -83,27 +132,42 @@ class WorkspaceDirManager:
         return resolved
 
     def atomic_write_text(self, rel_or_name: str | Path, content: str) -> Path:
-        """Atomically write UTF-8 text via sibling temp file + fsync + os.replace."""
+        """Atomically write UTF-8 text via sibling temp file + fsync + os.replace (serialized per target)."""
         target = self.resolve_safe_path(rel_or_name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if not target.parent.resolve(strict=True).is_relative_to(self.root):
-            raise ValueError(f"Target parent escapes workspace directory: {target.parent}")
+        with self._sync_lock_for(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.parent.resolve(strict=True).is_relative_to(self.root):
+                raise ValueError(f"Target parent escapes workspace directory: {target.parent}")
 
-        tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, target)
-        except Exception:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            raise
-        return target
+            tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(content)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, target)
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+            return target
+
+    async def atomic_write_text_serialized(
+        self,
+        rel_or_name: str | Path,
+        content: str,
+        *,
+        writer_fn: Any = None,
+    ) -> Path:
+        """Queue-serialize async writes to the same resolved target in request order."""
+        target = self.resolve_safe_path(rel_or_name)
+        async with self._async_lock_for(target):
+            if writer_fn is not None:
+                return await writer_fn(self.atomic_write_text, target, content)
+            return await asyncio.to_thread(self.atomic_write_text, target, content)
 
     def read_text(self, rel_or_name: str | Path) -> str:
         """Read UTF-8 text from a containment-verified path inside ``self.root``."""

@@ -1,0 +1,388 @@
+"""SystemSuite routing, gaps, endpoints, seams, simultaneous tunes, and window tests (§6.1)."""
+
+from __future__ import annotations
+
+import pytest
+
+from corede import engine as rf
+from corede.designs.presets.sub6_baseline import get_presets
+
+
+def _base_two_rx_suite(
+    *,
+    acq_mode: str = "separate_dwells",
+    allocs: list[rf.Allocation] | None = None,
+    handoffs: list[rf.Handoff] | None = None,
+    reqs: list[rf.SuiteRequirement] | None = None,
+    window_spec: rf.WindowSpec | None = None,
+    window_obs: list[rf.WindowObservation] | None = None,
+    joint_decls: list[rf.JointAcquisitionDeclaration] | None = None,
+    cfg_overrides: dict | None = None,
+    assign_config: bool = True,
+) -> rf.SystemSuite:
+    presets = get_presets()
+    ch, spec, _ = presets["Direct-RF Shelter LNA (L/S-Band)"]
+    doc_a = rf.DesignDocument(
+        name="Rx A",
+        chain=ch.model_copy(update={"stages": [rf.GenericLNA("lna_a", gain_db=20.0, nf_db=1.5, iip3_dbm=0.0)]}),
+        requirements=rf.DesignRequirements(spec=spec),
+        scenario=rf.EvaluationScenario(f_min_hz=100e6, f_max_hz=200e6),
+    )
+    doc_b = rf.DesignDocument(
+        name="Rx B",
+        chain=ch.model_copy(update={"stages": [rf.GenericLNA("lna_b", gain_db=10.0, nf_db=8.0, iip3_dbm=25.0)]}),
+        requirements=rf.DesignRequirements(spec=spec),
+        scenario=rf.EvaluationScenario(f_min_hz=100e6, f_max_hz=200e6),
+    )
+    defs = [
+        rf.ReceiverDefinition(definition_id="def_a", label="Def A", design=doc_a),
+        rf.ReceiverDefinition(definition_id="def_b", label="Def B", design=doc_b),
+    ]
+    insts = [
+        rf.ReceiverInstance(instance_id="inst_a", definition_id="def_a", label="Inst A", native_plane_id="p_ant", chassis_membership="included"),
+        rf.ReceiverInstance(instance_id="inst_b", definition_id="def_b", label="Inst B", native_plane_id="p_ant", chassis_membership="included"),
+    ]
+    ifaces = [
+        rf.SystemInterface(interface_id="if_a", label="If A", target_instance_id="inst_a", direct_plane_correspondence={"p_ant": "p_ant"}),
+        rf.SystemInterface(interface_id="if_a2", label="If A2", target_instance_id="inst_a", direct_plane_correspondence={"p_ant": "p_ant"}),
+        rf.SystemInterface(interface_id="if_b", label="If B", target_instance_id="inst_b", direct_plane_correspondence={"p_ant": "p_ant"}),
+    ]
+    cfg_kw = {
+        "config_id": "cfg_1",
+        "label": "Cfg 1",
+        "instance_modes": {"inst_a": "active", "inst_b": "active"},
+        "interface_availability": {"if_a": "available", "if_a2": "available", "if_b": "available"},
+    }
+    if cfg_overrides:
+        cfg_kw.update(cfg_overrides)
+    cfg = rf.OperatingConfiguration(**cfg_kw)
+
+    case = rf.OperatingCase(
+        case_id="c1",
+        label="Case 1",
+        acquisition_mode=acq_mode,  # type: ignore[arg-type]
+        sampled_temp_corners_c=[25.0],
+        conditions=[
+            rf.OperatingCondition(condition_id="d1", label="Dwell 1", temp_c=25.0),
+            rf.OperatingCondition(condition_id="d2", label="Dwell 2", temp_c=25.0),
+        ],
+    )
+    svc = rf.Service(
+        service_id="s1",
+        case_id="c1",
+        label="Svc 1",
+        required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)],
+        required_plane_id="p_ant",
+        sample_grid=rf.SampleGridSpec(explicit_freqs_hz=[100e6, 150e6, 200e6]),
+        rbw_hz=1e3,
+        rtbw_hz=20e6,
+        ref_snr_db=10.0,
+        source_noise_basis=rf.SourceNoiseBasis(source_mode="nominal_50ohm", noise_mode="nominal_290k"),
+        window_spec=window_spec,
+        joint_acquisition_condition_ids=["d1"],
+    )
+    return rf.SystemSuite(
+        name="Routing Suite",
+        brief=rf.SuiteBrief(
+            physical_planes=[rf.PhysicalRFPlane(plane_id="p_ant", label="Antenna")],
+            cases=[case],
+            services=[svc],
+            requirements=reqs or [],
+        ),
+        designs=defs,
+        instances=insts,
+        interfaces=ifaces,
+        configurations=[cfg],
+        case_assignments=[rf.CaseAssignment(case_id="c1", config_id="cfg_1" if assign_config else None)],
+        allocations=allocs or [],
+        handoffs=handoffs or [],
+        verification_inputs=rf.VerificationInputs(
+            window_observations=window_obs or [],
+            joint_acquisition_declarations=joint_decls or [],
+        ),
+    )
+
+
+def test_allocation_gap_subgrid_gap_and_missing_assignment() -> None:
+    """140-150 MHz gap and sub-grid-spacing gap fail coverage; missing assignment opens rows."""
+    suite_gap = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=140e6)], priority=1),
+            rf.Allocation(allocation_id="a2", service_id="s1", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=150e6, f_max_hz=200e6)], priority=1),
+        ],
+        reqs=[rf.SampledTargetRequirement(requirement_id="r_mds", label="MDS", service_id="s1", metric="MDS", limit=-100.0, admit_estimated=True)],
+    )
+    rec = rf.evaluate_suite(suite_gap)
+    ac_row = next(r for r in rec.governing_rows if r.method == "allocated_centers")
+    assert ac_row.status == rf.ComplianceStatus.FAIL
+    assert rec.routing_by_service["s1"].uncovered_spans
+
+    # Sub-grid-spacing positive-width gap (149.9999 MHz to 150.0001 MHz)
+    suite_tiny = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=149.9999e6)], priority=1),
+            rf.Allocation(allocation_id="a2", service_id="s1", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=150.0001e6, f_max_hz=200e6)], priority=1),
+        ]
+    )
+    rec_tiny = rf.evaluate_suite(suite_tiny)
+    assert next(r for r in rec_tiny.governing_rows if r.method == "allocated_centers").status == rf.ComplianceStatus.FAIL
+
+    # Missing assignment opens coverage
+    suite_unass = _base_two_rx_suite(
+        allocs=[rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=1)],
+        assign_config=False,
+    )
+    rec_unass = rf.evaluate_suite(suite_unass)
+    assert next(r for r in rec_unass.governing_rows if r.method == "allocated_centers").status == rf.ComplianceStatus.UNEVALUATED
+
+
+def test_selector_availability_exact_endpoint_and_one_acquisition_one_path() -> None:
+    """Selector availability, priority tie rejection, exact endpoint ownership, and single-path selection."""
+    # Unresolved higher-priority opens ownership; unavailable higher-priority lets lower-priority win
+    s_unres = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a_hi", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=10),
+            rf.Allocation(allocation_id="b_lo", service_id="s1", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=1),
+        ],
+        cfg_overrides={"interface_availability": {"if_a": "unresolved", "if_b": "available"}},
+    )
+    assert next(r for r in rf.evaluate_suite(s_unres).governing_rows if r.method == "allocated_centers").status == rf.ComplianceStatus.UNEVALUATED
+
+    s_unavail = _base_two_rx_suite(
+        allocs=s_unres.allocations,
+        cfg_overrides={"interface_availability": {"if_a": "unavailable", "if_b": "available"}},
+    )
+    rec_unavail = rf.evaluate_suite(s_unavail)
+    assert rec_unavail.routing_by_service["s1"].selected_spans[0]["instance_id"] == "inst_b"
+
+    # Exact endpoint ownership: A 100-150 (prio 1), B 150-200 (prio 2) -> B owns 150 MHz
+    # Also one acquisition, one path: A meets MDS only, B meets SFDR3 only
+    s_ep = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=150e6)], priority=1),
+            rf.Allocation(allocation_id="b1", service_id="s1", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=150e6, f_max_hz=200e6)], priority=2),
+        ],
+        reqs=[
+            rf.SampledTargetRequirement(requirement_id="r_mds", label="MDS", service_id="s1", metric="MDS", limit=-130.0, admit_estimated=True),
+            rf.SampledTargetRequirement(requirement_id="r_sfdr3", label="SFDR3", service_id="s1", metric="SFDR3", limit=95.0, admit_estimated=True),
+        ],
+    )
+    rec_ep = rf.evaluate_suite(s_ep)
+    r_sfdr = next(r for r in rec_ep.governing_rows if r.row_id == "r_sfdr3")
+    assert r_sfdr.status == rf.ComplianceStatus.FAIL
+    assert r_sfdr.instance_id == "inst_a"
+
+    # Equal winning priority rejected
+    s_tie = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=5),
+            rf.Allocation(allocation_id="b1", service_id="s1", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=5),
+        ]
+    )
+    with pytest.raises(ValueError, match="priority tie"):
+        rf.evaluate_suite(s_tie)
+
+
+def test_owned_interior_synthesis_and_physical_handoff_identity() -> None:
+    """Short path losing both endpoints gets deterministic interior sample; same route touching produces no seam."""
+    s_short = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=1),
+            rf.Allocation(allocation_id="b1", service_id="s1", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=151.1e6, f_max_hz=151.2e6)], priority=2),
+        ],
+        reqs=[rf.SampledTargetRequirement(requirement_id="r_mds", label="MDS", service_id="s1", metric="MDS", limit=-120.0, admit_estimated=True)],
+    )
+    rec_short = rf.evaluate_suite(s_short)
+    pts = rec_short.sample_traces[0].points
+    assert any(151.1e6 < p.freq_hz < 151.2e6 and p.instance_id == "inst_b" for p in pts)
+
+    # Touching allocations of same (instance_id, interface_id) produce 0 seams
+    s_same = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=150e6)], priority=1),
+            rf.Allocation(allocation_id="a2", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=150e6, f_max_hz=200e6)], priority=1),
+        ],
+        reqs=[
+            rf.StaticHandoffRequirement(
+                requirement_id="ho_every",
+                label="Every Seam",
+                service_id="s1",
+                handoff_scope="every_change",
+                check_kind="metric_step",
+                metric="MDS",
+                max_abs_step=5.0,
+                admit_estimated=True,
+            )
+        ],
+    )
+    rec_same = rf.evaluate_suite(s_same)
+    assert rec_same.routing_by_service["s1"].seams == []
+    assert next(r for r in rec_same.governing_rows if r.row_id == "ho_every").status == rf.ComplianceStatus.NOT_APPLICABLE
+
+    # Interface change on same receiver produces a seam
+    s_ifchg = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=150e6)], priority=1),
+            rf.Allocation(allocation_id="a2", service_id="s1", instance_id="inst_a", interface_id="if_a2", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=150e6, f_max_hz=200e6)], priority=2),
+        ],
+    )
+    assert len(rf.evaluate_suite(s_ifchg).routing_by_service["s1"].seams) == 1
+
+
+def test_simultaneous_tuner_assignment_and_joint_acquisition() -> None:
+    """Simultaneous case fails tuner assignment on shared instance; distinct instances require joint decl."""
+    base = _base_two_rx_suite(acq_mode="simultaneous_independent")
+    svc2 = base.brief.services[0].model_copy(
+        update={
+            "service_id": "s2",
+            "required_intervals_hz": [rf.FreqIntervalHz(f_min_hz=300e6, f_max_hz=400e6)],
+            "sample_grid": rf.SampleGridSpec(explicit_freqs_hz=[300e6, 400e6]),
+        }
+    )
+    # Conflict: inst_a owns both s1 and s2
+    s_conf = base.model_copy(
+        update={
+            "brief": base.brief.model_copy(update={"services": [base.brief.services[0], svc2]}),
+            "allocations": [
+                rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=1),
+                rf.Allocation(allocation_id="a2", service_id="s2", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=300e6, f_max_hz=400e6)], priority=1),
+            ],
+        }
+    )
+    rec_conf = rf.evaluate_suite(s_conf)
+    assert next(r for r in rec_conf.governing_rows if r.method == "tuner_assignment").status == rf.ComplianceStatus.FAIL
+
+    # Distinct tuners without declaration -> tuner PASS, joint acquisition UNEVALUATED
+    s_dist = s_conf.model_copy(
+        update={
+            "allocations": [
+                s_conf.allocations[0],
+                rf.Allocation(allocation_id="b2", service_id="s2", instance_id="inst_b", interface_id="if_b", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=300e6, f_max_hz=400e6)], priority=1),
+            ]
+        }
+    )
+    rec_dist = rf.evaluate_suite(s_dist)
+    assert next(r for r in rec_dist.governing_rows if r.method == "tuner_assignment").status == rf.ComplianceStatus.PASS
+    assert next(r for r in rec_dist.governing_rows if r.method == "joint_acquisition").status == rf.ComplianceStatus.UNEVALUATED
+
+    # Fresh declaration closes it
+    rev = rf.compute_joint_acquisition_basis_revision(
+        s_dist,
+        case_id="c1",
+        config_id="cfg_1",
+        path_pairs=[("inst_a", "if_a"), ("inst_b", "if_b")],
+        condition_ids=["d1"],
+    )
+    s_ok = s_dist.model_copy(
+        update={
+            "verification_inputs": rf.VerificationInputs(
+                joint_acquisition_declarations=[
+                    rf.JointAcquisitionDeclaration(
+                        declaration_id="ja1",
+                        case_id="c1",
+                        config_id="cfg_1",
+                        path_pairs=[("inst_a", "if_a"), ("inst_b", "if_b")],
+                        condition_ids=["d1"],
+                        outcome="supported",
+                        origin="engineering_judgment",
+                        basis_revision=rev,
+                    )
+                ]
+            )
+        }
+    )
+    assert next(r for r in rf.evaluate_suite(s_ok).governing_rows if r.method == "joint_acquisition").status == rf.ComplianceStatus.PASS
+
+
+def test_window_support_intervals_exclusions_and_conflicts() -> None:
+    """Centered 20 MHz window on [85, 162] & [144, 220] supports <= 152 & >= 154; 153 fails if exhaustive."""
+    ws = rf.WindowSpec(occupied_width_hz=20e6, edge_guard_hz=0.0, acceptance_criterion="full_path_acq", required_condition_ids=["d1"])
+    base = _base_two_rx_suite(
+        window_spec=ws,
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=1)
+        ],
+    )
+    rev = rf.compute_window_basis_revision(
+        base,
+        instance_id="inst_a",
+        interface_id="if_a",
+        config_id="cfg_1",
+        plane_id="p_ant",
+        criterion="full_path_acq",
+        acquisition_setting="default",
+        condition_ids=["d1"],
+    )
+    # Positive support only on [85, 162] and [144, 220] (different acquisition settings -> don't merge)
+    obs_pos = [
+        rf.WindowObservation(
+            observation_id="wo1",
+            instance_id="inst_a",
+            interface_id="if_a",
+            config_id="cfg_1",
+            plane_id="p_ant",
+            condition_ids=["d1"],
+            acquisition_setting="band_lo",
+            criterion="full_path_acq",
+            support_mode="usable_rf_intervals",
+            intervals_hz=[rf.FreqIntervalHz(f_min_hz=85e6, f_max_hz=162e6)],
+            origin="measured",
+            basis_revision=rev,
+        ),
+        rf.WindowObservation(
+            observation_id="wo2",
+            instance_id="inst_a",
+            interface_id="if_a",
+            config_id="cfg_1",
+            plane_id="p_ant",
+            condition_ids=["d1"],
+            acquisition_setting="band_hi",
+            criterion="full_path_acq",
+            support_mode="usable_rf_intervals",
+            intervals_hz=[rf.FreqIntervalHz(f_min_hz=144e6, f_max_hz=220e6)],
+            origin="measured",
+            basis_revision=rev,
+        ),
+    ]
+    # Note: basis_revision depends on acquisition_setting, so compute per setting
+    obs_pos = [
+        o.model_copy(
+            update={
+                "basis_revision": rf.compute_window_basis_revision(
+                    base,
+                    instance_id="inst_a",
+                    interface_id="if_a",
+                    config_id="cfg_1",
+                    plane_id="p_ant",
+                    criterion="full_path_acq",
+                    acquisition_setting=o.acquisition_setting,
+                    condition_ids=["d1"],
+                )
+            }
+        )
+        for o in obs_pos
+    ]
+    rec_open = rf.evaluate_suite(base.model_copy(update={"verification_inputs": rf.VerificationInputs(window_observations=obs_pos)}))
+    w_row = next(r for r in rec_open.governing_rows if r.method == "instantaneous_window")
+    assert w_row.status == rf.ComplianceStatus.UNEVALUATED
+    assert w_row.details["per_condition"]["d1"]["pending"]
+
+    # Add explicit exclusion at 153 MHz -> FAIL
+    obs_excl = rf.WindowObservation(
+        observation_id="wo_ex",
+        instance_id="inst_a",
+        interface_id="if_a",
+        config_id="cfg_1",
+        plane_id="p_ant",
+        condition_ids=["d1"],
+        acquisition_setting="default",
+        criterion="full_path_acq",
+        support_mode="explicit_exclusion",
+        centers_hz=[153e6],
+        origin="measured",
+        basis_revision=rev,
+    )
+    rec_fail = rf.evaluate_suite(
+        base.model_copy(update={"verification_inputs": rf.VerificationInputs(window_observations=[*obs_pos, obs_excl])})
+    )
+    assert next(r for r in rec_fail.governing_rows if r.method == "instantaneous_window").status == rf.ComplianceStatus.FAIL

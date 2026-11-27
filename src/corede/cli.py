@@ -101,13 +101,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional local workspace directory for atomic RF-as-Code saves.",
     )
 
-    p_eval = sub.add_parser("eval", help="Run a headless evaluation on a design file, preset, or JSON sidecar.")
+    p_eval = sub.add_parser("eval", help="Run a headless evaluation on a design file, suite, preset, or JSON sidecar.")
     p_eval.add_argument(
         "--preset",
-        default="Direct-RF Shelter LNA (L/S-Band)",
+        default=None,
         help="Built-in preset name (default: 'Direct-RF Shelter LNA (L/S-Band)').",
     )
     p_eval.add_argument("--design", type=Path, default=None, help="Path to a .corede.json DesignDocument.")
+    p_eval.add_argument("--suite", type=Path, default=None, help="Path to a .corede-suite.json SystemSuite.")
     p_eval.add_argument("--sidecar", type=Path, default=None, help="Path to a legacy chain or workspace JSON sidecar.")
     p_eval.add_argument("--results", type=Path, default=None, help="Optional path to write machine-readable JSON results.")
     p_eval.add_argument("--csv", type=Path, default=None, help="Optional path to write tabular CSV results.")
@@ -137,14 +138,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Repeatable coverage limitation note for DecisionNote.",
     )
 
-    p_rep = sub.add_parser("replay", help="Replay and verify a .comparison.json artifact.")
-    p_rep.add_argument("file", type=Path, help="Path to .comparison.json artifact.")
+    p_rep = sub.add_parser("replay", help="Replay and verify a .comparison.json or .suite-replay.json artifact.")
+    p_rep.add_argument("file", type=Path, help="Path to .comparison.json or .suite-replay.json artifact.")
     p_rep.add_argument("--strict", action="store_true", help="Require 100% reconciliation with zero discrepancies.")
 
-    p_rpt = sub.add_parser("report", help="Generate a standalone PDR/CDR HTML report for a .corede.json design.")
-    p_rpt.add_argument("--design", type=Path, required=True, help="Path to .corede.json DesignDocument.")
+    p_rpt = sub.add_parser("report", help="Generate a standalone PDR/CDR HTML report for a design or SystemSuite.")
+    p_rpt_src = p_rpt.add_mutually_exclusive_group(required=True)
+    p_rpt_src.add_argument("--design", type=Path, default=None, help="Path to .corede.json DesignDocument.")
+    p_rpt_src.add_argument("--suite", type=Path, default=None, help="Path to .corede-suite.json SystemSuite.")
+    p_rpt_src.add_argument("--suite-result", type=Path, default=None, help="Path to .suite-result.json SuiteEvaluationRecord.")
     p_rpt.add_argument("--out", type=Path, required=True, help="Output HTML file path.")
     p_rpt.add_argument("--include-audits", action="store_true", help="Run spurs, AGC, LPI, and Monte Carlo audits.")
+
+    p_cs = sub.add_parser("compare-suite", help="Compare two .corede-suite.json SystemSuites against a frozen brief.")
+    p_cs.add_argument("--a", type=Path, required=True, help="Path to Suite A (.corede-suite.json).")
+    p_cs.add_argument("--b", type=Path, required=True, help="Path to Suite B (.corede-suite.json).")
+    p_cs.add_argument("--brief-from", choices=("a", "b"), default="a", help="Brief source (default: a).")
+    p_cs.add_argument("--out", type=Path, default=None, help="Optional path to write .suite-comparison.json.")
+    p_cs.add_argument("--replay-bundle", type=Path, default=None, help="Optional path to write .suite-replay.json.")
+    p_cs.add_argument("--decision", choices=("select_a", "select_b", "defer"), default=None, help="Optional decision.")
+    p_cs.add_argument("--rationale", default=None, help="Decision rationale (required if --decision is set).")
+    p_cs.add_argument("--decisive-metric", default=None, help="Decisive requirement/metric name.")
+    p_cs.add_argument("--coverage-limitation", action="append", default=[], help="Repeatable coverage limitation note.")
 
     sub.add_parser("import-s2p", help="Run the Touchstone .s2p COTS YAML importer.")
 
@@ -182,6 +197,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         try:
+            explicit_sources = sum(
+                1 for x in (args.design, args.suite, args.sidecar, args.preset) if x is not None
+            ) + (1 if args.list_presets else 0)
+            if explicit_sources > 1:
+                print("eval source flags (--suite, --design, --sidecar, --preset, --list-presets) are mutually exclusive.", file=sys.stderr)
+                return 2
+
+            if args.suite is not None:
+                from corede.engine import evaluate_suite, export_suite_result_json, load_system_suite
+
+                suite = load_system_suite(args.suite)
+                s_rec = evaluate_suite(suite)
+                print(
+                    f"SystemSuite: {s_rec.suite_name} ({s_rec.suite_id}) | "
+                    f"Run ID: {s_rec.suite_run_id[:12]} | Verdict: {s_rec.overall_status.value}"
+                )
+                for r in s_rec.governing_rows:
+                    if args.verbose or r.status.value != "PASS":
+                        val_s = f"{r.value:.4g} {r.unit or ''}".strip() if r.value is not None else "n/a"
+                        print(f"  [{r.status.value}] {r.row_id} ({r.method}): {val_s} — {r.reason}")
+                if args.results is not None:
+                    export_suite_result_json(s_rec, args.results)
+                return 0
+
+            if args.preset is None:
+                args.preset = "Direct-RF Shelter LNA (L/S-Band)"
+
             if args.design is not None:
                 doc = load_design_document(args.design)
                 record = evaluate_design(doc, mode="guided")
@@ -334,10 +376,70 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error comparing designs: {exc}", file=sys.stderr)
             return 2
 
-    if args.command == "replay":
-        from corede.engine import load_comparison_json, replay_comparison
+    if args.command == "compare-suite":
+        from corede.engine import (
+            SuiteDecisionNote,
+            compare_suites,
+            create_suite_replay_bundle,
+            export_suite_comparison_json,
+            export_suite_replay_json,
+            load_system_suite,
+        )
 
         try:
+            sa = load_system_suite(args.a)
+            sb = load_system_suite(args.b)
+            note: SuiteDecisionNote | None = None
+            if args.decision is not None:
+                if not args.rationale:
+                    print("--rationale is required when --decision is specified.", file=sys.stderr)
+                    return 2
+                note = SuiteDecisionNote(
+                    decision=args.decision,
+                    rationale=args.rationale,
+                    decisive_requirement=args.decisive_metric,
+                    coverage_limitations=list(args.coverage_limitation),
+                )
+            cmp_rec = compare_suites(sa, sb, brief_from=args.brief_from, decision_note=note)
+            print(
+                f"Compare-Suite [brief={cmp_rec.brief_from}] | "
+                f"A={cmp_rec.suite_a_name} ({cmp_rec.run_id_a[:12]}, {cmp_rec.record_a.overall_status.value}) vs "
+                f"B={cmp_rec.suite_b_name} ({cmp_rec.run_id_b[:12]}, {cmp_rec.record_b.overall_status.value})"
+            )
+            if args.out is not None:
+                export_suite_comparison_json(cmp_rec, args.out)
+            if args.replay_bundle is not None:
+                bundle = create_suite_replay_bundle(cmp_rec, sa, sb)
+                export_suite_replay_json(bundle, args.replay_bundle)
+            return 0
+        except (ValueError, FileNotFoundError, OSError, json.JSONDecodeError) as exc:
+            print(f"Error comparing suites: {exc}", file=sys.stderr)
+            return 2
+
+    if args.command == "replay":
+        from corede.engine import (
+            load_comparison_json,
+            load_suite_replay_json,
+            parse_strict_json,
+            replay_comparison,
+            replay_suite_bundle,
+        )
+
+        try:
+            raw_parsed = parse_strict_json(args.file.read_text(encoding="utf-8"))
+            if isinstance(raw_parsed, dict) and raw_parsed.get("format") == "corede.suite_replay":
+                bundle = load_suite_replay_json(args.file)
+                s_res = replay_suite_bundle(bundle)
+                print(
+                    f"Suite Replay Reconciled={s_res.reconciled} | SolverMatch={not s_res.solver_version_changed} | "
+                    f"Discrepancies={len(s_res.discrepancies)}"
+                )
+                for d in s_res.discrepancies:
+                    print(f"  - {d}")
+                if not s_res.reconciled or (args.strict and s_res.discrepancies):
+                    return 1
+                return 0
+
             cmp_rec = load_comparison_json(args.file)
             if cmp_rec.replay_capability == "inspection_only" or cmp_rec.snapshot_a is None or cmp_rec.snapshot_b is None:
                 print(
@@ -376,6 +478,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         from corede.render.report import generate_pdr_cdr_report
 
         try:
+            if args.suite is not None or args.suite_result is not None:
+                from corede.engine import evaluate_suite, load_suite_result_json, load_system_suite
+                from corede.render import generate_suite_report
+
+                if args.suite is not None:
+                    s_rec = evaluate_suite(load_system_suite(args.suite))
+                else:
+                    s_rec = load_suite_result_json(args.suite_result)
+                generate_suite_report(s_rec, output_path=args.out)
+                print(f"Wrote SystemSuite HTML report: {args.out} (Run ID: {s_rec.suite_run_id[:12]})")
+                return 0
+
             doc = load_design_document(args.design)
             record, casc, coh, adc_res, comp = evaluate_design_with_details(doc, mode="guided")
             freqs = np.asarray(record.evaluated_grid_hz, dtype=float)

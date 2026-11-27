@@ -749,6 +749,8 @@ def apply_bench_nf_update(
     raw_csv_bytes: bytes | None = None,
     csv_filename: str | None = None,
     note: str | None = None,
+    evidence_origin: Literal["measured", "modeled", "synthetic", "engineering_judgment", "unknown"] | None = None,
+    is_synthetic: bool = False,
 ) -> tuple[DesignDocument, BenchNFPreview]:
     """Apply a scoped bench/EVB NF table update to an LNA stage with source applicability."""
     preview = preview_bench_nf_update(
@@ -777,14 +779,19 @@ def apply_bench_nf_update(
         artifacts[art.artifact_id] = art
         art_id = art.artifact_id
 
+    eff_is_synthetic = bool(is_synthetic or evidence_origin == "synthetic")
+    eff_source = "synthetic_demo" if eff_is_synthetic else "evb_measured"
+    eff_fidelity = stage.fidelity if eff_is_synthetic else _monotone_fidelity(stage.fidelity, Fidelity.EVB_MEASURED)
+
     prov: dict[str, ParameterProvenance] = {
         grp: stage.get_param_provenance(grp)
         for grp in ("s_params", "nf", "iip3", "iip2", "p1db", "p_max_cw", "dc_power")
     }
     prov["nf"] = ParameterProvenance(
-        source="evb_measured",
+        source=eff_source,
         origin=preview.filename or f"bench_nf ({source_condition})",
         freq_span_hz=(preview.f_min_hz, preview.f_max_hz),
+        is_synthetic=eff_is_synthetic,
         note=note,
     )
 
@@ -795,20 +802,22 @@ def apply_bench_nf_update(
             param_group="nf",
             field_name="nf_vs_freq_hz",
             artifact_id=art_id,
-            source="evb_measured",
+            source=eff_source,
             applicability=EvidenceApplicability(
                 freq_span_hz=(preview.f_min_hz, preview.f_max_hz),
                 source_condition=source_condition,
                 source_impedance_ohm=preview.source_impedance_ohm,
                 note=note,
             ),
+            is_synthetic=eff_is_synthetic,
+            evidence_origin=evidence_origin,
             note=note or f"Bench NF table ({source_condition})",
         ),
     )
 
     new_stage = stage.model_copy(
         update={
-            "fidelity": _monotone_fidelity(stage.fidelity, Fidelity.EVB_MEASURED),
+            "fidelity": eff_fidelity,
             "nf_vs_freq_hz": list(preview.rows),
             "nf_table_source_condition": source_condition,
             "nf_table_source_z0_ohm": preview.source_impedance_ohm,

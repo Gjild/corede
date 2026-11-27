@@ -132,7 +132,7 @@ def test_cli_design_and_sidecar_parity_and_json_csv_exports(tmp_path: Path) -> N
     rc_ws = cli_main([
         "eval",
         "--sidecar",
-        "docs/reviews/workbench-mission-evidence/coherence-workspace.json",
+        "tests/historical_artifacts/workbench-mission-evidence/coherence-workspace.json",
         "--results",
         str(ws_res),
     ])

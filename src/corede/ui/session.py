@@ -53,6 +53,7 @@ from corede.engine import (
     EVBDiffResult,
     GenericCoupler,
     GenericLO,
+    InternalAttachment,
     LegacyWorkspaceConversion,
     LOBranch,
     LOTree,
@@ -60,6 +61,8 @@ from corede.engine import (
     Mixer,
     MonteCarloResult,
     PLLLoopBWSweepResult,
+    ReceiverDefinition,
+    ReceiverInstance,
     ReferenceViewSelection,
     ReplayVerificationResult,
     RequirementSpec,
@@ -68,6 +71,7 @@ from corede.engine import (
     ScanBudgetResult,
     SharedEvaluationRecord,
     SpurPlanResult,
+    SuiteEvaluationRecord,
     SupplyRailRollup,
     Sweep1DResult,
     Sweep2DResult,
@@ -75,8 +79,11 @@ from corede.engine import (
     SweepConstraintSpec,
     SwitchedBank,
     SystemBudget,
+    SystemInterface,
+    SystemSuite,
     TDOABudgetResult,
     TornadoResult,
+    UnresolvedAttachment,
     allocate_stage_id,
     analyze_spurs,
     apply_bench_nf_update,
@@ -87,6 +94,7 @@ from corede.engine import (
     bypass_stage,
     compare_as_evaluated,
     compare_common_scenario_with_details,
+    compute_authoring_checkpoint,
     compute_budget,
     compute_supply_rail_rollup,
     create_generic_stage,
@@ -100,19 +108,24 @@ from corede.engine import (
     evaluate_design_with_details,
     evaluate_lpi_audit,
     evaluate_scan_budget,
+    evaluate_suite,
     evaluate_tdoa_budget,
     export_comparison_csv,
     export_comparison_json,
     export_evaluation_csv,
     export_evaluation_json,
+    export_suite_result_json,
     fork_design,
+    fork_system_suite,
     import_legacy_chain_sidecar,
     import_legacy_workspace,
     insert_stage,
     load_comparison_json,
     load_design_document,
     load_evaluation_json,
+    load_system_suite,
     move_stage,
+    parse_strict_json,
     preview_bench_nf_update,
     preview_evidence_impact,
     preview_s2p_attachment,
@@ -123,6 +136,7 @@ from corede.engine import (
     run_monte_carlo,
     run_oat_tornado,
     serialize_design_document,
+    serialize_system_suite,
     sweep,
     sweep_2d,
     sweep_aoa_vs_snr,
@@ -131,7 +145,7 @@ from corede.engine import (
     validate_chain_topology,
 )
 from corede.engine.identity import canonical_digest, resolve_eval_temp_corners
-from corede.render import StageTableData, build_stage_table, generate_pdr_cdr_report
+from corede.render import StageTableData, build_stage_table, generate_pdr_cdr_report, generate_suite_report
 from corede.ui.workspace_io import WorkspaceDirManager, safe_filename
 
 _PKG_ROOT = Path(__file__).resolve().parents[1]
@@ -287,6 +301,8 @@ class OpenDesignSlot:
     last_sweep_axis: tuple[str, str] | None = None
     last_sweep_objective: str = "MDS"
     domain_caches: SlotDomainCaches = field(default_factory=SlotDomainCaches)
+    parent_suite_slot_id: str | None = None
+    parent_definition_id: str | None = None
 
     @property
     def is_evaluating(self) -> bool:
@@ -338,17 +354,65 @@ class CompareSessionState:
     selected_metric: str = "MDS"
 
 
+@dataclass(frozen=True)
+class SuiteRunTicket:
+    """Input snapshot used to discard stale or out-of-order suite evaluation completions."""
+
+    slot_id: str
+    run_token: int
+    input_key: str
+
+
+@dataclass
+class OpenSuiteSlot:
+    """An open editable SystemSuite tab with independent undo, dirty, and run state."""
+
+    slot_id: str
+    suite: SystemSuite
+    saved_checkpoint: str | None
+    source_filename: str | None = None
+    workspace_rel_path: str | None = None
+    undo_stack: list[SystemSuite] = field(default_factory=list)
+    redo_stack: list[SystemSuite] = field(default_factory=list)
+    active_run_token: int = 0
+    active_evaluation: SuiteRunTicket | None = None
+    result_stale: bool = False
+    last_record: SuiteEvaluationRecord | None = None
+    last_error: str | None = None
+    active_case_id: str | None = None
+    drilled_definition_id: str | None = None
+    drilled_member_slot_id: str | None = None
+
+    @property
+    def is_evaluating(self) -> bool:
+        return self.active_evaluation is not None
+
+    @property
+    def is_dirty(self) -> bool:
+        return (
+            self.saved_checkpoint is None
+            or compute_authoring_checkpoint(self.suite) != self.saved_checkpoint
+        )
+
+
 def _safe_corede_filename(name: str) -> str:
     clean = "".join(c if (c.isalnum() or c in "._-") else "_" for c in name).strip("_")
     return f"{clean or 'design'}.corede.json"
 
 
+def _safe_suite_filename(name: str) -> str:
+    clean = "".join(c if (c.isalnum() or c in "._-") else "_" for c in name).strip("_")
+    return f"{clean or 'suite'}.corede-suite.json"
+
+
 class WorkbenchSession:
-    """Multi-document session manager for guided coherent trade studies."""
+    """Multi-document session manager for guided coherent trade studies and SystemSuites."""
 
     def __init__(self) -> None:
         self.slots: dict[str, OpenDesignSlot] = {}
         self.active_slot_id: str | None = None
+        self.suite_slots: dict[str, OpenSuiteSlot] = {}
+        self.active_suite_slot_id: str | None = None
         self.imported_results: dict[str, ImportedResultEntry] = {}
         self.compare: CompareSessionState = CompareSessionState()
 
@@ -863,6 +927,12 @@ class WorkbenchSession:
         if next_doc.chain.adc is not None:
             slot.last_adc = next_doc.chain.adc
         self.mark_stale(slot_id)
+        if slot.parent_suite_slot_id and slot.parent_definition_id and slot.parent_suite_slot_id in self.suite_slots:
+            self.edit_suite_member_definition(
+                slot.parent_suite_slot_id,
+                slot.parent_definition_id,
+                lambda _d: next_doc,
+            )
         return slot
 
     def undo(self, slot_id: str) -> bool:
@@ -2621,3 +2691,489 @@ class WorkbenchSession:
             slot.domain_caches.revisions.get("sweep_2d") == slot.doc.content_revision
             and slot.domain_caches.sweep_2d_request_key == request_key
         )
+
+    # ------------------------------------------------------------------
+    # SystemSuite Lifecycle, Off-Loop Preparation, and Combined Member Undo
+    # ------------------------------------------------------------------
+    @property
+    def active_suite_slot(self) -> OpenSuiteSlot | None:
+        if self.active_suite_slot_id is None:
+            return None
+        return self.suite_slots.get(self.active_suite_slot_id)
+
+    def current_suite_input_key(self, slot: OpenSuiteSlot) -> str:
+        return compute_authoring_checkpoint(slot.suite)
+
+    def open_suite(
+        self,
+        suite: SystemSuite,
+        *,
+        saved_checkpoint: str | None = None,
+        source_filename: str | None = None,
+        workspace_rel_path: str | None = None,
+        evaluate: bool = False,
+        precomputed_record: SuiteEvaluationRecord | None = None,
+    ) -> OpenSuiteSlot:
+        slot_id = f"suite_{uuid.uuid4().hex[:8]}"
+        first_case = suite.brief.cases[0].case_id if suite.brief.cases else None
+        slot = OpenSuiteSlot(
+            slot_id=slot_id,
+            suite=suite,
+            saved_checkpoint=saved_checkpoint,
+            source_filename=source_filename,
+            workspace_rel_path=workspace_rel_path,
+            active_case_id=first_case,
+            last_record=precomputed_record,
+            result_stale=(precomputed_record is None),
+        )
+        self.suite_slots[slot_id] = slot
+        self.active_suite_slot_id = slot_id
+        if evaluate and precomputed_record is None:
+            self.evaluate_suite_slot_sync(slot_id)
+        return slot
+
+    def switch_suite_slot(self, slot_id: str) -> OpenSuiteSlot:
+        if slot_id not in self.suite_slots:
+            raise KeyError(f"Suite slot '{slot_id}' is not open.")
+        self.active_suite_slot_id = slot_id
+        return self.suite_slots[slot_id]
+
+    def close_suite_slot(self, slot_id: str) -> None:
+        sl = self.suite_slots.get(slot_id)
+        if sl is None:
+            return
+        if sl.drilled_member_slot_id and sl.drilled_member_slot_id in self.slots:
+            self.close_slot(sl.drilled_member_slot_id)
+        del self.suite_slots[slot_id]
+        if self.active_suite_slot_id == slot_id:
+            self.active_suite_slot_id = next(iter(self.suite_slots), None)
+
+    def mark_suite_stale(self, slot_id: str) -> None:
+        sl = self.suite_slots.get(slot_id)
+        if sl is None:
+            return
+        sl.active_run_token += 1
+        sl.active_evaluation = None
+        sl.result_stale = True
+
+    def begin_suite_evaluation(self, slot_id: str) -> SuiteRunTicket:
+        sl = self.suite_slots[slot_id]
+        sl.active_run_token += 1
+        ticket = SuiteRunTicket(
+            slot_id=slot_id,
+            run_token=sl.active_run_token,
+            input_key=self.current_suite_input_key(sl),
+        )
+        sl.active_evaluation = ticket
+        sl.last_error = None
+        return ticket
+
+    def commit_suite_evaluation(
+        self,
+        ticket: SuiteRunTicket,
+        record: SuiteEvaluationRecord | None,
+        *,
+        error: str | None = None,
+    ) -> bool:
+        sl = self.suite_slots.get(ticket.slot_id)
+        if sl is None or sl.active_evaluation is not ticket:
+            return False
+        if ticket.run_token != sl.active_run_token or ticket.input_key != self.current_suite_input_key(sl):
+            return False
+        sl.active_evaluation = None
+        if error is not None or record is None:
+            sl.last_error = error or "Suite evaluation failed."
+            sl.result_stale = True
+            return True
+        sl.last_record = record
+        sl.last_error = None
+        sl.result_stale = False
+        return True
+
+    def evaluate_suite_slot_sync(self, slot_id: str) -> SuiteEvaluationRecord | None:
+        ticket = self.begin_suite_evaluation(slot_id)
+        try:
+            rec = evaluate_suite(self.suite_slots[slot_id].suite)
+            self.commit_suite_evaluation(ticket, rec)
+            return rec
+        except Exception as exc:
+            self.commit_suite_evaluation(ticket, None, error=str(exc))
+            return None
+
+    def update_suite(
+        self,
+        slot_id: str,
+        updater: Callable[[SystemSuite], SystemSuite],
+        *,
+        remember_undo: bool = True,
+    ) -> OpenSuiteSlot:
+        sl = self.suite_slots[slot_id]
+        next_suite = updater(sl.suite)
+        if remember_undo:
+            sl.undo_stack.append(sl.suite)
+            if len(sl.undo_stack) > UNDO_HISTORY_LIMIT:
+                sl.undo_stack = sl.undo_stack[-UNDO_HISTORY_LIMIT:]
+            sl.redo_stack.clear()
+        sl.suite = next_suite
+        self.mark_suite_stale(slot_id)
+        self._sync_drilled_member_from_suite(sl)
+        return sl
+
+    def _sync_drilled_member_from_suite(self, sl: OpenSuiteSlot) -> None:
+        if sl.drilled_member_slot_id and sl.drilled_definition_id:
+            m_slot = self.slots.get(sl.drilled_member_slot_id)
+            d_obj = next((d for d in sl.suite.designs if d.definition_id == sl.drilled_definition_id), None)
+            if m_slot is not None and d_obj is not None:
+                m_slot.doc = d_obj.design
+                self.mark_stale(m_slot.slot_id)
+
+    def undo_suite(self, slot_id: str) -> bool:
+        sl = self.suite_slots[slot_id]
+        if not sl.undo_stack:
+            return False
+        sl.redo_stack.append(sl.suite)
+        sl.suite = sl.undo_stack.pop()
+        self.mark_suite_stale(slot_id)
+        self._sync_drilled_member_from_suite(sl)
+        return True
+
+    def redo_suite(self, slot_id: str) -> bool:
+        sl = self.suite_slots[slot_id]
+        if not sl.redo_stack:
+            return False
+        sl.undo_stack.append(sl.suite)
+        sl.suite = sl.redo_stack.pop()
+        self.mark_suite_stale(slot_id)
+        self._sync_drilled_member_from_suite(sl)
+        return True
+
+    def affected_instances_for_definition(self, suite_slot_id: str, definition_id: str) -> list[ReceiverInstance]:
+        sl = self.suite_slots[suite_slot_id]
+        return [i for i in sl.suite.instances if i.definition_id == definition_id]
+
+    def edit_suite_member_definition(
+        self,
+        suite_slot_id: str,
+        definition_id: str,
+        updater: Callable[[DesignDocument], DesignDocument],
+        *,
+        repair_attachments: Mapping[str, InternalAttachment] | None = None,
+        unresolved_reason: str = "Referenced stage was removed in member editor.",
+    ) -> OpenSuiteSlot:
+        """Atomically edit an embedded definition and repair/mark affected interface attachments."""
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            defs = list(suite.designs)
+            d_idx = next((i for i, d in enumerate(defs) if d.definition_id == definition_id), None)
+            if d_idx is None:
+                raise KeyError(f"Definition '{definition_id}' not found in suite.")
+            next_doc = updater(defs[d_idx].design)
+            topo_errs = validate_chain_topology(next_doc.chain)
+            if topo_errs:
+                raise ValueError(" ".join(topo_errs))
+            defs[d_idx] = defs[d_idx].model_copy(update={"design": next_doc})
+
+            # Collect remaining stage IDs in next_doc
+            stage_ids: set[str] = set()
+            if next_doc.chain.antenna is not None:
+                stage_ids.add(next_doc.chain.antenna.id)
+            for st in next_doc.chain.stages:
+                stage_ids.add(st.id)
+                if isinstance(st, SwitchedBank):
+                    for br in st.branches:
+                        for sub in br.stages:
+                            stage_ids.add(sub.id)
+            if next_doc.chain.adc is not None:
+                stage_ids.add(next_doc.chain.adc.id)
+
+            affected_inst_ids = {i.instance_id for i in suite.instances if i.definition_id == definition_id}
+            new_ifaces: list[SystemInterface] = []
+            for iface in suite.interfaces:
+                if (
+                    iface.internal_attachment is not None
+                    and iface.internal_attachment.instance_id in affected_inst_ids
+                    and iface.internal_attachment.stage_id not in stage_ids
+                ):
+                    if repair_attachments and iface.interface_id in repair_attachments:
+                        new_ifaces.append(
+                            iface.model_copy(
+                                update={
+                                    "internal_attachment": repair_attachments[iface.interface_id],
+                                    "unresolved_attachment": None,
+                                }
+                            )
+                        )
+                    else:
+                        att = iface.internal_attachment
+                        new_ifaces.append(
+                            iface.model_copy(
+                                update={
+                                    "internal_attachment": None,
+                                    "unresolved_attachment": UnresolvedAttachment(
+                                        instance_id=att.instance_id,
+                                        prior_stage_id=att.stage_id,
+                                        prior_port=att.port,
+                                        reason=unresolved_reason,
+                                    ),
+                                }
+                            )
+                        )
+                else:
+                    new_ifaces.append(iface)
+
+            return suite.model_copy(update={"designs": defs, "interfaces": new_ifaces})
+
+        return self.update_suite(suite_slot_id, _apply, remember_undo=True)
+
+    def clone_definition_and_reassign_instance(
+        self,
+        suite_slot_id: str,
+        instance_id: str,
+        *,
+        new_definition_id: str | None = None,
+    ) -> OpenSuiteSlot:
+        """Create an independent copy of an instance's definition and reassign that instance."""
+        def _apply(suite: SystemSuite) -> SystemSuite:
+            inst_idx = next((i for i, inst in enumerate(suite.instances) if inst.instance_id == instance_id), None)
+            if inst_idx is None:
+                raise KeyError(f"Unknown instance_id '{instance_id}'.")
+            inst = suite.instances[inst_idx]
+            src_def = next(d for d in suite.designs if d.definition_id == inst.definition_id)
+            new_id = new_definition_id or f"{src_def.definition_id}_{uuid.uuid4().hex[:6]}"
+            cloned_def = ReceiverDefinition(
+                definition_id=new_id,
+                label=f"{src_def.label} ({inst.label})",
+                design=fork_design(src_def.design, new_name=f"{src_def.design.name} ({inst.label})"),
+                native_input_plane_label=src_def.native_input_plane_label,
+            )
+            new_insts = list(suite.instances)
+            new_insts[inst_idx] = inst.model_copy(update={"definition_id": new_id})
+            return suite.model_copy(update={"designs": [*suite.designs, cloned_def], "instances": new_insts})
+
+        return self.update_suite(suite_slot_id, _apply, remember_undo=True)
+
+    def drill_into_suite_member(
+        self,
+        suite_slot_id: str,
+        definition_id: str,
+        *,
+        evaluate: bool = False,
+    ) -> OpenDesignSlot:
+        """Open an embedded ReceiverDefinition in the 5-tab member workbench linked to the suite."""
+        s_slot = self.suite_slots[suite_slot_id]
+        def_obj = next((d for d in s_slot.suite.designs if d.definition_id == definition_id), None)
+        if def_obj is None:
+            raise KeyError(f"Unknown definition_id '{definition_id}'.")
+        if s_slot.drilled_member_slot_id and s_slot.drilled_member_slot_id in self.slots:
+            m_slot = self.slots[s_slot.drilled_member_slot_id]
+            m_slot.doc = def_obj.design
+            m_slot.parent_definition_id = definition_id
+            m_slot.parent_suite_slot_id = suite_slot_id
+            self.mark_stale(m_slot.slot_id)
+            self.active_slot_id = m_slot.slot_id
+        else:
+            m_slot = self.open_document(
+                def_obj.design,
+                saved_revision=def_obj.design.content_revision,
+                source_origin="file",
+                evaluate=evaluate,
+            )
+            m_slot.parent_suite_slot_id = suite_slot_id
+            m_slot.parent_definition_id = definition_id
+            s_slot.drilled_member_slot_id = m_slot.slot_id
+        s_slot.drilled_definition_id = definition_id
+        return m_slot
+
+    def prepare_suite_save(self, slot_id: str) -> tuple[str, str, str]:
+        """Prepare serialized JSON, filename, and exact authoring checkpoint for atomic save."""
+        sl = self.suite_slots[slot_id]
+        raw_json = serialize_system_suite(sl.suite)
+        prepared_checkpoint = compute_authoring_checkpoint(sl.suite)
+        fname = sl.source_filename or _safe_suite_filename(sl.suite.name)
+        if not fname.endswith(".corede-suite.json"):
+            fname = _safe_suite_filename(Path(fname).stem)
+        return raw_json, fname, prepared_checkpoint
+
+    def mark_suite_saved(
+        self,
+        slot_id: str,
+        prepared_checkpoint: str,
+        *,
+        filename: str | None = None,
+        workspace_rel_path: str | None = None,
+    ) -> None:
+        sl = self.suite_slots[slot_id]
+        sl.saved_checkpoint = prepared_checkpoint
+        if filename is not None:
+            sl.source_filename = filename
+        if workspace_rel_path is not None:
+            sl.workspace_rel_path = workspace_rel_path
+
+    def save_suite_to_workspace(
+        self,
+        slot_id: str,
+        ws_io: WorkspaceDirManager,
+        *,
+        rel_path: str | None = None,
+    ) -> Path:
+        sl = self.suite_slots[slot_id]
+        raw_json, fname, prepared_checkpoint = self.prepare_suite_save(slot_id)
+        target_rel = rel_path or sl.workspace_rel_path or fname
+        written = ws_io.atomic_write_text(target_rel, raw_json)
+        self.mark_suite_saved(
+            slot_id,
+            prepared_checkpoint,
+            filename=written.name,
+            workspace_rel_path=str(written.relative_to(ws_io.root).as_posix()),
+        )
+        return written
+
+    def build_suite_report_html(self, slot_id: str) -> tuple[str, str]:
+        """Render offline HTML from the suite slot's last evaluated record (with stale notice if dirty/stale)."""
+        sl = self.suite_slots[slot_id]
+        if sl.last_record is None:
+            raise ValueError("No evaluated suite record is available to export.")
+        stale_msg: str | None = None
+        if sl.result_stale or sl.last_record.authoring_checkpoint != compute_authoring_checkpoint(sl.suite):
+            stale_msg = (
+                "The suite editor has been modified since this record was evaluated. "
+                "Values and labels below reflect the recorded evaluation snapshot."
+            )
+        html_doc = generate_suite_report(sl.last_record, stale_notice=stale_msg)
+        fname = safe_filename(sl.last_record.suite_name, "_suite_review.html")
+        return html_doc, fname
+
+    def prepare_open_json_payload(
+        self,
+        raw_text: str,
+        *,
+        filename: str | None = None,
+    ) -> dict[str, Any]:
+        """Pure-Python off-loop parser & evaluator for Design, Suite, Comparison, and Legacy files."""
+        parsed = parse_strict_json(raw_text)
+        if not isinstance(parsed, dict):
+            raise ValueError("Uploaded file must contain a JSON object.")
+
+        if parsed.get("format") == "corede.suite":
+            suite = load_system_suite(raw_text)
+            checkpoint = compute_authoring_checkpoint(suite)
+            rec = evaluate_suite(suite)
+            return {
+                "kind": "suite",
+                "suite": suite,
+                "saved_checkpoint": checkpoint,
+                "record": rec,
+                "filename": filename,
+            }
+
+        if parsed.get("format") == "corede.design":
+            doc = load_design_document(raw_text)
+            outcome = evaluate_design_with_details(doc, mode="guided")
+            return {
+                "kind": "design",
+                "doc": doc,
+                "saved_revision": doc.content_revision,
+                "outcome": outcome,
+                "filename": filename,
+            }
+
+        if "record_version" in parsed and "replay_capability" in parsed:
+            cmp_rec = load_comparison_json(raw_text)
+            rep = replay_comparison(cmp_rec) if cmp_rec.replay_capability == "replayable" else None
+            return {"kind": "comparison", "cmp_rec": cmp_rec, "rep": rep, "filename": filename}
+
+        if "result_version" in parsed and "full_evaluation_id" in parsed:
+            rec = load_evaluation_json(raw_text)
+            return {"kind": "evaluation_result", "record": rec, "filename": filename}
+
+        ec = parsed.get("eval_conditions")
+        if isinstance(ec, dict) and "workspace" in ec:
+            conv = import_legacy_workspace(raw_text)
+            return {"kind": "legacy_workspace", "conversion": conv, "filename": filename}
+
+        if ("stages" in parsed and "name" in parsed) or (
+            "chain" in parsed and isinstance(parsed["chain"], dict) and "stages" in parsed["chain"]
+        ):
+            doc, missing = import_legacy_chain_sidecar(raw_text)
+            outcome = evaluate_design_with_details(doc, mode="legacy")
+            return {
+                "kind": "legacy_sidecar",
+                "doc": doc,
+                "missing_fields": missing,
+                "outcome": outcome,
+                "filename": filename,
+            }
+
+        raise ValueError(
+            "Unrecognized JSON format: expected .corede-suite.json, .corede.json, evaluation result, or legacy sidecar."
+        )
+
+    def commit_prepared_open(
+        self,
+        prepared: Mapping[str, Any],
+        *,
+        ws_rel_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Install a prepared off-loop open payload onto the session state."""
+        kind = prepared["kind"]
+        filename = prepared.get("filename")
+
+        if kind == "suite":
+            sl = self.open_suite(
+                prepared["suite"],
+                saved_checkpoint=prepared["saved_checkpoint"],
+                source_filename=filename,
+                workspace_rel_path=ws_rel_path,
+                evaluate=False,
+                precomputed_record=prepared["record"],
+            )
+            return {"kind": "suite", "slot": sl}
+
+        if kind in ("design", "legacy_sidecar"):
+            is_leg = kind == "legacy_sidecar"
+            slot = self.open_document(
+                prepared["doc"],
+                saved_revision=None if is_leg else prepared.get("saved_revision"),
+                source_filename=filename,
+                source_origin="legacy_sidecar" if is_leg else "file",
+                workspace_rel_path=ws_rel_path,
+                eval_mode="legacy" if is_leg else "guided",
+                legacy_missing_fields=prepared.get("missing_fields", []),
+                evaluate=False,
+            )
+            ticket = self.begin_evaluation(slot.slot_id)
+            self.commit_evaluation(ticket, prepared["outcome"])
+            return {"kind": kind, "slot": slot, "missing_fields": prepared.get("missing_fields", [])}
+
+        if kind == "comparison":
+            cmp_rec = prepared["cmp_rec"]
+            rep = prepared["rep"]
+            self.compare.mode = cmp_rec.mode
+            self.compare.last_details_a = None
+            self.compare.last_details_b = None
+            self.compare.last_chain_diff = None
+            self.compare.last_live_inputs = None
+            self.compare.last_error = None
+            self.compare.last_comparison = cmp_rec
+            self.compare.last_replay = rep
+            if rep is not None:
+                return {"kind": "comparison_replay", "replay": rep}
+            return {"kind": "comparison_inspection", "record": cmp_rec}
+
+        if kind == "evaluation_result":
+            rec = prepared["record"]
+            entry_id = f"res_{uuid.uuid4().hex[:8]}"
+            entry = ImportedResultEntry(
+                entry_id=entry_id,
+                label=f"{rec.design_name} [{rec.full_short_id}]",
+                filename=filename,
+                record=rec,
+                inspection_only=True,
+            )
+            self.imported_results[entry_id] = entry
+            return {"kind": "evaluation_result", "entry": entry}
+
+        if kind == "legacy_workspace":
+            opened = self.open_legacy_workspace_conversion(prepared["conversion"], filename=filename)
+            return {"kind": "legacy_workspace", "slots": opened}
+
+        raise ValueError(f"Unsupported prepared open kind '{kind}'.")

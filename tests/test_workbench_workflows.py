@@ -120,7 +120,7 @@ def test_workspace_round_trips_evaluation_requirements_draft_and_pinned_baseline
     # Legacy workspace sidecar conversion also preserves active, baseline, and drafts
     from pathlib import Path
 
-    conv = import_legacy_workspace(Path("docs/reviews/workbench-mission-evidence/coherence-workspace.json"))
+    conv = import_legacy_workspace(Path("tests/historical_artifacts/workbench-mission-evidence/coherence-workspace.json"))
     ws_slots = fresh.open_legacy_workspace_conversion(conv, load_baseline=True, load_drafts=True)
     assert len(ws_slots) >= 2
     assert ws_slots[0].doc.lineage_id == ws_slots[1].doc.lineage_id

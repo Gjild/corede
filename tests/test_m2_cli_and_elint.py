@@ -12,7 +12,7 @@ from corede import engine as rf
 from corede.render.plots import plot_sweep_1d
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AEGIS_DIR = REPO_ROOT / "docs" / "reviews" / "extreme-wideband-coherent-artifacts"
+AEGIS_DIR = REPO_ROOT / "tests" / "historical_artifacts" / "extreme-wideband-coherent-artifacts"
 
 
 def test_cli_eval_compare_replay_and_report_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

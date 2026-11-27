@@ -15,7 +15,7 @@ from corede.render import generate_pdr_cdr_report
 from corede.ui.session import WorkbenchSession
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AEGIS_DIR = REPO_ROOT / "docs" / "reviews" / "extreme-wideband-coherent-artifacts"
+AEGIS_DIR = REPO_ROOT / "tests" / "historical_artifacts" / "extreme-wideband-coherent-artifacts"
 
 
 def test_strict_extra_forbid_rejects_typos_on_persisted_models() -> None:
@@ -72,16 +72,23 @@ def test_strict_extra_forbid_rejects_typos_on_persisted_models() -> None:
 
 def test_v1_aegis_artifacts_load_and_replay_under_strict_schema() -> None:
     """All v1 Aegis-WB2 .corede.json, .results.json, and .comparison.json artifacts load and replay cleanly."""
-    for design_path in sorted(AEGIS_DIR.glob("*.corede.json")):
+    design_paths = sorted(AEGIS_DIR.glob("*.corede.json"))
+    res_paths = sorted(AEGIS_DIR.glob("cli_*.results.json"))
+    cmp_paths = sorted(AEGIS_DIR.glob("*.comparison.json"))
+    assert len(design_paths) == 5
+    assert len(res_paths) == 5
+    assert len(cmp_paths) == 2
+
+    for design_path in design_paths:
         doc = rf.load_design_document(design_path)
         assert doc.format == "corede.design"
         assert doc.format_version == 1
 
-    for res_path in sorted(AEGIS_DIR.glob("cli_*.results.json")):
+    for res_path in res_paths:
         rec = rf.load_evaluation_json(res_path)
         assert rec.result_version == 1
 
-    for cmp_path in sorted(AEGIS_DIR.glob("*.comparison.json")):
+    for cmp_path in cmp_paths:
         cmp_rec = rf.load_comparison_json(cmp_path)
         rep = rf.replay_comparison(cmp_rec)
         assert rep.reconciled is True, f"{cmp_path.name}: {rep.discrepancies}"

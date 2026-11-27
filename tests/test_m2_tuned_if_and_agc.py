@@ -11,7 +11,7 @@ from corede import engine as rf
 from corede.render.report import generate_pdr_cdr_report
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AEGIS_DIR = REPO_ROOT / "docs" / "reviews" / "extreme-wideband-coherent-artifacts"
+AEGIS_DIR = REPO_ROOT / "tests" / "historical_artifacts" / "extreme-wideband-coherent-artifacts"
 
 
 def _make_wideband_tuned_if_chain(*, lo_side: str = "low", dual: bool = False) -> rf.Chain:
