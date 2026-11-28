@@ -28,6 +28,7 @@ from corede.engine import (
     suggest_architectures,
 )
 from corede.ui.evidence_dialog import (
+    bench_nf_origin,
     open_adc_s1p_dialog,
     open_bench_nf_dialog,
     open_relink_artifact_dialog,
@@ -792,7 +793,9 @@ def render_stage_evidence_panel(
                 else ""
             )
             synth_txt = " · synthetic" if prov.is_synthetic else ""
-            ui.label(f"{grp}: {prov.source}{span_txt}{synth_txt}").classes("text-[11px] text-slate-700")
+            origin = bench_nf_origin(slot.doc, stage) if grp == "nf" else None
+            source = origin.replace("_", " ") if origin is not None else prov.source
+            ui.label(f"{grp}: {source}{span_txt}{synth_txt}").classes("text-[11px] text-slate-700")
         if isinstance(stage, LNA) and stage.nf_vs_freq_hz:
             ui.label(
                 f"Bench NF source condition: {stage.nf_table_source_condition or 'matched_50ohm'}"

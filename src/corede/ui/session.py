@@ -3564,63 +3564,81 @@ class WorkbenchSession:
         new_to_priority: int | None = None,
         handoff_id: str | None = None,
     ) -> OpenSuiteSlot:
-        """Atomically move a crossover seam across both adjacent allocations and the Handoff in one undo step."""
-        sl = self.suite_slots[suite_slot_id]
-        seam_hz = float(new_seam_freq_hz)
-
-        def _build(suite: SystemSuite) -> SystemSuite:
-            new_allocs = []
-            for a in suite.allocations:
-                if a.allocation_id == from_allocation_id:
-                    ivs = list(a.eligible_intervals_hz)
-                    ivs[-1] = FreqIntervalHz(f_min_hz=ivs[-1].f_min_hz, f_max_hz=seam_hz)
-                    upd: dict[str, Any] = {"eligible_intervals_hz": ivs}
-                    if new_from_priority is not None:
-                        upd["priority"] = int(new_from_priority)
-                    new_allocs.append(a.model_copy(update=upd))
-                elif a.allocation_id == to_allocation_id:
-                    ivs = list(a.eligible_intervals_hz)
-                    ivs[0] = FreqIntervalHz(f_min_hz=seam_hz, f_max_hz=ivs[0].f_max_hz)
-                    upd = {"eligible_intervals_hz": ivs}
-                    if new_to_priority is not None:
-                        upd["priority"] = int(new_to_priority)
-                    new_allocs.append(a.model_copy(update=upd))
-                else:
-                    new_allocs.append(a)
-
-            new_handoffs = []
-            updated_ho = False
-            for h in suite.handoffs:
-                if (
-                    (handoff_id is not None and h.handoff_id == handoff_id)
-                    or (
-                        handoff_id is None
-                        and h.service_id == service_id
-                        and h.from_allocation_id == from_allocation_id
-                        and h.to_allocation_id == to_allocation_id
-                    )
-                ):
-                    new_handoffs.append(h.model_copy(update={"seam_freq_hz": seam_hz}))
-                    updated_ho = True
-                else:
-                    new_handoffs.append(h)
-            if not updated_ho:
-                new_handoffs.append(
-                    Handoff(
-                        handoff_id=handoff_id or f"ho_{uuid.uuid4().hex[:8]}",
-                        service_id=service_id,
-                        seam_freq_hz=seam_hz,
-                        from_allocation_id=from_allocation_id,
-                        to_allocation_id=to_allocation_id,
-                    )
-                )
-            return suite.model_copy(update={"allocations": new_allocs, "handoffs": new_handoffs})
-
-        cand = _build(sl.suite)
-        preview = preview_routing_edit(sl.suite, cand, service_ids=[service_id])
+        """Atomically move both allocations and the handoff in one undo step."""
+        suite = self.suite_slots[suite_slot_id].suite
+        candidate = self.build_crossover_candidate(
+            suite, service_id=service_id, from_allocation_id=from_allocation_id,
+            to_allocation_id=to_allocation_id, new_seam_freq_hz=new_seam_freq_hz,
+            new_from_priority=new_from_priority, new_to_priority=new_to_priority, handoff_id=handoff_id,
+        )
+        preview = preview_routing_edit(suite, candidate, service_ids=[service_id])
         if not preview.valid:
-            raise ValueError("; ".join(iss.message for iss in preview.blocking_issues))
-        return self.update_suite(suite_slot_id, lambda _s: cand)
+            raise ValueError("; ".join(issue.message for issue in preview.blocking_issues))
+        return self.update_suite(suite_slot_id, lambda _: candidate)
+
+    @staticmethod
+    def build_crossover_candidate(
+        suite: SystemSuite,
+        *,
+        service_id: str,
+        from_allocation_id: str,
+        to_allocation_id: str,
+        new_seam_freq_hz: float,
+        new_from_priority: int | None = None,
+        new_to_priority: int | None = None,
+        handoff_id: str | None = None,
+    ) -> SystemSuite:
+        """Prepare the same candidate for preview and commit."""
+        service_allocations = {a.allocation_id for a in suite.allocations if a.service_id == service_id}
+        if from_allocation_id == to_allocation_id or not {from_allocation_id, to_allocation_id} <= service_allocations:
+            raise ValueError("Choose two different allocations for this service.")
+        seam_hz = float(new_seam_freq_hz)
+        new_allocs = []
+        for a in suite.allocations:
+            if a.allocation_id == from_allocation_id:
+                ivs = list(a.eligible_intervals_hz)
+                ivs[-1] = FreqIntervalHz(f_min_hz=ivs[-1].f_min_hz, f_max_hz=seam_hz)
+                upd: dict[str, Any] = {"eligible_intervals_hz": ivs}
+                if new_from_priority is not None:
+                    upd["priority"] = int(new_from_priority)
+                new_allocs.append(a.model_copy(update=upd))
+            elif a.allocation_id == to_allocation_id:
+                ivs = list(a.eligible_intervals_hz)
+                ivs[0] = FreqIntervalHz(f_min_hz=seam_hz, f_max_hz=ivs[0].f_max_hz)
+                upd = {"eligible_intervals_hz": ivs}
+                if new_to_priority is not None:
+                    upd["priority"] = int(new_to_priority)
+                new_allocs.append(a.model_copy(update=upd))
+            else:
+                new_allocs.append(a)
+
+        new_handoffs = []
+        updated_ho = False
+        for h in suite.handoffs:
+            if (
+                (handoff_id is not None and h.handoff_id == handoff_id)
+                or (
+                    handoff_id is None
+                    and h.service_id == service_id
+                    and h.from_allocation_id == from_allocation_id
+                    and h.to_allocation_id == to_allocation_id
+                )
+            ):
+                new_handoffs.append(h.model_copy(update={"seam_freq_hz": seam_hz}))
+                updated_ho = True
+            else:
+                new_handoffs.append(h)
+        if not updated_ho:
+            new_handoffs.append(
+                Handoff(
+                    handoff_id=handoff_id or f"ho_{uuid.uuid4().hex[:8]}",
+                    service_id=service_id,
+                    seam_freq_hz=seam_hz,
+                    from_allocation_id=from_allocation_id,
+                    to_allocation_id=to_allocation_id,
+                )
+            )
+        return suite.model_copy(update={"allocations": new_allocs, "handoffs": new_handoffs})
 
     def upsert_suite_power_entry(
         self,
@@ -3708,6 +3726,9 @@ class WorkbenchSession:
         auto_compute_basis: bool = True,
     ) -> OpenSuiteSlot:
         def _apply(suite: SystemSuite) -> SystemSuite:
+            interface = next((item for item in suite.interfaces if item.interface_id == obs.interface_id), None)
+            if interface is None or interface.connected_instances != {obs.instance_id}:
+                raise ValueError("Choose a window observation interface connected to the selected receiver.")
             o_eff = obs
             if auto_compute_basis:
                 rev = compute_window_basis_revision(
@@ -4932,6 +4953,8 @@ class WorkbenchSession:
         entry = self.suite_comparisons[comparison_id]
         if entry.inspection_only:
             raise ValueError("Cannot modify an imported read-only comparison.")
+        if entry.comparison.decision_note is not None:
+            raise ValueError("This frozen comparison already has a recorded decision.")
         note = SuiteDecisionNote(
             decision=decision,
             rationale=rationale.strip(),

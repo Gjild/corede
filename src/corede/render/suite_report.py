@@ -12,6 +12,16 @@ from typing import Any
 from corede.engine.compliance import ComplianceStatus
 from corede.engine.suite_eval import SuiteComplianceRow, SuiteEvaluationRecord
 from corede.render.suite_diagram import render_suite_svg
+from corede.render.suite_presentation import (
+    WINDOW_BUCKETS,
+    governing_open_count,
+    nominal_power_subtotal_label,
+    render_frozen_brief,
+    route_span_label,
+    suite_status_label,
+    window_conditions,
+    window_interval_label,
+)
 
 
 def _badge(status: ComplianceStatus) -> str:
@@ -26,7 +36,7 @@ def _badge(status: ComplianceStatus) -> str:
         ComplianceStatus.UNEVALUATED: "badge-neutral",
         ComplianceStatus.NOT_APPLICABLE: "badge-neutral",
     }.get(status, "badge-neutral")
-    return f'<span class="badge {cls}">{html.escape(status.value)}</span>'
+    return f'<span class="badge {cls}" title="{status.value}">{html.escape(suite_status_label(status))}</span>'
 
 
 def _fmt_row_table(rows: list[SuiteComplianceRow]) -> str:
@@ -50,6 +60,13 @@ def _fmt_row_table(rows: list[SuiteComplianceRow]) -> str:
         )
         if r.limiting_temp_c is not None:
             coord_s += f" @ {r.limiting_temp_c:+.1f} C"
+        notes = [r.reason]
+        notes.extend(
+            f"{gap['status'].capitalize()} · {route_span_label(gap)}"
+            for gap in r.details.get("routing_gaps", [])
+        )
+        if routed := r.details.get("routed_spans"):
+            notes.append("Allocated portions of required scope · " + ", ".join(route_span_label(span) for span in routed))
         trs.append(
             f"<tr>"
             f"<td><code>{html.escape(r.row_id)}</code></td>"
@@ -61,7 +78,7 @@ def _fmt_row_table(rows: list[SuiteComplianceRow]) -> str:
             f"<td>{html.escape(mgn_s)}</td>"
             f"<td>{html.escape(coord_s)}</td>"
             f"<td>{html.escape(r.qualification)}</td>"
-            f"<td>{html.escape(r.reason)}</td>"
+            f"<td>{'<br>'.join(map(html.escape, notes))}</td>"
             f"</tr>"
         )
     return (
@@ -80,7 +97,9 @@ def _fmt_interval_list(items: list[Any]) -> str:
         return "none"
     parts: list[str] = []
     for it in items:
-        if isinstance(it, dict):
+        if isinstance(it, dict) and "f_lo_hz" in it and "f_hi_hz" in it:
+            parts.append(route_span_label(it))
+        elif isinstance(it, dict):
             f_lo = it.get("f_lo_hz", it.get("f_min_hz", 0.0))
             f_hi = it.get("f_hi_hz", it.get("f_max_hz", 0.0))
             parts.append(f"[{float(f_lo) / 1e6:g}, {float(f_hi) / 1e6:g}] MHz")
@@ -130,17 +149,18 @@ def _fmt_coverage_table(record: SuiteEvaluationRecord) -> str:
 def _fmt_window_support_table(record: SuiteEvaluationRecord) -> str:
     win_rows = [
         r for r in (*record.governing_rows, *record.diagnostic_rows, *record.exploratory_rows)
-        if r.method == "window_support"
+        if r.method in ("instantaneous_window", "window_support")
     ]
     if not win_rows:
         return "<p class='muted'>No instantaneous window support rows evaluated.</p>"
     trs: list[str] = []
     for r in win_rows:
-        by_cond = r.details.get("window_intervals_by_condition") or {}
-        if isinstance(by_cond, dict) and by_cond:
-            cond_s = "; ".join(f"{k}: {v}" for k, v in sorted(by_cond.items()))
-        else:
-            cond_s = r.details.get("evaluated_scope_summary") or r.reason
+        by_cond = window_conditions(r)
+        cond_s = " · ".join(
+            f"{cid} · {label} " + ", ".join(window_interval_label(lo, hi) for lo, hi in coverage[bucket])
+            for cid, coverage in by_cond.items()
+            for bucket, label, _ in WINDOW_BUCKETS if coverage.get(bucket)
+        ) or r.reason
         trs.append(
             f"<tr>"
             f"<td><code>{html.escape(r.row_id)}</code></td>"
@@ -162,6 +182,8 @@ def _fmt_power_owner_breakdown(record: SuiteEvaluationRecord) -> str:
     blocks: list[str] = []
     for p in record.power_summaries:
         flags: list[str] = []
+        if subtotal := nominal_power_subtotal_label(p, record.instance_labels):
+            flags.append(subtotal)
         if p.missing_upper_owners:
             flags.append(f"Missing upper bound owners: {', '.join(p.missing_upper_owners)}")
         if p.has_conflict:
@@ -170,7 +192,7 @@ def _fmt_power_owner_breakdown(record: SuiteEvaluationRecord) -> str:
             flags.append("Zero-draw explicitly declared")
         if p.owner_breakdown:
             ob_trs = "".join(
-                f"<tr><td><code>{html.escape(str(ob.get('owner_id', '—')))}</code></td>"
+                f"<tr><td>{html.escape(str(ob.get('label') or ''))} <code>{html.escape(str(ob.get('owner_id', '—')))}</code></td>"
                 f"<td>{html.escape(str(ob.get('mode', '—')))}</td>"
                 f"<td>{html.escape(str(ob.get('bound_kind', '—')))}</td>"
                 f"<td>{html.escape(str(ob.get('lower_w', 'n/a')))}</td>"
@@ -316,8 +338,9 @@ def generate_suite_report(
         if effective_stale
         else ""
     )
+    question_label = "Frozen Engineering Question" if comparison_summary else "Engineering Question"
     q_html = (
-        f"<p><strong>Engineering Question:</strong> {html.escape(record.engineering_question)}</p>"
+        f"<p><strong>{question_label}:</strong> {html.escape(record.engineering_question)}</p>"
         if record.engineering_question
         else ""
     )
@@ -411,7 +434,7 @@ def generate_suite_report(
   <div class="banner">
     <div>
       <h1>SystemSuite Review — {html.escape(record.suite_name)}</h1>
-      <div>Verdict: {_badge(record.overall_status)} &nbsp; Cases: {html.escape(', '.join(record.evaluated_case_ids))}</div>
+      <div>Verdict: {_badge(record.overall_status)} &nbsp; <strong>{governing_open_count(record)} open governing obligations</strong> &nbsp; Cases: {html.escape(', '.join(record.evaluated_case_ids))}</div>
     </div>
     <div class="meta">
       <div>Suite Run ID: <code>{html.escape(record.suite_run_id)}</code></div>
@@ -421,6 +444,10 @@ def generate_suite_report(
   </div>
   {stale_banner}
   {_fmt_unmapped_clauses(record)}
+  <section>
+    <h2>Captured Brief</h2>
+    {render_frozen_brief(record.frozen_brief)}
+  </section>
   {decision_html}
   <div class="section">
     <h2>1. Decision Context &amp; Architecture</h2>

@@ -32,9 +32,9 @@ class WorkbenchUIContext:
     syncing_controls: bool = False
     refresh_hooks: list[Callable[[], None]] = field(default_factory=list)
     suite_status_refreshers: list[Callable[[], None]] = field(default_factory=list)
-    suite_result_refreshers: list[Callable[[], None]] = field(default_factory=list)
     workspace_refreshers: dict[str, Callable[[], None]] = field(default_factory=dict)
     in_flight_domains: set[tuple[str, str]] = field(default_factory=set)
+    suite_finding_returns: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     # Callbacks wired by app.py
     on_activate_slot: Callable[[str, bool], None] = lambda sid, ev: None
@@ -61,6 +61,7 @@ class WorkbenchUIContext:
     on_switch_workspace: Callable[[str], None] = lambda ws: None
     on_switch_suite_tab: Callable[[str], None] = lambda st: None
     on_focus_suite_object: Callable[[str, dict[str, Any]], None] = lambda target, meta: None
+    on_select_suite_finding: Callable[[str], None] = lambda row_id: None
     on_download_report: Callable[[], None] = lambda: None
     on_schedule_suite_eval: Callable[[str], None] = lambda sid: None
     on_drill_into_suite_member: Callable[[str, str], None] = lambda sid, did: None
@@ -101,6 +102,43 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         if ctx.on_redo is not None:
             ctx.on_redo()
 
+    @ui.refreshable
+    def pinned_suite_context() -> None:
+        slot = session.active_suite_slot
+        if ctx.ui_mode != "suite" or slot is None:
+            return
+        suite = slot.suite
+        brief = suite.brief
+        case = next((case for case in brief.cases if case.case_id == slot.active_case_id), None)
+        service = next((service for service in brief.services if service.service_id == slot.active_service_id), None)
+        plane = next((plane.label for plane in brief.physical_planes if service and plane.plane_id == service.required_plane_id), None)
+        with ui.row().props('role=region aria-label="Active SystemSuite context"').classes(
+            "w-full items-center gap-x-2 gap-y-0 border-t border-slate-600 pt-1 text-xs text-slate-200"
+        ):
+            ui.label(suite.name).classes("font-semibold text-white")
+            if case:
+                ui.label(f"Case · {case.label}")
+            if service:
+                ui.label(f"Service · {service.label}")
+            if plane:
+                ui.label(f"Plane · {plane}")
+            if slot.is_evaluating:
+                ui.spinner(size="xs", color="white")
+                ui.label("Evaluating changes")
+            if slot.last_record:
+                badge = f"Run {slot.last_record.suite_run_id[:10]}" + (" · stale" if slot.result_stale else "")
+                ui.badge(badge, color="amber" if slot.result_stale else "indigo-3").props("dense outline")
+            elif not slot.is_evaluating:
+                ui.label("No run yet")
+            finding = ctx.suite_finding_returns.get(slot.slot_id, {})
+            if (ctx.suite_tab == finding.get("target") and slot.active_case_id == finding.get("case_id")
+                    and slot.active_service_id == finding.get("service_id")):
+                ui.label(f"Refining · {finding['finding_label']}").classes("font-semibold")
+                ui.button(
+                    "Back to suite finding", icon="arrow_back",
+                    on_click=lambda: ctx.on_focus_suite_object("evaluate", ctx.suite_finding_returns[slot.slot_id]),
+                ).props("flat dense size=sm color=white no-caps").classes("ml-auto")
+
     # ------------------------------------------------------------------
     # Top Compact Header
     # ------------------------------------------------------------------
@@ -108,7 +146,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         "bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap border-b border-slate-700"
     ):
         with ui.row().classes("items-center gap-2"):
-            ui.button(icon="home", on_click=ctx.on_go_hub).props("flat color=sky-4 dense round size=sm").tooltip(
+            ui.button(icon="home", on_click=ctx.on_go_hub).props('flat color=sky-4 dense round size=sm aria-label="Project Hub"').tooltip(
                 "Project Hub"
             )
             ui.label("corede").classes("text-base font-bold tracking-tight cursor-pointer").on(
@@ -149,7 +187,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             save_btn = ui.button(save_lbl, icon="save", on_click=ctx.on_save_active_slot).props(
                 "unelevated color=positive dense size=sm no-caps"
             )
-            with ui.button(icon="more_vert").props("flat color=white dense size=sm"):
+            with ui.button(icon="more_vert").props('flat color=white dense size=sm aria-label="More file actions"'):
                 with ui.menu():
                     if ctx.workspace_io is not None:
                         ui.menu_item("Save Editable Suite As...", on_click=ctx.on_save_suite_as)
@@ -160,6 +198,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                     if ctx.workspace_io is not None:
                         ui.menu_item("Download Standalone Copy (.corede.json)", on_click=ctx.on_download_copy)
                     ui.menu_item("Download Standalone PDR/CDR HTML Report", on_click=ctx.on_download_report)
+        pinned_suite_context()
 
     # ------------------------------------------------------------------
     # Open Documents Strip & Unified Operating Scenario & Corners Bar
@@ -208,7 +247,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                         ui.button(
                             icon="close",
                             on_click=lambda s=ssid: ctx.on_confirm_close_suite_slot(s),
-                        ).props("flat dense round size=xs").classes("text-white/80" if is_s_act else "text-indigo-700")
+                        ).props("flat dense round size=xs").classes("text-white/80" if is_s_act else "text-indigo-700").props.update({"aria-label": f"Close suite {ssl.suite.name}"})
 
             if standalone_slots:
                 ui.label("Standalone Designs:").classes("text-[11px] font-semibold text-slate-500 ml-1 mr-1")
@@ -287,8 +326,6 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                                 )
                             ),
                         ).props("outlined dense").classes("w-full sm:w-auto sm:min-w-[240px]")
-                    if s_slot.last_record is not None:
-                        ui.badge(f"Run {s_slot.last_record.suite_run_id[:10]}", color="indigo").props("outline dense")
                     if ctx.suite_tab == "receivers" and s_slot.drilled_definition_id:
                         sl_m = session.active_slot
                         dctx = (sl_m.suite_drill_context if sl_m is not None else None) or {}
@@ -708,7 +745,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                     color="blue-grey",
                 ).props("outline dense")
 
-    ctx.refresh_hooks.extend([open_docs_bar.refresh, scenario_bar.refresh])
+    ctx.refresh_hooks.extend([pinned_suite_context.refresh, open_docs_bar.refresh, scenario_bar.refresh])
     open_docs_bar()
     scenario_bar()
 

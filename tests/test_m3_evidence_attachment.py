@@ -67,6 +67,21 @@ def _make_base_doc(*, antenna_vswr: float = 1.0, with_mixer: bool = False) -> rf
     )
 
 
+@pytest.mark.parametrize(("origin", "expected"), [("modeled", "estimated"), ("engineering_judgment", "estimated"), ("unknown", "unknown")])
+def test_bench_nf_declared_origin_does_not_promote_to_measured(origin: str, expected: str) -> None:
+    doc, _ = rf.apply_bench_nf_update(
+        _make_base_doc(), "lna1", [(1e9, 2.0), (2e9, 2.0)],
+        source_condition="matched_50ohm", evidence_origin=origin, note="Declared origin control",
+    )
+    stage = doc.chain.stages[0]
+    binding = next(item for item in doc.evidence_bindings if item.field_name == "nf_vs_freq_hz")
+    assert stage.fidelity != rf.Fidelity.EVB_MEASURED
+    assert stage.get_param_provenance("nf").source == expected
+    assert binding.source == expected
+    assert binding.evidence_origin == origin
+    assert binding.note == "Declared origin control"
+
+
 def test_progressive_fidelity_preview_cancel_same_part_bench_nf_and_replace() -> None:
     """Estimated -> datasheet scalar -> .s2p preview/cancel -> same-part .s2p -> bench NF -> explicit replacement."""
     sess = WorkbenchSession()

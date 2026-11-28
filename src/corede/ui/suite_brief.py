@@ -33,6 +33,7 @@ from corede.ui.form_parsing import (
 from corede.ui.suite_brief_editors import (
     format_mhz_intervals, open_case_editor, open_service_editor, parse_mhz_intervals,
 )
+from corede.ui.suite_route_ui import route_control_anchor
 from corede.ui.toolbar import WorkbenchUIContext
 
 
@@ -262,12 +263,14 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         f"{service.label} ({service.service_id}) · {ivs} · {service.required_plane_id}"
                         f" · RBW {service.rbw_hz/1e3 if service.rbw_hz else '—'} kHz"
                         f" · Source {service.source_noise_basis.source_mode} · Noise {service.source_noise_basis.noise_mode}"
-                        + (f" · {service.window_spec.occupied_width_hz/1e6:g} MHz window" if service.window_spec else "")
+                        + (f" · {service.window_spec.required_window_hz/1e6:g} MHz window including guards" if service.window_spec else " · instantaneous window unset")
                     ).classes("text-xs text-slate-700")
-                    ui.button("Edit Service", icon="edit", on_click=lambda sv=service: _edit_service(sv)).props("flat dense size=sm no-caps")
+                    ui.button("Edit Service", icon="edit", on_click=lambda sv=service: _edit_service(sv)).props(
+                        "flat dense size=sm no-caps"
+                    ).props.update({"aria-label": f"Edit service {service.label}"})
 
         # 4. Requirements & Paste CSV/TSV Clause Importer
-        with ui.card().props("id=suite-brief-requirements").classes("w-full p-3 mb-2 scroll-mt-16"):
+        with ui.card().props("data-suite-anchor=suite-brief-requirements").classes("w-full p-3 mb-2 scroll-mt-16"):
             with ui.row().classes("w-full items-center justify-between mb-1"):
                 ui.label(f"Requirements & Obligations ({len(brief.requirements)})").classes("text-sm font-bold text-slate-800")
                 with ui.row().classes("gap-1.5"):
@@ -731,13 +734,17 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.button("Add Requirement", icon="add", on_click=lambda: _open_req_dialog(None)).props("outline dense size=sm no-caps color=primary")
 
             for req in brief.requirements:
-                with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1"):
+                with ui.row().props(f"data-suite-anchor={route_control_anchor('requirement', req.requirement_id)}").classes(
+                    "w-full items-center justify-between border-b border-slate-100 py-1"
+                ):
                     ui.label(
                         f"{req.requirement_id}: {req.label} [{req.method}, {req.role}]"
                         + (f" · src={req.source_ref}" if req.source_ref else "")
                     ).classes("text-xs text-slate-800")
                     with ui.row().classes("gap-1"):
-                        ui.button("Edit", on_click=lambda r_obj=req: _open_req_dialog(r_obj)).props("flat dense size=sm no-caps")
+                        ui.button("Edit", on_click=lambda r_obj=req: _open_req_dialog(r_obj)).props(
+                            "flat dense size=sm no-caps"
+                        ).props.update({"aria-label": f"Edit requirement {req.label}"})
                         ui.button(
                             icon="delete",
                             color="negative",

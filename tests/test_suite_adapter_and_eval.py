@@ -120,6 +120,13 @@ def test_chassis_power_completeness_uncertainty_and_conflicts() -> None:
         s_u = _suite_for_power([wb_unc], max_power_w=lim)
         assert rf.evaluate_suite(s_u).overall_status == exp
 
+    nominal = wb_unc.model_copy(update={"origin": "engineering_judgment", "uncertainty_admissible_as_bound": False})
+    for limit, action in ((19.0, "Investigate the estimated exceedance"), (21.0, "Establish an admissible upper bound")):
+        record = rf.evaluate_suite(_suite_for_power([nominal], max_power_w=limit))
+        power_row = next(row for row in record.governing_rows if row.method == "chassis_power")
+        assert power_row.status == rf.ComplianceStatus.PROVISIONAL_ESTIMATED
+        assert power_row.details["next_action"].startswith(action)
+
     # Conflicting bounds: 20 W whole-boundary upper vs 23 W ledger lower
     wb_20 = _stamp_power(
         base,
@@ -132,6 +139,40 @@ def test_chassis_power_completeness_uncertainty_and_conflicts() -> None:
     ]
     rec_conf = rf.evaluate_suite(_suite_for_power([wb_20, *led_lo], max_power_w=25.0))
     assert rec_conf.overall_status == rf.ComplianceStatus.UNEVALUATED
+
+
+def test_incomplete_nominal_power_subtotal_survives_missing_or_stale_load() -> None:
+    from corede.render.suite_plots import plot_suite_chassis_power
+    from corede.render.suite_report import generate_suite_report
+
+    base = _suite_for_power([], max_power_w=32)
+    entries = [
+        _stamp_power(base, rf.ChassisPowerEntry(
+            entry_id=f"e_{owner}", scope_kind="owner", boundary_id="cb1", owner_id=owner,
+            config_id="cfg1", condition_ids=["d1"], bound_kind="nominal", power_w=power,
+            origin="engineering_judgment", source_ref="Planning assumption",
+        )) for owner, power in [("i_a", 14), ("i_b", 21), ("res_1", 3)]
+    ]
+    missing = rf.evaluate_suite(_suite_for_power(entries[:2], max_power_w=32))
+    scope, = missing.power_summaries
+    assert scope.status == rf.ComplianceStatus.UNEVALUATED
+    assert scope.nominal_subtotal_w == 35
+    assert scope.nominal_estimate_w is None and scope.lower_bound_w is None
+    assert scope.missing_nominal_owners == ["res_1"] and not scope.stale_nominal_owners
+    row, = missing.governing_rows
+    assert row.value is None and row.signed_margin is None
+    assert "Incomplete nominal subtotal · 35 W · above 32 W limit" in generate_suite_report(missing)
+    trace = next(t for t in plot_suite_chassis_power(missing).data if t.name == "Incomplete Nominal Subtotal (W)")
+    assert list(trace.y) == [35]
+
+    complete = rf.evaluate_suite(_suite_for_power(entries, max_power_w=32)).power_summaries[0]
+    assert complete.nominal_estimate_w == 38 and complete.nominal_subtotal_w is None
+    changed = _suite_for_power(entries, max_power_w=32)
+    config = changed.configurations[0].model_copy(update={"resource_modes": {"res_1": "standby"}})
+    changed = changed.model_copy(update={"configurations": [config]})
+    stale = rf.evaluate_suite(changed).power_summaries[0]
+    assert stale.nominal_subtotal_w == 35
+    assert stale.stale_nominal_owners == ["res_1"]
 
 
 def test_omitted_switched_bank_iip3_rbw_control_and_synthetic_origin() -> None:

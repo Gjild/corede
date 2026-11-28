@@ -26,6 +26,8 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     session = ctx.session
     mech_plot: ui.plotly | None = None
     aoa_plot: ui.plotly | None = None
+    tree_expansions: dict[tuple[str, str], bool] = {}
+    tree_subject: tuple[str, Any, Any] | None = None
     quick_mode_state: dict[str, bool] = {"enabled": False}
 
     @ui.refreshable
@@ -258,13 +260,45 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             "unelevated color=primary dense size=sm no-caps"
                         )
 
-        # Scope 2: Distribution & Calibration Trees
-        render_coherence_tree_editors(ctx, sl.slot_id, on_changed=lambda: ctx.on_slot_mutated(sl.slot_id))
+    @ui.refreshable
+    def distribution_controls() -> None:
+        nonlocal tree_subject
+        sl = session.active_slot
+        if sl is None:
+            tree_subject = None
+            return
+        tree_subject = (sl.slot_id, sl.doc.chain, sl.doc.coherence)
+        render_coherence_tree_editors(
+            ctx, sl.slot_id, on_changed=lambda: ctx.on_slot_mutated(sl.slot_id), expanded=tree_expansions,
+        )
 
+    @ui.refreshable
+    def suite_coherence_context() -> None:
+        sl = session.active_slot
+        if sl is None:
+            return
+        coh = sl.doc.coherence
         # Scope 3 & Scope 4: Suite-Scoped Coherence Context
         if sl.parent_suite_slot_id and sl.parent_suite_slot_id in session.suite_slots:
             ssl = session.suite_slots[sl.parent_suite_slot_id]
             suite = ssl.suite
+            instances = {instance.instance_id: instance for instance in suite.instances if instance.definition_id == sl.parent_definition_id}
+            shared = {resource.resource_id: resource.label for resource in suite.resources}
+            connections = [
+                interface for interface in suite.interfaces
+                if interface.role in ("lo_dist", "clk_dist") and interface.connected_instances & instances.keys()
+            ]
+            if connections:
+                with ui.card().classes("w-full p-3 mb-2"):
+                    ui.label("Installed distribution connections").classes("text-sm font-bold")
+                    for interface in connections:
+                        attachment = interface.internal_attachment
+                        port = f" · {attachment.stage_id}:{attachment.port}" if attachment else ""
+                        driver = shared.get(interface.driver_resource_id, interface.source_endpoint or "Driver unresolved")
+                        targets = ", ".join(instances[iid].label for iid in sorted(interface.connected_instances & instances.keys()))
+                        ui.label(f"{driver} → {targets}{port} · {interface.label}").classes("text-xs")
+                    ui.label("Declared suite connections. This member's model uses its authored distribution trees.").classes("text-xs text-slate-600")
+                    ui.button("View system connections", on_click=lambda: ctx.on_switch_suite_tab("system")).props("flat dense size=sm no-caps")
             sim_cases = [c for c in suite.brief.cases if c.acquisition_mode == "simultaneous_independent"]
             if sim_cases:
                 with ui.card().classes("w-full p-3 mb-2 border border-indigo-200 bg-indigo-50/40"):
@@ -327,6 +361,8 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 ui.html(svg_html, sanitize=False).classes("w-full overflow-x-auto")
 
     coherence_controls()
+    distribution_controls()
+    suite_coherence_context()
     coherence_kpis_and_svg()
     mech_plot = ui.plotly(plot_empty_state("Coherence Phase Mechanisms", "Open Coherence & Array tab to view.")).classes("w-full")
     aoa_plot = ui.plotly(plot_empty_state("AOA / TDOA Coherence Breakdown", "Open Coherence & Array tab to view.")).classes("w-full mt-2")
@@ -336,6 +372,10 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None or ctx.active_workspace != "coherence":
             return
         coherence_controls.refresh()
+        if (tree_subject is None or tree_subject[0] != sl.slot_id
+                or tree_subject[1] is not sl.doc.chain or tree_subject[2] is not sl.doc.coherence):
+            distribution_controls.refresh()
+        suite_coherence_context.refresh()
         coherence_kpis_and_svg.refresh()
         if sl.last_coherence is not None and mech_plot is not None:
             mech_plot.update_figure(

@@ -206,7 +206,7 @@ def _make_br_fixture_suite(*, simultaneous: bool = False) -> rf.SystemSuite:
 
 
 def _click_btn(user: User, label: str, *, index: int = -1) -> Any:
-    matches = [b for b in user.find(kind=ui.button).elements if b.text == label]
+    matches = sorted((b for b in user.find(kind=ui.button).elements if b.text == label), key=lambda button: button.id)
     assert matches, f"Button '{label}' not found"
     btn = matches[index]
     with btn:
@@ -312,6 +312,8 @@ def test_br01_evidence_defaults_leave_requirements_open_and_require_explicit_rev
                     assert len(ssl.suite.verification_inputs.window_observations) == 1
                     wo0 = ssl.suite.verification_inputs.window_observations[0]
                     assert wo0.basis_revision is None
+                    with pytest.raises(ValueError, match="connected to the selected receiver"):
+                        sess.upsert_suite_window_observation(ssl.slot_id, wo0.model_copy(update={"instance_id": "inst_b"}))
                     sess.evaluate_suite_slot_sync(ssl.slot_id)
                     assert next(r for r in ssl.last_record.governing_rows if r.method == "instantaneous_window").status == rf.ComplianceStatus.UNEVALUATED
 
@@ -577,38 +579,49 @@ def test_br03_br04_post_wizard_case_config_route_authoring_and_spec_import(
                     html_rep = generate_suite_report(ssl.last_record)
                     assert "4 deg max phase continuity at +70 C" in html_rep
 
-                    # 2. BR-03: Add second Case & Service (without CaseAssignment) -> System shows Unassigned
-                    sess.update_suite(
-                        ssl.slot_id,
-                        lambda s: s.model_copy(
-                            update={
-                                "brief": s.brief.model_copy(
-                                    update={
-                                        "cases": [
-                                            *s.brief.cases,
-                                            rf.OperatingCase(
-                                                case_id="field_case",
-                                                label="Field Case",
-                                                sampled_temp_corners_c=[25.0],
-                                                conditions=[rf.OperatingCondition(condition_id="c_fld", label="Field", temp_c=25.0)],
-                                            ),
-                                        ],
-                                        "services": [
-                                            *s.brief.services,
-                                            rf.Service(
-                                                service_id="field_svc",
-                                                case_id="field_case",
-                                                label="Field Service",
-                                                required_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.0e9, f_max_hz=3.0e9)],
-                                                required_plane_id="p_ant",
-                                                ref_snr_db=0.0,
-                                            ),
-                                        ],
-                                    }
-                                )
-                            }
-                        ),
+                    # Add the second case and service through the post-wizard forms.
+                    user.find(kind=ui.tab, content="Brief").click()
+                    await user.should_see("Add Case", retries=10)
+                    _click_btn(user, "Add Case")
+                    await user.should_see("Add Operating Case", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Case ID").set_value("field_case")
+                    _click_btn(user, "Add Case")
+                    await asyncio.sleep(0.1)
+                    assert any(case.case_id == "field_case" for case in ssl.suite.brief.cases)
+
+                    _click_btn(user, "Add Service")
+                    await user.should_see("Add Required Service", retries=10)
+                    next(i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Service ID").set_value("field_svc")
+                    case_field = max(
+                        (field for field in user.find(kind=ui.select).elements
+                         if field.props.get("label") == "Case" and "field_case" in field.options),
+                        key=lambda field: field.id,
                     )
+                    case_field.set_value("field_case")
+                    next(i for i in user.find(kind=ui.number).elements if i.props.get("label") == "f_max (MHz)").set_value(3000)
+                    _click_btn(user, "Add Service")
+                    await asyncio.sleep(0.1)
+                    added = next(svc for svc in ssl.suite.brief.services if svc.service_id == "field_svc")
+                    assert added.case_id == "field_case"
+                    assert added.sample_grid is not None
+                    assert added.sample_grid.ranges == [rf.FreqGridRange(f_min_hz=2e9, f_max_hz=3e9, n_points=11)]
+
+                    # Exercise both range input formats through the editor.
+                    _click_btn_in_row(user, "New Service (field_svc)", "Edit Service")
+                    await user.should_see("Edit Service", retries=10)
+                    grid_field = next(
+                        field for field in user.find(kind=ui.textarea).elements
+                        if str(field.props.get("label", "")).startswith("Grid ranges (MHz")
+                    )
+                    grid_field.set_value("2000, 2500, 6 points\n2500, 3000, 100000000 Hz")
+                    _click_btn(user, "Save Service")
+                    await asyncio.sleep(0.1)
+                    edited = next(svc for svc in ssl.suite.brief.services if svc.service_id == "field_svc")
+                    assert edited.sample_grid is not None
+                    assert edited.sample_grid.ranges == [
+                        rf.FreqGridRange(f_min_hz=2e9, f_max_hz=2.5e9, n_points=6),
+                        rf.FreqGridRange(f_min_hz=2.5e9, f_max_hz=3e9, step_hz=100e6),
+                    ]
                     ssl.active_case_id = "field_case"
                     ssl.active_service_id = "field_svc"
                     user.find(kind=ui.tab, content="System").click()
@@ -896,7 +909,7 @@ def test_rt02_legacy_uncited_evidence_cannot_govern_until_citation_added(
                     assert "unverified_provenance" in html_out
 
                     # Edit via UI to add a traceable citation -> now governs and PASSES
-                    _click_btn(user, "Edit", index=0)
+                    _click_btn_in_row(user, "pe_legacy_uncited", "Edit")
                     await user.should_see("Save Power Entry", retries=10)
                     src_inp = next(
                         i for i in user.find(kind=ui.input).elements if i.props.get("label") == "Source Citation / Ref"
@@ -1418,7 +1431,7 @@ def test_brief_edit_preserves_requirement_scope_and_embedded_coherence_renders(
                     await user.should_see("BR Acceptance Suite", retries=25)
                     user.find(kind=ui.tab, content="Brief").click()
                     for original in (req, handoff):
-                        await user.should_see(original.requirement_id, retries=15)
+                        await user.should_see(f"{original.requirement_id}: {original.label}", retries=15)
                         _click_btn_in_row(user, original.requirement_id, "Edit")
                         edit_name = max(
                             (field for field in user.find(kind=ui.input).elements if field.props.get("label") == "Label"),
@@ -1443,3 +1456,40 @@ def test_brief_edit_preserves_requirement_scope_and_embedded_coherence_renders(
                         user.client.delete()
 
     asyncio.run(_run())
+
+
+def test_modeled_mds_example_produces_a_paired_trade(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run_example() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        from corede.ui import app as ui_app
+
+        session = WorkbenchSession()
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: session)
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(transport=httpx2.ASGITransport(core.app), base_url="http://test") as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    _click_btn(user, "New SystemSuite")
+                    _click_btn(user, "Load modeled MDS example")
+                    for step in ("Service Label", "Add Preset", "Resolved Input Summary"):
+                        _click_btn(user, "Next")
+                        await user.should_see(step, retries=15)
+                    await user.should_see("1550 MHz", retries=15)
+                    _click_btn(user, "Create & Evaluate Suite")
+                    await user.should_see("Export Reviewed Run JSON", retries=25)
+                    slot = session.active_suite_slot
+                    assert slot is not None and slot.last_record is not None
+                    assert [seam.seam_freq_hz for seam in slot.last_record.seam_summaries] == [1550e6]
+                    rows = {row.method: row for row in slot.last_record.governing_rows}
+                    assert rows["instantaneous_window"].status == rf.ComplianceStatus.UNEVALUATED
+                    assert rows["sampled_target"].status == rf.ComplianceStatus.PROVISIONAL_ESTIMATED
+                    trade = rf.compare_suites(slot.suite, rf.fork_system_suite(slot.suite))
+                    pairs = trade.sampled_comparisons[0].paired_points
+                    assert len(pairs) == 11 and all(point.available for point in pairs)
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(run_example())

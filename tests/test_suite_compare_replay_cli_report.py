@@ -203,7 +203,9 @@ def test_export_record_label_invariance_and_omitted_band_comparison(tmp_path: Pa
     assert rec_ren.suite_run_id == rec1.suite_run_id
     assert rec_ren.authoring_checkpoint != rec1.authoring_checkpoint
     loaded_rec1 = rf.load_suite_result_json(res_path)
+    assert loaded_rec1.frozen_brief == sa.brief
     html_from_saved = generate_suite_report(loaded_rec1)
+    assert "Full captured brief" in html_from_saved
     assert "Working Wideband Suite" in html_from_saved
     assert "Renamed After Export" not in html_from_saved
     assert rec1.suite_run_id[:16] in html1

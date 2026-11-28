@@ -78,6 +78,7 @@ class MemberEvalBundle:
     member_eval_ids: dict[float, str]
     samples: dict[tuple[float, float, Literal["MDS", "SFDR3"]], SamplePointEval]
     cascade_warnings: list[AuditWarning] = field(default_factory=list)
+    noise_source_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     effective_chain_digest: str | None = None
     open_reason: str | None = None
 
@@ -260,6 +261,8 @@ def _analyze_definition_origins(
                 has_unverified_legacy_nf = True
             elif b_nf.evidence_origin == "unknown":
                 has_unverified_legacy_nf = True
+            elif b_nf.evidence_origin in ("modeled", "engineering_judgment"):
+                has_estimated = True
 
     if chain.antenna is not None and chain.antenna.get_param_provenance("s_params").source == "estimated":
         has_estimated = True
@@ -483,6 +486,10 @@ def evaluate_member_exact_samples(
     samples = {}
     member_eval_ids: dict[float, str] = {}
     all_warnings: list[AuditWarning] = []
+    noise_source_diagnostics: list[dict[str, Any]] = []
+    active_stages = [stage for stage in chain.stages if not stage.bypassed]
+    preceding_stage = {stage.id: prev.name or prev.id for prev, stage in zip(active_stages, active_stages[1:])}
+    stage_labels = {stage.id: stage.name or stage.id for stage in active_stages}
 
     for tc in temp_corners_c:
         tc_f = float(tc)
@@ -504,6 +511,21 @@ def evaluate_member_exact_samples(
         eid = res.eval_identity.full_fingerprint if res.eval_identity is not None else ""
         member_eval_ids[tc_f] = eid
         all_warnings.extend(res.warnings)
+        for warning in res.warnings:
+            comparison = warning.details.get("nf_source_comparison")
+            if comparison is None:
+                continue
+            sample_index = comparison["sample_index"]
+            diagnostic = {
+                **{key: value for key, value in comparison.items() if key != "sample_index"},
+                "stage_id": warning.stage_id,
+                "stage_label": stage_labels.get(warning.stage_id, warning.stage_id),
+                "preceding_stage": preceding_stage.get(warning.stage_id),
+                "freq_hz": float(freqs_arr[sample_index]),
+                "temp_c": tc_f,
+            }
+            if diagnostic not in noise_source_diagnostics:
+                noise_source_diagnostics.append(diagnostic)
 
         gain_extrap = (
             np.asarray(res.gain_extrapolated_mask, dtype=bool)
@@ -612,4 +634,5 @@ def evaluate_member_exact_samples(
         member_eval_ids=member_eval_ids,
         samples=samples,
         cascade_warnings=all_warnings,
+        noise_source_diagnostics=noise_source_diagnostics,
     )

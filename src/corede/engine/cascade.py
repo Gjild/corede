@@ -552,6 +552,28 @@ def _interp_power_table_w(pairs: list[tuple[float, float]], freqs_hz: np.ndarray
     return np.maximum(np.interp(freqs_hz, fp, w_pts), 1e-30)
 
 
+def _nf_source_comparison(
+    freqs_hz: np.ndarray, gamma_s: np.ndarray, sample_index: int, z_ref_ohm: float,
+    expected_gamma: float, basis: str, evidence_span_hz: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Describe the same limiting sample that triggered an existing NF warning."""
+    presented = gamma_s.ravel()[sample_index]
+    if not np.isfinite(presented):
+        return {}
+    return {"nf_source_comparison": {
+        "sample_index": sample_index % freqs_hz.size,
+        "local_freq_hz": float(freqs_hz[sample_index % freqs_hz.size]),
+        "presented_gamma_real": float(presented.real),
+        "presented_gamma_imag": float(presented.imag),
+        "expected_gamma": float(expected_gamma),
+        "delta_gamma": float(abs(presented - expected_gamma)),
+        "z_ref_ohm": z_ref_ohm,
+        "tolerance": 0.05,
+        "basis": basis,
+        "evidence_span_hz": evidence_span_hz,
+    }}
+
+
 def _stage_noise_temp(
     stage: RFNode,
     freqs_hz: np.ndarray,
@@ -634,7 +656,8 @@ def _stage_noise_temp(
             gamma_meas = (float(src_z0) - z0_k) / (float(src_z0) + z0_k)
             delta_g = np.abs(gamma_s_k - gamma_meas)
             if np.any(delta_g > 0.05):
-                worst_idx = int(np.argmax(delta_g)) % freqs_hz.size
+                worst = int(np.argmax(delta_g))
+                worst_idx = worst % freqs_hz.size
                 warnings.append(
                     AuditWarning(
                         code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
@@ -649,11 +672,13 @@ def _stage_noise_temp(
                             "max_abs_gamma_delta": float(np.max(delta_g)),
                             "source_condition": "custom",
                             "source_impedance_ohm": float(src_z0),
+                            **_nf_source_comparison(freqs_hz, gamma_s_k, worst, z0_k, gamma_meas, "NF table", (nf_f_lo, nf_f_hi)),
                         },
                     )
                 )
         elif (src_cond is None or src_cond == "matched_50ohm") and np.any(np.abs(gamma_s_k) > 0.05):
-            worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
+            worst = int(np.argmax(np.abs(gamma_s_k)))
+            worst_idx = worst % freqs_hz.size
             warnings.append(
                 AuditWarning(
                     code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
@@ -664,7 +689,8 @@ def _stage_noise_temp(
                         f"Active stage '{stage.id}' bench NF table (50-Ohm matched source) evaluated under "
                         f"mismatched source |Gamma_S|={float(np.max(np.abs(gamma_s_k))):.3f} > 0.05."
                     ),
-                    details={"max_abs_gamma_s": float(np.max(np.abs(gamma_s_k))), "source_condition": src_cond or "matched_50ohm"},
+                    details={"max_abs_gamma_s": float(np.max(np.abs(gamma_s_k))), "source_condition": src_cond or "matched_50ohm",
+                             **_nf_source_comparison(freqs_hz, gamma_s_k, worst, z0_k, 0.0, "Matched NF table", (nf_f_lo, nf_f_hi))},
                 )
             )
         nf_base_db = _interp_nf_table_db(stage.nf_vs_freq_hz, freqs_hz)
@@ -739,7 +765,8 @@ def _stage_noise_temp(
             )
             t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
             if is_synthetic and np.any(np.abs(gamma_s_k) > 0.05):
-                worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
+                worst = int(np.argmax(np.abs(gamma_s_k)))
+                worst_idx = worst % freqs_hz.size
                 warnings.append(
                     AuditWarning(
                         code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
@@ -750,6 +777,7 @@ def _stage_noise_temp(
                             f"Active stage '{stage.id}' uses synthetic constant-NF noise block "
                             f"(Gamma_opt=0, Rn=0) under |Gamma_S|={float(np.max(np.abs(gamma_s_k))):.3f} > 0.05."
                         ),
+                        details=_nf_source_comparison(freqs_hz, gamma_s_k, worst, z0_k, 0.0, "Constant-NF Touchstone block", (float(raw_f[0]), float(raw_f[-1]))),
                     )
                 )
             return t_e, warnings
@@ -766,7 +794,8 @@ def _stage_noise_temp(
 
     # 4. Scalar 50-Ohm NF fallback
     if np.any(np.abs(gamma_s_k) > 0.05):
-        worst_idx = int(np.argmax(np.abs(gamma_s_k))) % freqs_hz.size
+        worst = int(np.argmax(np.abs(gamma_s_k)))
+        worst_idx = worst % freqs_hz.size
         warnings.append(
             AuditWarning(
                 code="ACTIVE_MISMATCH_NF_UNCERTAINTY",
@@ -777,7 +806,8 @@ def _stage_noise_temp(
                     f"Active stage '{stage.id}' uses scalar 50-Ohm NF under mismatched "
                     f"source |Gamma_S|={float(np.max(np.abs(gamma_s_k))):.3f} > 0.05."
                 ),
-                details={"max_abs_gamma_s": float(np.max(np.abs(gamma_s_k)))},
+                details={"max_abs_gamma_s": float(np.max(np.abs(gamma_s_k))),
+                         **_nf_source_comparison(freqs_hz, gamma_s_k, worst, z0_k, 0.0, "Matched scalar NF")},
             )
         )
 

@@ -137,6 +137,51 @@ def test_allocation_gap_subgrid_gap_and_missing_assignment() -> None:
     assert next(r for r in rec_unass.governing_rows if r.method == "allocated_centers").status == rf.ComplianceStatus.UNEVALUATED
 
 
+def test_sampled_findings_keep_between_grid_gaps_and_admissible_extrema() -> None:
+    from corede.render.suite_report import generate_suite_report
+
+    target = rf.SampledTargetRequirement(
+        requirement_id="full", label="Full MDS", service_id="s1", metric="MDS", limit=-100, admit_estimated=True,
+    )
+    suite = _base_two_rx_suite(
+        allocs=[
+            rf.Allocation(allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a",
+                          eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=140e6)], priority=1),
+            rf.Allocation(allocation_id="a2", service_id="s1", instance_id="inst_b", interface_id="if_b",
+                          eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=150e6, f_max_hz=200e6)], priority=1),
+        ],
+        reqs=[
+            target,
+            target.model_copy(update={"requirement_id": "lower", "scope_intervals_hz": [
+                rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=140e6),
+            ]}),
+            target.model_copy(update={"requirement_id": "clipped", "scope_intervals_hz": [
+                rf.FreqIntervalHz(f_min_hz=144e6, f_max_hz=200e6),
+            ]}),
+            target.model_copy(update={"requirement_id": "violating", "limit": -150.0}),
+        ],
+    )
+    service = suite.brief.services[0].model_copy(update={
+        "sample_grid": rf.SampleGridSpec(explicit_freqs_hz=[100e6, 140e6, 150e6, 200e6]),
+    })
+    suite = suite.model_copy(update={"brief": suite.brief.model_copy(update={"services": [service]})})
+    record = rf.evaluate_suite(suite)
+    rows = {row.row_id: row for row in record.governing_rows}
+    assert rows["full"].status == rf.ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE
+    assert rows["full"].value is not None
+    assert not rows["full"].details["inadmissible_pairs"]
+    gap, = rows["full"].details["routing_gaps"]
+    assert (gap["f_lo_hz"], gap["f_hi_hz"], gap["include_lo"], gap["include_hi"]) == (140e6, 150e6, False, False)
+    assert [(span["f_lo_hz"], span["f_hi_hz"], span["instance_id"])
+            for span in rows["full"].details["routed_spans"]] == [(100e6, 140e6, "inst_a"), (150e6, 200e6, "inst_b")]
+    assert "routing_gaps" not in rows["lower"].details
+    clipped, = rows["clipped"].details["routing_gaps"]
+    assert (clipped["f_lo_hz"], clipped["include_lo"], clipped["include_hi"]) == (144e6, True, False)
+    assert rows["violating"].status == rf.ComplianceStatus.FAIL
+    assert rows["violating"].details["routing_gaps"] == [gap]
+    assert "Uncovered · (140, 150) MHz" in generate_suite_report(record)
+
+
 def test_selector_availability_exact_endpoint_and_one_acquisition_one_path() -> None:
     """Selector availability, priority tie rejection, exact endpoint ownership, and single-path selection."""
     # Unresolved higher-priority opens ownership; unavailable higher-priority lets lower-priority win
@@ -295,6 +340,14 @@ def test_simultaneous_tuner_assignment_and_joint_acquisition() -> None:
     )
     assert next(r for r in rf.evaluate_suite(s_ok).governing_rows if r.method == "joint_acquisition").status == rf.ComplianceStatus.PASS
 
+    rerouted = s_conf.model_copy(update={"verification_inputs": s_ok.verification_inputs})
+    preview = rf.preview_routing_edit(s_ok, rerouted, service_ids=["s2"])
+    assert preview.tuner_assignments["c1"]["route_scope_changed"]
+    assert "conflict" in preview.tuner_assignments["c1"]["reason"]
+    joint = next(r for r in rf.evaluate_suite(rerouted).governing_rows if r.method == "joint_acquisition")
+    assert joint.status == rf.ComplianceStatus.UNEVALUATED
+    assert "same tuner" in joint.reason
+
 
 def test_window_support_intervals_exclusions_and_conflicts() -> None:
     """Centered 20 MHz window on [85, 162] & [144, 220] supports <= 152 & >= 154; 153 fails if exhaustive."""
@@ -391,6 +444,36 @@ def test_window_support_intervals_exclusions_and_conflicts() -> None:
         base.model_copy(update={"verification_inputs": rf.VerificationInputs(window_observations=[*obs_pos, obs_excl])})
     )
     assert next(r for r in rec_fail.governing_rows if r.method == "instantaneous_window").status == rf.ComplianceStatus.FAIL
+
+    verified_point = obs_excl.model_copy(update={
+        "observation_id": "wo_single",
+        "support_mode": "verified_centers",
+        "observed_window_hz": 20e6,
+    })
+    dispute = rf.evaluate_suite(base.model_copy(update={
+        "verification_inputs": rf.VerificationInputs(window_observations=[*obs_pos, obs_excl, verified_point]),
+    }))
+    window = next(row for row in dispute.governing_rows if row.method == "instantaneous_window")
+    assert window.status == rf.ComplianceStatus.UNEVALUATED
+    assert window.details["per_condition"]["d1"]["disputed"] == [(153e6, 153e6)]
+
+    from corede.render import plot_suite_coverage_layers
+
+    fig = plot_suite_coverage_layers(dispute, "s1")
+    assert any(trace.name == "Window Disputed" and tuple(trace.x) == (153.0,) for trace in fig.data)
+    assert not any("No centered instantaneous window" in annotation.text for annotation in fig.layout.annotations)
+
+    exhaustive = obs_pos[0].model_copy(update={
+        "observation_id": "wo_exhaustive", "support_mode": "exhaustive_support_bound",
+    })
+    bound_record = rf.evaluate_suite(base.model_copy(update={
+        "verification_inputs": rf.VerificationInputs(window_observations=[obs_pos[0], exhaustive]),
+    }))
+    bound_row = next(row for row in bound_record.governing_rows if row.method == "instantaneous_window")
+    bound = bound_row.details["per_condition"]["d1"]
+    assert bound["supported"] == [(100e6, 152e6)]
+    assert not bound["disputed"]
+    assert bound["excluded"][0][0] > 152e6
 
 
 def test_review_p1_2_p1_4_p2_1_regressions() -> None:

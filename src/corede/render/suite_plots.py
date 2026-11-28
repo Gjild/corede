@@ -10,6 +10,7 @@ from typing import Literal
 import plotly.graph_objects as go
 
 from corede.engine.suite_eval import SuiteEvaluationRecord, SuiteRoutingSummary
+from corede.render.suite_presentation import WINDOW_BUCKETS, frequency_mhz, nominal_power_subtotal_label, window_conditions
 
 
 def _has_routing_break_between(rt: SuiteRoutingSummary | None, f_lo: float, f_hi: float) -> bool:
@@ -325,6 +326,16 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                     hoverinfo="x+y+text",
                 )
             )
+        if any(p.nominal_subtotal_w is not None for p in record.power_summaries):
+            fig.add_trace(go.Scatter(
+                name="Incomplete Nominal Subtotal (W)",
+                x=labels,
+                y=[p.nominal_subtotal_w for p in record.power_summaries],
+                mode="markers",
+                marker={"symbol": "diamond-open", "size": 11, "color": "#7c3aed"},
+                text=[nominal_power_subtotal_label(p, record.instance_labels) for p in record.power_summaries],
+                hoverinfo="x+text",
+            ))
         fig.add_trace(
             go.Scatter(
                 name="Limit (W)",
@@ -380,7 +391,19 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
         return fig
 
     # Track 3 (top, y=3): Allocated Centers
-    for idx, sp in enumerate(rt.selected_spans):
+    path_colors: dict[tuple[str, str], str] = {}
+    palette = ("#2563eb", "#0f766e", "#9333ea", "#be123c", "#0369a1")
+    for sp in rt.selected_spans:
+        iid, ifid = sp["instance_id"], sp["interface_id"]
+        path = (iid, ifid)
+        first_span = path not in path_colors
+        color = path_colors.setdefault(path, palette[len(path_colors) % len(palette)])
+        path_label = f"{record.instance_labels.get(iid, iid)} / {record.interface_labels.get(ifid, ifid)}"
+        if list(record.instance_labels.values()).count(record.instance_labels.get(iid, iid)) > 1:
+            path_label += f" ({iid})"
+        if list(record.interface_labels.values()).count(record.interface_labels.get(ifid, ifid)) > 1:
+            path_label += f" · {ifid}"
+
         lo_m = float(sp["f_lo_hz"]) / 1e6
         hi_m = float(sp["f_hi_hz"]) / 1e6
         lo_b = "[" if sp.get("include_lo", True) else "("
@@ -390,11 +413,15 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
                 x=[lo_m, hi_m],
                 y=[3.0, 3.0],
                 mode="lines+markers",
-                name=f"Allocated: {sp['instance_id']}/{sp['interface_id']}" if idx == 0 else None,
-                showlegend=(idx == 0),
-                legendgroup="alloc",
-                line={"color": "#2563eb", "width": 8},
-                marker={"symbol": "square", "size": 7, "color": "#1d4ed8"},
+                name=f"Allocated: {path_label}",
+                showlegend=first_span,
+                legendgroup=f"alloc_{iid}/{ifid}",
+                line={"color": color, "width": 8},
+                marker={
+                    "symbol": ["circle" if sp.get(key, True) else "circle-open" for key in ("include_lo", "include_hi")],
+                    "size": 7,
+                    "color": color,
+                },
                 text=[
                     f"{sp['instance_id']}/{sp['interface_id']} {lo_b}{lo_m:.3f}–{hi_m:.3f}{hi_b} MHz",
                     f"{sp['instance_id']}/{sp['interface_id']} {lo_b}{lo_m:.3f}–{hi_m:.3f}{hi_b} MHz",
@@ -459,50 +486,58 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
         (r for r in all_rows if r.method == "instantaneous_window" and r.service_id == service_id),
         None,
     )
-    if win_row is not None and isinstance(win_row.details.get("conditions"), dict):
-        shown_sup = False
-        shown_exc = False
-        shown_pen = False
-        for cid, cdet in win_row.details["conditions"].items():
-            for bucket, y_off, col, lbl, flag_name in (
-                ("supported", 0.08, "#16a34a", "Window Supported", "sup"),
-                ("excluded", -0.08, "#dc2626", "Window Excluded", "exc"),
-                ("pending", 0.0, "#f59e0b", "Window Pending", "pen"),
-            ):
-                for lo_hz, hi_hz in cdet.get(bucket, []):
-                    lo_m, hi_m = float(lo_hz) / 1e6, float(hi_hz) / 1e6
-                    show_leg = (
-                        (flag_name == "sup" and not shown_sup)
-                        or (flag_name == "exc" and not shown_exc)
-                        or (flag_name == "pen" and not shown_pen)
-                    )
-                    if flag_name == "sup":
-                        shown_sup = True
-                    elif flag_name == "exc":
-                        shown_exc = True
-                    else:
-                        shown_pen = True
-                    fig.add_trace(
-                        go.Scatter(
-                            x=[lo_m, hi_m] if lo_m < hi_m else [lo_m],
-                            y=[2.0 + y_off, 2.0 + y_off] if lo_m < hi_m else [2.0 + y_off],
-                            mode="lines+markers" if lo_m < hi_m else "markers",
-                            name=lbl if show_leg else None,
-                            showlegend=show_leg,
-                            legendgroup=f"win_{bucket}",
-                            line={"color": col, "width": 7},
-                            marker={"size": 6, "color": col},
-                            text=[f"{lbl} ({cid}): {lo_m:.3f}–{hi_m:.3f} MHz"] * (2 if lo_m < hi_m else 1),
-                            hoverinfo="x+text",
-                        )
-                    )
-    else:
+    conditions = window_conditions(win_row) if win_row is not None else {}
+    case = next((c for c in record.frozen_brief.cases if c.case_id == rt.case_id), None) if record.frozen_brief else None
+    condition_labels = {c.condition_id: c.label for c in case.conditions} if case else {}
+    shown: set[str] = set()
+    for cid, coverage in conditions.items():
+        for index, (bucket, label, color) in enumerate(WINDOW_BUCKETS):
+            track = 2.0 + (index - 1.5) * 0.09
+            path_rows = [
+                (segment, path["instance_id"], path["interface_id"])
+                for path in coverage.get("paths", []) for segment in path["segments"]
+                if segment["status"] == bucket
+            ] if "paths" in coverage else [
+                ({"f_lo_hz": lo, "f_hi_hz": hi, "include_lo": True, "include_hi": True}, None, None)
+                for lo, hi in coverage.get(bucket, [])
+            ]
+            for segment, instance_id, interface_id in path_rows:
+                lo_hz, hi_hz = segment["f_lo_hz"], segment["f_hi_hz"]
+                single = lo_hz == hi_hz
+                coordinates = [lo_hz / 1e6] if single else [lo_hz / 1e6, hi_hz / 1e6]
+                name = f"Window {label}"
+                start = "[" if segment["include_lo"] else "("
+                end = "]" if segment["include_hi"] else ")"
+                scope = f"{frequency_mhz(lo_hz)} MHz point" if single else (
+                    f"{start}{frequency_mhz(lo_hz)}, {frequency_mhz(hi_hz)}{end} MHz"
+                )
+                path_name = (
+                    f" · {record.instance_labels.get(instance_id, instance_id)} / "
+                    f"{record.interface_labels.get(interface_id, interface_id)}" if instance_id else ""
+                )
+                fig.add_trace(go.Scatter(
+                    x=coordinates,
+                    y=[track] * len(coordinates),
+                    mode="markers" if single else "lines+markers",
+                    name=name,
+                    showlegend=bucket not in shown,
+                    legendgroup=f"win_{bucket}",
+                    line={"color": color, "width": 6},
+                    marker={
+                        "size": 7, "color": color, "symbol": "diamond" if single else [
+                            "circle" if segment[key] else "circle-open" for key in ("include_lo", "include_hi")
+                        ],
+                    },
+                    text=[f"{name} · {condition_labels.get(cid, cid)}{path_name} · {scope}"] * len(coordinates),
+                    hoverinfo="text",
+                ))
+                shown.add(bucket)
+    if not shown:
         fig.add_annotation(
-            x=sum(x[0] + x[1] for x in rt.normalized_union_hz) / (2e6 * max(1, len(rt.normalized_union_hz)))
-            if rt.normalized_union_hz
-            else 0.0,
+            x=sum(x[0] + x[1] for x in rt.normalized_union_hz) / (2e6 * len(rt.normalized_union_hz))
+            if rt.normalized_union_hz else 0.0,
             y=2.0,
-            text="No centered instantaneous window configured",
+            text=win_row.reason if win_row is not None else "No centered instantaneous window configured",
             showarrow=False,
             font={"size": 11, "color": "#64748b"},
         )
@@ -538,8 +573,9 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
             )
         )
 
+    service_label = next((svc.label for svc in record.frozen_brief.services if svc.service_id == service_id), service_id) if record.frozen_brief else service_id
     fig.update_layout(
-        title=f"{service_id} — Aligned 3-Layer Frequency Coverage",
+        title=f"{service_label} — Frequency Coverage",
         xaxis_title="Frequency (MHz)",
         yaxis={
             "tickvals": [1.0, 2.0, 3.0],

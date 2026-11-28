@@ -5,29 +5,29 @@ Zero RF physics math: delegates strictly to ``WorkbenchSession`` and ``corede.re
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable
 import json
 from typing import Any
 
 from nicegui import ui
 
-from corede.engine import ComplianceStatus, SuitePowerScopeSummary, reduce_suite_statuses
+from corede.engine import ComplianceStatus, StaticHandoffRequirement, SuitePowerScopeSummary, reduce_suite_statuses
+from corede.engine.suite_eval import chassis_power_next_action
 from corede.render import (
     plot_empty_state,
     plot_suite_chassis_power,
     plot_suite_sampled_metric,
     render_suite_svg,
 )
+from corede.render.suite_presentation import (
+    WINDOW_BUCKETS, frequency_mhz, governing_open_count, noise_source_diagnostic_lines, nominal_power_subtotal_label,
+    route_reason_label, route_span_label, suite_path_label,
+    suite_seam_label, suite_status_label, window_conditions, window_interval_label,
+)
+from corede.ui.suite_route_ui import route_control_anchor
 from corede.ui.suite_evidence import build_suite_evidence_panel
 from corede.ui.toolbar import WorkbenchUIContext
-
-_STATUS_LABELS = {
-    ComplianceStatus.UNEVALUATED: "Open",
-    ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH: "Open · scope mismatch",
-    ComplianceStatus.PROVISIONAL_EXTRAPOLATED: "Provisional · extrapolated",
-    ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE: "Provisional · partial coverage",
-    ComplianceStatus.PROVISIONAL_ESTIMATED: "Provisional · estimated",
-}
 
 _SEVERITY_ORDER: dict[ComplianceStatus, int] = {
     ComplianceStatus.INVALID: 0,
@@ -56,7 +56,10 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
     """Build the Evaluate workspace with incremental refresh islands and return its refresh callable."""
     session = ctx.session
     ui_state_by_slot: dict[str, dict[str, Any]] = {}
-    plot_refs: dict[str, Any] = {"sampled": None, "power": None, "context": None}
+    plot_refs: dict[str, Any] = {"sampled": None, "power": None, "sampled_text": None, "power_text": None}
+    shell_context: tuple[str, str | None, str | None] | None = None
+    shell_pending = False
+    refresh_results: Callable[[], None] | None = None
 
     def _get_state(slot_id: str) -> dict[str, Any]:
         st = ui_state_by_slot.get(slot_id)
@@ -76,11 +79,15 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
 
     @ui.refreshable
     def suite_empty_or_shell() -> None:
+        nonlocal shell_context, shell_pending, refresh_results
+        shell_pending = False
         s_slot = session.active_suite_slot
+        shell_context = (s_slot.slot_id, s_slot.active_case_id, s_slot.active_service_id) if s_slot else None
+        ctx.suite_status_refreshers.clear()
+        refresh_results = None
         if s_slot is None:
             plot_refs["sampled"] = None
             plot_refs["power"] = None
-            plot_refs["context"] = None
             ui.label("No SystemSuite open. Use New SystemSuite, Open File, or Workspace Files.").classes(
                 "text-sm text-slate-500 p-4"
             )
@@ -123,18 +130,14 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         if rec is not None:
                             color_map = {"PASS": "positive", "FAIL": "negative", "INVALID": "negative"}
                             ui.badge(
-                                rec.overall_status.value,
+                                suite_status_label(rec.overall_status),
                                 color=color_map.get(rec.overall_status.value, "warning"),
                             ).props("dense")
                             counts = {
                                 "fail": sum(
                                     1 for r in rec.governing_rows if r.status in (ComplianceStatus.FAIL, ComplianceStatus.INVALID)
                                 ),
-                                "open": sum(
-                                    1
-                                    for r in rec.governing_rows
-                                    if r.status in (ComplianceStatus.UNEVALUATED, ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH)
-                                ),
+                                "open": governing_open_count(rec),
                                 "prov": sum(
                                     1
                                     for r in rec.governing_rows
@@ -147,9 +150,9 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 ),
                                 "pass": sum(1 for r in rec.governing_rows if r.status == ComplianceStatus.PASS),
                             }
-                            ui.label(
-                                f"{counts['fail']} failed · {counts['open']} open · {counts['prov']} provisional · {counts['pass']} passed"
-                            ).classes("text-[11px] text-slate-600")
+                            if counts["open"]:
+                                ui.badge(f"Open obligations · {counts['open']}", color="warning").props("dense outline")
+                            ui.label(f"{counts['fail']} failed · {counts['prov']} provisional · {counts['pass']} passed").classes("text-xs text-slate-600")
                             ui.label(f"Run: {rec.suite_run_id[:12]}").classes("text-xs font-mono text-slate-600")
 
                             j_lbl = "Export Stale Run JSON" if exp_ctx.is_stale else "Export Reviewed Run JSON"
@@ -189,8 +192,10 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             cur_st = _get_state(cur_slot.slot_id)
             active_cid = cur_slot.active_case_id
             selected_case = cur_st["case_filter"] == "selected" and active_cid is not None
-            case_names = {c.case_id: c.label for c in cur_slot.suite.brief.cases}
-            service_names = {svc.service_id: svc.label for svc in cur_slot.suite.brief.services}
+            brief = rec.frozen_brief or cur_slot.suite.brief
+            case_names = {c.case_id: c.label for c in brief.cases}
+            service_names = {svc.service_id: svc.label for svc in brief.services}
+            plane_names = {plane.plane_id: plane.label for plane in brief.physical_planes}
 
             with ui.card().classes("w-full p-3"):
                 with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-1"):
@@ -266,6 +271,8 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 "status": status, "case_id": active_cid, "value": value,
                                 "signed_margin": representative.limit_w - value if value is not None else None,
                                 "reason": representative.reason,
+                                "limiting_condition_id": representative.condition_id,
+                                "evidence_refs": sorted({ref for scope in scopes for ref in scope.evidence_refs}),
                                 "qualification": {
                                     ComplianceStatus.PASS: "supported", ComplianceStatus.FAIL: "supported",
                                     ComplianceStatus.PROVISIONAL_ESTIMATED: "assumption_qualified",
@@ -295,6 +302,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     if col["name"] not in ("scope_label", "status", "details"):
                         col.update(classes="suite-findings-extra", headerClasses="suite-findings-extra")
                 rows_data = []
+                owner_labels = {**rec.instance_labels, **{item.resource_id: item.label for item in cur_slot.suite.resources}}
                 for r in sorted_rows:
                     val_str = f"{r.value:.4g} {r.unit or ''}".strip() if r.value is not None else "n/a"
                     if r.method == "chassis_power" and r.value is not None:
@@ -303,18 +311,27 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             val_str += " (lower subtotal)"
                         elif vk == "nominal_estimate":
                             val_str += " (nominal est.)"
+                    notes = [r.reason]
+                    notes.extend(f"{gap['status'].capitalize()} · {route_span_label(gap)}" for gap in r.details.get("routing_gaps", []))
+                    if r.method == "chassis_power":
+                        notes.extend(
+                            f"{case_names.get(scope.case_id, scope.case_id)} / {scope.condition_id} · {subtotal}"
+                            for scope in scopes_by_requirement[r.parent_requirement_id]
+                            if (subtotal := nominal_power_subtotal_label(scope, owner_labels))
+                            and scope.nominal_subtotal_w > scope.limit_w
+                        )
                     rows_data.append(
                         {
                             "row_id": r.row_id,
-                            "scope_label": f"{r.scope_label} [{r.row_id}]",
+                            "scope_label": r.scope_label,
                             "case_svc": " / ".join(x for x in (
-                                case_names.get(r.case_id, r.case_id), service_names.get(r.service_id, r.service_id), r.plane_id
+                                case_names.get(r.case_id, r.case_id), service_names.get(r.service_id, r.service_id), plane_names.get(r.plane_id, r.plane_id)
                             ) if x) or "—",
-                            "status": _STATUS_LABELS.get(r.status, r.status.value.replace("_", " ").capitalize()),
+                            "status": suite_status_label(r.status),
                             "value": val_str,
                             "limit": f"{r.limit:.4g} {r.unit or ''}".strip() if r.limit is not None else "n/a",
                             "margin": f"{r.signed_margin:+.4g}" if r.signed_margin is not None else "n/a",
-                            "reason": r.reason,
+                            "reason": " · ".join(notes),
                         }
                     )
                 tbl = ui.table(
@@ -333,10 +350,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     cur_st["selected_row_id"] = row_id
                     suite_findings_panel.refresh()
                     if move_focus:
-                        ui.run_javascript("""
-                            requestAnimationFrame(() => requestAnimationFrame(() =>
-                                document.getElementById('suite-finding-inspector')?.focus()))
-                        """)
+                        ui.run_javascript("window.__coredeFocusSuite('suite-finding-inspector')")
 
                 tbl.on("findingDetails", lambda e: _choose_finding(str(e.args), move_focus=True))
                 tbl.on(
@@ -351,10 +365,37 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 sel_rid = cur_st.get("selected_row_id")
                 sel_row = next((r for r in sorted_rows if r.row_id == sel_rid), sorted_rows[0] if sorted_rows else None)
                 if sel_row is not None:
+                    routing = rec.routing_by_service.get(sel_row.service_id)
+                    routing_gaps = sel_row.details.get("routing_gaps", [])
+                    route_labels = {**rec.instance_labels, **rec.interface_labels,
+                                    **{r.resource_id: r.label for r in cur_slot.suite.resources}}
+                    route_anchor = "suite-routes"
+                    unmapped = sel_row.details.get("plane_unmapped_instances") or []
+                    if unmapped:
+                        route_anchor = "suite-plane-mapping"
+                        if routing:
+                            interface_id = next((span["interface_id"] for span in routing.selected_spans
+                                                 if span["instance_id"] in unmapped), None)
+                            if interface_id:
+                                route_anchor = route_control_anchor("plane", interface_id)
+                    elif routing:
+                        for span in routing_gaps or (*routing.uncovered_spans, *routing.unresolved_spans):
+                            reason = span.get("reason") or ""
+                            kind, _, object_id = reason.split("; ", 1)[0].partition(":")
+                            control = {
+                                "interface_unavailable": "interface_availability",
+                                "unresolved_interface_availability": "interface_availability",
+                                "instance_off": "instance_modes", "instance_standby": "instance_modes",
+                                "missing_instance_mode": "instance_modes",
+                                "driver_inactive": "resource_modes", "missing_driver_mode": "resource_modes",
+                            }.get(kind)
+                            if control and object_id:
+                                route_anchor = route_control_anchor(control, object_id)
+                                break
                     with ui.card().classes("w-full p-2.5 mt-2 bg-slate-50 border border-slate-200"):
                         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                            ui.label(f"Finding Details: {sel_row.scope_label} ({sel_row.row_id})").props(
-                                'id=suite-finding-inspector tabindex=-1 role=heading aria-level=3'
+                            ui.label(f"Finding Details: {sel_row.scope_label}").tooltip(sel_row.row_id).props(
+                                'data-suite-anchor=suite-finding-inspector tabindex=-1 role=heading aria-level=3'
                             ).classes("text-xs font-bold text-slate-900 focus-visible:outline focus-visible:outline-indigo-700")
                             with ui.row().classes("gap-1.5 flex-wrap"):
                                 instances = {i.instance_id: i for i in cur_slot.suite.instances}
@@ -367,40 +408,143 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                             sel_row.limiting_temp_c, None,
                                         ),
                                     ).props("outline dense size=sm no-caps")
-                                if sel_row.method in ("allocated_centers", "tuner_assignment", "joint_acquisition", "static_handoff") or sel_row.details.get("plane_unmapped_instances"):
+                                if sel_row.method in ("allocated_centers", "tuner_assignment", "joint_acquisition", "static_handoff") or unmapped or routing_gaps:
                                     ui.button(
                                         "Inspect routing and configuration", icon="alt_route",
                                         on_click=lambda: ctx.on_focus_suite_object("system", {
                                             "case_id": sel_row.case_id, "service_id": sel_row.service_id,
-                                            "anchor": "suite-routes",
+                                            "anchor": route_anchor, "finding_id": sel_row.row_id,
+                                            "finding_label": sel_row.scope_label, "baseline_record": rec,
                                         }),
                                     ).props("outline dense size=sm no-caps")
-                                for methods, label, anchor in (
-                                    (("chassis_power",), "Review chassis power evidence", "suite-power-evidence"),
-                                    (("instantaneous_window", "static_handoff"), "Review window observations", "suite-window-evidence"),
-                                    (("joint_acquisition",), "Review joint declarations", "suite-joint-evidence"),
-                                ):
-                                    if sel_row.method in methods:
-                                        ui.button(
-                                            label, icon="fact_check",
-                                            on_click=lambda section=anchor: ui.run_javascript(
-                                                f"document.getElementById({json.dumps(section)})?.scrollIntoView({{block:'start'}})"
-                                            ),
-                                        ).props("outline dense size=sm no-caps")
+                                requirement = next((
+                                    req for req in brief.requirements if req.requirement_id == sel_row.parent_requirement_id
+                                ), None)
+                                window_check = sel_row.method == "instantaneous_window" or (
+                                    isinstance(requirement, StaticHandoffRequirement) and requirement.check_kind == "window"
+                                )
+                                evidence_actions = {
+                                    "chassis_power": ("Review chassis power evidence", "suite-power-evidence"),
+                                    "joint_acquisition": ("Review joint declarations", "suite-joint-evidence"),
+                                }
+                                action = ("Review window observations", "suite-window-evidence") if window_check else evidence_actions.get(sel_row.method)
+                                if action:
+                                    label, anchor = action
+                                    ui.button(
+                                        label, icon="fact_check",
+                                        on_click=lambda section=anchor: ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(section)})"),
+                                    ).props("outline dense size=sm no-caps")
+                                    ui.button(
+                                        "Add evidence for this finding", icon="add",
+                                        on_click=lambda row=sel_row: open_evidence(row),
+                                    ).props("outline dense size=sm no-caps color=primary")
                                 if sel_row.method == "external_obligation":
                                     ui.button(
                                         "Review brief obligation",
-                                        on_click=lambda: ctx.on_focus_suite_object("brief", {"anchor": "suite-brief-requirements"}),
+                                        on_click=lambda: ctx.on_focus_suite_object("brief", {
+                                            "anchor": route_control_anchor("requirement", sel_row.parent_requirement_id),
+                                            "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                        }),
                                     ).props("outline dense size=sm no-caps")
 
                         def _open_receiver(definition_id: str, instance_id: str, freq_hz: float | None,
-                                           temp_c: float | None, stage_id: str | None) -> None:
+                                           temp_c: float | None, stage_id: str | None,
+                                           *, interface_id: str | None = None, diagnostic: dict[str, Any] | None = None) -> None:
                             ctx.on_focus_suite_object("receivers", {
                                 "definition_id": definition_id, "instance_id": instance_id,
+                                "interface_id": interface_id or sel_row.interface_id,
                                 "case_id": sel_row.case_id, "service_id": sel_row.service_id,
                                 "freq_hz": freq_hz, "temp_c": temp_c, "stage_id": stage_id,
+                                "finding_id": sel_row.row_id, "finding_label": sel_row.scope_label,
+                                "baseline_record": rec, "noise_source_diagnostic": diagnostic,
                             })
 
+                        context = next(item for item in rows_data if item["row_id"] == sel_row.row_id)
+                        ui.label(context["case_svc"]).classes("text-xs text-slate-700")
+                        ui.label(
+                            f"{context['status']} · Value {context['value']} · Limit {context['limit']} · Margin {context['margin']}"
+                        ).classes("text-xs font-semibold")
+                        ui.label(sel_row.reason).classes("text-xs text-slate-800")
+                        refinement = ctx.suite_finding_returns.get(cur_slot.slot_id, {})
+                        baseline = refinement.get("baseline_record")
+                        if baseline is not None and refinement.get("finding_id") == sel_row.row_id:
+                            previous = next((row for row in (
+                                *baseline.governing_rows, *baseline.diagnostic_rows, *baseline.exploratory_rows,
+                            ) if row.row_id == sel_row.row_id), None)
+                            if cur_slot.result_stale:
+                                ui.label("Showing the previous finding while the edited suite awaits a current evaluation.").classes("text-xs text-amber-900")
+                            elif previous is not None and baseline.authoring_checkpoint != rec.authoring_checkpoint:
+                                was = suite_status_label(previous.status)
+                                prior_value = f" ({previous.value:.4g} {previous.unit or ''})" if previous.value is not None else ""
+                                ui.label(
+                                    f"Since opening for refinement · {was}{prior_value} → {context['status']} · {context['value']}"
+                                ).classes("text-xs font-semibold text-indigo-900")
+                                if previous.reason != sel_row.reason:
+                                    ui.label(f"Previous reason · {previous.reason}").classes("text-xs text-slate-600")
+                                previously_fresh = {item['id'] for item in baseline.observation_ledger if item.get('freshness') == 'fresh'}
+                                reopened = [item['id'] for item in rec.observation_ledger
+                                            if item.get('freshness') == 'stale' and item['id'] in previously_fresh
+                                            and item.get('case_id') in (None, sel_row.case_id)]
+                                if reopened:
+                                    ui.label(f"Evidence now stale · {', '.join(reopened)}").classes("text-xs text-amber-900")
+                        for gap in routing_gaps:
+                            ui.label(
+                                f"{gap['status'].capitalize()} · {route_span_label(gap)} · {route_reason_label(gap.get('reason'), route_labels)}"
+                            ).classes("text-xs text-amber-900")
+                        if routed := sel_row.details.get("routed_spans"):
+                            ui.label("Allocated portions of required scope").classes("text-xs font-semibold")
+                            for span in routed:
+                                path = suite_path_label(rec, span["instance_id"], span["interface_id"])
+                                ui.label(f"{route_span_label(span)} · {path}").classes("text-xs")
+                        if routing and sel_row.method in ("allocated_centers", "static_handoff"):
+                            for title, spans in (("Uncovered", routing.uncovered_spans), ("Unresolved", routing.unresolved_spans)):
+                                for span in spans:
+                                    ui.label(f"{title} · {route_span_label(span)} · {route_reason_label(span.get('reason'), route_labels)}").classes("text-xs")
+                            if sel_row.method == "static_handoff":
+                                for seam in rec.seam_summaries:
+                                    if seam.requirement_id == sel_row.parent_requirement_id:
+                                        ui.label(f"{suite_seam_label(rec, seam.model_dump())} · {suite_status_label(seam.status)} · {seam.reason}").classes("text-xs")
+                            elif routing.seams:
+                                for seam in routing.seams:
+                                    ui.label(f"Crossover · {suite_seam_label(rec, seam)}").classes("text-xs")
+                        if sel_row.evidence_refs:
+                            refs = {item.get("id"): item for item in rec.observation_ledger}
+                            for reference in sel_row.evidence_refs:
+                                entry = refs.get(reference)
+                                if entry is None:
+                                    ui.label(f"Evidence · {reference}").classes("text-xs")
+                                    continue
+                                with ui.row().classes("items-center gap-1"):
+                                    origin = entry["origin"].replace("_", " ")
+                                    ui.label(f"Evidence · {origin} · {entry['source_ref'] or reference}").classes("text-xs")
+                                    anchor = route_control_anchor("evidence", reference)
+                                    ui.button(
+                                        f"Inspect evidence {reference}",
+                                        on_click=lambda target=anchor: ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(target)})"),
+                                    ).props("flat dense no-caps size=sm")
+                        case = next((item for item in brief.cases if item.case_id == sel_row.case_id), None)
+                        condition_names = {condition.condition_id: condition.label for condition in case.conditions} if case else {}
+                        for condition_id, coverage in window_conditions(sel_row).items():
+                            ui.label(condition_names.get(condition_id, condition_id)).classes("text-xs font-semibold")
+                            path_scopes = coverage.get("paths", [])
+                            if path_scopes:
+                                for path in path_scopes:
+                                    iid, ifid = path["instance_id"], path["interface_id"]
+                                    ui.label(
+                                        f"{rec.instance_labels.get(iid, iid)} / {rec.interface_labels.get(ifid, ifid)}"
+                                    ).classes("text-xs text-slate-700")
+                                    for status, label, _ in WINDOW_BUCKETS:
+                                        spans = [route_span_label(segment) for segment in path["segments"] if segment["status"] == status]
+                                        if spans:
+                                            ui.label(f"{label} · " + ", ".join(spans)).classes("text-xs ml-3")
+                                    for reason in path.get("notes", []):
+                                        ui.label(reason).classes("text-xs ml-3 text-amber-900")
+                            else:
+                                for status, label, _ in WINDOW_BUCKETS:
+                                    if intervals := coverage.get(status):
+                                        ui.label(f"{label} · " + ", ".join(
+                                            window_interval_label(lo, hi) for lo, hi in intervals
+                                        )).classes("text-xs ml-3")
                         ui.label(f"Basis / Qualification: {sel_row.qualification} | Method: {sel_row.method}").classes("text-[11px] text-slate-700")
                         if sel_row.details.get("required_scope_summary"):
                             ui.label(f"Required Scope: {sel_row.details['required_scope_summary']}").classes("text-[11px] text-slate-700")
@@ -420,31 +564,89 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 ui.label(
                                     f"{case_names.get(scope.case_id, scope.case_id)} · {scope.condition_id} · {scope.status.value} · {scope.reason}"
                                 ).classes("text-xs text-slate-800")
-                        if sel_row.details.get("next_action"):
-                            ui.label(f"Next Action: {sel_row.details['next_action']}").classes("text-xs text-indigo-900 font-medium mt-0.5")
+                                if scope.missing_upper_owners and scope.upper_bound_w is None:
+                                    names = ", ".join(route_labels.get(owner, owner) for owner in scope.missing_upper_owners)
+                                    ui.label(f"Upper bounds missing · {names}").classes("text-xs text-amber-900")
+                                if subtotal := nominal_power_subtotal_label(scope, owner_labels):
+                                    ui.label(subtotal).classes("text-xs font-semibold text-amber-900")
+                            next_action = chassis_power_next_action(
+                                sel_row.status, sel_row.signed_margin,
+                                adverse_nominal_subtotal=any(
+                                    scope.nominal_subtotal_w is not None and scope.nominal_subtotal_w > scope.limit_w
+                                    for scope in scopes_by_requirement[sel_row.parent_requirement_id]
+                                ),
+                            )
+                        else:
+                            next_action = sel_row.details.get("next_action")
+                        if next_action:
+                            ui.label(f"Next Action: {next_action}").classes("text-xs text-indigo-900 font-medium mt-0.5")
                         inadm = sel_row.details.get("inadmissible_pairs") or []
                         if inadm:
-                            ui.label(
-                                f"Inadmissible / Open Coordinates ({sel_row.details.get('total_inadmissible_count', len(inadm))} total, showing {min(5, len(inadm))}):"
-                            ).classes("text-[11px] font-bold text-amber-900 mt-1")
-                            for ip in inadm[:5]:
-                                f_m = ip["freq_hz"] / 1e6
-                                t_s = f"{ip['temp_c']:+g}°C" if ip.get("temp_c") is not None else "all"
-                                with ui.row().classes("w-full items-center gap-2 flex-wrap ml-2"):
-                                    inst = instances.get(ip.get("instance_id"))
-                                    path_label = inst.label if inst else "No resolved receiver"
-                                    ui.label(
-                                        f"{f_m:.4f} MHz ({t_s}) · {path_label} · {ip.get('reason')}"
-                                    ).classes("text-[11px] text-slate-700")
-                                    if inst and ip.get("status") not in {"plane_unmapped", "route_unresolved"}:
-                                        stage_ids = ip.get("stage_ids") or ([ip["stage_id"]] if ip.get("stage_id") else [None])
-                                        for stage_id in stage_ids:
+                            failures = defaultdict(list)
+                            noise_diagnostics = defaultdict(list)
+                            for diagnostic in sel_row.details.get("noise_source_diagnostics", []):
+                                noise_diagnostics[diagnostic["instance_id"]].append(diagnostic)
+                            for pair in inadm:
+                                key = (
+                                    pair.get("instance_id"), pair.get("interface_id"), pair.get("status"),
+                                    pair.get("reason"), tuple(pair.get("stage_ids") or ()),
+                                )
+                                failures[key].append(pair)
+                            ui.label(f"Open or inadmissible coordinates · {len(inadm)} recorded").classes("text-xs font-bold")
+                            if len(inadm) < sel_row.details.get("total_inadmissible_count", len(inadm)):
+                                ui.label("This older run captured only a subset. Re-evaluate for the complete list.").classes("text-xs")
+                            for (iid, ifid, status, reason, stage_ids), pairs in failures.items():
+                                inst = instances.get(iid)
+                                path_name = rec.instance_labels.get(iid, iid or "Unresolved path")
+                                interface_name = rec.interface_labels.get(ifid, ifid or "")
+                                first = pairs[0]
+                                with ui.column().classes("w-full gap-1 border-t py-1"):
+                                    ui.label(f"{path_name} {interface_name} · {len(pairs)} coordinates · {reason}").classes("text-xs")
+                                    inputs = rec.effective_member_inputs.get(f"{sel_row.service_id}:{iid}", {})
+                                    if status == "open_unverified_source":
+                                        if inputs:
+                                            source = str(inputs.get("source_mode", "unknown")).replace("_", " ")
+                                            noise = str(inputs.get("noise_mode", "unknown")).replace("_", " ")
+                                            ui.label(f"Effective source · {source} · Antenna noise · {noise}").classes("text-xs text-slate-600")
+                                        diagnostics = noise_diagnostics[iid]
+                                        if diagnostics:
+                                            ui.label("Limiting stage-source comparisons from the evaluated cascade").classes("text-xs font-semibold")
+                                        for item in diagnostics:
+                                            scope, comparison = noise_source_diagnostic_lines(item)
+                                            ui.label(f"{item['stage_label']} · {scope}").classes("text-xs")
+                                            ui.label(comparison).classes("text-xs text-amber-900")
+                                        ui.label(
+                                            "Use noise parameters or evidence applicable to the source at the stage input. "
+                                            "A matching impedance at the suite plane does not establish the source at downstream stages."
+                                        ).classes("text-xs text-slate-700")
+                                    if inst and status not in ("plane_unmapped", "route_unresolved"):
+                                        for stage_id in stage_ids or (None,):
+                                            captured = next((item for item in noise_diagnostics[iid] if item["stage_id"] == stage_id), None)
+                                            point = captured or first
+                                            name = captured["stage_label"] if captured else stage_id
+                                            label = f"Open evidence for {name}" if stage_id else f"Inspect {path_name}"
                                             ui.button(
-                                                f"Inspect stage {stage_id}" if stage_id else f"Inspect {path_label}",
-                                                on_click=lambda i=inst, pair=ip, stage=stage_id: _open_receiver(
+                                                label,
+                                                on_click=lambda i=inst, pair=point, stage=stage_id, iface=ifid, d=captured: _open_receiver(
                                                     i.definition_id, i.instance_id, pair["freq_hz"], pair.get("temp_c"), stage,
+                                                    interface_id=iface, diagnostic=d,
                                                 ),
-                                            ).props("flat dense size=sm no-caps")
+                                            ).props("flat dense size=sm no-caps").props.update({"aria-label": f"{label} in {path_name}"})
+                                    has_exploratory = any("exploratory_value" in pair for pair in pairs)
+                                    with ui.expansion("Show coordinates").classes("w-full"):
+                                        ui.table(
+                                            columns=[
+                                                {"name": "f", "label": "Frequency (MHz)", "field": "f"},
+                                                {"name": "t", "label": "Temperature (°C)", "field": "t"},
+                                                *([{"name": "v", "label": f"Exploratory ({sel_row.unit}) · excluded from verdict", "field": "v"}] if has_exploratory else []),
+                                            ],
+                                            rows=[
+                                                {"id": idx, "f": frequency_mhz(pair["freq_hz"]), "t": pair.get("temp_c"),
+                                                 "v": f"{pair['exploratory_value']:.4g}" if "exploratory_value" in pair else "—"}
+                                                for idx, pair in enumerate(pairs)
+                                            ],
+                                            row_key="id", pagination=10,
+                                        ).props("dense flat").classes("w-full")
 
         @ui.refreshable
         def suite_members_panel() -> None:
@@ -474,9 +676,23 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             cur_slot = session.active_suite_slot
             if cur_slot is None or cur_slot.last_record is None:
                 return
+            rec = cur_slot.last_record
             with ui.card().classes("w-full p-3"):
                 ui.label("SystemSuite Routing & Architecture · All Evaluated Cases").classes("text-sm font-bold text-slate-800 mb-1")
-                ui.html(render_suite_svg(cur_slot.last_record), sanitize=False).classes("w-full overflow-x-auto")
+                ui.html(render_suite_svg(rec), sanitize=False).classes("w-full overflow-x-auto")
+                with ui.expansion("Routing intervals and crossover points").classes("w-full"):
+                    brief = rec.frozen_brief or cur_slot.suite.brief
+                    service_labels = {service.service_id: service.label for service in brief.services}
+                    labels = {**rec.instance_labels, **rec.interface_labels}
+                    for sid, route in rec.routing_by_service.items():
+                        ui.label(service_labels.get(sid, sid)).classes("text-xs font-semibold")
+                        for span in route.selected_spans:
+                            ui.label(f"{route_span_label(span)} · {suite_path_label(rec, span['instance_id'], span['interface_id'])}").classes("text-xs")
+                        for title, spans in (("Uncovered", route.uncovered_spans), ("Unresolved", route.unresolved_spans)):
+                            for span in spans:
+                                ui.label(f"{title} · {route_span_label(span)} · {route_reason_label(span.get('reason'), labels)}").classes("text-xs")
+                        for seam in route.seams:
+                            ui.label(f"Crossover · {suite_seam_label(rec, seam)}").classes("text-xs")
 
         def _sample_services(cur_slot: Any) -> dict[str, str]:
             traced = {trace.service_id for trace in cur_slot.last_record.sample_traces}
@@ -517,6 +733,9 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 plot_refs["power"].update_figure(plot_suite_chassis_power(rec))
             elif plot_refs["power"] is not None:
                 plot_refs["power"].update_figure(plot_empty_state("Chassis Power", "No chassis power scopes evaluated."))
+            for key in ("sampled_text", "power_text"):
+                if refresh := plot_refs[key]:
+                    refresh()
 
         @ui.refreshable
         def suite_plot_controls_and_cards() -> None:
@@ -528,6 +747,8 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             svc_ids = _sample_services(cur_slot)
             plot_refs["sampled"] = None
             plot_refs["power"] = None
+            plot_refs["sampled_text"] = None
+            plot_refs["power_text"] = None
             with ui.row().classes("w-full gap-2 flex-wrap"):
                 if svc_ids:
                     if cur_st["service_id"] not in svc_ids:
@@ -551,7 +772,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             ui.select(
                                 options=svc_ids,
                                 value=cur_st["service_id"],
-                                label="Service",
+                                label="Plot service",
                                 on_change=lambda e: (cur_st.__setitem__("service_id", str(e.value)), cur_st.__setitem__("temp_c", "all"), suite_plot_controls_and_cards.refresh()),
                             ).props("outlined dense").classes("w-36")
                             ui.select(
@@ -580,6 +801,55 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             include_unmapped_native=bool(cur_st["include_unmapped"]),
                         )
                         plot_refs["sampled"] = ui.plotly(fig).classes("w-full h-80")
+                        with ui.expansion("Sampled values and scope").classes("w-full") as sampled_details:
+                            @ui.refreshable
+                            def _sampled_text() -> None:
+                                record = cur_slot.last_record
+                                if not sampled_details.value or record is None:
+                                    return
+                                traces = [trace for trace in record.sample_traces if (
+                                    trace.service_id == cur_st["service_id"] and trace.metric == cur_st["metric"]
+                                    and (cur_st["temp_c"] == "all" or trace.temp_c == float(cur_st["temp_c"]))
+                                )]
+                                names = {row.parent_requirement_id: row.scope_label for row in (
+                                    *record.governing_rows, *record.diagnostic_rows, *record.exploratory_rows,
+                                ) if row.method == "sampled_target"}
+                                brief = record.frozen_brief or cur_slot.suite.brief
+                                policy = {req.requirement_id: req.admit_estimated for req in brief.requirements if req.method == "sampled_target"}
+                                values = []
+                                for trace in traces:
+                                    for point in trace.points:
+                                        if not point.plane_mapped and not cur_st["include_unmapped"]:
+                                            continue
+                                        admission = "Admissible" if point.status == "admissible" else "Exploratory · excluded"
+                                        reason = point.reason
+                                        if not point.plane_mapped:
+                                            admission = "Native plane · excluded"
+                                        elif point.value is None:
+                                            admission = "No value"
+                                        elif point.is_estimated and point.status == "admissible":
+                                            if policy.get(trace.requirement_id, True):
+                                                admission += " · estimated"
+                                            else:
+                                                admission = "Exploratory · excluded"
+                                                reason = "Estimated inputs excluded by this requirement."
+                                        values.append({
+                                            "id": len(values), "scope": names.get(trace.requirement_id, trace.requirement_id),
+                                            "f": frequency_mhz(point.freq_hz), "t": f"{point.temp_c:+g}",
+                                            "path": record.instance_labels.get(point.instance_id, point.instance_id or "—"),
+                                            "v": f"{point.value:.5g} {trace.unit}" if point.value is not None else "—",
+                                            "basis": admission, "reason": reason or "—",
+                                        })
+                                ui.table(
+                                    columns=[{"name": name, "field": name, "label": label, "align": "left"}
+                                             for name, label in (("scope", "Requirement"), ("f", "MHz"), ("t", "°C"),
+                                                                 ("path", "Receiver"), ("v", "Value"), ("basis", "Basis"), ("reason", "Reason"))],
+                                    rows=values, row_key="id", pagination=10,
+                                ).props("dense flat wrap-cells").classes("w-full")
+
+                            _sampled_text()
+                            sampled_details.on_value_change(lambda _: _sampled_text.refresh())
+                            plot_refs["sampled_text"] = _sampled_text.refresh
 
                 else:
                     ui.label("No sampled traces in the selected case.").classes("text-xs text-slate-600 py-2")
@@ -589,6 +859,34 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         ui.label("Chassis power · all evaluated cases").classes("text-xs font-semibold")
                         fig_p = plot_suite_chassis_power(rec)
                         plot_refs["power"] = ui.plotly(fig_p).classes("w-full h-80")
+                        with ui.expansion("Chassis power values by condition").classes("w-full") as power_details:
+                            @ui.refreshable
+                            def _power_text() -> None:
+                                record = cur_slot.last_record
+                                if not power_details.value or record is None:
+                                    return
+                                brief = record.frozen_brief or cur_slot.suite.brief
+                                labels = {(case.case_id, condition.condition_id): f"{case.label} / {condition.label}"
+                                          for case in brief.cases for condition in case.conditions}
+                                rows = [
+                                    {"id": idx, "scope": labels.get((scope.case_id, scope.condition_id), scope.condition_id),
+                                     "lower": scope.lower_bound_w, "upper": scope.upper_bound_w,
+                                     "nominal": scope.nominal_estimate_w, "subtotal": scope.nominal_subtotal_w, "limit": scope.limit_w,
+                                     "status": suite_status_label(scope.status)}
+                                    for idx, scope in enumerate(record.power_summaries)
+                                ]
+                                ui.table(
+                                    columns=[{"name": name, "field": name, "label": label, "align": "left"}
+                                             for name, label in (("scope", "Condition"), ("lower", "Lower (W)"),
+                                                                 ("upper", "Upper (W)"), ("nominal", "Nominal (W)"),
+                                                                 ("subtotal", "Incomplete nominal subtotal (W)"),
+                                                                 ("limit", "Limit (W)"), ("status", "Status"))],
+                                    rows=rows, row_key="id", pagination=10,
+                                ).props("dense flat wrap-cells").classes("w-full")
+
+                            _power_text()
+                            power_details.on_value_change(lambda _: _power_text.refresh())
+                            plot_refs["power_text"] = _power_text.refresh
 
         @ui.refreshable
         def suite_incomplete_brief_banner() -> None:
@@ -620,12 +918,20 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
         suite_plot_controls_and_cards()
         suite_members_panel()
 
-        refresh_evidence_fn = build_suite_evidence_panel(
+        ui.button(
+            "Back to finding", icon="arrow_upward",
+            on_click=lambda: ui.run_javascript("window.__coredeFocusSuite('suite-finding-inspector')"),
+        ).props("flat dense size=sm no-caps")
+        refresh_evidence_fn, open_evidence = build_suite_evidence_panel(
             ctx,
             on_mutated=lambda sid: ctx.on_schedule_suite_eval(sid),
         )
 
-        ctx.suite_status_refreshers[:] = [suite_status_bar.refresh]
+        def _refresh_status() -> None:
+            if not shell_pending:
+                suite_status_bar.refresh()
+
+        ctx.suite_status_refreshers[:] = [_refresh_status]
 
         def _refresh_results_in_place() -> None:
             suite_status_bar.refresh()
@@ -639,19 +945,35 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             suite_members_panel.refresh()
             refresh_evidence_fn()
 
-        ctx.suite_result_refreshers[:] = [_refresh_results_in_place]
+        refresh_results = _refresh_results_in_place
 
     suite_empty_or_shell()
 
+    def select_finding(row_id: str) -> None:
+        slot = session.active_suite_slot
+        if slot is not None:
+            state = _get_state(slot.slot_id)
+            state.update(selected_row_id=row_id, status_filter="all")
+            if record := slot.last_record:
+                for role, rows in (("governing", record.governing_rows), ("diagnostic", record.diagnostic_rows), ("exploratory", record.exploratory_rows)):
+                    if any(row.row_id == row_id for row in rows):
+                        if state["role_filter"] != "all":
+                            state["role_filter"] = role
+                        break
+            _refresh()
+
+    ctx.on_select_suite_finding = select_finding
+
     def _refresh() -> None:
+        nonlocal shell_pending
+        if shell_pending:
+            return
         s_slot = session.active_suite_slot
         context = (s_slot.slot_id, s_slot.active_case_id, s_slot.active_service_id) if s_slot else None
-        if plot_refs["context"] != context:
-            plot_refs["context"] = context
+        if shell_context != context:
+            shell_pending = True
             suite_empty_or_shell.refresh()
-        elif ctx.suite_result_refreshers:
-            ctx.suite_result_refreshers[0]()
-        else:
-            suite_empty_or_shell.refresh()
+        elif refresh_results is not None:
+            refresh_results()
 
     return _refresh

@@ -499,6 +499,15 @@ class SystemInterface(BaseModel):
     direct_plane_correspondence: dict[str, str] = Field(default_factory=dict)
     driver_resource_id: str | None = None
 
+    @property
+    def connected_instances(self) -> set[str]:
+        endpoints = [self.target_instance_id]
+        if self.internal_attachment is not None:
+            endpoints.append(self.internal_attachment.instance_id)
+        if self.unresolved_attachment is not None:
+            endpoints.append(self.unresolved_attachment.instance_id)
+        return {instance_id for instance_id in endpoints if instance_id is not None}
+
     @model_validator(mode="after")
     def _validate_attachments(self) -> SystemInterface:
         if self.internal_attachment is not None and self.unresolved_attachment is not None:
@@ -935,13 +944,7 @@ class SystemSuite(BaseModel):
                     f"Allocation '{alloc.allocation_id}' references unknown interface_id '{alloc.interface_id}'."
                 )
             iface = ifaces_by_id[alloc.interface_id]
-            connected_insts: set[str] = set()
-            if iface.target_instance_id is not None:
-                connected_insts.add(iface.target_instance_id)
-            if iface.internal_attachment is not None:
-                connected_insts.add(iface.internal_attachment.instance_id)
-            if iface.unresolved_attachment is not None:
-                connected_insts.add(iface.unresolved_attachment.instance_id)
+            connected_insts = iface.connected_instances
             if connected_insts != {alloc.instance_id}:
                 raise ValueError(
                     f"Allocation '{alloc.allocation_id}' assigns instance '{alloc.instance_id}' to interface "

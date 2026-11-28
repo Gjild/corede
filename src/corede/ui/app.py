@@ -73,6 +73,22 @@ _HEAD_CSS_AND_JS = """
   }
 </style>
 <script>
+  window.__coredeFocusSuite = function (id, scroll = true) {
+    function focusWhenRendered(attempts) {
+      const target = Array.from(document.querySelectorAll(`[data-suite-anchor="${CSS.escape(id)}"]`))
+        .find(element => element.getClientRects().length);
+      if (!target) {
+        if (attempts > 0) requestAnimationFrame(() => focusWhenRendered(attempts - 1));
+        return;
+      }
+      const header = document.querySelector('.q-header');
+      const focusable = target.matches('input, button, [tabindex]')
+        ? target : target.querySelector('input[role="combobox"], input:not([type="hidden"]), button');
+      focusable?.focus({preventScroll: true});
+      if (scroll) window.scrollBy({top: target.getBoundingClientRect().top - (header?.getBoundingClientRect().bottom || 0) - 8});
+    }
+    requestAnimationFrame(() => focusWhenRendered(12));
+  };
   window.__coredeInitStageThreads = function () {
     const wrap = document.getElementById('corede-stage-wrap');
     const svg = document.getElementById('corede-stage-threads');
@@ -269,11 +285,9 @@ def index() -> None:
                     return
                 ctx.refresh_chrome()
                 if ctx.ui_mode == "suite" and session.active_suite_slot_id == suite_slot_id:
-                    if ctx.suite_tab == "evaluate" and ctx.suite_result_refreshers:
-                        for fn in ctx.suite_result_refreshers:
-                            fn()
-                    else:
-                        _refresh_active_workspace()
+                    _refresh_active_workspace()
+                    if ctx.suite_tab != "review":
+                        ctx.workspace_refreshers["suite_review"]()
 
         background_tasks.create(_worker(), name=f"suite-eval-{suite_slot_id}")
 
@@ -282,8 +296,10 @@ def index() -> None:
         ctx.ui_mode = "suite"
         if ctx.suite_tab not in ("brief", "system", "receivers", "evaluate", "review"):
             ctx.suite_tab = "evaluate"
+        for workspace in ("system", "review"):
+            if workspace != ctx.suite_tab:
+                ctx.workspace_refreshers[f"suite_{workspace}"]()
         ctx.on_switch_suite_tab(ctx.suite_tab)
-        _refresh_all(rebuild_drawer=False)
 
     def _drill_into_suite_member(
         suite_slot_id: str,
@@ -315,7 +331,9 @@ def index() -> None:
         ctx.receiver_tab = target_ws  # type: ignore[assignment]
         ctx.on_switch_suite_tab("receivers")
         ctx.on_switch_workspace(target_ws)
-        _refresh_all(rebuild_drawer=(stage_id is not None))
+        _refresh_all(rebuild_drawer=False)
+        if stage_id is not None and m_slot.selected_stage_id == stage_id:
+            _select_stage(stage_id)
 
     def _on_slot_mutated(slot_id: str) -> None:
         sl = session.slots.get(slot_id)
@@ -640,8 +658,12 @@ def index() -> None:
         ssl = session.suite_slots.get(suite_slot_id)
         if ssl is None:
             return
-        if not ssl.is_dirty:
+        def _close_suite() -> None:
             session.close_suite_slot(suite_slot_id)
+            ctx.suite_finding_returns.pop(suite_slot_id, None)
+
+        if not ssl.is_dirty:
+            _close_suite()
             if ctx.active_workspace == "suite" and session.active_suite_slot is None:
                 ctx.on_switch_workspace("design")
             _refresh_all(rebuild_drawer=True)
@@ -654,7 +676,7 @@ def index() -> None:
                     "Discard & Close",
                     color="negative",
                     on_click=lambda: (
-                        session.close_suite_slot(suite_slot_id),
+                        _close_suite(),
                         dlg.close(),
                         ctx.on_switch_workspace("design") if session.active_suite_slot is None else None,
                         _refresh_all(rebuild_drawer=True),
@@ -917,7 +939,7 @@ def index() -> None:
             _refresh_active_workspace()
             ui.timer(0.06, _refresh_active_workspace, once=True)
 
-        def _switch_suite_tab(tab_name: str) -> None:
+        def _switch_suite_tab(tab_name: str, *, refresh_workspace: bool = True) -> None:
             if tab_name not in ("brief", "system", "receivers", "evaluate", "review"):
                 return
             ctx.ui_mode = "suite"
@@ -939,7 +961,8 @@ def index() -> None:
                 ctx.active_workspace = f"suite_{tab_name}"
             _sync_mode_visibility()
             ctx.refresh_chrome()
-            _refresh_active_workspace()
+            if refresh_workspace:
+                _refresh_active_workspace()
 
         def _focus_suite_object(target: str, meta: dict[str, Any]) -> None:
             s_slot = session.active_suite_slot
@@ -951,6 +974,10 @@ def index() -> None:
                     case_id=meta.get("case_id"),
                     service_id=meta.get("service_id"),
                 )
+            if target in ("receivers", "system") and meta.get("finding_id"):
+                ctx.suite_finding_returns[s_slot.slot_id] = {
+                    **meta, "target": target, "anchor": "suite-finding-inspector",
+                }
             if target == "receivers" and meta.get("definition_id"):
                 _drill_into_suite_member(
                     s_slot.slot_id,
@@ -964,20 +991,20 @@ def index() -> None:
                     sub_tab=str(meta.get("sub_tab") or "design"),
                 )
                 return
-            _switch_suite_tab(target)
+            selects_finding = target == "evaluate" and bool(meta.get("finding_id"))
+            _switch_suite_tab(target, refresh_workspace=not selects_finding)
+            if selects_finding:
+                ctx.on_select_suite_finding(str(meta["finding_id"]))
             anchor = meta.get("anchor")
             if anchor:
-                ui.run_javascript(
-                    f"requestAnimationFrame(() => requestAnimationFrame(() => "
-                    f"document.getElementById({json.dumps(anchor)})?.scrollIntoView({{block:'start'}})))"
-                )
+                ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(anchor)})")
 
         ctx.on_switch_workspace = _switch_ws
         ctx.on_switch_suite_tab = _switch_suite_tab
         ctx.on_focus_suite_object = _focus_suite_object
         ctx.refresh_hooks.append(_sync_mode_visibility)
-        ws_tabs.on_value_change(lambda e: _switch_ws(str(e.value)))
-        suite_tabs.on_value_change(lambda e: _switch_suite_tab(str(e.value)))
+        ws_tabs.on_value_change(lambda e: _switch_ws(str(e.value)) if e.value != ctx.receiver_tab else None)
+        suite_tabs.on_value_change(lambda e: _switch_suite_tab(str(e.value)) if e.value != ctx.suite_tab else None)
 
         _sync_mode_visibility()
         _refresh_all(rebuild_drawer=True)

@@ -6,7 +6,7 @@ Zero RF physics math: delegates all physics & table/plot generation to ``corede.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, cast
 
 import numpy as np
 from nicegui import ui
@@ -29,12 +29,14 @@ from corede.render import (
     plot_level_ladder,
     plot_sfdr_waterfall,
 )
+from corede.render.suite_presentation import frequency_mhz, noise_source_diagnostic_lines, suite_path_label
 from corede.ui.stage_editor import (
     open_add_stage_dialog,
     render_adc_drawer_actions,
     render_stage_evidence_panel,
     render_stage_structural_actions,
 )
+from corede.ui.evidence_dialog import bench_nf_origin
 from corede.ui.toolbar import WorkbenchUIContext
 
 # Fields surfaced in the live stage edit drawer (core COTS parameters)
@@ -422,6 +424,24 @@ def build_design_workspace(
             ui.label(f"Edit Stage: {sid}").classes("text-sm font-bold text-slate-900")
             ui.button(icon="close", on_click=lambda: ctx.on_select_stage(None, False)).props("flat dense round size=sm")
 
+        finding = ctx.suite_finding_returns.get(sl.parent_suite_slot_id or "", {})
+        suite_slot = session.active_suite_slot if ctx.ui_mode == "suite" and ctx.suite_tab == "receivers" else None
+        if (suite_slot is not None and suite_slot.slot_id == sl.parent_suite_slot_id
+                and finding.get("target") == "receivers" and finding.get("definition_id") == sl.parent_definition_id
+                and finding.get("stage_id") == sid and finding.get("service_id") == suite_slot.active_service_id):
+            record = finding["baseline_record"]
+            with ui.card().classes("w-full p-2 mb-2 bg-indigo-50 border border-indigo-200 gap-1"):
+                ui.label(f"Suite finding · {finding['finding_label']}").classes("text-xs font-semibold")
+                ui.label(suite_path_label(record, finding["instance_id"], finding["interface_id"] or "—")).classes("text-xs")
+                if item := finding.get("noise_source_diagnostic"):
+                    scope, comparison = noise_source_diagnostic_lines(item)
+                    ui.label(f"{item['stage_label']} · {scope}").classes("text-xs")
+                    ui.label(comparison).classes("text-xs")
+                    ui.label("Use noise parameters or bench NF applicable to the presented stage source and frequency range.").classes("text-xs")
+                elif finding.get("freq_hz") is not None:
+                    corner = f" · {finding['temp_c']:+g} °C" if finding.get("temp_c") is not None else ""
+                    ui.label(f"{frequency_mhz(finding['freq_hz'])} MHz RF{corner}").classes("text-xs")
+
         if sid == "__ant__" and sl.doc.chain.antenna is not None:
             ant = sl.doc.chain.antenna
             ui.label(f"{ant.name} ({ant.id})").classes("text-xs font-semibold text-slate-800 mb-2")
@@ -767,7 +787,7 @@ def build_design_workspace(
         # Typed Grouped Stage Inspector & Explicit Unknown State (Staged Multi-Field Apply)
         draft_scalars: dict[str, Any] = {}
         draft_clear: set[str] = set()
-        draft_meta: dict[str, str] = {"source": "datasheet", "note": ""}
+        draft_meta: dict[str, Any] = {"source": None, "note": ""}
 
         _NULLABLE_RATINGS = frozenset({"iip3_dbm", "iip2_dbm", "p1db_dbm", "p_max_cw_dbm"})
         _CONSUMED_FIELDS = frozenset(
@@ -800,6 +820,10 @@ def build_design_workspace(
             grp = _FIELD_TO_PROV_GROUP.get(fname)
             if grp is None:
                 return ("Param", "slate")
+            if grp == "nf" and (origin := bench_nf_origin(sl.doc, stage)) is not None:
+                return origin.replace("_", " ").capitalize(), {
+                    "measured": "positive", "synthetic": "deep-purple", "unknown": "warning",
+                }.get(origin, "amber-8")
             prov = stage.get_param_provenance(grp)
             if prov.is_synthetic:
                 return ("Synthetic", "deep-purple")
@@ -925,19 +949,32 @@ def build_design_workspace(
             ui.label("Commit Parameter Edits with Provenance").classes("text-[11px] font-bold text-slate-700")
             with ui.row().classes("w-full gap-1.5"):
                 ui.select(
-                    options={"datasheet": "Datasheet", "estimated": "Estimated", "evb_measured": "Measured (EVB/Bench)"},
+                    options={"datasheet": "Datasheet", "estimated": "Estimated", "evb_measured": "Measured (EVB/Bench)", "unknown": "Unknown"},
                     value=draft_meta["source"],
                     label="Edit Provenance",
-                    on_change=lambda e: draft_meta.__setitem__("source", str(e.value)),
-                ).props("outlined dense").classes("w-40")
+                    on_change=lambda e: draft_meta.__setitem__("source", e.value),
+                ).props("outlined dense").classes("w-44")
                 ui.input(
                     "Source / Note",
                     value=draft_meta["note"],
                     on_change=lambda e: draft_meta.__setitem__("note", str(e.value or "")),
                 ).props("outlined dense").classes("flex-1")
+            ui.label("Choose evidence for changed ratings. Untouched ratings keep their provenance.").classes("text-xs text-slate-600")
 
             def _apply_staged_stage_edits() -> None:
                 try:
+                    scalar_changes = {
+                        field: value for field, value in draft_scalars.items()
+                        if not field.startswith("__") and field != "z0_ohm" and value != getattr(stage, field)
+                    }
+                    requires_provenance = any(
+                        (group := _FIELD_TO_PROV_GROUP.get(field)) is not None
+                        and (group != "s_params" or not stage.is_sparam_backed)
+                        for field in scalar_changes
+                    )
+                    if requires_provenance and draft_meta["source"] is None:
+                        ui.notify("Choose Edit Provenance for your changed ratings before applying.", type="warning")
+                        return
                     id_updates: dict[str, Any] = {}
                     if "__name" in draft_scalars:
                         id_updates["name"] = draft_scalars.pop("__name")
@@ -948,12 +985,12 @@ def build_design_workspace(
                         id_updates[k] = draft_scalars.pop(k)
                     if id_updates:
                         session.update_stage_fields(sl.slot_id, stage.id, id_updates)
-                    if draft_scalars or draft_clear:
-                        src_lit: Literal["datasheet", "estimated", "evb_measured", "unknown"] = draft_meta["source"]  # type: ignore[assignment]
+                    if scalar_changes or draft_clear:
+                        src_lit = cast(Literal["datasheet", "estimated", "evb_measured", "unknown"], draft_meta["source"] or "unknown")
                         session.update_stage_scalar_datasheet(
                             sl.slot_id,
                             stage.id,
-                            dict(draft_scalars),
+                            scalar_changes,
                             clear_fields=sorted(draft_clear),
                             source=src_lit,
                             note=draft_meta["note"] or None,

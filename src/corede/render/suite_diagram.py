@@ -9,6 +9,7 @@ import html
 
 from corede.engine.compliance import ComplianceStatus
 from corede.engine.suite_eval import SuiteEvaluationRecord
+from corede.render.suite_presentation import suite_status_label
 
 
 def _status_color(st: ComplianceStatus) -> tuple[str, str]:
@@ -28,6 +29,8 @@ def _status_color(st: ComplianceStatus) -> tuple[str, str]:
 def render_suite_svg(record: SuiteEvaluationRecord) -> str:
     """Render a deterministic SVG showing services, selected receiver paths, seams, and verdict."""
     services = list(record.routing_by_service.values())
+    service_labels = {svc.service_id: svc.label for svc in record.frozen_brief.services} if record.frozen_brief else {}
+    case_labels = {case.case_id: case.label for case in record.frozen_brief.cases} if record.frozen_brief else {}
     width = 920
     per_row = 4
     box_w = 204
@@ -53,7 +56,7 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
         f'Run ID: {html.escape(record.suite_run_id[:12])} | Checkpoint: {html.escape(record.authoring_checkpoint[:12])}</text>',
         f'<rect x="{width - 180}" y="22" width="150" height="30" rx="6" fill="{fill_ov}" stroke="{stroke_ov}" stroke-width="1.5"/>',
         f'<text x="{width - 105}" y="42" text-anchor="middle" fill="#0f172a" font-size="12" font-weight="700">'
-        f'{html.escape(record.overall_status.value)}</text>',
+        f'{html.escape(suite_status_label(record.overall_status))}</text>',
     ]
 
     cur_y = 82
@@ -67,7 +70,9 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
         )
         lines.append(
             f'<text x="34" y="{y + 22}" fill="#0f172a" font-size="13" font-weight="700">'
-            f'Service: {html.escape(rt.service_id)} (Case: {html.escape(rt.case_id)})</text>'
+            f'<title>{html.escape(rt.service_id)} / {html.escape(rt.case_id)}</title>'
+            f'{html.escape(service_labels.get(rt.service_id, rt.service_id))} · '
+            f'{html.escape(case_labels.get(rt.case_id, rt.case_id))}</text>'
         )
 
         # Render gaps, unresolved, and seams independently (never elif)
@@ -103,7 +108,8 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
                 )
                 lines.append(
                     f'<text x="{bx + 8}" y="{by + 16}" fill="#1e3a8a" font-size="11" font-weight="600">'
-                    f'{html.escape(sp["instance_id"])} / {html.escape(sp["interface_id"])}</text>'
+                    f'<title>{html.escape(sp["instance_id"])} / {html.escape(sp["interface_id"])}</title>'
+                    f'{html.escape(record.instance_labels.get(sp["instance_id"], sp["instance_id"]))}</text>'
                 )
                 lines.append(
                     f'<text x="{bx + 8}" y="{by + 31}" fill="#334155" font-size="10">'

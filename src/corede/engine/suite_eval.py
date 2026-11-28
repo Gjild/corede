@@ -5,7 +5,9 @@ Zero NiceGUI imports.
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import math
+from itertools import product
 from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -39,6 +41,7 @@ from corede.engine.suite_models import (
     SampledTargetRequirement,
     Service,
     StaticHandoffRequirement,
+    SuiteBrief,
     SystemInterface,
     SystemSuite,
     WindowObservation,
@@ -52,6 +55,7 @@ from corede.engine.suite_routing import (
     lookup_atom_owner,
     normalize_intervals_union,
     resolve_service_routing,
+    scoped_routing_gaps,
 )
 
 _PRECEDENCE: dict[ComplianceStatus, int] = {
@@ -125,6 +129,20 @@ class SuiteSamplePointRecord(BaseModel):
     reason: str = ""
 
 
+def chassis_power_next_action(
+    status: ComplianceStatus, margin_w: float | None, *, adverse_nominal_subtotal: bool = False,
+) -> str:
+    if status == ComplianceStatus.PASS:
+        return "Chassis power limit satisfied."
+    if status == ComplianceStatus.FAIL:
+        return "Reduce chassis power and verify the applicable lower bound."
+    if status == ComplianceStatus.PROVISIONAL_ESTIMATED and margin_w is not None and margin_w < 0:
+        return "Investigate the estimated exceedance. Reduce draw or establish applicable chassis power bounds."
+    if status == ComplianceStatus.UNEVALUATED and adverse_nominal_subtotal:
+        return "Investigate the over-budget nominal subtotal and complete the missing load evidence."
+    return "Establish an admissible upper bound for the required chassis loads and conditions, and resolve any conflicting entries."
+
+
 class SuiteSampleTrace(BaseModel):
     """Evaluated coordinates for one (service_id, requirement_id, metric, temp_c)."""
 
@@ -192,6 +210,9 @@ class SuitePowerScopeSummary(BaseModel):
     lower_bound_w: float | None = None
     upper_bound_w: float | None = None
     nominal_estimate_w: float | None = None
+    nominal_subtotal_w: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    missing_nominal_owners: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
+    stale_nominal_owners: list[str] = Field(default_factory=list, exclude_if=lambda value: not value)
     status: ComplianceStatus
     reason: str = ""
     evidence_refs: list[str] = Field(default_factory=list)
@@ -235,6 +256,9 @@ class SuiteEvaluationRecord(BaseModel):
     lineage_id: str
     suite_name: str
     engineering_question: str | None = None
+    frozen_brief: SuiteBrief | None = None
+    instance_labels: dict[str, str] = Field(default_factory=dict)
+    interface_labels: dict[str, str] = Field(default_factory=dict)
     authoring_checkpoint: str
     suite_run_id: str
     solver_code_revision: str
@@ -334,6 +358,13 @@ def _origin_admitted(origin: str, *, measured_only: bool, allow_modeled: bool = 
     return origin in ("measured", "engineering_judgment")
 
 
+def centered_window_support(lo_hz: float, hi_hz: float, width_hz: float) -> tuple[float, float] | None:
+    """Return complete-window centers inside one contiguous usable RF interval."""
+    half_width = 0.5 * width_hz
+    lo_center, hi_center = lo_hz + half_width, hi_hz - half_width
+    return (lo_center, hi_center) if lo_center <= hi_center else None
+
+
 def _compute_window_support_for_path(
     suite: SystemSuite,
     case: OperatingCase,
@@ -350,7 +381,6 @@ def _compute_window_support_for_path(
     ws = svc.window_spec
     assert ws is not None
     w_req = ws.required_window_hz
-    half_w = 0.5 * w_req
     measured_only = measured_only or ws.evidence_policy == "measured_only"
     conds_by_id = {c.condition_id: c for c in case.conditions}
     cond = conds_by_id.get(condition_id)
@@ -411,7 +441,6 @@ def _compute_window_support_for_path(
             reasons.append(f"Observation '{obs.observation_id}' is stale against current hardware/config basis.")
             continue
 
-        obs_refs.append(obs.observation_id)
         if obs.support_mode == "usable_rf_intervals":
             if obs.observed_window_hz is not None and obs.observed_window_hz < w_req:
                 reasons.append(
@@ -451,10 +480,9 @@ def _compute_window_support_for_path(
                 continue
             has_exhaustive_bound = True
             for iv in obs.intervals_hz:
-                lo_c = iv.f_min_hz + half_w
-                hi_c = iv.f_max_hz - half_w
-                if lo_c <= hi_c:
-                    exhaustive_support_ivs.append((lo_c, hi_c))
+                if centers := centered_window_support(iv.f_min_hz, iv.f_max_hz, w_req):
+                    exhaustive_support_ivs.append(centers)
+        obs_refs.append(obs.observation_id)
 
     raw_supported: list[tuple[float, float]] = []
     for grp_key, ivs in usable_groups.items():
@@ -463,10 +491,8 @@ def _compute_window_support_for_path(
             raw_supported.extend(merged)
         else:
             for lo, hi in merged:
-                lo_c = lo + half_w
-                hi_c = hi - half_w
-                if lo_c <= hi_c:
-                    raw_supported.append((lo_c, hi_c))
+                if centers := centered_window_support(lo, hi, w_req):
+                    raw_supported.append(centers)
     for f in verified_pts:
         raw_supported.append((f, f))
 
@@ -484,11 +510,11 @@ def _compute_window_support_for_path(
                 if e_lo > r_hi:
                     break
                 if e_lo > cur:
-                    excluded_ivs.append((cur, min(r_hi, e_lo)))
-                cur = max(cur, e_hi)
-                if cur >= r_hi:
+                    excluded_ivs.append((cur, math.nextafter(e_lo, -math.inf)))
+                cur = math.nextafter(e_hi, math.inf)
+                if cur > r_hi:
                     break
-            if cur < r_hi or (r_lo == r_hi and not any(e_lo <= r_lo <= e_hi for e_lo, e_hi in exh_union)):
+            if cur <= r_hi:
                 excluded_ivs.append((cur, r_hi))
 
     excluded_union = normalize_intervals_union(excluded_ivs)
@@ -560,95 +586,75 @@ def _evaluate_window_for_service(
             has_pending = True
             all_reasons.append("Service has unresolved route ownership.")
 
-        cond_supported: list[tuple[float, float]] = []
-        cond_excluded: list[tuple[float, float]] = []
-        cond_disputed: list[tuple[float, float]] = []
-        cond_pending: list[tuple[float, float]] = []
+        buckets: dict[str, list[tuple[float, float]]] = {
+            name: [] for name in ("supported", "excluded", "disputed", "pending")
+        }
+        by_path: list[dict[str, Any]] = []
 
         for (iid, ifid), path_atoms in sorted(atoms_by_path.items()):
-            path_closed_ivs = [(a.f_lo_hz, a.f_hi_hz) for a in path_atoms]
-            sup_raw, exc_raw, _, refs, rsn = _compute_window_support_for_path(
+            path_closed_ivs = [(atom.f_lo_hz, atom.f_hi_hz) for atom in path_atoms]
+            supported, excluded, _, refs, reasons = _compute_window_support_for_path(
                 suite, case, svc, config_id, iid, ifid, cid, path_closed_ivs
             )
             all_obs_refs.extend(refs)
-            all_reasons.extend(rsn)
+            all_reasons.extend(reasons)
+            path_scope: dict[str, Any] = {
+                "instance_id": iid, "interface_id": ifid, "observation_ids": refs,
+                "notes": sorted(set(reasons)), "segments": [],
+            }
+            by_path.append(path_scope)
+
+            def add_segment(lo: float, hi: float) -> None:
+                has_support = any(left <= lo and hi <= right for left, right in supported)
+                has_exclusion = any(left <= lo and hi <= right for left, right in excluded)
+                if has_support and has_exclusion:
+                    status = "disputed"
+                elif has_exclusion:
+                    status = "excluded"
+                else:
+                    status = "supported" if has_support else "pending"
+                buckets[status].append((lo, hi))
+                path_scope["segments"].append({
+                    "status": status, "f_lo_hz": lo, "f_hi_hz": hi,
+                    "include_lo": lo == hi, "include_hi": lo == hi,
+                })
 
             for atom in path_atoms:
-                if atom.kind == "point":
-                    f_pt = atom.f_lo_hz
-                    in_sup = any(lo <= f_pt <= hi for lo, hi in sup_raw)
-                    in_exc = any(lo <= f_pt <= hi for lo, hi in exc_raw)
-                    if in_sup and in_exc:
-                        cond_disputed.append((f_pt, f_pt))
-                    elif in_exc:
-                        cond_excluded.append((f_pt, f_pt))
-                    elif in_sup:
-                        cond_supported.append((f_pt, f_pt))
-                    else:
-                        cond_pending.append((f_pt, f_pt))
+                lo, hi = atom.f_lo_hz, atom.f_hi_hz
+                if lo == hi:
+                    add_segment(lo, hi)
+                    continue
+                interior = sorted({
+                    edge for interval in (*supported, *excluded) for edge in interval if lo < edge < hi
+                })
+                for left, right in zip([lo, *interior], [*interior, hi], strict=True):
+                    if math.nextafter(left, right) < right:
+                        add_segment(left, right)
+                for point in interior:
+                    add_segment(point, point)
+
+            merged: list[dict[str, Any]] = []
+            for segment in sorted(path_scope["segments"], key=lambda item: (item["f_lo_hz"], item["f_hi_hz"])):
+                previous = merged[-1] if merged else None
+                if (previous and previous["status"] == segment["status"]
+                        and previous["f_hi_hz"] == segment["f_lo_hz"]
+                        and (previous["include_hi"] or segment["include_lo"])):
+                    previous.update(f_hi_hz=segment["f_hi_hz"], include_hi=segment["include_hi"])
                 else:
-                    a_lo, a_hi = atom.f_lo_hz, atom.f_hi_hz
-                    # Only positive-width intersections affect open_span
-                    s_ivs = [
-                        (max(a_lo, lo), min(a_hi, hi))
-                        for lo, hi in sup_raw
-                        if max(a_lo, lo) < min(a_hi, hi)
-                    ]
-                    e_ivs = [
-                        (max(a_lo, lo), min(a_hi, hi))
-                        for lo, hi in exc_raw
-                        if max(a_lo, lo) < min(a_hi, hi)
-                    ]
-                    e_pts = [
-                        lo
-                        for lo, hi in exc_raw
-                        if lo == hi and a_lo < lo < a_hi
-                    ]
-                    d_ivs = [
-                        (d_lo, d_hi)
-                        for d_lo, d_hi in intersect_intervals(s_ivs, e_ivs)
-                        if d_lo < d_hi
-                    ]
-                    for f_pt in e_pts:
-                        if any(lo <= f_pt <= hi for lo, hi in s_ivs):
-                            cond_disputed.append((f_pt, f_pt))
-                        else:
-                            cond_excluded.append((f_pt, f_pt))
-                    pure_e = [
-                        (x_lo, x_hi)
-                        for x_lo, x_hi in _subtract_intervals(e_ivs, d_ivs)
-                        if x_lo < x_hi
-                    ]
-                    pure_s = [
-                        (x_lo, x_hi)
-                        for x_lo, x_hi in _subtract_intervals(s_ivs, d_ivs)
-                        if x_lo < x_hi
-                    ]
-                    rem = _subtract_intervals([(a_lo, a_hi)], [*pure_s, *pure_e, *d_ivs])
-                    rem_pos = [(r_lo, r_hi) for r_lo, r_hi in rem if r_lo < r_hi]
-                    cond_supported.extend(pure_s)
-                    cond_excluded.extend(pure_e)
-                    cond_disputed.extend(d_ivs)
-                    cond_pending.extend(rem_pos)
+                    merged.append(segment)
+            path_scope["segments"] = merged
 
-        sup_u = normalize_intervals_union(cond_supported)
-        pure_exc = normalize_intervals_union(cond_excluded)
-        disp_u = normalize_intervals_union(cond_disputed)
-        pending_ivs = normalize_intervals_union(cond_pending)
-
-        if pure_exc:
+        if buckets["excluded"]:
             has_exclusion = True
-        if disp_u:
+        if buckets["disputed"]:
             has_pending = True
             all_reasons.append(f"Conflicting window support and exclusion at condition '{cid}'.")
-        if pending_ivs or not atoms_by_path:
+        if buckets["pending"] or not atoms_by_path:
             has_pending = True
 
         per_cond[cid] = {
-            "supported": sup_u,
-            "excluded": pure_exc,
-            "disputed": disp_u,
-            "pending": pending_ivs,
+            **{name: normalize_intervals_union(intervals) for name, intervals in buckets.items()},
+            "paths": by_path,
         }
 
     if has_exclusion:
@@ -701,11 +707,6 @@ def _evaluate_joint_acquisition_for_case(
     if any(not p for p in svc_paths):
         return ComplianceStatus.UNEVALUATED, "Cannot verify joint acquisition with missing owned paths.", []
 
-    # Build cartesian combinations of path pairs across simultaneous services
-    combos: list[set[tuple[str, str]]] = [set()]
-    for paths in svc_paths:
-        combos = [c | {p} for c in combos for p in paths]
-
     conds_by_id = {c.condition_id: c for c in case.conditions}
     refs: list[str] = []
     notes: list[str] = []
@@ -718,7 +719,12 @@ def _evaluate_joint_acquisition_for_case(
             all_covered = False
             notes.append(f"Unknown condition_id '{cid}'.")
             continue
-        for combo in combos:
+        for combination in product(*svc_paths):
+            # Each service makes its own tuning demand, even when two demands select the same path.
+            combo = set(combination)
+            distinct_tuners = len({iid for iid, _ in combination}) == len(combination)
+            if not distinct_tuners:
+                notes.append("Joint support cannot be established for simultaneous demands on the same tuner.")
             combo_supported = False
             for decl in suite.verification_inputs.joint_acquisition_declarations:
                 if decl.outcome == "unasserted":
@@ -753,7 +759,7 @@ def _evaluate_joint_acquisition_for_case(
                     refs.append(decl.declaration_id)
                     if decl.outcome == "conflict":
                         has_conflict = True
-                    elif decl.outcome == "supported":
+                    elif decl.outcome == "supported" and distinct_tuners:
                         combo_supported = True
             if not combo_supported:
                 all_covered = False
@@ -773,6 +779,30 @@ def _evaluate_joint_acquisition_for_case(
     return ComplianceStatus.PASS, "All required simultaneous path combinations are jointly supported.", sorted(set(refs))
 
 
+def power_entry_bounds(e: ChassisPowerEntry) -> tuple[float | None, float | None, float | None]:
+    """Return the entry's lower bound, upper bound, and nominal value before scope admission."""
+    if e.bound_kind == "interval":
+        return e.lower_w, e.upper_w, None
+    if e.bound_kind == "exact":
+        return e.power_w, e.power_w, None
+    if e.bound_kind == "upper":
+        if e.uncertainty_plus_minus_w is not None and not e.uncertainty_admissible_as_bound:
+            return None, None, e.power_w
+        u = e.uncertainty_plus_minus_w or 0.0
+        return None, (e.power_w or 0.0) + u, None
+    if e.bound_kind == "lower":
+        if e.uncertainty_plus_minus_w is not None and not e.uncertainty_admissible_as_bound:
+            return None, None, e.power_w
+        u = e.uncertainty_plus_minus_w or 0.0
+        return max(0.0, (e.power_w or 0.0) - u), None, None
+    if e.bound_kind == "nominal":
+        if e.uncertainty_plus_minus_w is not None and e.uncertainty_admissible_as_bound:
+            u = e.uncertainty_plus_minus_w
+            return max(0.0, (e.power_w or 0.0) - u), (e.power_w or 0.0) + u, None
+        return None, None, e.power_w
+    return None, None, None
+
+
 def _evaluate_chassis_power_req(
     suite: SystemSuite,
     req: ChassisPowerRequirement,
@@ -789,33 +819,12 @@ def _evaluate_chassis_power_req(
         + [r.resource_id for r in suite.resources if r.chassis_membership == "unresolved"]
     )
     expected_set = set(expected_owners)
+    owner_labels = {owner.instance_id: owner.label for owner in suite.instances}
+    owner_labels.update({owner.resource_id: owner.label for owner in suite.resources})
 
     summaries: list[SuitePowerScopeSummary] = []
     all_refs: list[str] = []
     rev_cache: dict[tuple[Any, ...], str] = {}
-
-    def _entry_bounds(e: ChassisPowerEntry) -> tuple[float | None, float | None, float | None]:
-        """Return (admissible_lower, admissible_upper, admissible_nominal)."""
-        if e.bound_kind == "interval":
-            return e.lower_w, e.upper_w, None
-        if e.bound_kind == "exact":
-            return e.power_w, e.power_w, None
-        if e.bound_kind == "upper":
-            if e.uncertainty_plus_minus_w is not None and not e.uncertainty_admissible_as_bound:
-                return None, None, e.power_w
-            u = e.uncertainty_plus_minus_w or 0.0
-            return None, (e.power_w or 0.0) + u, None
-        if e.bound_kind == "lower":
-            if e.uncertainty_plus_minus_w is not None and not e.uncertainty_admissible_as_bound:
-                return None, None, e.power_w
-            u = e.uncertainty_plus_minus_w or 0.0
-            return max(0.0, (e.power_w or 0.0) - u), None, None
-        if e.bound_kind == "nominal":
-            if e.uncertainty_plus_minus_w is not None and e.uncertainty_admissible_as_bound:
-                u = e.uncertainty_plus_minus_w
-                return max(0.0, (e.power_w or 0.0) - u), (e.power_w or 0.0) + u, None
-            return None, None, e.power_w
-        return None, None, None
 
     worst_val: float | None = None
     worst_margin: float | None = None
@@ -871,6 +880,7 @@ def _evaluate_chassis_power_req(
             own_lo: dict[str, float] = {}
             own_hi: dict[str, float] = {}
             own_nom: dict[str, float] = {}
+            stale_nom: set[str] = set()
             refs: list[str] = []
             conflict = False
             notes: list[str] = []
@@ -934,11 +944,13 @@ def _evaluate_chassis_power_req(
                         condition_ids=e.condition_ids,
                         case_id=e.case_id,
                     )
+                lo_v, hi_v, nom_v = power_entry_bounds(e)
                 if e.basis_revision != rev_cache[rk]:
                     notes.append(f"Power entry '{e.entry_id}' is stale.")
+                    if is_nom_admissible and nom_v is not None and e.owner_id in expected_set:
+                        stale_nom.add(e.owner_id)
                     continue
 
-                lo_v, hi_v, nom_v = _entry_bounds(e)
                 refs.append(e.entry_id)
 
                 if e.scope_kind == "whole_boundary":
@@ -985,11 +997,8 @@ def _evaluate_chassis_power_req(
                 if (not unresolved_owners and all(oid in own_hi for oid in expected_owners))
                 else None
             )
-            led_nom: float | None = (
-                sum(own_nom[oid] for oid in expected_owners)
-                if (not unresolved_owners and all(oid in own_nom for oid in expected_owners))
-                else None
-            )
+            missing_nominal = sorted((expected_set - own_nom.keys()).union(unresolved_owners))
+            led_nom = sum(own_nom[oid] for oid in expected_owners) if not missing_nominal else None
 
             eff_lo: float | None = None
             if wb_lo is not None and led_lo is not None:
@@ -1018,15 +1027,8 @@ def _evaluate_chassis_power_req(
                 notes.append(f"Whole-boundary lower ({wb_lo:.3f} W) conflicts with ledger upper ({led_hi:.3f} W).")
 
             eff_nom = wb_nom if wb_nom is not None else led_nom
+            nominal_subtotal = sum(own_nom[oid] for oid in expected_owners if oid in own_nom) if eff_nom is None and own_nom else None
             missing_owners = [o for o in expected_owners if o not in own_hi] if not wb_complete else []
-            zero_draw_declared = bool(
-                any(
-                    e.is_zero_draw_declaration
-                    for e in suite.verification_inputs.chassis_power_entries
-                    if e.entry_id in refs
-                )
-                or (eff_hi is not None and eff_hi == 0.0 and st == ComplianceStatus.PASS)
-            )
 
             if conflict:
                 st = ComplianceStatus.UNEVALUATED
@@ -1068,6 +1070,11 @@ def _evaluate_chassis_power_req(
                 st = ComplianceStatus.UNEVALUATED
                 v_kind = "lower_subtotal_incomplete" if eff_lo is not None else "unavailable"
 
+            zero_draw_declared = (
+                any(e.is_zero_draw_declaration for e in suite.verification_inputs.chassis_power_entries if e.entry_id in refs)
+                or (eff_hi == 0.0 and st == ComplianceStatus.PASS)
+            )
+
             cfg_obj = next((c for c in suite.configurations if c.config_id == cfg_id), None)
             owner_breakdown: list[dict[str, Any]] = []
             for oid in expected_owners:
@@ -1079,6 +1086,7 @@ def _evaluate_chassis_power_req(
                 owner_breakdown.append(
                     {
                         "owner_id": oid,
+                        "label": owner_labels[oid],
                         "membership": "included",
                         "mode": mode_val or "unknown",
                         "lower_w": own_lo.get(oid),
@@ -1090,6 +1098,7 @@ def _evaluate_chassis_power_req(
                 owner_breakdown.append(
                     {
                         "owner_id": oid,
+                        "label": owner_labels[oid],
                         "membership": "unresolved",
                         "mode": "unknown",
                         "lower_w": None,
@@ -1116,6 +1125,9 @@ def _evaluate_chassis_power_req(
                     lower_bound_w=eff_lo,
                     upper_bound_w=eff_hi,
                     nominal_estimate_w=eff_nom,
+                    nominal_subtotal_w=nominal_subtotal,
+                    missing_nominal_owners=missing_nominal if nominal_subtotal is not None else [],
+                    stale_nominal_owners=sorted(stale_nom.intersection(missing_nominal)) if nominal_subtotal is not None else [],
                     status=st,
                     reason=rsn,
                     evidence_refs=sorted(set(refs)),
@@ -1328,10 +1340,13 @@ def evaluate_suite(
             ac_reason = "All required service centers have an active primary route."
 
         rt_sum = routing_summaries[svc.service_id]
+        has_blocked_primary = any(atom.reason != "no_primary_allocation" for atom in rt.uncovered_spans)
         ac_next = (
-            "Add or extend primary Allocation(s) to close uncovered gaps."
-            if rt.has_uncovered
-            else ("Resolve interface availability, instance mode, or broken attachments." if rt.has_unresolved else "All centers allocated.")
+            "Resolve blocked primary routes in the assigned configuration or allocate an available path."
+            if has_blocked_primary
+            else "Add or extend primary allocations to cover the gaps." if rt.has_uncovered
+            else "Resolve interface availability, instance mode, or broken attachments." if rt.has_unresolved
+            else "All centers allocated."
         )
         _add_row(
             SuiteComplianceRow(
@@ -1496,6 +1511,7 @@ def evaluate_suite(
                     snap, sub_req, cases_by_id, assignments_by_case
                 )
                 power_summaries.extend(p_sums)
+                adverse_subtotal = any(s.nominal_subtotal_w is not None and s.nominal_subtotal_w > s.limit_w for s in p_sums)
                 _add_row(
                     SuiteComplianceRow(
                         row_id=req.requirement_id if group_role == "required" else f"{req.requirement_id}:exploratory",
@@ -1524,11 +1540,7 @@ def evaluate_suite(
                             "missing_upper_owners": sorted({o for s in p_sums for o in s.missing_upper_owners}),
                             "unresolved_owners": sorted({o for s in p_sums for o in s.unresolved_owners}),
                             "has_conflict": any(s.has_conflict for s in p_sums),
-                            "next_action": (
-                                "Supply admissible upper bounds for missing owners or resolve conflicting entries."
-                                if p_st == ComplianceStatus.UNEVALUATED
-                                else ("Reduce chassis power or verify lower-bound measurement." if p_st == ComplianceStatus.FAIL else "Chassis power limit satisfied.")
-                            ),
+                            "next_action": chassis_power_next_action(p_st, p_mgn, adverse_nominal_subtotal=adverse_subtotal),
                         },
                     ),
                     group_role,  # type: ignore[arg-type]
@@ -1583,6 +1595,11 @@ def evaluate_suite(
                 member_breakpoints_by_instance=bps_by_inst,
                 optional_refinements_hz=opt_refs,
             )
+            routing_gaps = scoped_routing_gaps(rt, scope_ivs)
+            routing_gap_reason = (
+                "Required scope includes uncovered or unresolved routing. Results apply to admissible samples on allocated paths."
+                if routing_gaps else ""
+            )
 
             coords_by_inst: dict[str, list[float]] = {}
             for pc in plan.coordinates:
@@ -1603,6 +1620,7 @@ def evaluate_suite(
             has_missing_mandatory = bool(plan.unrepresentable_regions) or (not case.sampled_temp_corners_c)
             has_any_admissible = False
             used_estimated = False
+            admitted_pairs = 0
             open_reasons: list[str] = []
             inadmissible_pairs: list[dict[str, Any]] = []
             total_inadmissible_count = 0
@@ -1617,22 +1635,21 @@ def evaluate_suite(
                 reason_s: str,
                 plane_ok_flag: bool,
                 stage_ids: tuple[str, ...] = (),
+                exploratory_value: float | None = None,
             ) -> None:
                 nonlocal total_inadmissible_count
                 total_inadmissible_count += 1
-                if len(inadmissible_pairs) < 50:
-                    inadmissible_pairs.append(
-                        {
-                            "freq_hz": freq_hz,
-                            "temp_c": temp_c,
-                            "instance_id": inst_id,
-                            "interface_id": iface_id,
-                            "status": status_s,
-                            "reason": reason_s,
-                            "plane_mapped": plane_ok_flag,
-                            **({"stage_ids": list(stage_ids)} if stage_ids else {}),
-                        }
-                    )
+                inadmissible_pairs.append({
+                    "freq_hz": freq_hz,
+                    "temp_c": temp_c,
+                    "instance_id": inst_id,
+                    "interface_id": iface_id,
+                    "status": status_s,
+                    "reason": reason_s,
+                    "plane_mapped": plane_ok_flag,
+                    **({"stage_ids": list(stage_ids)} if stage_ids else {}),
+                    **({"exploratory_value": exploratory_value} if exploratory_value is not None else {}),
+                })
 
             worst_val: float | None = None
             worst_margin: float | None = None
@@ -1746,7 +1763,8 @@ def evaluate_suite(
                             has_missing_mandatory = True
                             open_reasons.append(sp.reason)
                             _rec_inadm(
-                                pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True, sp.stage_ids
+                                pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id,
+                                sp.status, sp.reason, True, sp.stage_ids, sp.value,
                             )
                         continue
                     if sp.is_estimated and not req.admit_estimated:
@@ -1765,6 +1783,7 @@ def evaluate_suite(
                         continue
 
                     assert sp.value is not None
+                    admitted_pairs += 1
                     has_any_admissible = True
                     if sp.is_estimated:
                         used_estimated = True
@@ -1807,10 +1826,12 @@ def evaluate_suite(
                 st = ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH
                 qual = "incomplete"
                 rsn = "; ".join(sorted(set(open_reasons)))
-            elif has_missing_mandatory or has_plane_mismatch:
+            elif has_missing_mandatory or has_plane_mismatch or routing_gaps:
                 st = ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE if has_any_admissible else ComplianceStatus.UNEVALUATED
                 qual = "incomplete"
-                rsn = "; ".join(sorted(set(open_reasons))) or "Missing required (coord, corner) coverage."
+                rsn = "; ".join(sorted(set(open_reasons))) or (
+                    "Missing required (coord, corner) coverage." if not routing_gaps else ""
+                )
             elif used_estimated:
                 st = ComplianceStatus.PROVISIONAL_ESTIMATED
                 qual = "assumption_qualified"
@@ -1823,19 +1844,21 @@ def evaluate_suite(
             ev_ids = sorted({eid for b in bundles.values() for eid in b.member_eval_ids.values() if eid})
             req_scope_str = ", ".join(f"{lo / 1e6:g}–{hi / 1e6:g} MHz" for lo, hi in scope_ivs)
             corners_str = ", ".join(f"{t:+g} C" for t in case.sampled_temp_corners_c) or "none"
-            st_next_action = (
-                "Confirm physical plane correspondence or supply an upstream transfer model."
-                if plane_unmapped_instances
-                else (
-                    "Inspect member block evidence/extrapolation or stage ratings at the inadmissible coordinates."
-                    if total_inadmissible_count > 0
-                    else (
-                        "Open member workbench at the limiting frequency and corner to refine gain/NF/IIP3."
-                        if st == ComplianceStatus.FAIL
-                        else "All required coordinates and corners satisfied."
-                    )
+            if routing_gap_reason:
+                rsn = " ".join(filter(None, (rsn, routing_gap_reason)))
+            if st == ComplianceStatus.FAIL:
+                st_next_action = "Open the member at the failing sample to investigate the violation."
+            elif routing_gaps:
+                st_next_action = "Resolve the uncovered or unresolved routes in the required band and reevaluate."
+            elif plane_unmapped_instances:
+                st_next_action = (
+                    "Confirm direct correspondence only for the same physical location. "
+                    "For a distinct required plane, verify performance externally or model the intervening path in the receiver."
                 )
-            )
+            elif total_inadmissible_count > 0 or has_missing_mandatory:
+                st_next_action = "Inspect the missing coordinates, applicable block evidence and stage ratings."
+            else:
+                st_next_action = "Review the result on the evaluated grid and corners."
             _add_row(
                 SuiteComplianceRow(
                     row_id=req.requirement_id,
@@ -1861,10 +1884,22 @@ def evaluate_suite(
                     member_eval_ids=ev_ids,
                     details={
                         "required_scope_summary": f"{req_scope_str} @ {corners_str} (plane={svc.required_plane_id})",
-                        "evaluated_scope_summary": f"{len(plan.coordinates)} coords x {len(case.sampled_temp_corners_c)} corners",
+                        "evaluated_scope_summary": (
+                            f"{admitted_pairs} admissible pairs on a plan of {len(plan.coordinates)} coordinates "
+                            f"× {len(case.sampled_temp_corners_c)} corners"
+                        ),
                         "inadmissible_pairs": inadmissible_pairs,
                         "total_inadmissible_count": total_inadmissible_count,
                         "plane_unmapped_instances": sorted(plane_unmapped_instances),
+                        **({
+                            "routing_gaps": routing_gaps,
+                            "routed_spans": [asdict(span) for span in plan.routed_spans],
+                        } if routing_gaps else {}),
+                        "noise_source_diagnostics": [
+                            {**diagnostic, "instance_id": instance_id}
+                            for instance_id, bundle in bundles.items()
+                            for diagnostic in bundle.noise_source_diagnostics
+                        ],
                         "next_action": st_next_action,
                     },
                 ),
@@ -2475,6 +2510,9 @@ def evaluate_suite(
         lineage_id=snap.lineage_id,
         suite_name=snap.name,
         engineering_question=snap.brief.engineering_question,
+        frozen_brief=snap.brief.model_copy(deep=True),
+        instance_labels={instance.instance_id: instance.label for instance in snap.instances},
+        interface_labels={interface.interface_id: interface.label for interface in snap.interfaces},
         authoring_checkpoint=checkpoint,
         suite_run_id=run_id,
         solver_code_revision=solver_rev,

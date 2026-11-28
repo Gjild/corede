@@ -111,6 +111,7 @@ class SamplePlan:
 
     coordinates: list[PlannedCoordinate]
     unrepresentable_regions: list[tuple[float, float]] = field(default_factory=list)
+    routed_spans: list[SelectedSpan] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,27 @@ def intersect_intervals(
     return out
 
 
+def scoped_routing_gaps(
+    routing: ServiceRoutingResult, scope: Sequence[tuple[float, float]],
+) -> list[dict[str, Any]]:
+    """Clip unresolved or uncovered atoms to a closed requirement scope, preserving endpoint ownership."""
+    gaps = []
+    for atom in routing.atoms:
+        if atom.status == "owned":
+            continue
+        is_point = atom.kind == "point"
+        for lo, hi in intersect_intervals([(atom.f_lo_hz, atom.f_hi_hz)], scope):
+            include_lo = is_point or lo > atom.f_lo_hz
+            include_hi = is_point or hi < atom.f_hi_hz
+            if lo < hi or (include_lo and include_hi):
+                gaps.append({
+                    "f_lo_hz": lo, "include_lo": include_lo,
+                    "f_hi_hz": hi, "include_hi": include_hi,
+                    "status": atom.status, "reason": atom.reason,
+                })
+    return gaps
+
+
 def _alloc_covers_point(alloc: Allocation, f_hz: float) -> bool:
     return any(iv.f_min_hz <= f_hz <= iv.f_max_hz for iv in alloc.eligible_intervals_hz)
 
@@ -194,8 +216,10 @@ def _classify_allocation_eligibility(
 
     mode = config.instance_modes.get(alloc.instance_id)
     avail = config.interface_availability.get(alloc.interface_id)
-    if mode in ("standby", "off") or avail == "unavailable":
-        return "ineligible", None
+    if avail == "unavailable":
+        return "ineligible", f"interface_unavailable:{alloc.interface_id}"
+    if mode in ("standby", "off"):
+        return "ineligible", f"instance_{mode}:{alloc.instance_id}"
     if mode is None:
         return "unresolved", f"missing_instance_mode:{alloc.instance_id}"
     if avail is None or avail == "unresolved":
@@ -228,15 +252,19 @@ def _resolve_atom_owner(
 
     eligible: list[Allocation] = []
     unresolved: list[tuple[Allocation, str]] = []
+    ineligible_reasons: set[str] = set()
     for a in covering:
         cls, reason = _classify_allocation_eligibility(a, config, interfaces)
         if cls == "eligible":
             eligible.append(a)
         elif cls == "unresolved":
             unresolved.append((a, reason or "unresolved"))
+        elif reason:
+            ineligible_reasons.add(reason)
 
     if not eligible and not unresolved:
-        return RouteAtom(kind=kind, f_lo_hz=f_lo, f_hi_hz=f_hi, status="uncovered", reason="all_primaries_inactive_or_unavailable")
+        reason = "; ".join(sorted(ineligible_reasons)) or "all_primaries_inactive_or_unavailable"
+        return RouteAtom(kind=kind, f_lo_hz=f_lo, f_hi_hz=f_hi, status="uncovered", reason=reason)
 
     max_elig = max((a.priority for a in eligible), default=-math.inf)
     blocking_unres = [(a, r) for a, r in unresolved if a.priority >= max_elig]
@@ -515,9 +543,14 @@ def generate_requirement_sample_plan(
 
     # Ensure every owned positive-width region in scope has at least one mandatory interior point
     unrepresentable: list[tuple[float, float]] = []
+    routed_spans: list[SelectedSpan] = []
     for sp in routing.selected_spans:
         clipped = intersect_intervals([(sp.f_lo_hz, sp.f_hi_hz)], scope_intervals)
         for c_lo, c_hi in clipped:
+            if c_lo < c_hi or sp.contains(c_lo):
+                routed_spans.append(SelectedSpan(
+                    sp.instance_id, sp.interface_id, c_lo, c_hi, sp.contains(c_lo), sp.contains(c_hi),
+                ))
             if c_lo == c_hi:
                 atom = lookup_atom_owner(routing, c_lo)
                 if atom is not None and atom.status == "owned" and atom.instance_id == sp.instance_id:
@@ -555,7 +588,7 @@ def generate_requirement_sample_plan(
                 owner_allocation_id=o_alloc,
             )
         )
-    return SamplePlan(coordinates=coords, unrepresentable_regions=unrepresentable)
+    return SamplePlan(coordinates=coords, unrepresentable_regions=unrepresentable, routed_spans=routed_spans)
 
 
 def evaluate_tuner_assignment(
@@ -663,6 +696,7 @@ class RoutingDiffPreview(BaseModel):
     valid: bool
     blocking_issues: list[RoutingValidationIssue] = Field(default_factory=list)
     services: list[RoutingServiceDiff] = Field(default_factory=list)
+    tuner_assignments: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 def _selected_to_dicts(rt: ServiceRoutingResult) -> list[dict[str, Any]]:
@@ -794,6 +828,7 @@ def preview_routing_edit(
 
     blocking: list[RoutingValidationIssue] = []
     diffs: list[RoutingServiceDiff] = []
+    after_routings: dict[str, ServiceRoutingResult] = {}
 
     for svc in candidate_suite.brief.services:
         if wanted is not None and svc.service_id not in wanted:
@@ -830,6 +865,7 @@ def preview_routing_edit(
             blocking.extend(ties)
         else:
             rt_after = resolve_service_routing(svc, candidate_suite.allocations, n_cfg, cand_ifaces)
+            after_routings[svc.service_id] = rt_after
             a_sel = _selected_to_dicts(rt_after)
             a_unc = _atoms_to_dicts(rt_after.uncovered_spans)
             a_unr = _atoms_to_dicts(rt_after.unresolved_spans)
@@ -870,4 +906,34 @@ def preview_routing_edit(
             )
         )
 
-    return RoutingDiffPreview(valid=(len(blocking) == 0), blocking_issues=blocking, services=diffs)
+    tuner_assignments: dict[str, dict[str, Any]] = {}
+    if not blocking:
+        for case in candidate_suite.brief.cases:
+            if case.acquisition_mode != "simultaneous_independent":
+                continue
+            services = [svc for svc in candidate_suite.brief.services if svc.case_id == case.case_id]
+            touched = {service.service_id for service in services} & after_routings.keys()
+            if not touched:
+                continue
+            cfg = cand_cfg_map.get(cand_assign.get(case.case_id, ""))
+            try:
+                case_routings = {
+                    svc.service_id: after_routings.get(svc.service_id) or resolve_service_routing(
+                        svc, candidate_suite.allocations, cfg, cand_ifaces,
+                    )
+                    for svc in services
+                }
+            except ValueError:
+                # An existing conflict on another service prevents a complete case preview.
+                tuner_assignments[case.case_id] = {"reason": "Resolve route conflicts on the other services in this case."}
+                continue
+            tuner = evaluate_tuner_assignment(case, services, case_routings)
+            tuner_assignments[case.case_id] = {
+                "reason": tuner.reason,
+                "route_scope_changed": any(
+                    diff.service_id in touched and diff.before_selected != diff.after_selected for diff in diffs
+                ),
+            }
+    return RoutingDiffPreview(
+        valid=not blocking, blocking_issues=blocking, services=diffs, tuner_assignments=tuner_assignments,
+    )

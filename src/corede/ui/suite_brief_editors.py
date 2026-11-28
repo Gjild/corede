@@ -307,14 +307,15 @@ def open_service_editor(
                             kwargs = {"n_points": count}
                         if issue:
                             raise ValueError(issue)
-                        ranges.append(FreqGridRange(**span.model_dump(), **kwargs))
+                        ranges.append(FreqGridRange(f_min_hz=span.f_min_hz, f_max_hz=span.f_max_hz, **kwargs))
                     exact = [float(value) * 1e6 for value in fields["exact"].split(",") if value.strip()]
                     sample_grid = SampleGridSpec(
                         ranges=ranges, explicit_freqs_hz=exact, adaptive_refinements=fields["adaptive"],
                     ) if ranges or exact else None
                 elif not editing:
                     sample_grid = SampleGridSpec(ranges=[
-                        FreqGridRange(**iv.model_dump(), n_points=11) for iv in intervals
+                        FreqGridRange(f_min_hz=iv.f_min_hz, f_max_hz=iv.f_max_hz, n_points=11)
+                        for iv in intervals
                     ])
                 window_spec = None
                 if fields["width"] and window and all(

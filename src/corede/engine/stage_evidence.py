@@ -805,8 +805,19 @@ def apply_bench_nf_update(
         art_id = art.artifact_id
 
     eff_is_synthetic = bool(is_synthetic or evidence_origin == "synthetic")
-    eff_source = "synthetic_demo" if eff_is_synthetic else "evb_measured"
-    eff_fidelity = stage.fidelity if eff_is_synthetic else _monotone_fidelity(stage.fidelity, Fidelity.EVB_MEASURED)
+    eff_source: Literal["synthetic_demo", "evb_measured", "estimated", "unknown"]
+    if eff_is_synthetic:
+        eff_source = "synthetic_demo"
+    elif evidence_origin in (None, "measured"):
+        eff_source = "evb_measured"
+    elif evidence_origin == "unknown":
+        eff_source = "unknown"
+    else:
+        eff_source = "estimated"
+    eff_fidelity = (
+        _monotone_fidelity(stage.fidelity, Fidelity.EVB_MEASURED)
+        if eff_source == "evb_measured" else stage.fidelity
+    )
 
     prov: dict[str, ParameterProvenance] = {
         grp: stage.get_param_provenance(grp)

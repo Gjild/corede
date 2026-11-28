@@ -2,32 +2,28 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 from typing import Any
+from urllib.parse import quote
 
+from corede.engine.suite_models import SystemSuite
 from corede.engine.suite_routing import RoutingDiffPreview
+from corede.render.suite_presentation import frequency_mhz, route_reason_label, route_span_label
 
 
-def frequency_mhz(hz: float) -> str:
-    """Use a round-trippable label so narrow gaps do not collapse in the UI."""
-    return format(Decimal(repr(hz)).scaleb(-6).normalize(), "f")
+def route_control_anchor(control: str, object_id: str) -> str:
+    return f"suite-{control}-{quote(object_id, safe='')}"
 
 
-def route_span_label(span: dict[str, Any]) -> str:
-    lo = frequency_mhz(span["f_lo_hz"])
-    hi = frequency_mhz(span["f_hi_hz"])
-    if span["f_lo_hz"] == span["f_hi_hz"]:
-        return f"Point at {lo} MHz"
-    start = "[" if span.get("include_lo", False) else "("
-    end = "]" if span.get("include_hi", False) else ")"
-    return f"{start}{lo}, {hi}{end} MHz"
-
-
-def describe_route_preview(preview: RoutingDiffPreview) -> list[str]:
+def describe_route_preview(preview: RoutingDiffPreview, *, suite: SystemSuite | None = None) -> list[str]:
     if preview.blocking_issues:
         return ["Resolve the route conflict before saving.", *(issue.message for issue in preview.blocking_issues)]
     lines = []
+    services = {service.service_id: service.label for service in suite.brief.services} if suite else {}
+    cases = {case.case_id: case.label for case in suite.brief.cases} if suite else {}
+    instances = {instance.instance_id: instance.label for instance in suite.instances} if suite else {}
+    interfaces = {interface.interface_id: interface.label for interface in suite.interfaces} if suite else {}
     for service in preview.services:
+        lines.append(services.get(service.service_id, service.service_id))
         if service.after_uncovered:
             lines.append("Route edit can be saved · coverage fails.")
         if service.after_unresolved:
@@ -41,8 +37,9 @@ def describe_route_preview(preview: RoutingDiffPreview) -> list[str]:
             if spans:
                 lines.append(f"{title}: [" + " · ".join(
                     route_span_label(span) + (
-                        f" ({span['instance_id']}/{span['interface_id']})"
-                        if "instance_id" in span else f" ({span.get('reason') or title.lower()})"
+                        f" ({instances.get(span['instance_id'], span['instance_id'])} / "
+                        f"{interfaces.get(span['interface_id'], span['interface_id'])})"
+                        if "instance_id" in span else f" ({route_reason_label(span.get('reason'), {**instances, **interfaces}) or title.lower()})"
                     )
                     for span in spans
                 ) + "]")
@@ -60,4 +57,8 @@ def describe_route_preview(preview: RoutingDiffPreview) -> list[str]:
                 f"{seam['from_instance_id']}/{seam['from_interface_id']} → "
                 f"{seam['to_instance_id']}/{seam['to_interface_id']} · exact owner {owner}"
             )
+    for case_id, result in preview.tuner_assignments.items():
+        lines.append(f"{cases.get(case_id, case_id)} · Tuner assignment · {result['reason']}")
+        if result.get("route_scope_changed"):
+            lines.append("Selected paths changed. Check joint declaration coverage for the resulting simultaneous combinations.")
     return lines

@@ -54,6 +54,15 @@ uv run pytest -v
 
 ## Guided Coherent Trade Workflow
 
+### Try a modeled SystemSuite crossover
+
+1. In the browser, choose **New SystemSuite → Load modeled MDS example**. Step through the brief, receivers and route preview, then choose **Create & Evaluate Suite**.
+2. In **Evaluate**, inspect the provisional MDS and crossover-step rows. The two idealized receivers use a matched 50 Ω source, 290 K noise, and estimated scalar NF. The 10 MHz instantaneous-window obligation stays open for full-path evidence.
+3. In **Review → Current Run & Fork**, fork the example. On the fork, use **System → Move Crossover (Joint Edit)** to move the seam from 1550 to 1570 MHz while keeping the two priorities distinct.
+4. In **Review → A/B Trade Comparison**, choose the original as A, the fork as B, and freeze A's brief. Run the comparison to inspect the two realized routes and the paired B − A sensitivity results. The values illustrate a model-based trade under the stated assumptions.
+
+### Standalone receiver workflow
+
 1. **New Design & Independent `.corede.json` Documents:** Start in the browser with **New Design** (4-step wizard: Requirements, Architecture starters, Signal Paths & Coherence, First Evaluation). Save independent `.corede.json` documents, fork revisions with **Save as New** (new `design_id`, preserved `lineage_id` for stage matching), and switch between open designs with isolated dirty state and results.
 2. **Stage Evidence Revision:** In the stage drawer, upgrade scalar datasheet ratings, preview and attach local Touchstone `.s2p` files (either **Refine Same Part** preserving stage ID and nonlinear ratings, or **Replace with Different Part** leaving unverified ratings `unknown`), or attach scoped **Bench / EVB NF Tables** to `LNA` stages with mandatory source-impedance applicability (`matched_50ohm`, `custom`, or `unknown`). Passive filter NF continues to follow modeled loss and physical temperature.
 3. **As-Evaluated & Common-Scenario Comparison:** Compare two open designs or saved results in **As evaluated** (suppresses incompatible deltas) or **Common scenario** (evaluates both on one shared grid under a governing target set). Export a replayable `.comparison.json` (embedding portable snapshots and SHA-256-verified evidence bytes) and `.comparison.csv`, optionally recording a **Decision Note** (`select_a`, `select_b`, or `defer`) outside the numerical evaluation identity.

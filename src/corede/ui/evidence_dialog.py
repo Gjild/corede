@@ -335,6 +335,20 @@ def open_s2p_or_replace_dialog(
     dlg.open()
 
 
+def _bench_nf_binding(doc: DesignDocument, stage_id: str):
+    return next((b for b in doc.evidence_bindings if b.stage_id == stage_id
+                 and b.field_name == "nf_vs_freq_hz" and b.state_key is None), None)
+
+
+def bench_nf_origin(doc: DesignDocument, stage: RFNode) -> str | None:
+    if not isinstance(stage, LNA) or not stage.nf_vs_freq_hz:
+        return None
+    binding = _bench_nf_binding(doc, stage.id)
+    if binding and binding.is_synthetic:
+        return "synthetic"
+    return (binding.evidence_origin if binding else None) or "unknown"
+
+
 def open_bench_nf_dialog(
     session: WorkbenchSession,
     slot_id: str,
@@ -351,16 +365,22 @@ def open_bench_nf_dialog(
         )
         return
 
-    existing_rows = list(stage.nf_vs_freq_hz or [(2100e6, float(stage.nf_db)), (2300e6, float(stage.nf_db))])
+    doc = session.slots[slot_id].doc
+    binding = _bench_nf_binding(doc, stage.id)
+    artifact = doc.artifacts.get(binding.artifact_id) if binding and binding.artifact_id else None
+    existing_rows = list(stage.nf_vs_freq_hz or [])
+    original_text = "\n".join(f"{f/1e6:.17g}, {nf:.17g}" for f, nf in existing_rows)
     state_box: dict[str, Any] = {
         "rows": existing_rows,
-        "raw_csv_bytes": None,
-        "csv_filename": None,
+        "raw_csv_bytes": artifact.decode_verified_bytes() if artifact else None,
+        "csv_filename": artifact.original_filename if artifact else None,
+        "source_rows": existing_rows,
+        "source_text": original_text,
         "source_condition": stage.nf_table_source_condition or "matched_50ohm",
         "source_z0": float(stage.nf_table_source_z0_ohm or 50.0),
-        "evidence_origin": "measured",
-        "note": "",
-        "inline_text": "\n".join(f"{f/1e6:g}, {nf:g}" for f, nf in existing_rows),
+        "evidence_origin": bench_nf_origin(doc, stage) or "unknown",
+        "note": (binding.note or "") if binding else "",
+        "inline_text": original_text,
         "preview": None,
         "impact": None,
         "error": None,
@@ -372,16 +392,23 @@ def open_bench_nf_dialog(
             ui.button(icon="close", on_click=dlg.close).props("flat dense")
 
         def _parse_inline() -> list[tuple[float, float]]:
+            if state_box["inline_text"] == state_box["source_text"]:
+                return state_box["source_rows"]
             rows: list[tuple[float, float]] = []
             for raw_line in str(state_box["inline_text"]).splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
                     continue
                 parts = [p.strip() for p in line.split(",") if p.strip()]
-                if len(parts) < 2:
+                if len(parts) != 2:
                     raise ValueError(f"Expected 'freq_MHz, nf_dB' per line, got: {line!r}")
                 rows.append((float(parts[0]) * 1e6, float(parts[1])))
             return rows
+
+        def _source_file(rows: list[tuple[float, float]]) -> dict[str, Any]:
+            if sorted(rows) == sorted(state_box["source_rows"]):
+                return {key: state_box[key] for key in ("raw_csv_bytes", "csv_filename")}
+            return {}
 
         async def _on_csv_upload(event: Any) -> None:
             try:
@@ -389,11 +416,15 @@ def open_bench_nf_dialog(
                 rows = parse_nf_table_csv_bytes(raw)
                 state_box["raw_csv_bytes"] = raw
                 state_box["csv_filename"] = str(event.file.name or "bench_nf.csv")
-                state_box["rows"] = rows
-                state_box["inline_text"] = "\n".join(f"{f/1e6:g}, {nf:g}" for f, nf in rows)
+                state_box["source_rows"] = rows
+                state_box["source_text"] = "\n".join(f"{f/1e6:.17g}, {nf:.17g}" for f, nf in rows)
+                state_box["inline_text"] = state_box["source_text"]
+                rows_input.value = state_box["source_text"]
                 state_box["error"] = None
             except Exception as exc:
                 state_box["error"] = str(exc)
+                preview_box.refresh()
+                return
             _refresh_preview()
 
         ui.upload(
@@ -402,9 +433,10 @@ def open_bench_nf_dialog(
             on_upload=_on_csv_upload,
         ).props('accept=".csv"').classes("w-full mb-2")
 
-        ui.textarea(
+        rows_input = ui.textarea(
             "Or edit frequency/NF rows (MHz, dB — one pair per line)",
             value=state_box["inline_text"],
+            placeholder="Enter frequency in MHz and NF in dB, separated by a comma",
             on_change=lambda e: state_box.__setitem__("inline_text", str(e.value or "")),
         ).props("outlined dense rows=4").classes("w-full mb-2")
 
@@ -441,7 +473,7 @@ def open_bench_nf_dialog(
                 },
                 value=state_box["evidence_origin"],
                 label="Evidence Origin",
-                on_change=lambda e: state_box.__setitem__("evidence_origin", str(e.value)),
+                on_change=lambda e: (state_box.__setitem__("evidence_origin", str(e.value)), preview_box.refresh()),
             ).props("outlined dense").classes("w-40")
             ui.input(
                 "Evidence Note",
@@ -461,8 +493,7 @@ def open_bench_nf_dialog(
                     rows,
                     source_condition=src_cond,
                     source_impedance_ohm=z0_val,
-                    raw_csv_bytes=state_box["raw_csv_bytes"],
-                    csv_filename=state_box["csv_filename"],
+                    **_source_file(rows),
                 )
                 state_box["preview"] = prev
                 if compute_impact:
@@ -474,9 +505,9 @@ def open_bench_nf_dialog(
                         rows,
                         source_condition=src_cond,
                         source_impedance_ohm=z0_val,
-                        raw_csv_bytes=state_box["raw_csv_bytes"],
-                        csv_filename=state_box["csv_filename"],
                         note=state_box["note"] or None,
+                        evidence_origin=state_box["evidence_origin"],
+                        **_source_file(rows),
                     )
                     state_box["impact"] = preview_evidence_impact(session.slots[slot_id].doc, cand_doc)
                 state_box["error"] = None
@@ -493,6 +524,7 @@ def open_bench_nf_dialog(
             prev: BenchNFPreview | None = state_box["preview"]
             if prev is not None:
                 with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mb-2 gap-1"):
+                    ui.label(f"Declared origin · {state_box['evidence_origin'].replace('_', ' ')}").classes("text-xs")
                     ui.label(
                         f"Table: {prev.f_min_hz/1e6:g}–{prev.f_max_hz/1e6:g} MHz ({len(prev.rows)} pts) | "
                         f"NF=[{prev.nf_min_db:.2f}, {prev.nf_max_db:.2f}] dB | Source={prev.source_condition}"
@@ -525,10 +557,9 @@ def open_bench_nf_dialog(
                     rows,
                     source_condition=src_cond,
                     source_impedance_ohm=z0_val,
-                    raw_csv_bytes=state_box["raw_csv_bytes"],
-                    csv_filename=state_box["csv_filename"],
                     note=state_box["note"] or None,
                     evidence_origin=state_box["evidence_origin"],
+                    **_source_file(rows),
                 )
                 if and_compare:
                     session.compare_before_after_revision(
