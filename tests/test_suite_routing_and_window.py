@@ -561,3 +561,58 @@ def test_review_p1_2_p1_4_p2_1_regressions() -> None:
     )
     rec_joint = rf.evaluate_suite(s_joint)
     assert next(r for r in rec_joint.governing_rows if r.method == "joint_acquisition").status == rf.ComplianceStatus.UNEVALUATED
+
+
+def test_case_qualified_window_does_not_credit_a_different_dwell() -> None:
+    window = rf.WindowSpec(
+        occupied_width_hz=20e6, acceptance_criterion="full_path_acq", required_condition_ids=["d1"],
+    )
+    allocation = rf.Allocation(
+        allocation_id="a1", service_id="s1", instance_id="inst_a", interface_id="if_a",
+        eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=100e6, f_max_hz=200e6)], priority=1,
+    )
+    initial = _base_two_rx_suite(allocs=[allocation], window_spec=window)
+    hot_case = rf.OperatingCase(
+        case_id="hot", label="Hot",
+        conditions=[rf.OperatingCondition(condition_id="d1", label="Hot dwell", temp_c=85)],
+    )
+    suite = initial.model_copy(update={
+        "brief": initial.brief.model_copy(update={
+            "cases": [*initial.brief.cases, hot_case],
+            "services": [*initial.brief.services, initial.brief.services[0].model_copy(update={
+                "service_id": "hot_svc", "case_id": "hot",
+            })],
+        }),
+        "case_assignments": [*initial.case_assignments, rf.CaseAssignment(case_id="hot", config_id="cfg_1")],
+        "allocations": [allocation, allocation.model_copy(update={"allocation_id": "hot_route", "service_id": "hot_svc"})],
+    })
+    scope = {
+        "instance_id": "inst_a", "interface_id": "if_a", "config_id": "cfg_1",
+        "plane_id": "p_ant", "criterion": "full_path_acq", "acquisition_setting": "default", "condition_ids": ["d1"],
+    }
+    legacy = rf.WindowObservation(
+        observation_id="win", **scope, support_mode="usable_rf_intervals",
+        intervals_hz=[rf.FreqIntervalHz(f_min_hz=90e6, f_max_hz=210e6)],
+        origin="engineering_judgment", source_ref="25 C fixture only",
+        basis_revision=rf.compute_window_basis_revision(suite, **scope),
+    )
+    qualified = legacy.model_copy(update={
+        "case_id": "c1", "basis_revision": rf.compute_window_basis_revision(suite, **scope, case_id="c1"),
+    })
+
+    def statuses(observation: rf.WindowObservation) -> dict[str | None, rf.ComplianceStatus]:
+        captured = suite.model_copy(update={
+            "verification_inputs": rf.VerificationInputs(window_observations=[observation]),
+        })
+        assert rf.SystemSuite.model_validate(captured) is captured
+        return {
+            row.service_id: row.status for row in rf.evaluate_suite(captured).governing_rows
+            if row.method == "instantaneous_window"
+        }
+
+    assert statuses(legacy) == {
+        "s1": rf.ComplianceStatus.UNEVALUATED, "hot_svc": rf.ComplianceStatus.UNEVALUATED,
+    }
+    assert statuses(qualified) == {
+        "s1": rf.ComplianceStatus.PASS, "hot_svc": rf.ComplianceStatus.UNEVALUATED,
+    }

@@ -572,6 +572,7 @@ class WindowObservation(BaseModel):
     interface_id: str = Field(min_length=1)
     config_id: str = Field(min_length=1)
     plane_id: str = Field(min_length=1)
+    case_id: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
     condition_ids: list[str] = Field(default_factory=list)
     condition_match: dict[str, Any] = Field(default_factory=dict)
     acquisition_setting: str = "default"
@@ -612,6 +613,7 @@ class ChassisPowerEntry(BaseModel):
     owner_id: str | None = None
     covered_owner_ids: list[str] = Field(default_factory=list)
     config_id: str = Field(min_length=1)
+    case_id: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
     condition_ids: list[str] = Field(default_factory=list)
     condition_match: dict[str, Any] = Field(default_factory=dict)
     applies_to_envelope: bool = False
@@ -945,6 +947,15 @@ class SystemSuite(BaseModel):
                     f"Allocation '{alloc.allocation_id}' assigns instance '{alloc.instance_id}' to interface "
                     f"'{alloc.interface_id}', which connects {sorted(connected_insts) or ['<none>']}."
                 )
+
+        for evidence in [*self.verification_inputs.window_observations, *self.verification_inputs.chassis_power_entries]:
+            if evidence.case_id is not None:
+                case = cases_by_id.get(evidence.case_id)
+                if case is None:
+                    raise ValueError(f"Evidence references unknown case '{evidence.case_id}'.")
+                unknown = set(evidence.condition_ids) - {condition.condition_id for condition in case.conditions}
+                if unknown:
+                    raise ValueError(f"Evidence references unknown conditions in case '{case.case_id}': {sorted(unknown)}.")
 
         for ho in self.handoffs:
             if ho.service_id not in service_ids:

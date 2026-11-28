@@ -566,3 +566,50 @@ def test_review_p1_3_p1_5_p2_2_regressions() -> None:
     rec_ok = rf.evaluate_suite(base)
     assert rec_ok.effective_member_inputs
     assert any(v.get("rbw_hz") == 1e3 and v.get("required_plane_id") == "p1" for v in rec_ok.effective_member_inputs.values())
+
+
+def test_power_case_scope_disambiguates_reused_condition_ids() -> None:
+    nominal = rf.OperatingCase(
+        case_id="nom", label="Nominal",
+        conditions=[rf.OperatingCondition(condition_id="dwell", label="Dwell", temp_c=25.0)],
+    )
+    hot = rf.OperatingCase(
+        case_id="hot", label="Hot",
+        conditions=[rf.OperatingCondition(condition_id="dwell", label="Dwell", temp_c=85.0)],
+    )
+    suite = _suite_for_power(
+        [], cases=[nominal, hot],
+        case_cond_scopes={"nom": ["dwell"], "hot": ["dwell"]},
+    )
+    fields = {
+        "boundary_id": "cb1", "config_id": "cfg1", "scope_kind": "whole_boundary",
+        "covered_owner_ids": ["i_a", "i_b", "res_1"], "condition_ids": ["dwell"],
+    }
+    legacy = rf.ChassisPowerEntry(
+        entry_id="bound", **fields, bound_kind="upper", power_w=21,
+        origin="engineering_judgment", source_ref="Nominal fixture only",
+        basis_revision=rf.compute_power_basis_revision(suite, **fields),
+    )
+    qualified = legacy.model_copy(update={
+        "case_id": nominal.case_id,
+        "basis_revision": rf.compute_power_basis_revision(suite, **fields, case_id=nominal.case_id),
+    })
+
+    def checked(entry: rf.ChassisPowerEntry) -> rf.SuiteEvaluationRecord:
+        captured = suite.model_copy(update={
+            "verification_inputs": rf.VerificationInputs(chassis_power_entries=[entry]),
+        })
+        return rf.evaluate_suite(captured)
+
+    ambiguous = checked(legacy)
+    assert all(scope.status == rf.ComplianceStatus.UNEVALUATED for scope in ambiguous.power_summaries)
+    assert all("ambiguous conditions" in scope.reason for scope in ambiguous.power_summaries)
+    for entry in (qualified, legacy.model_copy(update={"condition_match": {"temp_c": 25.0}})):
+        record = checked(entry)
+        by_case = {scope.case_id: scope for scope in record.power_summaries}
+        assert by_case["nom"].status == rf.ComplianceStatus.PASS
+        assert by_case["nom"].upper_bound_w == 21.0
+        assert by_case["hot"].status == rf.ComplianceStatus.UNEVALUATED
+        assert by_case["hot"].evidence_refs == []
+    assert checked(qualified).observation_ledger[0]["case_id"] == "nom"
+    assert "case_id" not in legacy.model_dump()

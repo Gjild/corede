@@ -300,6 +300,30 @@ def _condition_matches_entry(
     return _condition_attrs_match(cond, entry_match)
 
 
+def _legacy_evidence_scope_is_ambiguous(
+    suite: SystemSuite,
+    evidence: WindowObservation | ChassisPowerEntry,
+) -> bool:
+    """Legacy IDs can identify one case in a configuration, or need explicit scope."""
+    if evidence.case_id is not None or not evidence.condition_ids:
+        return False
+    case_ids = {
+        assignment.case_id for assignment in suite.case_assignments
+        if assignment.config_id == evidence.config_id
+    }
+    seen: set[str] = set()
+    for case in suite.brief.cases:
+        if case.case_id not in case_ids:
+            continue
+        for condition in case.conditions:
+            if condition.condition_id not in evidence.condition_ids or not _condition_attrs_match(condition, evidence.condition_match):
+                continue
+            if condition.condition_id in seen:
+                return True
+            seen.add(condition.condition_id)
+    return False
+
+
 def _origin_admitted(origin: str, *, measured_only: bool, allow_modeled: bool = False) -> bool:
     if origin in ("synthetic", "unknown"):
         return False
@@ -319,19 +343,21 @@ def _compute_window_support_for_path(
     interface_id: str,
     condition_id: str,
     required_centers_spans: Sequence[tuple[float, float]],
+    *,
+    measured_only: bool = False,
 ) -> tuple[list[tuple[float, float]], list[tuple[float, float]], list[tuple[float, float]], list[str], list[str]]:
     """Return (supported_ivs, excluded_ivs, disputed_ivs, obs_refs, reasons) on owned intervals."""
     ws = svc.window_spec
     assert ws is not None
     w_req = ws.required_window_hz
     half_w = 0.5 * w_req
-    measured_only = ws.evidence_policy == "measured_only"
+    measured_only = measured_only or ws.evidence_policy == "measured_only"
     conds_by_id = {c.condition_id: c for c in case.conditions}
     cond = conds_by_id.get(condition_id)
     if cond is None:
         return [], [], [], [], [f"Unknown condition_id '{condition_id}'."]
 
-    expected_rev_cache: dict[tuple[str, str], str] = {}
+    expected_rev_cache: dict[tuple[str, str, str | None, tuple[str, ...]], str] = {}
     usable_groups: dict[tuple[str, str | None], list[tuple[float, float]]] = {}
     verified_pts: list[float] = []
     excluded_ivs: list[tuple[float, float]] = []
@@ -343,7 +369,12 @@ def _compute_window_support_for_path(
     for obs in suite.verification_inputs.window_observations:
         if obs.instance_id != instance_id or obs.interface_id != interface_id or obs.config_id != config_id:
             continue
+        if obs.case_id is not None and obs.case_id != case.case_id:
+            continue
         if not _condition_matches_entry(cond, obs.condition_ids, obs.condition_match, conds_by_id):
+            continue
+        if _legacy_evidence_scope_is_ambiguous(suite, obs):
+            reasons.append(f"Observation '{obs.observation_id}' has ambiguous conditions. Select an explicit case.")
             continue
         if obs.plane_id != svc.required_plane_id:
             reasons.append(f"Observation '{obs.observation_id}' plane '{obs.plane_id}' != '{svc.required_plane_id}'.")
@@ -363,7 +394,7 @@ def _compute_window_support_for_path(
                 "(unverified provenance — add source_ref to govern)."
             )
             continue
-        rev_key = (obs.criterion, obs.acquisition_setting)
+        rev_key = (obs.criterion, obs.acquisition_setting, obs.case_id, tuple(sorted(obs.condition_ids)))
         if rev_key not in expected_rev_cache:
             expected_rev_cache[rev_key] = compute_window_basis_revision(
                 suite,
@@ -374,6 +405,7 @@ def _compute_window_support_for_path(
                 criterion=obs.criterion,
                 acquisition_setting=obs.acquisition_setting,
                 condition_ids=obs.condition_ids,
+                case_id=obs.case_id,
             )
         if obs.basis_revision != expected_rev_cache[rev_key]:
             reasons.append(f"Observation '{obs.observation_id}' is stale against current hardware/config basis.")
@@ -849,6 +881,8 @@ def _evaluate_chassis_power_req(
                     continue
                 if e.boundary_id != boundary_id or e.config_id != cfg_id:
                     continue
+                if e.case_id is not None and e.case_id != case.case_id:
+                    continue
                 if cond.kind == "bounded_envelope" and not e.applies_to_envelope:
                     # Point observation inside an envelope cannot contribute to an upper bound across the envelope;
                     # however, a single admissible lower bound at a point inside the envelope CAN establish failure
@@ -872,6 +906,10 @@ def _evaluate_chassis_power_req(
                 elif not _condition_matches_entry(cond, e.condition_ids, e.condition_match, conds_by_id, is_power_envelope_entry=True):
                     continue
 
+                if _legacy_evidence_scope_is_ambiguous(suite, e):
+                    notes.append(f"Power entry '{e.entry_id}' has ambiguous conditions. Select an explicit case.")
+                    continue
+
                 is_bound_admissible = _origin_admitted(e.origin, measured_only=req.measured_only, allow_modeled=False)
                 is_nom_admissible = _origin_admitted(e.origin, measured_only=req.measured_only, allow_modeled=True)
                 if not is_bound_admissible and not is_nom_admissible:
@@ -884,7 +922,7 @@ def _evaluate_chassis_power_req(
                     )
                     continue
 
-                rk = (e.boundary_id, e.config_id, e.scope_kind, e.owner_id, tuple(sorted(e.covered_owner_ids)), tuple(sorted(e.condition_ids)))
+                rk = (e.boundary_id, e.config_id, e.scope_kind, e.owner_id, tuple(sorted(e.covered_owner_ids)), tuple(sorted(e.condition_ids)), e.case_id)
                 if rk not in rev_cache:
                     rev_cache[rk] = compute_power_basis_revision(
                         suite,
@@ -894,6 +932,7 @@ def _evaluate_chassis_power_req(
                         owner_id=e.owner_id,
                         covered_owner_ids=e.covered_owner_ids,
                         condition_ids=e.condition_ids,
+                        case_id=e.case_id,
                     )
                 if e.basis_revision != rev_cache[rk]:
                     notes.append(f"Power entry '{e.entry_id}' is stale.")
@@ -1168,6 +1207,7 @@ def evaluate_suite(
                     "f_hi_hz": sp.f_hi_hz,
                     "include_lo": sp.include_lo,
                     "include_hi": sp.include_hi,
+                    "allocation_ids": list(sp.allocation_ids),
                 }
                 for sp in rt.selected_spans
             ],
@@ -1576,6 +1616,7 @@ def evaluate_suite(
                 status_s: str,
                 reason_s: str,
                 plane_ok_flag: bool,
+                stage_ids: tuple[str, ...] = (),
             ) -> None:
                 nonlocal total_inadmissible_count
                 total_inadmissible_count += 1
@@ -1589,6 +1630,7 @@ def evaluate_suite(
                             "status": status_s,
                             "reason": reason_s,
                             "plane_mapped": plane_ok_flag,
+                            **({"stage_ids": list(stage_ids)} if stage_ids else {}),
                         }
                     )
 
@@ -1694,7 +1736,7 @@ def evaluate_suite(
                         has_invalid = True
                         open_reasons.append(sp.reason)
                         _rec_inadm(
-                            pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True
+                            pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True, sp.stage_ids
                         )
                         continue
 
@@ -1704,7 +1746,7 @@ def evaluate_suite(
                             has_missing_mandatory = True
                             open_reasons.append(sp.reason)
                             _rec_inadm(
-                                pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True
+                                pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id, sp.status, sp.reason, True, sp.stage_ids
                             )
                         continue
                     if sp.is_estimated and not req.admit_estimated:
@@ -2003,7 +2045,7 @@ def evaluate_suite(
                         for cid in svc.window_spec.required_condition_ids:
                             for iid, ifid in ((sm.from_instance_id, sm.from_interface_id), (sm.to_instance_id, sm.to_interface_id)):
                                 sup, exc, disp, _, rsn = _compute_window_support_for_path(
-                                    snap, case, svc, cfg_id, iid, ifid, cid, f_pt
+                                    snap, case, svc, cfg_id, iid, ifid, cid, f_pt, measured_only=req.measured_only,
                                 )
                                 pure_exc = _subtract_intervals(exc, disp)
                                 if pure_exc:
@@ -2237,6 +2279,7 @@ def evaluate_suite(
             criterion=o.criterion,
             acquisition_setting=o.acquisition_setting,
             condition_ids=o.condition_ids,
+            case_id=o.case_id,
         )
         is_incomplete = o.basis_revision is None or not o.criterion.strip() or (
             not o.intervals_hz and not o.centers_hz
@@ -2263,6 +2306,8 @@ def evaluate_suite(
             reasons_parts.append("Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)")
         if o.origin in ("unknown", "synthetic"):
             reasons_parts.append(f"Origin '{o.origin}' is inadmissible for governing use")
+        if _legacy_evidence_scope_is_ambiguous(snap, o):
+            reasons_parts.append("Ambiguous legacy conditions · select an explicit case")
         if not o.covers_full_path:
             reasons_parts.append("Partial-path observation (covers_full_path=False — cannot establish full acquisition window)")
         if reasons_parts:
@@ -2281,7 +2326,11 @@ def evaluate_suite(
                 "covers_full_path": o.covers_full_path,
                 "acquisition_setting": o.acquisition_setting,
                 "condition_ids": list(o.condition_ids),
-                "scope_summary": f"{o.instance_id}/{o.interface_id} @ {o.plane_id} ({o.support_mode}, {path_scope_lbl}, setting={o.acquisition_setting})",
+                "case_id": o.case_id,
+                "scope_summary": (
+                    f"{o.instance_id}/{o.interface_id} @ {o.plane_id} ({o.support_mode}, {path_scope_lbl}, setting={o.acquisition_setting})"
+                    f" · case={o.case_id or 'legacy'} · cfg={o.config_id} · conditions={', '.join(o.condition_ids) or 'none'}"
+                ),
                 "freshness": freshness,
                 "basis_revision": o.basis_revision,
                 "expected_basis_revision": exp_rev,
@@ -2299,6 +2348,7 @@ def evaluate_suite(
             owner_id=p.owner_id,
             covered_owner_ids=p.covered_owner_ids,
             condition_ids=p.condition_ids,
+            case_id=p.case_id,
         )
         is_incomplete = p.bound_kind == "unasserted" or p.basis_revision is None
         missing_citation = not p.source_ref.strip()
@@ -2321,6 +2371,8 @@ def evaluate_suite(
             reasons_parts.append("Missing traceable source citation (legacy/unverified provenance — cannot govern until source_ref is recorded)")
         if p.origin in ("unknown", "synthetic"):
             reasons_parts.append(f"Origin '{p.origin}' is inadmissible for governing use")
+        if _legacy_evidence_scope_is_ambiguous(snap, p):
+            reasons_parts.append("Ambiguous legacy conditions · select an explicit case")
         if reasons_parts:
             rej_reason = "; ".join(reasons_parts)
         elif not used_rows:
@@ -2333,7 +2385,12 @@ def evaluate_suite(
                 "kind": "power",
                 "origin": p.origin,
                 "source_ref": p.source_ref,
-                "scope_summary": f"{p.owner_id or p.scope_kind} ({p.bound_kind}, cfg={p.config_id})",
+                "case_id": p.case_id,
+                "condition_ids": list(p.condition_ids),
+                "scope_summary": (
+                    f"{p.owner_id or p.scope_kind} ({p.bound_kind}, cfg={p.config_id})"
+                    f" · case={p.case_id or 'legacy'} · conditions={', '.join(p.condition_ids) or 'none'}"
+                ),
                 "freshness": freshness,
                 "basis_revision": p.basis_revision,
                 "expected_basis_revision": exp_rev,

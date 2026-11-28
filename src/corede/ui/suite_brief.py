@@ -17,22 +17,21 @@ from corede.engine import (
     ChassisPowerRequirement,
     DerivedAllocationRef,
     ExternalObligationRequirement,
-    FreqGridRange,
     FreqIntervalHz,
     OperatingCase,
     OperatingCondition,
     PhysicalRFPlane,
     SampledTargetRequirement,
-    SampleGridSpec,
     Service,
     SourceDocumentRef,
     StaticHandoffRequirement,
-    WindowSpec,
+    SystemSuite,
 )
 from corede.ui.form_parsing import (
     parse_required_float,
-    parse_temp_corners,
-    validate_freq_interval_mhz,
+)
+from corede.ui.suite_brief_editors import (
+    format_mhz_intervals, open_case_editor, open_service_editor, parse_mhz_intervals,
 )
 from corede.ui.toolbar import WorkbenchUIContext
 
@@ -182,156 +181,93 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 ).props("outline dense size=sm no-caps")
 
         # 3. Operating Cases & Services
+        def _edit_case(existing: OperatingCase | None = None) -> None:
+            original = existing or OperatingCase(
+                case_id=f"case_{len(brief.cases) + 1}", label="New Operating Case",
+                sampled_temp_corners_c=[25.0], conditions=[
+                    OperatingCondition(condition_id="dwell_nom", label="Nominal Dwell", temp_c=25.0)
+                ],
+            )
+
+            def _save(case: OperatingCase) -> None:
+                def _apply(s: SystemSuite) -> SystemSuite:
+                    condition_ids = {condition.condition_id for condition in case.conditions}
+                    required_ids = {
+                        condition_id
+                        for requirement in s.brief.requirements if isinstance(requirement, ChassisPowerRequirement)
+                        for condition_id in requirement.case_condition_scopes.get(case.case_id, ())
+                    }
+                    for service in s.brief.services:
+                        if service.case_id == case.case_id:
+                            required_ids.update(service.joint_acquisition_condition_ids)
+                    for declaration in s.verification_inputs.joint_acquisition_declarations:
+                        if declaration.case_id == case.case_id:
+                            required_ids.update(declaration.condition_ids)
+                    if existing:
+                        used_removed = (
+                            {condition.condition_id for condition in existing.conditions}
+                            & required_ids - condition_ids
+                        )
+                        if used_removed:
+                            raise ValueError(f"Remove the references to these conditions first: {', '.join(sorted(used_removed))}.")
+                    cases = (
+                        [case if c.case_id == case.case_id else c for c in s.brief.cases]
+                        if existing else [*s.brief.cases, case]
+                    )
+                    return SystemSuite.model_validate(s.model_copy(update={"brief": s.brief.model_copy(update={"cases": cases})}))
+                _mutate(s_slot.slot_id, _apply)
+
+            open_case_editor(original, _save, editing=existing is not None)
+
+        def _edit_service(existing: Service | None = None) -> None:
+            if not case_ids or not plane_ids:
+                ui.notify("Create at least one Case and one Physical Plane first.", type="warning")
+                return
+            original = existing or Service(
+                service_id=f"svc_{len(brief.services) + 1}", label="New Service",
+                case_id=s_slot.active_case_id if s_slot.active_case_id in case_ids else case_ids[0],
+                required_plane_id=plane_ids[0], required_intervals_hz=[FreqIntervalHz(f_min_hz=2e9, f_max_hz=6e9)],
+                rbw_hz=1e3, rtbw_hz=20e6, ref_snr_db=10.0,
+            )
+
+            def _save(service: Service) -> None:
+                def _apply(s: SystemSuite) -> SystemSuite:
+                    services = (
+                        [service if item.service_id == service.service_id else item for item in s.brief.services]
+                        if existing else [*s.brief.services, service]
+                    )
+                    return SystemSuite.model_validate(s.model_copy(update={"brief": s.brief.model_copy(update={"services": services})}))
+                _mutate(s_slot.slot_id, _apply)
+
+            open_service_editor(original, brief.cases, brief.physical_planes, _save, editing=existing is not None)
+
         with ui.card().classes("w-full p-3 mb-2"):
-            with ui.row().classes("w-full items-center justify-between mb-1"):
+            with ui.row().classes("w-full items-center justify-between mb-1 flex-wrap"):
                 ui.label(f"Operating Cases ({len(brief.cases)}) & Services ({len(brief.services)})").classes("text-sm font-bold text-slate-800")
                 with ui.row().classes("gap-1.5"):
-                    def _add_case() -> None:
-                        box = {
-                            "cid": f"case_{len(brief.cases) + 1}",
-                            "lbl": "New Operating Case",
-                            "role": "required",
-                            "acq": "separate_dwells",
-                            "corners": "25",
-                            "cond_id": "dwell_nom",
-                            "cond_lbl": "Nominal Dwell",
-                        }
-                        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
-                            ui.label("Add Operating Case").classes("text-sm font-bold mb-2")
-                            ui.input("Case ID", value=box["cid"], on_change=lambda e: box.__setitem__("cid", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.input("Label", value=box["lbl"], on_change=lambda e: box.__setitem__("lbl", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.select({"required": "Required", "exploratory": "Exploratory"}, value="required", label="Role", on_change=lambda e: box.__setitem__("role", str(e.value))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.select({"separate_dwells": "Separate Dwells", "simultaneous_independent": "Simultaneous Independent"}, value="separate_dwells", label="Acquisition", on_change=lambda e: box.__setitem__("acq", str(e.value))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.input("Temp Corners (°C)", value=box["corners"], on_change=lambda e: box.__setitem__("corners", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.input("Condition ID", value=box["cond_id"], on_change=lambda e: box.__setitem__("cond_id", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
-
-                            def _commit() -> None:
-                                try:
-                                    tcs, err_tc = parse_temp_corners(box["corners"])
-                                    if err_tc or not tcs:
-                                        raise ValueError(err_tc or "Invalid temperature corners.")
-                                    oc = OperatingCase(
-                                        case_id=box["cid"].strip(),
-                                        label=box["lbl"].strip() or box["cid"].strip(),
-                                        role=box["role"],  # type: ignore[arg-type]
-                                        acquisition_mode=box["acq"],  # type: ignore[arg-type]
-                                        sampled_temp_corners_c=tcs,
-                                        conditions=[
-                                            OperatingCondition(
-                                                condition_id=box["cond_id"].strip(),
-                                                label=box["cond_lbl"],
-                                                temp_c=tcs[0],
-                                            )
-                                        ],
-                                    )
-                                    _mutate(
-                                        s_slot.slot_id,
-                                        lambda s: s.model_copy(update={"brief": s.brief.model_copy(update={"cases": [*s.brief.cases, oc]})}),
-                                    )
-                                    dlg.close()
-                                except Exception as exc:
-                                    ui.notify(str(exc), type="negative")
-
-                            with ui.row().classes("w-full justify-end gap-2"):
-                                ui.button("Cancel", on_click=dlg.close).props("flat dense")
-                                ui.button("Add Case", on_click=_commit).props("unelevated color=primary dense")
-                        dlg.open()
-
-                    def _add_service() -> None:
-                        if not case_ids or not plane_ids:
-                            ui.notify("Create at least one Case and one Physical Plane first.", type="warning")
-                            return
-                        box: dict[str, Any] = {
-                            "sid": f"svc_{len(brief.services) + 1}",
-                            "cid": case_ids[0],
-                            "lbl": "New Service",
-                            "plane": plane_ids[0],
-                            "f_lo": 2000.0,
-                            "f_hi": 6000.0,
-                            "rbw_khz": 1.0,
-                            "rtbw_mhz": 20.0,
-                            "snr": 10.0,
-                            "win_mhz": 0.0,
-                        }
-                        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
-                            ui.label("Add Required Service").classes("text-sm font-bold mb-2")
-                            ui.input("Service ID", value=box["sid"], on_change=lambda e: box.__setitem__("sid", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.input("Label", value=box["lbl"], on_change=lambda e: box.__setitem__("lbl", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.select(options=case_ids, value=box["cid"], label="Case", on_change=lambda e: box.__setitem__("cid", str(e.value))).props("outlined dense").classes("w-full mb-1.5")
-                            ui.select(options=plane_ids, value=box["plane"], label="Required Plane", on_change=lambda e: box.__setitem__("plane", str(e.value))).props("outlined dense").classes("w-full mb-1.5")
-                            with ui.row().classes("w-full gap-2 mb-1.5"):
-                                ui.number("f_min (MHz)", value=box["f_lo"], on_change=lambda e: box.__setitem__("f_lo", e.value)).props("outlined dense").classes("flex-1")
-                                ui.number("f_max (MHz)", value=box["f_hi"], on_change=lambda e: box.__setitem__("f_hi", e.value)).props("outlined dense").classes("flex-1")
-                            with ui.row().classes("w-full gap-2 mb-1.5"):
-                                ui.number("RBW (kHz)", value=box["rbw_khz"], on_change=lambda e: box.__setitem__("rbw_khz", e.value)).props("outlined dense").classes("flex-1")
-                                ui.number("RTBW (MHz)", value=box["rtbw_mhz"], on_change=lambda e: box.__setitem__("rtbw_mhz", e.value)).props("outlined dense").classes("flex-1")
-                                ui.number("SNR (dB)", value=box["snr"], on_change=lambda e: box.__setitem__("snr", e.value)).props("outlined dense").classes("w-24")
-                            ui.number("Centered Window (MHz, 0=none)", value=box["win_mhz"], min=0.0, on_change=lambda e: box.__setitem__("win_mhz", e.value)).props("outlined dense").classes("w-full mb-2")
-
-                            def _commit() -> None:
-                                try:
-                                    iv_pair, err_iv = validate_freq_interval_mhz(box["f_lo"], box["f_hi"], "Service Band")
-                                    if err_iv or iv_pair is None:
-                                        raise ValueError(err_iv or "Invalid frequency range.")
-                                    rbw_v, err_rbw = parse_required_float(box["rbw_khz"], "RBW (kHz)", gt=0.0)
-                                    rtbw_v, err_rtbw = parse_required_float(box["rtbw_mhz"], "RTBW (MHz)", gt=0.0)
-                                    snr_v, err_snr = parse_required_float(box["snr"], "SNR (dB)")
-                                    win_v, err_win = parse_required_float(box["win_mhz"], "Window (MHz)", ge=0.0)
-                                    for em in (err_rbw, err_rtbw, err_snr, err_win):
-                                        if em:
-                                            raise ValueError(em)
-                                    assert rbw_v is not None and rtbw_v is not None and snr_v is not None and win_v is not None
-                                    f_lo = iv_pair[0] * 1e6
-                                    f_hi = iv_pair[1] * 1e6
-                                    c_obj = next(c for c in brief.cases if c.case_id == box["cid"])
-                                    w_spec = None
-                                    if win_v > 0.0:
-                                        w_spec = WindowSpec(
-                                            occupied_width_hz=win_v * 1e6,
-                                            acceptance_criterion="centered_flatness",
-                                            required_condition_ids=[cd.condition_id for cd in c_obj.conditions[:1]],
-                                        )
-                                    svc = Service(
-                                        service_id=box["sid"].strip(),
-                                        case_id=box["cid"],
-                                        label=box["lbl"].strip() or box["sid"].strip(),
-                                        required_intervals_hz=[FreqIntervalHz(f_min_hz=f_lo, f_max_hz=f_hi)],
-                                        required_plane_id=box["plane"],
-                                        sample_grid=SampleGridSpec(ranges=[FreqGridRange(f_min_hz=f_lo, f_max_hz=f_hi, n_points=11)]),
-                                        rbw_hz=rbw_v * 1e3,
-                                        rtbw_hz=rtbw_v * 1e6,
-                                        ref_snr_db=snr_v,
-                                        window_spec=w_spec,
-                                    )
-                                    _mutate(
-                                        s_slot.slot_id,
-                                        lambda s: s.model_copy(update={"brief": s.brief.model_copy(update={"services": [*s.brief.services, svc]})}),
-                                    )
-                                    dlg.close()
-                                except Exception as exc:
-                                    ui.notify(str(exc), type="negative")
-
-                            with ui.row().classes("w-full justify-end gap-2"):
-                                ui.button("Cancel", on_click=dlg.close).props("flat dense")
-                                ui.button("Add Service", on_click=_commit).props("unelevated color=primary dense")
-                        dlg.open()
-
-                    ui.button("Add Case", icon="add", on_click=_add_case).props("outline dense size=sm no-caps")
-                    ui.button("Add Service", icon="add", on_click=_add_service).props("outline dense size=sm no-caps color=primary")
-
-            for c in brief.cases:
-                ui.label(
-                    f"Case {c.case_id}: {c.label} · {c.role} · {c.acquisition_mode} · Corners={c.sampled_temp_corners_c}°C · Conditions={[cd.condition_id for cd in c.conditions]}"
-                ).classes("text-xs text-slate-700")
-            for sv in brief.services:
-                ivs = ", ".join(f"{iv.f_min_hz/1e6:g}–{iv.f_max_hz/1e6:g} MHz" for iv in sv.required_intervals_hz)
-                ui.label(
-                    f"Service {sv.service_id} (Case {sv.case_id}): {sv.label} · {ivs} · plane={sv.required_plane_id} · "
-                    f"RBW={sv.rbw_hz/1e3 if sv.rbw_hz else '?'}kHz · RTBW={sv.rtbw_hz/1e6 if sv.rtbw_hz else '?'}MHz"
-                ).classes("text-xs text-slate-600 ml-2")
+                    ui.button("Add Case", icon="add", on_click=lambda: _edit_case()).props("outline dense size=sm no-caps")
+                    ui.button("Add Service", icon="add", on_click=lambda: _edit_service()).props("outline dense size=sm no-caps color=primary")
+            for case in brief.cases:
+                with ui.row().classes("w-full items-center justify-between gap-1 border-b"):
+                    ui.label(
+                        f"{case.label} ({case.case_id}) · {case.role} · {case.acquisition_mode}"
+                        f" · Corners {case.sampled_temp_corners_c} °C · "
+                        f"{', '.join(c.label for c in case.conditions) or 'No named conditions'}"
+                    ).classes("text-xs text-slate-700")
+                    ui.button("Edit Case", icon="edit", on_click=lambda c=case: _edit_case(c)).props("flat dense size=sm no-caps")
+            for service in brief.services:
+                ivs = ", ".join(f"{iv.f_min_hz/1e6:g}–{iv.f_max_hz/1e6:g} MHz" for iv in service.required_intervals_hz)
+                with ui.row().classes("w-full items-center justify-between gap-1 border-b"):
+                    ui.label(
+                        f"{service.label} ({service.service_id}) · {ivs} · {service.required_plane_id}"
+                        f" · RBW {service.rbw_hz/1e3 if service.rbw_hz else '—'} kHz"
+                        f" · Source {service.source_noise_basis.source_mode} · Noise {service.source_noise_basis.noise_mode}"
+                        + (f" · {service.window_spec.occupied_width_hz/1e6:g} MHz window" if service.window_spec else "")
+                    ).classes("text-xs text-slate-700")
+                    ui.button("Edit Service", icon="edit", on_click=lambda sv=service: _edit_service(sv)).props("flat dense size=sm no-caps")
 
         # 4. Requirements & Paste CSV/TSV Clause Importer
-        with ui.card().classes("w-full p-3 mb-2"):
+        with ui.card().props("id=suite-brief-requirements").classes("w-full p-3 mb-2 scroll-mt-16"):
             with ui.row().classes("w-full items-center justify-between mb-1"):
                 ui.label(f"Requirements & Obligations ({len(brief.requirements)})").classes("text-sm font-bold text-slate-800")
                 with ui.row().classes("gap-1.5"):
@@ -343,7 +279,7 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         all_scope_keys: dict[str, str] = {}
                         for c in brief.cases:
                             for cd in c.conditions:
-                                all_scope_keys[f"{c.case_id}|{cd.condition_id}"] = f"{c.case_id} : {cd.condition_id}"
+                                all_scope_keys[f"{c.case_id}|{cd.condition_id}"] = f"{c.label} · {cd.label} ({cd.condition_id})"
 
                         init_scopes: list[str] = []
                         if existing_req is not None and getattr(existing_req, "method", None) == "chassis_power":
@@ -370,11 +306,12 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ),
                             "method": existing_req.method if existing_req is not None else "sampled_target",
                             "svc_id": (
+                                (existing_req.service_id or "") if isinstance(existing_req, ExternalObligationRequirement) else
                                 getattr(existing_req, "service_id", None)
                                 or (prefill_clause.proposed_service_id if prefill_clause else None)
-                                or (svc_ids[0] if svc_ids else "")
+                                or (s_slot.active_service_id if s_slot.active_service_id in svc_ids else (svc_ids[0] if svc_ids else ""))
                             ),
-                            "case_id": getattr(existing_req, "case_id", None) or (case_ids[0] if case_ids else ""),
+                            "case_id": (existing_req.case_id or "") if isinstance(existing_req, ExternalObligationRequirement) else "",
                             "metric": getattr(existing_req, "metric", "MDS"),
                             "limit": (
                                 getattr(existing_req, "limit", None)
@@ -409,6 +346,9 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 if existing_req is not None
                                 else (prefill_clause.raw_text if prefill_clause is not None else "")
                             ),
+                            "check_kind": getattr(existing_req, "check_kind", "metric_step"),
+                            "scope_description": getattr(existing_req, "scope_description", ""),
+                            "scope_text": format_mhz_intervals(getattr(existing_req, "scope_intervals_hz", None) or []),
                             "reason": (
                                 getattr(existing_req, "reason", None)
                                 or (prefill_clause.ambiguity_note if prefill_clause else None)
@@ -430,16 +370,31 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 m = box["method"]
                                 if m in ("sampled_target", "static_handoff"):
                                     if svc_ids:
-                                        ui.select(options=svc_ids, value=box["svc_id"] if box["svc_id"] in svc_ids else svc_ids[0], label="Service", on_change=lambda e: box.__setitem__("svc_id", str(e.value))).props("outlined dense").classes("w-full mb-1.5")
-                                    with ui.row().classes("w-full gap-2 mb-1.5"):
-                                        ui.select(options={"MDS": "MDS (dBm)", "SFDR3": "SFDR3 (dB)"}, value=box["metric"], label="Metric", on_change=lambda e: box.__setitem__("metric", str(e.value))).props("outlined dense").classes("flex-1")
-                                        ui.number("Limit / Max Step", value=box["limit"], step=1.0, on_change=lambda e: box.__setitem__("limit", e.value)).props("outlined dense").classes("flex-1")
+                                        ui.select(options={service.service_id: f"{service.label} ({service.service_id})" for service in brief.services}, value=box["svc_id"] if box["svc_id"] in svc_ids else svc_ids[0], label="Service", on_change=lambda e: box.__setitem__("svc_id", str(e.value))).props("outlined dense").classes("w-full mb-1.5")
+                                    if m == "static_handoff":
+                                        ui.select(
+                                            {"metric_step": "Sampled metric step", "window": "Full window on both paths"},
+                                            value=box["check_kind"], label="Verification",
+                                            on_change=lambda e: (box.__setitem__("check_kind", e.value), _method_fields.refresh()),
+                                        ).props("outlined dense").classes("w-full mb-1.5")
+                                    if m == "sampled_target" or box["check_kind"] == "metric_step":
+                                        with ui.row().classes("w-full gap-2 mb-1.5"):
+                                            ui.select(options={"MDS": "MDS (dBm)", "SFDR3": "SFDR3 (dB)"}, value=box["metric"], label="Metric", on_change=lambda e: box.__setitem__("metric", str(e.value))).props("outlined dense").classes("flex-1")
+                                            ui.number("Limit / Max Step", value=box["limit"], step=1.0, on_change=lambda e: box.__setitem__("limit", e.value)).props("outlined dense").classes("flex-1")
+                                    if m == "sampled_target":
+                                        ui.textarea(
+                                            "Frequency sub-scope (MHz, min,max per line)",
+                                            value=box["scope_text"], placeholder="Blank uses the full service",
+                                            on_change=lambda e: box.__setitem__("scope_text", e.value or ""),
+                                        ).props("outlined dense rows=2").classes("w-full mb-1.5")
                                     if m == "static_handoff":
                                         with ui.row().classes("w-full gap-2 mb-1.5"):
                                             ui.select(options={"every_change": "Every Change", "exact_center": "Exact Center"}, value=box["handoff_scope"], label="Handoff Scope", on_change=lambda e: (box.__setitem__("handoff_scope", str(e.value)), _method_fields.refresh())).props("outlined dense").classes("flex-1")
                                             if box["handoff_scope"] == "exact_center":
                                                 ui.number("Seam (MHz)", value=box["seam_mhz"], min=0.001, step=50.0, on_change=lambda e: box.__setitem__("seam_mhz", e.value)).props("outlined dense").classes("flex-1")
-                                    ui.checkbox("Admit estimated inputs", value=box["admit_estimated"], on_change=lambda e: box.__setitem__("admit_estimated", bool(e.value))).classes("text-xs mb-1")
+                                    if m == "sampled_target" or box["check_kind"] == "metric_step":
+                                        ui.checkbox("Admit estimated inputs", value=box["admit_estimated"], on_change=lambda e: box.__setitem__("admit_estimated", bool(e.value))).classes("text-xs mb-1")
+                                    ui.checkbox("Measured only", value=box["measured_only"], on_change=lambda e: box.__setitem__("measured_only", bool(e.value))).classes("text-xs mb-1")
                                 elif m == "chassis_power":
                                     ui.number("Max Power (W)", value=box["limit"], min=0.0, step=1.0, on_change=lambda e: box.__setitem__("limit", e.value)).props("outlined dense").classes("w-full mb-1.5")
                                     if all_scope_keys:
@@ -451,6 +406,7 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                             ui.select(options={"": "(any/system)", **{c: c for c in case_ids}}, value=box["case_id"], label="Case", on_change=lambda e: box.__setitem__("case_id", str(e.value or ""))).props("outlined dense").classes("flex-1")
                                         if svc_ids:
                                             ui.select(options={"": "(any/system)", **{s: s for s in svc_ids}}, value=box["svc_id"], label="Service", on_change=lambda e: box.__setitem__("svc_id", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                                    ui.input("Scope Description", value=box["scope_description"], on_change=lambda e: box.__setitem__("scope_description", e.value or "")).props("outlined dense").classes("w-full mb-1.5")
                                     ui.input("Open Reason", value=box["reason"], on_change=lambda e: box.__setitem__("reason", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
 
                             ui.select(
@@ -482,11 +438,19 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         lim_v, err_l = parse_required_float(box["limit"], "Limit")
                                         if err_l or lim_v is None:
                                             raise ValueError(err_l or "Limit is required.")
+                                        box["svc_id"] = box["svc_id"] or (svc_ids[0] if svc_ids else "")
+                                        old_scope = getattr(existing_req, "scope_intervals_hz", None)
+                                        scope = (
+                                            old_scope if box["scope_text"] == format_mhz_intervals(old_scope or [])
+                                            else parse_mhz_intervals(box["scope_text"], "Frequency sub-scope") or None
+                                        )
                                         req: Any = SampledTargetRequirement(
                                             requirement_id=rid,
                                             label=box["lbl"].strip() or rid,
                                             service_id=box["svc_id"],
                                             metric=box["metric"],
+                                            scope_intervals_hz=scope,
+                                            measured_only=bool(box["measured_only"]),
                                             limit=lim_v,
                                             role=box["role"],
                                             admit_estimated=bool(box["admit_estimated"]),
@@ -494,24 +458,29 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                             source_text=box["src_txt"].strip() or None,
                                         )
                                     elif m == "static_handoff":
-                                        lim_v, err_l = parse_required_float(box["limit"], "Max Abs Step", ge=0.0)
-                                        if err_l or lim_v is None:
-                                            raise ValueError(err_l or "Max Abs Step is required.")
+                                        box["svc_id"] = box["svc_id"] or (svc_ids[0] if svc_ids else "")
+                                        lim_v = None
+                                        if box["check_kind"] == "metric_step":
+                                            lim_v, err_l = parse_required_float(box["limit"], "Max Abs Step", ge=0.0)
+                                            if err_l:
+                                                raise ValueError(err_l)
                                         seam_hz = None
                                         if box["handoff_scope"] == "exact_center":
                                             sm_v, err_sm = parse_required_float(box["seam_mhz"], "Seam (MHz)", gt=0.0)
                                             if err_sm or sm_v is None:
                                                 raise ValueError(err_sm or "Seam frequency is required.")
-                                            seam_hz = sm_v * 1e6
+                                            old_seam = getattr(existing_req, "seam_freq_hz", None)
+                                            seam_hz = old_seam if old_seam is not None and sm_v == old_seam / 1e6 else sm_v * 1e6
                                         req = StaticHandoffRequirement(
                                             requirement_id=rid,
                                             label=box["lbl"].strip() or rid,
                                             service_id=box["svc_id"],
                                             handoff_scope=box["handoff_scope"],
                                             seam_freq_hz=seam_hz,
-                                            check_kind="metric_step",
-                                            metric=box["metric"],
+                                            check_kind=box["check_kind"],
+                                            metric=box["metric"] if box["check_kind"] == "metric_step" else None,
                                             max_abs_step=lim_v,
+                                            measured_only=bool(box["measured_only"]),
                                             role=box["role"],
                                             admit_estimated=bool(box["admit_estimated"]),
                                             source_ref=box["src_ref"].strip() or None,
@@ -545,7 +514,7 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         req = ExternalObligationRequirement(
                                             requirement_id=rid,
                                             label=box["lbl"].strip() or rid,
-                                            scope_description=box["src_txt"].strip() or box["lbl"].strip() or rid,
+                                            scope_description=box["scope_description"].strip() or box["lbl"].strip() or rid,
                                             case_id=box["case_id"] or None,
                                             service_id=box["svc_id"] or None,
                                             reason=box["reason"].strip() or "Open external obligation.",
@@ -553,9 +522,14 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                             source_ref=box["src_ref"].strip() or None,
                                             source_text=box["src_txt"].strip() or None,
                                         )
+                                    if existing_req is not None and type(existing_req) is type(req):
+                                        req = type(req).model_validate({
+                                            **existing_req.model_dump(),
+                                            **req.model_dump(exclude_unset=True),
+                                        })
                                     _mutate(
                                         s_slot.slot_id,
-                                        lambda s: s.model_copy(
+                                        lambda s: SystemSuite.model_validate(s.model_copy(
                                             update={
                                                 "brief": s.brief.model_copy(
                                                     update={
@@ -572,15 +546,15 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                                     }
                                                 )
                                             }
-                                        ),
+                                        )),
                                     )
-                                    dlg.close()
+                                    dlg.delete()
                                 except Exception as exc:
                                     err_lbl.set_text(str(exc))
                                     err_lbl.classes(remove="hidden")
 
                             with ui.row().classes("w-full justify-end gap-2"):
-                                ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                                ui.button("Cancel", on_click=dlg.delete).props("flat dense")
                                 ui.button("Save Requirement", on_click=_commit).props("unelevated color=primary dense")
                         dlg.open()
 

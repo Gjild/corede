@@ -37,10 +37,14 @@ from corede.engine import (
     SampledTargetRequirement,
     SampleGridSpec,
     Service,
+    SourceNoiseBasis,
+    StaticHandoffRequirement,
     SuiteBrief,
     SystemInterface,
     SystemSuite,
+    WindowSpec,
     import_design_into_suite,
+    preview_routing_edit,
     suggest_architectures,
 )
 from corede.ui.form_parsing import (
@@ -50,6 +54,7 @@ from corede.ui.form_parsing import (
     validate_freq_interval_mhz,
 )
 from corede.ui.session import OpenSuiteSlot, WorkbenchSession, build_preset_design_document
+from corede.ui.suite_route_ui import describe_route_preview
 from corede.ui.workspace_io import WorkspaceDirManager
 
 
@@ -65,6 +70,9 @@ class _WizardMemberEntry:
     f_lo_mhz: Any = 2000.0
     f_hi_mhz: Any = 6000.0
     priority: Any = 1
+    custom_route: bool = False
+    custom_role: bool = False
+    role: Literal["primary", "diagnostic"] = "primary"
     unresolved_assets: list[Any] = field(default_factory=list)
 
 
@@ -73,6 +81,7 @@ def open_new_suite_wizard(
     *,
     workspace_io: WorkspaceDirManager | None = None,
     on_created: Callable[[OpenSuiteSlot], None],
+    on_evaluate: Callable[[str], None],
 ) -> None:
     """Open the guided New SystemSuite dialog supporting workspace files, uploads, open slots, presets & starters."""
     state: dict[str, Any] = {
@@ -110,6 +119,18 @@ def open_new_suite_wizard(
         "ext_reason": "Pending cross-receiver phase continuity evidence.",
         "create_handoff": True,
         "seam_mhz": 6000.0,
+        "next_instance": 1,
+        "from_instance": None,
+        "to_instance": None,
+        "seam_moved": False,
+        "seam_check": "none",
+        "seam_step_db": 1.0,
+        "dwell_temp": 25.0,
+        "window_width_mhz": 0.0,
+        "window_criterion": "centered_flatness",
+        "window_measured": False,
+        "source_mode": "member_antenna",
+        "noise_mode": "member_antenna",
         "members": [],
         "error": None,
     }
@@ -148,6 +169,15 @@ def open_new_suite_wizard(
                 _, err_sfdr = parse_required_float(state["sfdr3_limit_db"], "SFDR3 Min (dB)")
                 if err_sfdr:
                     errs.append(err_sfdr)
+            for key, label, minimum in (
+                ("dwell_temp", "Dwell temperature (°C)", None),
+                ("window_width_mhz", "Centered window (MHz)", 0.0),
+            ):
+                _, err = parse_required_float(state[key], label, ge=minimum)
+                if err:
+                    errs.append(err)
+            if state["window_width_mhz"] and not state["window_criterion"].strip():
+                errs.append("Enter a window acceptance criterion.")
         elif step_num == 4:
             for m in state["members"]:
                 if not str(m.native_plane_id).strip():
@@ -295,22 +325,41 @@ def open_new_suite_wizard(
                     interface_id=if_id,
                     eligible_intervals_hz=[FreqIntervalHz(f_min_hz=m_iv[0] * 1e6, f_max_hz=m_iv[1] * 1e6)],
                     priority=m_pri,
+                    role=m.role,
                 )
             )
 
         handoffs: list[Handoff] = []
-        if state["create_handoff"] and len(allocs) >= 2:
+        pair = _handoff_pair()
+        if state["create_handoff"] and pair:
             seam_mhz, _ = parse_required_float(state["seam_mhz"], "Seam (MHz)", gt=0.0)
             assert seam_mhz is not None
-            handoffs.append(
-                Handoff(
-                    handoff_id="ho_1",
-                    service_id=svc_id,
-                    seam_freq_hz=seam_mhz * 1e6,
-                    from_allocation_id=allocs[0].allocation_id,
-                    to_allocation_id=allocs[1].allocation_id,
-                )
-            )
+            if not f_lo < seam_mhz * 1e6 < f_hi:
+                raise ValueError("Place the crossover inside the service band.")
+            route_by_instance = {alloc.instance_id: alloc for alloc in allocs}
+            from_alloc, to_alloc = (route_by_instance[entry.instance_id] for entry in pair)
+            handoffs.append(Handoff(
+                handoff_id="ho_1", service_id=svc_id, seam_freq_hz=seam_mhz * 1e6,
+                from_allocation_id=from_alloc.allocation_id, to_allocation_id=to_alloc.allocation_id,
+            ))
+            method = state["seam_check"]
+            if method == "window":
+                if not state["window_width_mhz"]:
+                    raise ValueError("Set a centered service window before requiring a window handoff.")
+                reqs.append(StaticHandoffRequirement(
+                    requirement_id="req_handoff", label="Crossover window support",
+                    service_id=svc_id, handoff_scope="exact_center", seam_freq_hz=seam_mhz * 1e6,
+                    check_kind="window", measured_only=state["window_measured"],
+                ))
+            elif method == "metric_step":
+                step, issue = parse_required_float(state["seam_step_db"], "Maximum MDS step (dB)", ge=0.0)
+                if issue:
+                    raise ValueError(issue)
+                reqs.append(StaticHandoffRequirement(
+                    requirement_id="req_handoff", label="Crossover MDS step",
+                    service_id=svc_id, handoff_scope="exact_center", seam_freq_hz=seam_mhz * 1e6,
+                    check_kind="metric_step", metric="MDS", max_abs_step=step, admit_estimated=True,
+                ))
 
         cfg = OperatingConfiguration(
             config_id="cfg_steady",
@@ -337,7 +386,7 @@ def open_new_suite_wizard(
                             OperatingCondition(
                                 condition_id=cond_id,
                                 label=str(state["cond_label"]).strip() or cond_id,
-                                temp_c=corners[0],
+                                temp_c=state["dwell_temp"],
                             )
                         ],
                     )
@@ -356,6 +405,16 @@ def open_new_suite_wizard(
                         rtbw_hz=rtbw_mhz * 1e6,
                         ref_snr_db=snr_db,
                         linearity_mode=state["linearity"],
+                        source_noise_basis=SourceNoiseBasis(
+                            source_mode=state["source_mode"], noise_mode=state["noise_mode"],
+                        ),
+                        window_spec=WindowSpec(
+                            occupied_width_hz=state["window_width_mhz"] * 1e6,
+                            acceptance_criterion=state["window_criterion"].strip(),
+                            required_condition_ids=[cond_id],
+                            evidence_policy="measured_only" if state["window_measured"] else "default",
+                        ) if state["window_width_mhz"] else None,
+                        joint_acquisition_condition_ids=[cond_id] if state["acq_mode"] == "simultaneous_independent" else [],
                     )
                 ],
                 requirements=reqs,
@@ -370,9 +429,45 @@ def open_new_suite_wizard(
             unresolved_assets=unres_assets,
         )
 
+    def _handoff_pair() -> tuple[_WizardMemberEntry, _WizardMemberEntry] | None:
+        members = state["members"]
+        if len(members) < 2:
+            return None
+        by_id = {member.instance_id: member for member in members}
+        left = by_id.get(state["from_instance"], members[0])
+        right = by_id.get(state["to_instance"], next(member for member in members if member is not left))
+        if left is right:
+            right = next(member for member in members if member is not left)
+        return left, right
+
+    def _sync_route_defaults() -> None:
+        interval, _ = validate_freq_interval_mhz(state["f_min_mhz"], state["f_max_mhz"])
+        if interval is None:
+            return
+        lo, hi = interval
+        seam, _ = parse_required_float(state["seam_mhz"], "Seam", gt=0.0)
+        if not state["seam_moved"] and (seam is None or not lo < seam < hi):
+            seam = lo + (hi - lo) / 2
+            state["seam_mhz"] = seam
+        pair = _handoff_pair()
+        if pair:
+            state["from_instance"], state["to_instance"] = (member.instance_id for member in pair)
+        else:
+            state["from_instance"] = state["to_instance"] = None
+        for member in state["members"]:
+            if not member.custom_role:
+                member.role = "primary" if pair is None or any(member is endpoint for endpoint in pair) else "diagnostic"
+            if member.custom_route:
+                continue
+            if pair is not None and seam is not None and lo < seam < hi:
+                left, right = pair
+                member.f_lo_mhz = seam if member is right else lo
+                member.f_hi_mhz = seam if member is left else hi
+            else:
+                member.f_lo_mhz, member.f_hi_mhz = lo, hi
+
     def _next_def_id() -> str:
-        idx = len(state["members"]) + 1
-        return f"def_rx{idx}_{uuid.uuid4().hex[:4]}"
+        return f"def_rx{state['next_instance']}_{uuid.uuid4().hex[:4]}"
 
     def _add_member_doc(
         doc: DesignDocument,
@@ -381,35 +476,21 @@ def open_new_suite_wizard(
         label: str | None = None,
         unresolved: list[Any] | None = None,
     ) -> None:
-        idx = len(state["members"]) + 1
+        idx = state["next_instance"]
         did = definition_id or _next_def_id()
-        iid = f"inst_rx{idx}"
-        f_lo_parsed, _ = parse_required_float(state["f_min_mhz"], "f_min", gt=0.0)
-        f_hi_parsed, _ = parse_required_float(state["f_max_mhz"], "f_max", gt=0.0)
-        seam_parsed, _ = parse_required_float(state["seam_mhz"], "seam", gt=0.0)
-        f_lo = f_lo_parsed if f_lo_parsed is not None else 2000.0
-        f_hi = f_hi_parsed if f_hi_parsed is not None else 8000.0
-        seam_v = seam_parsed if seam_parsed is not None else 6000.0
-        if idx == 1:
-            lo_v = f_lo
-            hi_v = min(f_hi, seam_v) if f_lo < seam_v < f_hi else f_hi
-        else:
-            lo_v = max(f_lo, seam_v) if f_lo < seam_v < f_hi else f_lo
-            hi_v = f_hi
+        state["next_instance"] += 1
         state["members"].append(
             _WizardMemberEntry(
                 definition_id=did,
                 label=label or doc.name,
                 design=doc.model_copy(deep=True),
-                instance_id=iid,
+                instance_id=f"inst_rx{idx}",
                 native_plane_id=str(state["plane_id"]).strip() or "p_ant",
-                direct_map=False,
-                f_lo_mhz=lo_v,
-                f_hi_mhz=hi_v,
                 priority=idx,
                 unresolved_assets=list(unresolved or []),
             )
         )
+        _sync_route_defaults()
 
     with ui.dialog() as dlg, ui.card().classes("w-full max-w-3xl p-4"):
         ui.label("New SystemSuite — Project Setup Wizard").classes("text-base font-bold text-slate-900 mb-2")
@@ -435,27 +516,27 @@ def open_new_suite_wizard(
             if step == 1:
                 ui.input("Suite Name", value=state["suite_name"], on_change=lambda e: state.__setitem__("suite_name", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                 ui.input("Engineering Question", value=state["question"], on_change=lambda e: state.__setitem__("question", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
-                with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.input("Source Revision", value=state["source_revision"], on_change=lambda e: state.__setitem__("source_revision", str(e.value or ""))).props("outlined dense").classes("flex-1")
-                    ui.input("Required Plane ID", value=state["plane_id"], on_change=lambda e: state.__setitem__("plane_id", str(e.value or ""))).props("outlined dense").classes("flex-1")
-                    ui.input("Required Plane Label", value=state["plane_label"], on_change=lambda e: state.__setitem__("plane_label", str(e.value or ""))).props("outlined dense").classes("flex-1")
-                ui.checkbox("Include Chassis Power Boundary", value=state["use_chassis"], on_change=lambda e: state.__setitem__("use_chassis", bool(e.value))).classes("text-xs")
+                with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
+                    ui.input("Source Revision", value=state["source_revision"], on_change=lambda e: state.__setitem__("source_revision", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                    ui.input("Required Plane ID", value=state["plane_id"], on_change=lambda e: state.__setitem__("plane_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                    ui.input("Required Plane Label", value=state["plane_label"], on_change=lambda e: state.__setitem__("plane_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                ui.checkbox("Include Chassis Power Boundary", value=state["use_chassis"], on_change=lambda e: (state.__setitem__("use_chassis", bool(e.value)), _wizard_body.refresh())).classes("text-xs")
                 if state["use_chassis"]:
-                    with ui.row().classes("w-full gap-2 mt-1"):
-                        ui.input("Boundary ID", value=state["boundary_id"], on_change=lambda e: state.__setitem__("boundary_id", str(e.value or ""))).props("outlined dense").classes("flex-1")
-                        ui.input("Boundary Label", value=state["boundary_label"], on_change=lambda e: state.__setitem__("boundary_label", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                    with ui.row().classes("w-full gap-2 mt-1 flex-wrap"):
+                        ui.input("Boundary ID", value=state["boundary_id"], on_change=lambda e: state.__setitem__("boundary_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                        ui.input("Boundary Label", value=state["boundary_label"], on_change=lambda e: state.__setitem__("boundary_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                         ui.number("Max Power (W)", value=state["max_power_w"], min=0.0, step=1.0, on_change=lambda e: state.__setitem__("max_power_w", e.value)).props("outlined dense").classes("w-36")
 
             elif step == 2:
-                with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.input("Case Label", value=state["case_label"], on_change=lambda e: state.__setitem__("case_label", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
+                    ui.input("Case Label", value=state["case_label"], on_change=lambda e: state.__setitem__("case_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                     ui.select({"separate_dwells": "Separate Dwells", "simultaneous_independent": "Simultaneous Independent"}, value=state["acq_mode"], label="Acquisition Mode", on_change=lambda e: state.__setitem__("acq_mode", str(e.value))).props("outlined dense").classes("w-52")
                     ui.input("Corners (°C)", value=state["corners_txt"], on_change=lambda e: state.__setitem__("corners_txt", str(e.value or ""))).props("outlined dense").classes("w-36")
-                with ui.row().classes("w-full gap-2 mb-2"):
-                    ui.input("Service Label", value=state["svc_label"], on_change=lambda e: state.__setitem__("svc_label", str(e.value or ""))).props("outlined dense").classes("flex-1")
+                with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
+                    ui.input("Service Label", value=state["svc_label"], on_change=lambda e: state.__setitem__("svc_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                     ui.number("f_min (MHz)", value=state["f_min_mhz"], min=0.001, step=100.0, on_change=lambda e: state.__setitem__("f_min_mhz", e.value)).props("outlined dense").classes("w-32")
                     ui.number("f_max (MHz)", value=state["f_max_mhz"], min=0.001, step=100.0, on_change=lambda e: state.__setitem__("f_max_mhz", e.value)).props("outlined dense").classes("w-32")
-                with ui.row().classes("w-full gap-2 mb-2"):
+                with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
                     ui.number("RBW (kHz)", value=state["rbw_khz"], min=0.001, step=0.5, on_change=lambda e: state.__setitem__("rbw_khz", e.value)).props("outlined dense").classes("w-28")
                     ui.number("RTBW (MHz)", value=state["rtbw_mhz"], min=0.001, step=1.0, on_change=lambda e: state.__setitem__("rtbw_mhz", e.value)).props("outlined dense").classes("w-28")
                     ui.number("Ref SNR (dB)", value=state["snr_db"], step=1.0, on_change=lambda e: state.__setitem__("snr_db", e.value)).props("outlined dense").classes("w-28")
@@ -466,6 +547,16 @@ def open_new_suite_wizard(
                     ui.checkbox("Sampled SFDR3", value=state["enable_sfdr3"], on_change=lambda e: state.__setitem__("enable_sfdr3", bool(e.value))).classes("text-xs")
                     ui.number("SFDR3 Min (dB)", value=state["sfdr3_limit_db"], step=1.0, on_change=lambda e: state.__setitem__("sfdr3_limit_db", e.value)).props("outlined dense").classes("w-32")
                 ui.checkbox("Track Open External Phase Continuity Obligation", value=state["add_ext_obligation"], on_change=lambda e: state.__setitem__("add_ext_obligation", bool(e.value))).classes("text-xs mt-1")
+                with ui.expansion("Dwell, window and source assumptions").classes("w-full"):
+                    with ui.row().classes("w-full flex-wrap gap-2"):
+                        ui.number("Dwell temperature (°C)", value=state["dwell_temp"], on_change=lambda e: state.__setitem__("dwell_temp", e.value)).props("outlined dense").classes("min-w-36 flex-1")
+                        ui.number("Centered Window (MHz, 0=none)", value=state["window_width_mhz"], min=0, on_change=lambda e: state.__setitem__("window_width_mhz", e.value)).props("outlined dense").classes("min-w-40 flex-1")
+                    ui.input("Window acceptance criterion", value=state["window_criterion"], on_change=lambda e: state.__setitem__("window_criterion", e.value or "")).props("outlined dense").classes("w-full")
+                    ui.checkbox("Window evidence must be measured", value=state["window_measured"], on_change=lambda e: state.__setitem__("window_measured", e.value))
+                    with ui.row().classes("w-full flex-wrap gap-2"):
+                        ui.select({"member_antenna": "Member antenna", "nominal_50ohm": "Nominal 50 Ω", "unset": "Unresolved"}, value=state["source_mode"], label="Input source", on_change=lambda e: state.__setitem__("source_mode", e.value)).props("outlined dense").classes("min-w-36 flex-1")
+                        ui.select({"member_antenna": "Member antenna", "nominal_290k": "Nominal 290 K", "unset": "Unresolved"}, value=state["noise_mode"], label="Antenna noise", on_change=lambda e: state.__setitem__("noise_mode", e.value)).props("outlined dense").classes("min-w-36 flex-1")
+
 
             elif step == 3:
                 ui.label("Add Embedded Receivers (from Workspace, Upload, Open Slot, Preset, or Starter)").classes("text-xs font-bold text-slate-800 mb-1")
@@ -553,6 +644,16 @@ def open_new_suite_wizard(
                             snr_v, err_snr = parse_required_float(state["snr_db"], "Ref SNR (dB)")
                             if err_rbw or err_rtbw or err_snr or rbw_v is None or rtbw_v is None or snr_v is None:
                                 raise ValueError(err_rbw or err_rtbw or err_snr or "Invalid starter parameters.")
+                            sizing_targets = {}
+                            for enabled, key, label, spec_field in (
+                                ("enable_mds", "mds_limit_dbm", "MDS maximum", "target_mds_dbm"),
+                                ("enable_sfdr3", "sfdr3_limit_db", "SFDR3 minimum", "sfdr3_db"),
+                            ):
+                                if state[enabled]:
+                                    limit, error = parse_required_float(state[key], label)
+                                    if error:
+                                        raise ValueError(error)
+                                    sizing_targets[spec_field] = limit
                             spec = RequirementSpec(
                                 name="Suite Starter",
                                 f_min_hz=iv_pair[0] * 1e6,
@@ -560,6 +661,7 @@ def open_new_suite_wizard(
                                 rtbw_hz=rtbw_v * 1e6,
                                 rbw_hz=rbw_v * 1e3,
                                 ref_snr_db=snr_v,
+                                **sizing_targets,
                             )
                             sugs = suggest_architectures(spec)
                             if not sugs:
@@ -617,26 +719,81 @@ def open_new_suite_wizard(
                             ui.button(
                                 icon="delete",
                                 color="negative",
-                                on_click=lambda k=m_idx: (state["members"].pop(k), _wizard_body.refresh()),
+                                on_click=lambda k=m_idx: (state["members"].pop(k), _sync_route_defaults(), _wizard_body.refresh()),
                             ).props("flat dense round size=xs")
 
             elif step == 4:
                 ui.label("Confirm Physical Plane Correspondence & Initial Route Intervals").classes("text-xs font-bold text-slate-800 mb-2")
                 if not state["members"]:
                     ui.label("No installed receivers added; suite will start as an editable brief draft.").classes("text-xs text-slate-500")
-                for m in state["members"]:
-                    with ui.card().classes("w-full p-2 border border-slate-200 mb-2"):
-                        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                            ui.label(f"{m.label} ({m.instance_id})").classes("text-xs font-bold w-40")
-                            ui.input("Native Plane", value=m.native_plane_id, on_change=lambda e, x=m: setattr(x, "native_plane_id", str(e.value or ""))).props("outlined dense").classes("w-32")
-                            ui.checkbox("Direct same-plane match to required plane", value=m.direct_map, on_change=lambda e, x=m: setattr(x, "direct_map", bool(e.value))).classes("text-xs")
-                            ui.number("f_lo (MHz)", value=m.f_lo_mhz, min=0.001, step=50.0, on_change=lambda e, x=m: setattr(x, "f_lo_mhz", e.value)).props("outlined dense").classes("w-28")
-                            ui.number("f_hi (MHz)", value=m.f_hi_mhz, min=0.001, step=50.0, on_change=lambda e, x=m: setattr(x, "f_hi_mhz", e.value)).props("outlined dense").classes("w-28")
-                            ui.number("Priority", value=m.priority, step=1, on_change=lambda e, x=m: setattr(x, "priority", e.value)).props("outlined dense").classes("w-24")
+                ui.label(f"Required plane · {state['plane_label']} ({state['plane_id']}). Only confirm a direct match when both IDs denote the same physical location.").classes("text-xs text-slate-600")
+
+                @ui.refreshable
+                def _route_fields() -> None:
+                    for m in state["members"]:
+                        with ui.card().classes("w-full p-2 border border-slate-200 mb-2"):
+                            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                                ui.label(f"{m.label} ({m.instance_id})").classes("text-xs font-bold")
+                                ui.input("Native Plane", value=m.native_plane_id, on_change=lambda e, x=m: setattr(x, "native_plane_id", str(e.value or ""))).props("outlined dense").classes("w-32")
+                                ui.checkbox("Direct same-plane match to required plane", value=m.direct_map, on_change=lambda e, x=m: setattr(x, "direct_map", bool(e.value))).classes("text-xs")
+                            with ui.row().classes("w-full gap-2 items-center flex-wrap"):
+                                for key, label in (("f_lo_mhz", "f_lo (MHz)"), ("f_hi_mhz", "f_hi (MHz)")):
+                                    ui.number(
+                                        label, value=getattr(m, key), min=0.001, step=50.0,
+                                        on_change=lambda e, x=m, k=key: (setattr(x, k, e.value), setattr(x, "custom_route", True)),
+                                    ).props("outlined dense").classes("w-28")
+                                ui.number("Priority", value=m.priority, step=1, on_change=lambda e, x=m: setattr(x, "priority", e.value)).props("outlined dense").classes("w-24")
+                                ui.select({"primary": "Primary", "diagnostic": "Diagnostic only"}, value=m.role, label="Route role", on_change=lambda e, x=m: (setattr(x, "role", e.value), setattr(x, "custom_role", True))).props("outlined dense").classes("w-36")
+
                 if len(state["members"]) >= 2:
-                    with ui.row().classes("w-full items-center gap-2 mt-1"):
-                        ui.checkbox("Create Static Handoff", value=state["create_handoff"], on_change=lambda e: state.__setitem__("create_handoff", bool(e.value))).classes("text-xs")
-                        ui.number("Seam (MHz)", value=state["seam_mhz"], min=0.001, step=50.0, on_change=lambda e: state.__setitem__("seam_mhz", e.value)).props("outlined dense").classes("w-32")
+                    def _set_seam(event: Any) -> None:
+                        state.update(seam_mhz=event.value, seam_moved=True)
+                        _sync_route_defaults()
+                        _route_fields.refresh()
+
+                    def _select_seam_side(key: str, instance: str) -> None:
+                        other = "to_instance" if key == "from_instance" else "from_instance"
+                        if state[other] == instance:
+                            state[other] = state[key]
+                        state[key] = instance
+                        _sync_route_defaults()
+                        _route_fields.refresh()
+                        _seam_paths.refresh()
+
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                        ui.checkbox("Declare static crossover", value=state["create_handoff"], on_change=lambda e: state.__setitem__("create_handoff", bool(e.value))).classes("text-xs")
+                        ui.number("Seam (MHz)", value=state["seam_mhz"], min=0.001, step=50.0, on_change=_set_seam).props("outlined dense").classes("w-32")
+                        ui.select(
+                            {"none": "Declaration only", "window": "Full window on both paths", "metric_step": "MDS step"},
+                            value=state["seam_check"], label="Governing seam check",
+                            on_change=lambda e: state.__setitem__("seam_check", e.value),
+                        ).props("outlined dense").classes("min-w-40 flex-1")
+                        ui.number("Max MDS step (dB)", value=state["seam_step_db"], min=0, on_change=lambda e: state.__setitem__("seam_step_db", e.value)).props("outlined dense").classes("w-36")
+                        ui.label("A declaration records the crossover. Add a governing check to require evidence at that point.").classes("text-xs text-slate-600")
+
+                    @ui.refreshable
+                    def _seam_paths() -> None:
+                        choices = {member.instance_id: f"{member.label} ({member.instance_id})" for member in state["members"]}
+                        with ui.row().classes("w-full flex-wrap gap-2"):
+                            for key, label in (("from_instance", "Lower-frequency path"), ("to_instance", "Upper-frequency path")):
+                                ui.select(
+                                    choices, value=state[key], label=label,
+                                    on_change=lambda e, k=key: _select_seam_side(k, e.value),
+                                ).props("outlined dense").classes("min-w-40 flex-1")
+                    _seam_paths()
+
+                _route_fields()
+                preview_msg = ui.label("").classes("w-full whitespace-pre-line text-xs text-slate-700")
+
+                def _preview() -> None:
+                    try:
+                        candidate = _build_suite_from_state()
+                        preview_msg.set_text("\n".join(describe_route_preview(preview_routing_edit(candidate, candidate))))
+                    except ValueError as exc:
+                        preview_msg.set_text(str(exc))
+
+                ui.button("Preview Routing", icon="preview", on_click=_preview).props("outline dense no-caps")
+                _preview()
 
                 # Resolved Input Preview Summary
                 with ui.card().classes("w-full p-2 bg-slate-50 border border-slate-200 mt-2"):
@@ -644,7 +801,7 @@ def open_new_suite_wizard(
                     ui.label(
                         f"Service '{state['svc_id']}': {state['f_min_mhz']}–{state['f_max_mhz']} MHz · "
                         f"RBW={state['rbw_khz']} kHz · RTBW={state['rtbw_mhz']} MHz · Ref SNR={state['snr_db']} dB · "
-                        f"Corners={state['corners_txt']} °C"
+                        f"Corners={state['corners_txt']} °C · Source={state['source_mode']} · Noise={state['noise_mode']}"
                     ).classes("text-[11px] text-slate-700")
 
             def _go_next() -> None:
@@ -655,15 +812,33 @@ def open_new_suite_wizard(
                     return
                 state["error"] = None
                 state["step"] = step + 1
+                _sync_route_defaults()
                 _wizard_body.refresh()
 
             def _create(evaluate_now: bool) -> None:
                 try:
                     suite_obj = _build_suite_from_state()
+                    routing = preview_routing_edit(suite_obj, suite_obj)
+                    if routing.blocking_issues:
+                        raise ValueError(" ".join(issue.message for issue in routing.blocking_issues))
+                    if evaluate_now and suite_obj.handoffs:
+                        handoff = suite_obj.handoffs[0]
+                        route_by_id = {allocation.allocation_id: allocation for allocation in suite_obj.allocations}
+                        lower = route_by_id[handoff.from_allocation_id]
+                        upper = route_by_id[handoff.to_allocation_id]
+                        if not any(
+                            seam["seam_freq_hz"] == handoff.seam_freq_hz
+                            and seam["from_interface_id"] == lower.interface_id
+                            and seam["to_interface_id"] == upper.interface_id
+                            for service in routing.services for seam in service.after_seams
+                        ):
+                            raise ValueError("The declared crossover does not match a selected route transition. Preview routing to check the two paths and exact frequency.")
                     state["error"] = None
-                    ssl = session.create_new_suite(suite_obj, evaluate=evaluate_now)
+                    ssl = session.create_new_suite(suite_obj, evaluate=False)
                     dlg.close()
                     on_created(ssl)
+                    if evaluate_now:
+                        on_evaluate(ssl.slot_id)
                     ui.notify(f"Created SystemSuite '{ssl.suite.name}'.", type="positive")
                 except Exception as exc:
                     state["error"] = f"Suite creation error: {exc}"

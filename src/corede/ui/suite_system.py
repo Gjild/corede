@@ -17,11 +17,15 @@ from corede.engine import (
     CaseAssignment,
     FreqIntervalHz,
     Handoff,
+    InternalAttachment,
+    Mixer,
     OperatingConfiguration,
     ReceiverInstance,
     RequirementSpec,
+    SampledTargetRequirement,
     SharedResource,
     SystemInterface,
+    SystemSuite,
     compute_budget,
     preview_routing_edit,
 )
@@ -36,14 +40,25 @@ from corede.ui.form_parsing import (
     validate_freq_interval_mhz,
 )
 from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
+from corede.ui.suite_route_ui import describe_route_preview, frequency_mhz, route_span_label
 from corede.ui.toolbar import WorkbenchUIContext
+
+
+def _set_mode(mapping: dict[str, str], object_id: str, value: str) -> None:
+    if value == "unresolved":
+        mapping.pop(object_id, None)
+    else:
+        mapping[object_id] = value
+
+
+_MODE_OPTIONS = {"unresolved": "Unresolved", "active": "Active", "standby": "Standby", "off": "Off"}
+_AVAILABILITY = {"unresolved": "Unresolved", "available": "Available", "unavailable": "Unavailable"}
 
 
 def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     """Build the System workspace and return its refresh callable."""
     session = ctx.session
     cov_plot_ref: dict[str, Any] = {"plot": None, "slot_id": None}
-    local_state: dict[str, Any] = {"alloc_filter": "selected"}
 
     def _mutate(slot_id: str, updater: Callable[[Any], Any]) -> None:
         session.update_suite(slot_id, updater)
@@ -59,9 +74,10 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         suite = s_slot.suite
         rec = s_slot.last_record
         active_case_id = s_slot.active_case_id or (suite.brief.cases[0].case_id if suite.brief.cases else None)
-        active_svc_id = s_slot.active_service_id or (
-            next((s.service_id for s in suite.brief.services if s.case_id == active_case_id), None)
-            or (suite.brief.services[0].service_id if suite.brief.services else None)
+        case_services = [svc for svc in suite.brief.services if svc.case_id == active_case_id]
+        active_svc_id = next(
+            (svc.service_id for svc in case_services if svc.service_id == s_slot.active_service_id),
+            case_services[0].service_id if case_services else None,
         )
         active_svc = next((s for s in suite.brief.services if s.service_id == active_svc_id), None)
         plane_ids = [p.plane_id for p in suite.brief.physical_planes]
@@ -73,31 +89,45 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         # 1. Top-Down System Budget Card
         if active_svc is not None:
             with ui.expansion("Top-Down Service Budget & Starter Feasibility", icon="calculate", value=False).classes("w-full bg-white border rounded mb-2"):
-                with ui.column().classes("w-full p-2 gap-1"):
-                    f_lo = min(iv.f_min_hz for iv in active_svc.required_intervals_hz)
-                    f_hi = max(iv.f_max_hz for iv in active_svc.required_intervals_hz)
-                    b_spec = RequirementSpec(
-                        name=active_svc.label,
-                        f_min_hz=f_lo,
-                        f_max_hz=f_hi,
-                        rtbw_hz=float(active_svc.rtbw_hz or 20e6),
-                        rbw_hz=float(active_svc.rbw_hz or 1e3),
-                        ref_snr_db=float(active_svc.ref_snr_db if active_svc.ref_snr_db is not None else 10.0),
-                    )
-                    try:
-                        b_res = compute_budget(b_spec)
-                        bb = next(iter(b_res.bands.values()))
-                        max_nf_s = f"{float(np.min(bb.max_nf_db)):.1f} dB" if np.all(np.isfinite(bb.max_nf_db)) else "INFEASIBLE"
-                        min_iip3_s = f"{float(np.max(bb.min_iip3_dbm)):.1f} dBm" if np.all(np.isfinite(bb.min_iip3_dbm)) else "INFEASIBLE"
-                        ui.label(
-                            f"Band {f_lo/1e6:g}–{f_hi/1e6:g} MHz · Max NF={max_nf_s} · "
-                            f"Min IIP3={min_iip3_s} · "
-                            f"Ext-Noise Limited={bb.external_noise_limited}"
-                        ).classes("text-xs text-slate-800")
-                        for w in b_res.warnings:
-                            ui.label(f"Budget Note: {w.message}").classes("text-xs text-amber-800")
-                    except Exception as exc:
-                        ui.label(f"Budget preview unavailable: {exc}").classes("text-xs text-slate-500")
+                service_targets = [
+                    requirement for requirement in suite.brief.requirements
+                    if isinstance(requirement, SampledTargetRequirement)
+                    and requirement.service_id == active_svc.service_id and requirement.role == "governing"
+                ]
+                if not service_targets:
+                    ui.label("Add a governing MDS or SFDR3 requirement to derive a budget for this service.").classes("text-xs text-slate-600")
+                for requirement in service_targets:
+                    mds = requirement.metric == "MDS"
+                    unit = "dBm max" if mds else "dB min"
+                    ui.label(f"{requirement.label} [{requirement.requirement_id}] · {requirement.limit:g} {unit}").classes("text-xs font-semibold")
+                    if active_svc.rbw_hz is None or active_svc.rtbw_hz is None or active_svc.ref_snr_db is None:
+                        ui.label("Set service RBW, RTBW and reference SNR to derive the budget.").classes("text-xs text-amber-800")
+                        continue
+                    ui.label(
+                        "Sizing preview with the budget model's default antenna and noise profile."
+                        + (" SFDR3 sizing also assumes the model's reference noise floor." if not mds else "")
+                    ).classes("text-xs text-slate-600")
+                    for interval in requirement.scope_intervals_hz or active_svc.required_intervals_hz:
+                        try:
+                            b_spec = RequirementSpec(
+                                name=requirement.label, f_min_hz=interval.f_min_hz, f_max_hz=interval.f_max_hz,
+                                rtbw_hz=active_svc.rtbw_hz, rbw_hz=active_svc.rbw_hz,
+                                ref_snr_db=active_svc.ref_snr_db,
+                                **({"target_mds_dbm": requirement.limit} if mds else {"sfdr3_db": requirement.limit}),
+                            )
+                            b_res = compute_budget(b_spec)
+                            bb = next(iter(b_res.bands.values()))
+                            values = bb.max_nf_db if mds else bb.min_iip3_dbm
+                            result = "Infeasible"
+                            if np.all(np.isfinite(values)):
+                                result = f"Max NF {float(np.min(values)):.2f} dB" if mds else f"Min IIP3 {float(np.max(values)):.2f} dBm"
+                            ui.label(
+                                f"{interval.f_min_hz / 1e6:g}–{interval.f_max_hz / 1e6:g} MHz · {result}"
+                            ).classes("text-xs text-slate-800")
+                            for warning in b_res.warnings:
+                                ui.label(warning.message).classes("text-xs text-amber-800")
+                        except ValueError as exc:
+                            ui.label(f"Budget preview unavailable: {exc}").classes("text-xs text-amber-800")
 
         # 2. Installed Inventory, Shared Resources, Planes & Chassis Owner Ledger
         with ui.card().classes("w-full p-3 mb-2"):
@@ -254,6 +284,8 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             "driver_rid": existing.driver_resource_id or "" if existing else "",
                             "exposed": list(existing.exposed_plane_ids) if existing else ([def_req] if def_req else []),
                             "map_to_plane": def_mapped_to,
+                            "stage": existing.internal_attachment.stage_id if existing and existing.internal_attachment else "",
+                            "port": existing.internal_attachment.port if existing and existing.internal_attachment else "in",
                         }
                         with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
                             ui.label("Add System Interface" if existing is None else f"Edit Interface: {existing.interface_id}").classes("text-sm font-bold mb-2")
@@ -263,13 +295,51 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             with ui.row().classes("w-full gap-2 mb-1.5"):
                                 ui.select(options=["rf_input", "rf_feed", "internal_tap", "lo_dist", "clk_dist", "aux"], value=fbox["role"], label="Role", on_change=lambda e: fbox.__setitem__("role", str(e.value))).props("outlined dense").classes("flex-1")
                                 if inst_ids:
-                                    ui.select(options=inst_ids, value=fbox["target_iid"] if fbox["target_iid"] in inst_ids else inst_ids[0], label="Target Instance", on_change=lambda e: fbox.__setitem__("target_iid", str(e.value))).props("outlined dense").classes("flex-1")
+                                    ui.select(options=inst_ids, value=fbox["target_iid"] if fbox["target_iid"] in inst_ids else inst_ids[0], label="Target Instance", on_change=lambda e: (
+                                        fbox.update(target_iid=str(e.value), stage="", port="in"), _attachment_fields.refresh()
+                                    )).props("outlined dense").classes("flex-1")
                             ui.input("Source Endpoint (optional)", value=fbox["src_ep"], on_change=lambda e: fbox.__setitem__("src_ep", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
                             if res_ids:
                                 ui.select(options={"": "(none)", **{r: r for r in res_ids}}, value=fbox["driver_rid"], label="Driver Resource", on_change=lambda e: fbox.__setitem__("driver_rid", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
                             if plane_ids:
                                 ui.select(options=plane_ids, value=fbox["exposed"], multiple=True, label="Exposed Planes", on_change=lambda e: fbox.__setitem__("exposed", list(e.value or []))).props("outlined dense").classes("w-full mb-1.5")
                                 ui.select(options={"": "(Unmapped — no direct correspondence)", **{p: f"Maps instance native -> {p}" for p in plane_ids}}, value=fbox["map_to_plane"], label="Direct Plane Correspondence", on_change=lambda e: fbox.__setitem__("map_to_plane", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
+
+                            @ui.refreshable
+                            def _attachment_fields() -> None:
+                                inst = next((item for item in suite.instances if item.instance_id == fbox["target_iid"]), None)
+                                definition = next((item for item in suite.designs if inst and item.definition_id == inst.definition_id), None)
+                                if definition is None:
+                                    return
+                                chain = definition.design.chain
+                                nodes = {stage.id: stage for stage in chain.stages}
+                                if chain.antenna:
+                                    nodes[chain.antenna.id] = chain.antenna
+                                if chain.adc:
+                                    nodes[chain.adc.id] = chain.adc
+                                with ui.row().classes("w-full gap-2 flex-wrap"):
+                                    ui.select(
+                                        {"": "No internal attachment", **{sid: f"{stage.name or sid} ({sid})" for sid, stage in nodes.items()}},
+                                        value=fbox["stage"], label="Attachment Stage",
+                                        on_change=lambda e: (fbox.update(stage=e.value, port=("out" if chain.antenna and e.value == chain.antenna.id else "in")), _attachment_fields.refresh()),
+                                    ).props("outlined dense").classes("min-w-44 flex-1")
+                                    stage = nodes.get(fbox["stage"])
+                                    if stage is not None:
+                                        ports = {"in": "Input", "out": "Output"}
+                                        if isinstance(stage, Mixer):
+                                            ports["lo"] = "Local oscillator"
+                                        if chain.antenna and stage.id == chain.antenna.id:
+                                            ports = {"out": "Output"}
+                                        if chain.adc and stage.id == chain.adc.id:
+                                            ports = {"in": "Analog input", "clk": "Clock"}
+                                        if fbox["port"] not in ports:
+                                            ports[fbox["port"]] = fbox["port"]
+                                        ui.select(
+                                            ports, value=fbox["port"], label="Stage Port",
+                                            on_change=lambda e: fbox.__setitem__("port", e.value),
+                                        ).props("outlined dense").classes("min-w-28 flex-1")
+
+                            _attachment_fields()
 
                             def _commit_if() -> None:
                                 try:
@@ -286,6 +356,14 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                             corr[inst_obj.native_plane_id] = str(fbox["map_to_plane"])
                                         else:
                                             corr.pop(inst_obj.native_plane_id, None)
+                                    attachment = None
+                                    if fbox["stage"] and tiid:
+                                        attachment = InternalAttachment(instance_id=tiid, stage_id=fbox["stage"], port=fbox["port"])
+                                    unresolved = existing.unresolved_attachment if existing and attachment is None else None
+                                    if unresolved is not None and unresolved.instance_id != tiid:
+                                        raise ValueError("Select a stage and port before moving a broken attachment to another instance.")
+                                    if fbox["role"] == "internal_tap" and attachment is None and unresolved is None:
+                                        raise ValueError("Select an attachment stage and port for the internal tap.")
                                     new_if = SystemInterface(
                                         interface_id=ifid,
                                         label=fbox["lbl"].strip() or ifid,
@@ -295,16 +373,17 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         driver_resource_id=str(fbox["driver_rid"]).strip() or None,
                                         exposed_plane_ids=list(fbox["exposed"]),
                                         direct_plane_correspondence=corr,
-                                        internal_attachment=existing.internal_attachment if existing else None,
-                                        unresolved_attachment=existing.unresolved_attachment if existing else None,
+                                        internal_attachment=attachment,
+                                        unresolved_attachment=unresolved,
                                     )
                                     _mutate(
                                         s_slot.slot_id,
-                                        lambda s: s.model_copy(
+                                        lambda s: SystemSuite.model_validate(s.model_copy(
                                             update={
-                                                "interfaces": [x for x in s.interfaces if x.interface_id != ifid] + [new_if]
+                                                "interfaces": [new_if if x.interface_id == ifid else x for x in s.interfaces]
+                                                if existing else [*s.interfaces, new_if]
                                             }
-                                        ),
+                                        )),
                                     )
                                     dlg.close()
                                 except Exception as exc:
@@ -338,13 +417,29 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 on_click=lambda did=def_obj.definition_id: ctx.on_drill_into_suite_member(s_slot.slot_id, did),
                             ).props("flat dense size=sm no-caps color=primary")
                             if len(insts) > 1:
-                                ui.button(
-                                    f"Clone for {insts[-1].instance_id}",
-                                    on_click=lambda iid=insts[-1].instance_id: (
-                                        session.clone_definition_and_reassign_instance(s_slot.slot_id, iid),
-                                        ctx.on_schedule_suite_eval(s_slot.slot_id),
-                                    ),
-                                ).props("flat dense size=sm no-caps")
+                                def _clone(options: list[ReceiverInstance] = insts) -> None:
+                                    with ui.dialog() as dialog, ui.card().classes("w-full max-w-sm p-4"):
+                                        ui.label("Give one assembly an independent definition").classes("text-sm font-bold")
+                                        ui.label("The other installed assemblies keep the original definition. Evidence on the reassigned assembly may need revalidation.").classes("text-xs")
+                                        chosen = ui.select(
+                                            {inst.instance_id: f"{inst.label} ({inst.instance_id})" for inst in options},
+                                            label="Installed assembly",
+                                        ).props("outlined dense").classes("w-full")
+
+                                        def _apply_clone() -> None:
+                                            if chosen.value is None:
+                                                ui.notify("Select the assembly to reassign.", type="warning")
+                                                return
+                                            session.clone_definition_and_reassign_instance(s_slot.slot_id, chosen.value)
+                                            dialog.close()
+                                            ctx.on_schedule_suite_eval(s_slot.slot_id)
+
+                                        with ui.row().classes("w-full justify-end"):
+                                            ui.button("Cancel", on_click=dialog.close).props("flat dense")
+                                            ui.button("Clone & reassign", on_click=_apply_clone).props("unelevated dense color=primary no-caps")
+                                    dialog.open()
+
+                                ui.button("Clone for an instance", on_click=_clone).props("flat dense size=sm no-caps")
 
             # Chassis Owner Ledger & Interface Plane Correspondence
             if suite.instances or suite.resources or suite.interfaces:
@@ -411,7 +506,10 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     nat_p = inst_m.native_plane_id if inst_m else ""
                     mapped = bool(nat_p and req_p and ifc.direct_plane_correspondence.get(nat_p) == req_p)
                     with ui.row().classes("w-full items-center gap-2 border-b border-slate-100 py-1 flex-wrap"):
-                        ui.label(f"Interface {ifc.interface_id} ({ifc.role} -> {ifc.target_instance_id or 'unattached'})").classes("text-xs w-72")
+                        target = ifc.target_instance_id or "unattached"
+                        if ifc.internal_attachment:
+                            target += f" · {ifc.internal_attachment.stage_id}:{ifc.internal_attachment.port}"
+                        ui.label(f"{ifc.label} ({ifc.interface_id} · {ifc.role} → {target})").classes("text-xs min-w-64")
                         ui.badge("DIRECT MATCH" if mapped else "UNMAPPED", color="positive" if mapped else "warning").props("dense")
                         if nat_p and req_p:
                             ui.checkbox(
@@ -442,14 +540,14 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ui.button("Edit", on_click=lambda if_obj=ifc: _open_iface_dialog(if_obj)).props("flat dense size=sm no-caps")
 
         # 3. Configurations, Case Assignment, Routes & Joint Crossover Move (UX-02, BR-03)
-        with ui.card().classes("w-full p-3 mb-2"):
+        with ui.card().props("id=suite-routes").classes("w-full p-3 mb-2 scroll-mt-16"):
             def _open_config_dialog(existing_cfg: OperatingConfiguration | None = None) -> None:
                 cbox: dict[str, Any] = {
                     "cid": existing_cfg.config_id if existing_cfg else f"cfg_{len(suite.configurations) + 1}",
                     "lbl": existing_cfg.label if existing_cfg else f"Configuration {len(suite.configurations) + 1}",
-                    "inst_modes": dict(existing_cfg.instance_modes) if existing_cfg else {i: "active" for i in inst_ids},
-                    "res_modes": dict(existing_cfg.resource_modes) if existing_cfg else {r: "active" for r in res_ids},
-                    "iface_avail": dict(existing_cfg.interface_availability) if existing_cfg else {x.interface_id: "available" for x in suite.interfaces},
+                    "inst_modes": dict(existing_cfg.instance_modes) if existing_cfg else {},
+                    "res_modes": dict(existing_cfg.resource_modes) if existing_cfg else {},
+                    "iface_avail": dict(existing_cfg.interface_availability) if existing_cfg else {},
                     "assign_to_active": existing_cfg is None and active_case_id is not None,
                 }
                 affected_cases = [ca.case_id for ca in suite.case_assignments if existing_cfg and ca.config_id == existing_cfg.config_id]
@@ -461,12 +559,18 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     with ui.row().classes("w-full gap-2 mb-2"):
                         ui.input("Config ID", value=cbox["cid"], on_change=lambda e: cbox.__setitem__("cid", str(e.value or ""))).props("outlined dense" + (" readonly" if existing_cfg else "")).classes("flex-1")
                         ui.input("Label", value=cbox["lbl"], on_change=lambda e: cbox.__setitem__("lbl", str(e.value or ""))).props("outlined dense").classes("flex-1")
-                    for iid in inst_ids:
-                        ui.select(options=["active", "standby", "off"], value=cbox["inst_modes"].get(iid, "active"), label=f"Instance '{iid}' mode", on_change=lambda e, k=iid: cbox["inst_modes"].__setitem__(k, str(e.value))).props("outlined dense").classes("w-full mb-1")
-                    for rid in res_ids:
-                        ui.select(options=["active", "standby", "off"], value=cbox["res_modes"].get(rid, "active"), label=f"Resource '{rid}' mode", on_change=lambda e, k=rid: cbox["res_modes"].__setitem__(k, str(e.value))).props("outlined dense").classes("w-full mb-1")
-                    for ifc in suite.interfaces:
-                        ui.select(options=["available", "unavailable", "unresolved"], value=cbox["iface_avail"].get(ifc.interface_id, "available"), label=f"Interface '{ifc.interface_id}' availability", on_change=lambda e, k=ifc.interface_id: cbox["iface_avail"].__setitem__(k, str(e.value))).props("outlined dense").classes("w-full mb-1")
+                    ui.label("Declare electrical modes and fixed or selected RF legs. Unresolved inputs leave affected checks open.").classes("text-xs text-slate-600")
+                    for key, objects, kind in (
+                        ("inst_modes", [(i.instance_id, i.label) for i in suite.instances], "mode"),
+                        ("res_modes", [(r.resource_id, r.label) for r in suite.resources], "mode"),
+                        ("iface_avail", [(i.interface_id, i.label) for i in suite.interfaces], "availability"),
+                    ):
+                        for object_id, label in objects:
+                            ui.select(
+                                _AVAILABILITY if key == "iface_avail" else _MODE_OPTIONS,
+                                value=cbox[key].get(object_id, "unresolved"), label=f"{label} ({object_id}) {kind}",
+                                on_change=lambda e, k=key, oid=object_id: _set_mode(cbox[k], oid, e.value),
+                            ).props("outlined dense").classes("w-full mb-1")
                     if existing_cfg is None and active_case_id:
                         ui.checkbox(f"Assign immediately to Case '{active_case_id}'", value=True, on_change=lambda e: cbox.__setitem__("assign_to_active", bool(e.value))).classes("text-xs mt-1")
 
@@ -580,7 +684,7 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ui.select(options=["primary", "diagnostic"], value=abox["role"], label="Role", on_change=lambda e: abox.__setitem__("role", str(e.value))).props("outlined dense").classes("flex-1")
                         ui.number("Priority (int)", value=abox["priority"], step=1, on_change=lambda e: abox.__setitem__("priority", e.value)).props("outlined dense").classes("flex-1")
 
-                    prev_lbl = ui.label("").classes("text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded p-2 w-full mb-2 hidden")
+                    prev_lbl = ui.label("").classes("text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded p-2 w-full mb-2 hidden whitespace-pre-line")
 
                     def _build_candidate() -> Any:
                         aid = abox["aid"].strip()
@@ -612,31 +716,14 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             new_allocs = [new_al if a.allocation_id == aid else a for a in suite.allocations]
                         else:
                             new_allocs = [*suite.allocations, new_al]
-                        return suite.model_copy(update={"allocations": new_allocs})
-
-                    def _fmt_spans(spans: list[dict[str, Any]]) -> str:
-                        if not spans:
-                            return "none"
-                        return ", ".join(
-                            f"{sp['f_lo_hz']/1e6:g}–{sp['f_hi_hz']/1e6:g} MHz ({sp.get('instance_id') or 'gap'})"
-                            for sp in spans
-                        )
+                        return SystemSuite.model_validate(suite.model_copy(update={"allocations": new_allocs}))
 
                     def _preview_alloc() -> None:
                         err_lbl.classes(add="hidden")
                         try:
                             cand = _build_candidate()
                             pr = preview_routing_edit(suite, cand, service_ids=[abox["svc_id"]])
-                            sd = pr.services[0] if pr.services else None
-                            lines = [f"Valid={pr.valid}"]
-                            if pr.blocking_issues:
-                                lines.append("BLOCKING: " + "; ".join(iss.message for iss in pr.blocking_issues))
-                            if sd is not None:
-                                lines.append(
-                                    f"Selected: [{_fmt_spans(sd.after_selected)}] · "
-                                    f"Uncovered: [{_fmt_spans(sd.after_uncovered)}]"
-                                )
-                            prev_lbl.set_text(" | ".join(lines))
+                            prev_lbl.set_text("\n".join(describe_route_preview(pr)))
                             prev_lbl.classes(remove="hidden")
                         except Exception as exc:
                             err_lbl.set_text(str(exc))
@@ -758,64 +845,30 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ui.label(f"(used by: {', '.join(shared_cases)})").classes("text-[11px] text-slate-500")
 
                 if cfg is not None:
+                    def _declare(key: str, object_id: str, value: str) -> None:
+                        def _apply(s: SystemSuite) -> SystemSuite:
+                            current = next(config for config in s.configurations if config.config_id == cfg.config_id)
+                            modes = dict(getattr(current, key))
+                            _set_mode(modes, object_id, value)
+                            updated = current.model_copy(update={key: modes})
+                            return s.model_copy(update={
+                                "configurations": [updated if c.config_id == cfg.config_id else c for c in s.configurations],
+                            })
+                        _mutate(s_slot.slot_id, _apply)
+
                     with ui.row().classes("w-full items-center gap-2 flex-wrap mb-2"):
-                        for inst in suite.instances:
-                            ui.select(
-                                options=["active", "standby", "off"],
-                                value=cfg.instance_modes.get(inst.instance_id, "active"),
-                                label=f"{inst.instance_id} mode",
-                                on_change=lambda e, iid=inst.instance_id, cid=cfg.config_id: _mutate(
-                                    s_slot.slot_id,
-                                    lambda s: s.model_copy(
-                                        update={
-                                            "configurations": [
-                                                c.model_copy(update={"instance_modes": {**c.instance_modes, iid: str(e.value)}})
-                                                if c.config_id == cid
-                                                else c
-                                                for c in s.configurations
-                                            ]
-                                        }
-                                    ),
-                                ),
-                            ).props("outlined dense").classes("w-36")
-                        for res in suite.resources:
-                            ui.select(
-                                options=["active", "standby", "off"],
-                                value=cfg.resource_modes.get(res.resource_id, "active"),
-                                label=f"{res.resource_id} mode",
-                                on_change=lambda e, rid=res.resource_id, cid=cfg.config_id: _mutate(
-                                    s_slot.slot_id,
-                                    lambda s: s.model_copy(
-                                        update={
-                                            "configurations": [
-                                                c.model_copy(update={"resource_modes": {**c.resource_modes, rid: str(e.value)}})
-                                                if c.config_id == cid
-                                                else c
-                                                for c in s.configurations
-                                            ]
-                                        }
-                                    ),
-                                ),
-                            ).props("outlined dense").classes("w-36")
-                        for ifc in suite.interfaces:
-                            ui.select(
-                                options=["available", "unavailable", "unresolved"],
-                                value=cfg.interface_availability.get(ifc.interface_id, "available"),
-                                label=f"{ifc.interface_id} avail",
-                                on_change=lambda e, ifid=ifc.interface_id, cid=cfg.config_id: _mutate(
-                                    s_slot.slot_id,
-                                    lambda s: s.model_copy(
-                                        update={
-                                            "configurations": [
-                                                c.model_copy(update={"interface_availability": {**c.interface_availability, ifid: str(e.value)}})
-                                                if c.config_id == cid
-                                                else c
-                                                for c in s.configurations
-                                            ]
-                                        }
-                                    ),
-                                ),
-                            ).props("outlined dense").classes("w-40")
+                        for key, objects, kind in (
+                            ("instance_modes", [(i.instance_id, i.label) for i in suite.instances], "mode"),
+                            ("resource_modes", [(r.resource_id, r.label) for r in suite.resources], "mode"),
+                            ("interface_availability", [(i.interface_id, i.label) for i in suite.interfaces], "availability"),
+                        ):
+                            for object_id, label in objects:
+                                ui.select(
+                                    _AVAILABILITY if key == "interface_availability" else _MODE_OPTIONS,
+                                    value=getattr(cfg, key).get(object_id, "unresolved"),
+                                    label=f"{label} ({object_id}) {kind}",
+                                    on_change=lambda e, k=key, oid=object_id: _declare(k, oid, e.value),
+                                ).props("outlined dense").classes("min-w-44 flex-1")
 
             # Allocation Table with Edit / Delete
             for al in suite.allocations:
@@ -844,53 +897,52 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
         # 4. 3-Layer Coverage View & Accessible Interval Table (UX-11)
         with ui.card().classes("w-full p-3"):
-            ui.label("System Architecture & 3-Layer Frequency Coverage").classes("text-sm font-bold text-slate-800 mb-1")
+            ui.label("System Architecture · All Cases / Coverage · Selected Service").classes("text-sm font-bold text-slate-800 mb-1")
             if rec is not None:
                 ui.html(render_suite_svg(rec), sanitize=False).classes("w-full overflow-x-auto mb-2")
                 if active_svc_id and active_svc_id in rec.routing_by_service:
                     fig_cov = plot_suite_coverage_layers(rec, active_svc_id)
                     cov_plot_ref["plot"] = ui.plotly(fig_cov).classes("w-full h-80 mb-2")
                     rt_s = rec.routing_by_service[active_svc_id]
-                    rows = []
-                    for sp in rt_s.selected_spans:
-                        lo_b = "[" if sp.get("include_lo", True) else "("
-                        hi_b = "]" if sp.get("include_hi", True) else ")"
-                        rows.append(
-                            {
-                                "kind": "Selected",
-                                "range": f"{lo_b}{sp['f_lo_hz']/1e6:.6g}, {sp['f_hi_hz']/1e6:.6g}{hi_b} MHz",
-                                "owner": f"{sp['instance_id']} / {sp['interface_id']}",
-                                "note": f"allocs={','.join(sp.get('allocation_ids', []))}",
-                            }
-                        )
-                    for ua in rt_s.uncovered_spans:
-                        rows.append(
-                            {
-                                "kind": "Uncovered Gap",
-                                "range": f"{ua['f_lo_hz']/1e6:.6g}–{ua['f_hi_hz']/1e6:.6g} MHz",
-                                "owner": "None",
-                                "note": ua.get("reason", "gap"),
-                            }
-                        )
-                    for sm in rt_s.seams:
-                        rows.append(
-                            {
-                                "kind": "Physical Seam",
-                                "range": f"{sm['seam_freq_hz']/1e6:.6g} MHz",
-                                "owner": f"{sm['from_instance_id']} -> {sm['to_instance_id']}",
-                                "note": f"{sm['from_interface_id']} -> {sm['to_interface_id']}",
-                            }
-                        )
-                    if rows:
-                        ui.table(
-                            columns=[
-                                {"name": "kind", "label": "Type", "field": "kind", "align": "left"},
-                                {"name": "range", "label": "Frequency", "field": "range", "align": "left"},
-                                {"name": "owner", "label": "Owner / Transition", "field": "owner", "align": "left"},
-                                {"name": "note", "label": "Details", "field": "note", "align": "left"},
-                            ],
-                            rows=rows,
-                        ).props("dense flat bordered wrap-cells").classes("w-full")
+                    alloc_by_id = {allocation.allocation_id: allocation for allocation in suite.allocations}
+                    governing_seams = {
+                        row.parent_requirement_id for row in rec.governing_rows
+                        if row.method == "static_handoff"
+                    }
+                    with ui.column().classes("w-full gap-0"):
+                        for span in rt_s.selected_spans:
+                            with ui.row().classes("w-full items-center gap-2 flex-wrap border-b py-1"):
+                                ui.label(f"Selected · {route_span_label(span)} · {span['instance_id']} / {span['interface_id']}").classes("text-xs")
+                                for allocation_id in span.get("allocation_ids", ()):
+                                    if allocation := alloc_by_id.get(allocation_id):
+                                        ui.button(
+                                            f"Edit {allocation_id}", icon="edit",
+                                            on_click=lambda item=allocation: _open_alloc_dialog(item),
+                                        ).props("flat dense size=sm no-caps")
+                        for label, spans in (("Uncovered", rt_s.uncovered_spans), ("Unresolved", rt_s.unresolved_spans)):
+                            for span in spans:
+                                ui.label(
+                                    f"{label} · {route_span_label(span)} · {span.get('reason') or label.lower()}"
+                                ).classes("text-xs text-amber-900 py-1")
+                        for seam in rt_s.seams:
+                            ui.label(
+                                f"Physical seam · {frequency_mhz(seam['seam_freq_hz'])} MHz · "
+                                f"{seam['from_instance_id']}/{seam['from_interface_id']} → "
+                                f"{seam['to_instance_id']}/{seam['to_interface_id']}"
+                            ).classes("text-xs font-semibold mt-2")
+                            matches = [
+                                summary for summary in rec.seam_summaries
+                                if summary.service_id == active_svc_id and summary.seam_freq_hz == seam["seam_freq_hz"]
+                            ]
+                            for summary in matches:
+                                role = "Governing" if summary.requirement_id in governing_seams else "Supporting"
+                                ui.label(f"{role} · {summary.requirement_id} · {summary.status.value} · {summary.reason}").classes("text-xs")
+                            if not any(summary.requirement_id in governing_seams for summary in matches):
+                                ui.label("No governing seam verification is recorded at this crossover.").classes("text-xs text-amber-900")
+                                ui.button(
+                                    "Add continuity requirement in Brief",
+                                    on_click=lambda: ctx.on_focus_suite_object("brief", {"service_id": active_svc_id}),
+                                ).props("flat dense size=sm no-caps")
                 else:
                     cov_plot_ref["plot"] = ui.plotly(plot_empty_state("Coverage Layers", "Select a service to view coverage.")).classes("w-full h-64")
 

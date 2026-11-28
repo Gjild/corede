@@ -617,7 +617,8 @@ class WorkbenchSession:
         slot.last_compliance = comp
         slot.last_error = None
         slot.result_stale = False
-        # Clamp reference freq_idx safely to evaluated grid
+        # Use the newly evaluated member grid, including when drill-down opens a new slot.
+        self._slice_member_to_suite_coordinate(slot)
         if rec.evaluated_grid_hz:
             max_idx = len(rec.evaluated_grid_hz) - 1
             if slot.doc.reference_view.freq_idx > max_idx:
@@ -3357,8 +3358,13 @@ class WorkbenchSession:
             if stage_id in all_ids:
                 valid_stage = stage_id
 
+        reuse_grid = False
         if s_slot.drilled_member_slot_id and s_slot.drilled_member_slot_id in self.slots:
             m_slot = self.slots[s_slot.drilled_member_slot_id]
+            reuse_grid = (
+                m_slot.parent_definition_id == definition_id and not m_slot.result_stale
+                and m_slot.doc.content_revision == def_obj.design.content_revision
+            )
             m_slot.doc = def_obj.design
             m_slot.undo_stack.clear()
             m_slot.redo_stack.clear()
@@ -3381,16 +3387,24 @@ class WorkbenchSession:
             m_slot.suite_drill_context = drill_ctx
             s_slot.drilled_member_slot_id = m_slot.slot_id
         s_slot.drilled_definition_id = definition_id
-        if target_freq_hz is not None and m_slot.last_record is not None and m_slot.last_record.evaluated_grid_hz:
-            grid = [float(f) for f in m_slot.last_record.evaluated_grid_hz]
-            best_idx = min(range(len(grid)), key=lambda i: abs(grid[i] - float(target_freq_hz)))
-            m_slot.doc = m_slot.doc.model_copy(
-                update={"reference_view": m_slot.doc.reference_view.model_copy(update={"freq_idx": best_idx})}
-            )
-            if m_slot.suite_drill_context is not None:
-                m_slot.suite_drill_context["sliced_freq_hz"] = grid[best_idx]
-                m_slot.suite_drill_context["exact_freq_match"] = abs(grid[best_idx] - float(target_freq_hz)) <= 1.0
+        if evaluate or reuse_grid:
+            self._slice_member_to_suite_coordinate(m_slot)
         return m_slot
+
+    @staticmethod
+    def _slice_member_to_suite_coordinate(slot: OpenDesignSlot) -> None:
+        context = slot.suite_drill_context
+        record = slot.last_record
+        if not context or context.get("target_freq_hz") is None or not record or not record.evaluated_grid_hz:
+            return
+        target = float(context["target_freq_hz"])
+        grid = record.evaluated_grid_hz
+        best_idx = min(range(len(grid)), key=lambda index: abs(grid[index] - target))
+        slot.doc = slot.doc.model_copy(
+            update={"reference_view": slot.doc.reference_view.model_copy(update={"freq_idx": best_idx})}
+        )
+        context["sliced_freq_hz"] = grid[best_idx]
+        context["exact_freq_match"] = grid[best_idx] == target
 
     def create_new_suite(self, suite: SystemSuite, *, evaluate: bool = True) -> OpenSuiteSlot:
         """Create and open a new SystemSuite draft in the session."""
@@ -3410,10 +3424,13 @@ class WorkbenchSession:
             if service_id is None:
                 sl.active_service_id = next(
                     (s.service_id for s in sl.suite.brief.services if s.case_id == case_id),
-                    sl.active_service_id,
+                    None,
                 )
         if service_id is not None:
-            sl.active_service_id = service_id
+            service = next((svc for svc in sl.suite.brief.services if svc.service_id == service_id), None)
+            if service is not None:
+                sl.active_case_id = service.case_id
+                sl.active_service_id = service_id
         self._sync_drilled_member_from_suite(sl)
         return sl
 
@@ -3624,6 +3641,7 @@ class WorkbenchSession:
                     owner_id=entry.owner_id,
                     covered_owner_ids=entry.covered_owner_ids,
                     condition_ids=entry.condition_ids,
+                    case_id=entry.case_id,
                 )
                 e_eff = entry.model_copy(update={"basis_revision": rev})
             entries = [x for x in suite.verification_inputs.chassis_power_entries if x.entry_id != e_eff.entry_id]
@@ -3667,6 +3685,7 @@ class WorkbenchSession:
                         owner_id=x.owner_id,
                         covered_owner_ids=x.covered_owner_ids,
                         condition_ids=x.condition_ids,
+                        case_id=x.case_id,
                     )
                     out.append(x.model_copy(update={"basis_revision": rev, "revalidation_note": note}))
                 else:
@@ -3700,6 +3719,7 @@ class WorkbenchSession:
                     criterion=obs.criterion,
                     acquisition_setting=obs.acquisition_setting,
                     condition_ids=obs.condition_ids,
+                    case_id=obs.case_id,
                 )
                 o_eff = obs.model_copy(update={"basis_revision": rev})
             items = [x for x in suite.verification_inputs.window_observations if x.observation_id != o_eff.observation_id]
@@ -3744,6 +3764,7 @@ class WorkbenchSession:
                         criterion=x.criterion,
                         acquisition_setting=x.acquisition_setting,
                         condition_ids=x.condition_ids,
+                        case_id=x.case_id,
                     )
                     out.append(x.model_copy(update={"basis_revision": rev, "revalidation_note": note}))
                 else:

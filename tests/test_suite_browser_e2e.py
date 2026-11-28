@@ -626,7 +626,7 @@ def test_br03_br04_post_wizard_case_config_route_authoring_and_spec_import(
                     _click_btn(user, "Add Route / Allocation")
                     await user.should_see("Save Allocation", retries=10)
                     _click_btn(user, "Preview Routing")
-                    await user.should_see("Valid=True", retries=10)
+                    await user.should_see("Route edit can be saved", retries=10)
                     _click_btn(user, "Save Allocation")
                     await asyncio.sleep(0.2)
                     assert any(a.service_id == "field_svc" for a in ssl.suite.allocations)
@@ -748,7 +748,7 @@ def test_rt01_editing_stale_evidence_preserves_stale_basis_until_explicit_revali
                     _click_btn(user, "Open")
                     await user.should_see("BR Acceptance Suite", retries=25)
                     user.find(kind=ui.tab, content="Evaluate").click()
-                    await user.should_see("Edit", retries=15)
+                    await user.should_see("pe_stale", retries=15)
 
                     ssl = sess.active_suite_slot
                     assert ssl is not None
@@ -991,8 +991,8 @@ def test_rt03_disjoint_allocation_intervals_preserved_on_priority_edit_with_exac
                     )
                     pri_num.set_value(0)
                     _click_btn(user, "Preview Routing")
-                    await user.should_see("Valid=True", retries=10)
-                    await user.should_see("4000–6200 MHz", retries=10)
+                    await user.should_see("Route edit can be saved", retries=10)
+                    await user.should_see("[4000, 6200] MHz", retries=10)
                     _click_btn(user, "Save Allocation")
                     await asyncio.sleep(0.25)
 
@@ -1373,3 +1373,73 @@ def test_rt2_02_window_citation_edit_preserves_partial_path_and_scope_fields(
 
     asyncio.run(_run())
     assert exceptions == [], f"Unhandled NiceGUI exceptions: {exceptions}"
+
+
+def test_brief_edit_preserves_requirement_scope_and_embedded_coherence_renders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite = _make_br_fixture_suite()
+    req = rf.SampledTargetRequirement(
+        requirement_id="req_narrow", label="Scoped MDS", service_id="svc_main", metric="MDS",
+        limit=-110.0, measured_only=True, description="Narrow sub-band requirement",
+        verification_method_note="Saved method notes",
+        scope_intervals_hz=[rf.FreqIntervalHz(f_min_hz=2.1e9, f_max_hz=2.2e9)],
+    )
+    handoff = rf.StaticHandoffRequirement(
+        requirement_id="req_window", label="Window handoff", service_id="svc_main",
+        check_kind="window", handoff_scope="every_change", measured_only=True,
+    )
+    suite = suite.model_copy(update={"brief": suite.brief.model_copy(update={
+        "requirements": [*suite.brief.requirements, req, handoff],
+    })})
+    rf.save_system_suite(suite, tmp_path / "editable_scope.corede-suite.json")
+
+    async def _run() -> None:
+        if not core.app.config.has_run_config:
+            prepare_simulation()
+        from corede.ui import app as ui_app
+
+        session = WorkbenchSession()
+        exceptions: list[BaseException] = []
+        monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: session)
+        monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
+        core.app.on_exception(lambda exc: exceptions.append(exc))
+        async with core.app.router.lifespan_context(core.app):
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(core.app), base_url="http://test",
+            ) as client:
+                user = User(client)
+                try:
+                    await user.open("/")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("editable_scope.corede-suite.json")
+                    _click_btn(user, "Open")
+                    await user.should_see("BR Acceptance Suite", retries=25)
+                    user.find(kind=ui.tab, content="Brief").click()
+                    for original in (req, handoff):
+                        await user.should_see(original.requirement_id, retries=15)
+                        _click_btn_in_row(user, original.requirement_id, "Edit")
+                        edit_name = max(
+                            (field for field in user.find(kind=ui.input).elements if field.props.get("label") == "Label"),
+                            key=lambda field: field.id,
+                        )
+                        edit_name.set_value("Updated " + original.label)
+                        _click_btn(user, "Save Requirement")
+                        await user.should_see("Updated " + original.label, retries=15)
+                        edited = next(
+                            x for x in session.active_suite_slot.suite.brief.requirements
+                            if x.requirement_id == original.requirement_id
+                        )
+                        assert edited == original.model_copy(update={"label": "Updated " + original.label})
+
+                    user.find(kind=ui.tab, content="Receivers").click()
+                    await user.should_see("Coherence & Array", retries=20)
+                    user.find(kind=ui.tab, content="Coherence & Array").click()
+                    await user.should_see("Cross-Receiver / Handoff & External Obligations", retries=20)
+                    assert not exceptions
+                finally:
+                    if user.client is not None:
+                        user.client.delete()
+
+    asyncio.run(_run())

@@ -62,6 +62,15 @@ _HEAD_CSS_AND_JS = """
   table.corede-rail-table th { background: #f1f5f9; font-weight: 600; color: #1e293b; }
   table.corede-rail-table tr.row-total td { font-weight: 700; background: #f1f5f9; }
   table.corede-rail-table tr.row-overcurrent td { background: #fef2f2; color: #991b1b; font-weight: 600; }
+  @media (max-width: 680px) {
+    .suite-findings-table .suite-findings-extra { display: none; }
+    .suite-findings-table td:first-child { overflow-wrap: anywhere; }
+    .suite-findings-table td:last-child { white-space: nowrap; padding-inline: 6px; }
+    .suite-findings-table td:last-child .q-btn__content { white-space: nowrap; }
+    .suite-findings-table table { table-layout: fixed; }
+    .suite-findings-table th:first-child { width: 48%; }
+    .suite-findings-table th:last-child { width: 67px; }
+  }
 </style>
 <script>
   window.__coredeInitStageThreads = function () {
@@ -241,7 +250,7 @@ def index() -> None:
         suite_snap = s_slot.suite
         # Immediately reflect pending/stale status before spawning background work
         ctx.refresh_chrome()
-        if ctx.active_workspace == "suite" and session.active_suite_slot_id == suite_slot_id:
+        if ctx.active_workspace == "suite_evaluate" and session.active_suite_slot_id == suite_slot_id:
             for fn in ctx.suite_status_refreshers:
                 fn()
 
@@ -343,6 +352,7 @@ def index() -> None:
             session,
             workspace_io=ctx.workspace_io,
             on_created=lambda ssl: _activate_suite_slot(ssl.slot_id),
+            on_evaluate=_schedule_suite_eval,
         )
 
     def _go_hub() -> None:
@@ -388,7 +398,12 @@ def index() -> None:
 
     def _open_file_dialog() -> None:
         with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
-            ui.label("Open .corede-suite.json, .corede.json, .comparison.json, or Legacy Sidecar").classes("text-sm font-bold mb-2")
+            ui.label("Open an editable suite or receiver, a reviewed run, a comparison, a replay bundle, or a legacy sidecar").classes("text-sm font-bold mb-2")
+
+            ui.label(
+                ".corede-suite.json · .corede.json · .suite-result.json · .suite-comparison.json "
+                "· .suite-replay.json · .results.json · .comparison.json"
+            ).classes("text-xs text-slate-600")
 
             async def _on_upload(e: Any) -> None:
                 try:
@@ -950,6 +965,12 @@ def index() -> None:
                 )
                 return
             _switch_suite_tab(target)
+            anchor = meta.get("anchor")
+            if anchor:
+                ui.run_javascript(
+                    f"requestAnimationFrame(() => requestAnimationFrame(() => "
+                    f"document.getElementById({json.dumps(anchor)})?.scrollIntoView({{block:'start'}})))"
+                )
 
         ctx.on_switch_workspace = _switch_ws
         ctx.on_switch_suite_tab = _switch_suite_tab

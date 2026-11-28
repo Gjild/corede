@@ -154,7 +154,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             coherence_controls.refresh(),
                         ),
                     ).classes("text-xs")
-                    ui.button(
+                    add_channel = ui.button(
                         "+ Add Channel",
                         icon="add",
                         on_click=lambda: (
@@ -162,6 +162,9 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ctx.on_slot_mutated(sl.slot_id),
                         ),
                     ).props("outline dense size=sm no-caps color=primary")
+                    if coh.n_channels >= coh.n_antennas:
+                        add_channel.disable()
+                        ui.label("Increase Antennas to add another channel.").classes("text-xs text-slate-600")
                     ui.button(
                         "Remove Channel...",
                         icon="remove",
@@ -280,7 +283,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             ext_reqs = [
                 r
                 for r in suite.brief.requirements
-                if r.req_type in ("external_obligation", "static_handoff")
+                if r.method in ("external_obligation", "static_handoff")
             ]
             if ext_reqs:
                 with ui.card().classes("w-full p-3 mb-2 border border-amber-200 bg-amber-50/40"):
@@ -292,7 +295,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             "flat dense size=sm no-caps color=primary"
                         )
                     for req in ext_reqs:
-                        ui.label(f"• {req.scope_label or req.req_id} ({req.req_type}, {req.role})").classes("text-xs text-slate-800")
+                        ui.label(f"• {req.label} [{req.requirement_id}] ({req.method}, {req.role})").classes("text-xs text-slate-800")
 
     @ui.refreshable
     def coherence_kpis_and_svg() -> None:

@@ -152,7 +152,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             with ui.button(icon="more_vert").props("flat color=white dense size=sm"):
                 with ui.menu():
                     if ctx.workspace_io is not None:
-                        ui.menu_item("Save SystemSuite As...", on_click=ctx.on_save_suite_as)
+                        ui.menu_item("Save Editable Suite As...", on_click=ctx.on_save_suite_as)
                     ui.menu_item("Rename SystemSuite", on_click=ctx.on_rename_suite_slot)
                     ui.menu_item("Export Member Copy (.corede.json)", on_click=ctx.on_export_member_copy)
                     ui.separator()
@@ -172,7 +172,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         auth_suite = session.authoritative_suite_for_context(ctx.active_workspace)
         if auth_suite is not None:
             save_btn.set_text(
-                "Save SystemSuite (Ctrl+S)" if ctx.workspace_io is not None else "Save .corede-suite.json"
+                "Save Editable Suite (Ctrl+S)" if ctx.workspace_io is not None else "Save Editable Suite"
             )
             dest = auth_suite.workspace_rel_path or auth_suite.source_filename or "unsaved draft"
             save_btn.tooltip(f"Save SystemSuite '{auth_suite.suite.name}' -> {dest}")
@@ -271,7 +271,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                                     ctx.on_switch_suite_tab(ctx.suite_tab),
                                 )
                             ),
-                        ).props("outlined dense").classes("min-w-[220px]")
+                        ).props("outlined dense").classes("w-full sm:w-auto sm:min-w-[220px]")
                     if svc_opts:
                         ui.select(
                             options=svc_opts,
@@ -286,7 +286,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                                     ctx.on_switch_suite_tab(ctx.suite_tab),
                                 )
                             ),
-                        ).props("outlined dense").classes("min-w-[240px]")
+                        ).props("outlined dense").classes("w-full sm:w-auto sm:min-w-[240px]")
                     if s_slot.last_record is not None:
                         ui.badge(f"Run {s_slot.last_record.suite_run_id[:10]}", color="indigo").props("outline dense")
                     if ctx.suite_tab == "receivers" and s_slot.drilled_definition_id:
@@ -318,6 +318,17 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                             color="positive" if p_ok else "negative",
                         ).props("dense")
 
+                        target = dctx.get("target_freq_hz")
+                        if target is not None:
+                            temp = dctx.get("target_temp_c")
+                            local = dctx.get("sliced_freq_hz")
+                            ui.label(
+                                f"Suite finding at {target / 1e6:.9g} MHz"
+                                + (f", {temp:+g} °C" if temp is not None else "")
+                                + (f" · local ladder grid at {local / 1e6:.9g} MHz"
+                                    + ("" if dctx.get("exact_freq_match") else " (nearest available)")
+                                    if local is not None else " · locating on the member grid")
+                            ).classes("text-xs text-indigo-900")
                         # Explicit mismatch alert if standalone saved RBW/RTBW differs from suite service
                         if sl_m is not None and s0:
                             mismatches = []

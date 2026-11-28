@@ -64,6 +64,7 @@ class SamplePointEval:
     is_estimated: bool = False
     reason: str = ""
     warnings: tuple[str, ...] = ()
+    stage_ids: tuple[str, ...] = ()
     member_eval_id: str | None = None
 
 
@@ -600,6 +601,7 @@ def evaluate_member_exact_samples(
                     is_estimated=has_estimated,
                     reason=reason,
                     warnings=tuple(w.code for w in res.warnings),
+                    stage_ids=tuple(res.noise_source_unverified_stages) if status == "open_unverified_source" else (),
                     member_eval_id=eid,
                 )
 

@@ -405,6 +405,7 @@ def compute_window_basis_revision(
     criterion: str,
     acquisition_setting: str,
     condition_ids: Sequence[str] = (),
+    case_id: str | None = None,
 ) -> str:
     """Compute basis revision for a WindowObservation (excludes display names/labels)."""
     inst = next((i for i in suite.instances if i.instance_id == instance_id), None)
@@ -438,8 +439,10 @@ def compute_window_basis_revision(
         "plane_id": plane_id,
         "criterion": criterion,
         "acquisition_setting": acquisition_setting,
-        "conditions": _condition_basis_payload(suite, None, condition_ids),
+        "conditions": _condition_basis_payload(suite, case_id, condition_ids),
     }
+    if case_id is not None:
+        payload["case_id"] = case_id
     return canonical_digest(payload)
 
 
@@ -452,6 +455,7 @@ def compute_power_basis_revision(
     owner_id: str | None = None,
     covered_owner_ids: Sequence[str] = (),
     condition_ids: Sequence[str] = (),
+    case_id: str | None = None,
 ) -> str:
     """Compute basis revision for a ChassisPowerEntry (excludes display names/labels)."""
     cfg = next((c for c in suite.configurations if c.config_id == config_id), None)
@@ -490,8 +494,10 @@ def compute_power_basis_revision(
             }
             for r in sorted(target_res, key=lambda x: x.resource_id)
         ],
-        "conditions": _condition_basis_payload(suite, None, condition_ids),
+        "conditions": _condition_basis_payload(suite, case_id, condition_ids),
     }
+    if case_id is not None:
+        payload["case_id"] = case_id
     return canonical_digest(payload)
 
 
