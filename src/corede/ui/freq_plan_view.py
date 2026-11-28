@@ -7,6 +7,7 @@ to ``corede.engine`` (``compute_frequency_plan_summary``, ``sweep_if_plan``) and
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 from typing import Any, Literal
 
 import numpy as np
@@ -24,12 +25,15 @@ from corede.engine import (
 )
 from corede.ui.toolbar import WorkbenchUIContext
 
+_LOG = logging.getLogger(__name__)
+
 
 def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     """Build the Frequency Plan sub-view and return its refresh callback."""
     session = ctx.session
     local_state: dict[str, Any] = {
         "probe_rf_mhz": None,
+        "probe_context": None,
         "if1_min_mhz": 500.0,
         "if1_max_mhz": 2500.0,
         "if1_step_mhz": 250.0,
@@ -42,6 +46,16 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
     @ui.refreshable
     def _panel() -> None:
+        with ui.column().classes("w-full gap-0") as content:
+            try:
+                _render_panel()
+            except Exception as exc:
+                _LOG.exception("Could not render Frequency Plan")
+                content.clear()
+                ui.label(f"Frequency Plan could not be displayed. {exc}").props("role=alert").classes("text-sm text-red-800 p-3")
+                ui.button("Retry Frequency Plan", on_click=_panel.refresh).props("outline dense no-caps")
+
+    def _render_panel() -> None:
         sl = session.active_slot
         if sl is None:
             ui.label("Open or select a receiver to inspect its Frequency Plan.").classes("text-sm text-slate-500 p-4")
@@ -51,25 +65,49 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         rf_freqs = np.asarray(ev_grid, dtype=float)
         rf_min_mhz = float(np.min(rf_freqs)) / 1e6
         rf_max_mhz = float(np.max(rf_freqs)) / 1e6
-        if local_state["probe_rf_mhz"] is None or not (rf_min_mhz <= float(local_state["probe_rf_mhz"]) <= rf_max_mhz):
-            local_state["probe_rf_mhz"] = 0.5 * (rf_min_mhz + rf_max_mhz)
+        drill = sl.suite_drill_context or {}
+        suite_slot = session.suite_slots.get(sl.parent_suite_slot_id or "")
+        svc = next(
+            (item for item in suite_slot.suite.brief.services if item.service_id == drill.get("service_id")),
+            None,
+        ) if suite_slot is not None else None
+        target_hz = drill.get("target_freq_hz")
+        probe_context = (sl.slot_id, sl.parent_definition_id, drill.get("service_id"), drill.get("selected_interface_id"), target_hz)
+        if local_state["probe_context"] != probe_context:
+            local_state["probe_context"] = probe_context
+            local_state["probe_rf_mhz"] = target_hz / 1e6 if target_hz is not None else (rf_min_mhz + rf_max_mhz) / 2
+            local_state["sweep_candidates"] = []
+            local_state["sweep_error"] = None
+        if target_hz is None and not (rf_min_mhz <= float(local_state["probe_rf_mhz"]) <= rf_max_mhz):
+            local_state["probe_rf_mhz"] = (rf_min_mhz + rf_max_mhz) / 2
 
-        # Suite context summary when drilled
-        occ_win_hz: float | None = None
-        if sl.parent_suite_slot_id and sl.parent_suite_slot_id in session.suite_slots:
-            ssl = session.suite_slots[sl.parent_suite_slot_id]
-            svc = next((s for s in ssl.suite.brief.services if s.service_id == ssl.active_service_id), None)
-            if svc is not None:
-                occ_win_hz = float(svc.window.occupied_bw_hz)
-                ui.label(
-                    f"Suite Service Context: {svc.label} ({svc.service_id}) · Occupied Window = {occ_win_hz/1e6:g} MHz · RTBW = {float(svc.rtbw_hz or sl.doc.scenario.rtbw_hz)/1e6:g} MHz"
-                ).classes("text-xs font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5 mb-2")
-
+        window = svc.window_spec if svc is not None else None
+        local_rtbw = float(sl.doc.scenario.rtbw_hz)
+        plan_rtbw = svc.rtbw_hz if svc is not None and svc.rtbw_hz is not None else local_rtbw
+        if svc is not None:
+            window_label = "No centered window specified"
+            if window is not None:
+                window_label = f"{window.occupied_width_hz/1e6:g} MHz occupied · {window.required_window_hz/1e6:g} MHz with guards"
+            scope = (
+                f"Exact suite spot {target_hz/1e6:.12g} MHz"
+                if target_hz is not None else f"Saved member grid {rf_min_mhz:g}–{rf_max_mhz:g} MHz"
+            )
+            ui.label(
+                f"Suite Service Context · {svc.label} · {window_label} · {scope} · "
+                f"Check RTBW {plan_rtbw/1e6:g} MHz"
+            ).tooltip(svc.service_id).classes(
+                "text-xs font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5 mb-2"
+            )
+            ui.label(
+                "Frequency-plan diagnostic on the saved member hardware and local state. "
+                "Direct RF and fixed LO checks use the displayed RF grid. "
+                "Full-path acquisition requires applicable evidence."
+            ).classes("text-xs text-slate-600 mb-2")
         summary = compute_frequency_plan_summary(
             chain,
-            rf_freqs,
-            rtbw_hz=float(sl.doc.scenario.rtbw_hz),
-            occupied_window_hz=occ_win_hz,
+            [target_hz] if target_hz is not None else rf_freqs,
+            rtbw_hz=plan_rtbw,
+            occupied_window_hz=window.required_window_hz if window is not None else None,
         )
 
         # 1. Display Probe Slider (strictly separated from saved plan inputs)
@@ -79,7 +117,7 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 ui.badge("Display probe only — does not modify saved LO/IF plan inputs", color="blue-grey").props("outline dense")
 
             probe_mhz = float(local_state["probe_rf_mhz"])
-            if rf_max_mhz > rf_min_mhz:
+            if target_hz is None and rf_max_mhz > rf_min_mhz:
                 ui.slider(
                     min=rf_min_mhz,
                     max=rf_max_mhz,
@@ -90,6 +128,12 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
             @ui.refreshable
             def probe_readout() -> None:
+                try:
+                    _render_probe()
+                except ValueError as exc:
+                    ui.label(f"RF probe unavailable at {local_state['probe_rf_mhz']:g} MHz. {exc}").props("role=alert").classes("text-xs text-red-800")
+
+            def _render_probe() -> None:
                 f_probe = np.array([float(local_state["probe_rf_mhz"]) * 1e6], dtype=float)
                 _, mixers, _ = split_domain_segments(chain)
                 parts: list[str] = [f"RF = {f_probe[0]/1e6:.2f} MHz"]
@@ -164,7 +208,7 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
         # 4. Interactive IF-Plan Trade (sweep_if_plan)
         mixers_in_chain = [s for s in chain.stages if isinstance(s, Mixer)]
-        if mixers_in_chain:
+        if mixers_in_chain and target_hz is None:
             m1 = mixers_in_chain[0]
             with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
                 ui.label(f"IF-Plan Spur & Image Trade (Mixer '{m1.id}')").classes("text-sm font-bold text-slate-800 mb-1")
@@ -176,6 +220,8 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.number("Blocker (dBm)", value=local_state["p_rf_dbm"], step=5.0, on_change=lambda e: local_state.__setitem__("p_rf_dbm", float(e.value or -30.0))).props("outlined dense").classes("w-28")
 
                     async def _run_sweep() -> None:
+                        if local_state["sweep_running"]:
+                            return
                         local_state["sweep_running"] = True
                         local_state["sweep_error"] = None
                         _panel.refresh()
@@ -201,10 +247,12 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 lo_sides=sides,
                                 p_rf_dbm=float(local_state["p_rf_dbm"]),
                             )
-                            local_state["sweep_candidates"] = res
+                            if local_state["probe_context"] == probe_context:
+                                local_state["sweep_candidates"] = res
                         except Exception as exc:
-                            local_state["sweep_error"] = str(exc)
-                            local_state["sweep_candidates"] = []
+                            if local_state["probe_context"] == probe_context:
+                                local_state["sweep_error"] = str(exc)
+                                local_state["sweep_candidates"] = []
                         finally:
                             local_state["sweep_running"] = False
                             _panel.refresh()

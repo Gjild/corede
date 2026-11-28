@@ -197,33 +197,35 @@ def _alloc_covers_open_span(alloc: Allocation, lo_hz: float, hi_hz: float) -> bo
     return any(iv.f_min_hz <= lo_hz and hi_hz <= iv.f_max_hz for iv in alloc.eligible_intervals_hz)
 
 
-def _classify_allocation_eligibility(
-    alloc: Allocation,
+def classify_route_eligibility(
+    instance_id: str,
+    interface_id: str,
     config: OperatingConfiguration | None,
     interfaces: Mapping[str, SystemInterface],
 ) -> tuple[Literal["eligible", "ineligible", "unresolved"], str | None]:
+    """Resolve configuration eligibility for a physical path before priority selection."""
     if config is None:
         return "unresolved", "missing_case_assignment"
-    iface = interfaces.get(alloc.interface_id)
+    iface = interfaces.get(interface_id)
     if iface is None:
-        return "unresolved", f"unknown_interface:{alloc.interface_id}"
+        return "unresolved", f"unknown_interface:{interface_id}"
     if iface.unresolved_attachment is not None:
         return "unresolved", f"unresolved_attachment:{iface.interface_id}"
-    if iface.target_instance_id not in (None, alloc.instance_id) or (
-        iface.internal_attachment is not None and iface.internal_attachment.instance_id != alloc.instance_id
+    if iface.target_instance_id not in (None, instance_id) or (
+        iface.internal_attachment is not None and iface.internal_attachment.instance_id != instance_id
     ):
         return "ineligible", f"interface_instance_mismatch:{iface.interface_id}"
 
-    mode = config.instance_modes.get(alloc.instance_id)
-    avail = config.interface_availability.get(alloc.interface_id)
+    mode = config.instance_modes.get(instance_id)
+    avail = config.interface_availability.get(interface_id)
     if avail == "unavailable":
-        return "ineligible", f"interface_unavailable:{alloc.interface_id}"
+        return "ineligible", f"interface_unavailable:{interface_id}"
     if mode in ("standby", "off"):
-        return "ineligible", f"instance_{mode}:{alloc.instance_id}"
+        return "ineligible", f"instance_{mode}:{instance_id}"
     if mode is None:
-        return "unresolved", f"missing_instance_mode:{alloc.instance_id}"
+        return "unresolved", f"missing_instance_mode:{instance_id}"
     if avail is None or avail == "unresolved":
-        return "unresolved", f"unresolved_interface_availability:{alloc.interface_id}"
+        return "unresolved", f"unresolved_interface_availability:{interface_id}"
     if iface.driver_resource_id is not None:
         drv_mode = config.resource_modes.get(iface.driver_resource_id)
         if drv_mode in ("standby", "off"):
@@ -254,7 +256,7 @@ def _resolve_atom_owner(
     unresolved: list[tuple[Allocation, str]] = []
     ineligible_reasons: set[str] = set()
     for a in covering:
-        cls, reason = _classify_allocation_eligibility(a, config, interfaces)
+        cls, reason = classify_route_eligibility(a.instance_id, a.interface_id, config, interfaces)
         if cls == "eligible":
             eligible.append(a)
         elif cls == "unresolved":
@@ -756,7 +758,7 @@ def _collect_priority_ties_for_service(
         eligible: list[Allocation] = []
         unresolved: list[tuple[Allocation, str]] = []
         for a in covering:
-            cls, reason = _classify_allocation_eligibility(a, config, interfaces)
+            cls, reason = classify_route_eligibility(a.instance_id, a.interface_id, config, interfaces)
             if cls == "eligible":
                 eligible.append(a)
             elif cls == "unresolved":

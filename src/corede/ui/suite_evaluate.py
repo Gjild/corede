@@ -52,6 +52,17 @@ def _power_decision_value(scope: SuitePowerScopeSummary) -> float | None:
     return None
 
 
+def _add_inspection_action(table: ui.table, open_point: Callable[[int], None]) -> None:
+    table.add_slot("body-cell-inspect", """
+        <q-td :props="props">
+            <q-btn v-if="props.row.inspectable !== false" flat dense no-caps color="primary"
+                label="Inspect this point in receiver"
+                @click.stop="$parent.$emit('inspectCoordinate', props.row.id)" />
+        </q-td>
+    """)
+    table.on("inspectCoordinate", lambda e: open_point(int(e.args)))
+
+
 def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     """Build the Evaluate workspace with incremental refresh islands and return its refresh callable."""
     session = ctx.session
@@ -449,12 +460,14 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
 
                         def _open_receiver(definition_id: str, instance_id: str, freq_hz: float | None,
                                            temp_c: float | None, stage_id: str | None,
-                                           *, interface_id: str | None = None, diagnostic: dict[str, Any] | None = None) -> None:
+                                           *, interface_id: str | None = None, diagnostic: dict[str, Any] | None = None,
+                                           sub_tab: str = "design") -> None:
                             ctx.on_focus_suite_object("receivers", {
                                 "definition_id": definition_id, "instance_id": instance_id,
                                 "interface_id": interface_id or sel_row.interface_id,
                                 "case_id": sel_row.case_id, "service_id": sel_row.service_id,
                                 "freq_hz": freq_hz, "temp_c": temp_c, "stage_id": stage_id,
+                                "sub_tab": sub_tab,
                                 "finding_id": sel_row.row_id, "finding_label": sel_row.scope_label,
                                 "baseline_record": rec, "noise_source_diagnostic": diagnostic,
                             })
@@ -504,6 +517,36 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 for seam in rec.seam_summaries:
                                     if seam.requirement_id == sel_row.parent_requirement_id:
                                         ui.label(f"{suite_seam_label(rec, seam.model_dump())} · {suite_status_label(seam.status)} · {seam.reason}").classes("text-xs")
+                                        if seam.check_kind == "metric_step":
+                                            unit = "dBm" if seam.metric == "MDS" else "dB"
+                                            ui.label(
+                                                f"Required plane · {plane_names.get(sel_row.plane_id, sel_row.plane_id or '—')}"
+                                                + (f" · {seam.limiting_temp_c:+g} °C" if seam.limiting_temp_c is not None else "")
+                                            ).classes("text-xs text-slate-700")
+                                            for side, iid, ifid, value in (
+                                                ("From", seam.from_instance_id, seam.from_interface_id, seam.from_value),
+                                                ("To", seam.to_instance_id, seam.to_interface_id, seam.to_value),
+                                            ):
+                                                path = suite_path_label(rec, iid, ifid)
+                                                inst = instances.get(iid)
+                                                with ui.row().classes("items-center gap-2"):
+                                                    reading = f"{value:.3f} {unit}" if value is not None else "No admitted pair"
+                                                    ui.label(f"{side} · {path} · {seam.metric} {reading}").classes("text-xs")
+                                                    if inst:
+                                                        ui.button(
+                                                            f"Inspect {side.lower()} path frequency plan",
+                                                            on_click=lambda i=inst, iface=ifid, s=seam: _open_receiver(
+                                                                i.definition_id, i.instance_id, s.seam_freq_hz, s.limiting_temp_c,
+                                                                None, interface_id=iface, sub_tab="freq_plan",
+                                                            ),
+                                                        ).props("flat dense no-caps size=sm").tooltip(path)
+                                            for issue in seam.pair_issues:
+                                                reasons = " · ".join(
+                                                    f"{side}: {reason}" for side, reason in (
+                                                        ("From", issue.from_reason), ("To", issue.to_reason)
+                                                    ) if reason
+                                                )
+                                                ui.label(f"Pair excluded at {issue.temp_c:+g} °C · {reasons}").classes("text-xs text-amber-900")
                             elif routing.seams:
                                 for seam in routing.seams:
                                     ui.label(f"Crossover · {suite_seam_label(rec, seam)}").classes("text-xs")
@@ -584,6 +627,13 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         if inadm:
                             failures = defaultdict(list)
                             noise_diagnostics = defaultdict(list)
+                            native_points = defaultdict(list)
+                            for trace in rec.sample_traces:
+                                if trace.requirement_id == sel_row.parent_requirement_id:
+                                    for point in trace.points:
+                                        if not point.plane_mapped and point.instance_id and point.interface_id:
+                                            native_points[point.instance_id, point.interface_id].append(point)
+                            interfaces = {item.interface_id: item for item in cur_slot.suite.interfaces}
                             for diagnostic in sel_row.details.get("noise_source_diagnostics", []):
                                 noise_diagnostics[diagnostic["instance_id"]].append(diagnostic)
                             for pair in inadm:
@@ -601,9 +651,51 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 interface_name = rec.interface_labels.get(ifid, ifid or "")
                                 first = pairs[0]
                                 with ui.column().classes("w-full gap-1 border-t py-1"):
-                                    ui.label(f"{path_name} {interface_name} · {len(pairs)} coordinates · {reason}").classes("text-xs")
                                     inputs = rec.effective_member_inputs.get(f"{sel_row.service_id}:{iid}", {})
-                                    if status == "open_unverified_source":
+                                    display_pairs = pairs
+                                    if status == "plane_unmapped" and inst:
+                                        ui.label(f"{path_name} / {interface_name} · {len(pairs)} required centers").tooltip(
+                                            f"{iid} / {ifid}"
+                                        ).classes("text-xs font-semibold")
+                                        native = inputs.get("native_plane_id") or inst.native_plane_id
+                                        required = sel_row.plane_id
+                                        ui.label(
+                                            f"Required plane · {plane_names.get(required, required)} · "
+                                            f"Native plane · {plane_names.get(native, native)}"
+                                        ).tooltip(f"{required} / {native}").classes("text-xs text-slate-700")
+                                        iface = interfaces.get(ifid)
+                                        if iface and iface.driver_resource_id:
+                                            driver = iface.driver_resource_id
+                                            ui.label(f"Declared driver · {route_labels.get(driver, driver)}").tooltip(driver).classes("text-xs")
+                                        ui.label(
+                                            "Inspect native receiver evidence here. To establish performance upstream, "
+                                            "model the intervening RF path and its source/noise effects, or verify the upstream claim externally."
+                                        ).classes("text-xs text-indigo-900")
+                                        frequencies = {pair["freq_hz"] for pair in pairs}
+                                        points = [point for point in native_points[iid, ifid] if point.freq_hz in frequencies]
+                                        display_pairs = [
+                                            {
+                                                "freq_hz": point.freq_hz, "temp_c": point.temp_c,
+                                                "reason": point.reason or ("Exact sample unavailable." if point.value is None else ""),
+                                                **({"exploratory_value": point.value} if point.value is not None else {}),
+                                            }
+                                            for point in sorted(points, key=lambda p: (p.freq_hz, p.temp_c))
+                                        ] or pairs
+                                        blockers = list(dict.fromkeys(
+                                            point.reason or ("Exact sample unavailable." if point.value is None else point.status)
+                                            for point in points if point.status != "admissible"
+                                        ))
+                                        if getattr(requirement, "admit_estimated", True) is False and any(
+                                            point.is_estimated and point.status == "admissible" for point in points
+                                        ):
+                                            blockers.append("Estimated inputs excluded by this requirement.")
+                                        for blocker in blockers:
+                                            ui.label(f"Additional native evidence blocker · {blocker}").classes("text-xs text-amber-900")
+                                    else:
+                                        ui.label(f"{path_name} {interface_name} · {len(pairs)} coordinates · {reason}").classes("text-xs")
+                                    if status == "open_unverified_source" or (
+                                        status == "plane_unmapped" and noise_diagnostics.get(iid)
+                                    ):
                                         if inputs:
                                             source = str(inputs.get("source_mode", "unknown")).replace("_", " ")
                                             noise = str(inputs.get("noise_mode", "unknown")).replace("_", " ")
@@ -632,21 +724,32 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                                     interface_id=iface, diagnostic=d,
                                                 ),
                                             ).props("flat dense size=sm no-caps").props.update({"aria-label": f"{label} in {path_name}"})
-                                    has_exploratory = any("exploratory_value" in pair for pair in pairs)
+                                    has_exploratory = any("exploratory_value" in pair for pair in display_pairs)
                                     with ui.expansion("Show coordinates").classes("w-full"):
-                                        ui.table(
+                                        coordinate_table = ui.table(
                                             columns=[
                                                 {"name": "f", "label": "Frequency (MHz)", "field": "f"},
                                                 {"name": "t", "label": "Temperature (°C)", "field": "t"},
                                                 *([{"name": "v", "label": f"Exploratory ({sel_row.unit}) · excluded from verdict", "field": "v"}] if has_exploratory else []),
+                                                *([{"name": "basis", "label": "Native evidence", "field": "basis"}] if status == "plane_unmapped" else []),
+                                                *([{"name": "inspect", "label": "", "field": "inspect"}] if inst else []),
                                             ],
                                             rows=[
                                                 {"id": idx, "f": frequency_mhz(pair["freq_hz"]), "t": pair.get("temp_c"),
-                                                 "v": f"{pair['exploratory_value']:.4g}" if "exploratory_value" in pair else "—"}
-                                                for idx, pair in enumerate(pairs)
+                                                 "v": f"{pair['exploratory_value']:.4g}" if "exploratory_value" in pair else "—",
+                                                 "basis": pair.get("reason") or "—"}
+                                                for idx, pair in enumerate(display_pairs)
                                             ],
                                             row_key="id", pagination=10,
                                         ).props("dense flat").classes("w-full")
+                                        if inst:
+                                            _add_inspection_action(
+                                                coordinate_table,
+                                                lambda index, i=inst, iface=ifid, rows=display_pairs: _open_receiver(
+                                                    i.definition_id, i.instance_id, rows[index]["freq_hz"], rows[index].get("temp_c"),
+                                                    None, interface_id=iface,
+                                                ),
+                                            )
 
         @ui.refreshable
         def suite_members_panel() -> None:
@@ -811,13 +914,16 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                     trace.service_id == cur_st["service_id"] and trace.metric == cur_st["metric"]
                                     and (cur_st["temp_c"] == "all" or trace.temp_c == float(cur_st["temp_c"]))
                                 )]
-                                names = {row.parent_requirement_id: row.scope_label for row in (
+                                finding_rows = {row.parent_requirement_id: row for row in (
                                     *record.governing_rows, *record.diagnostic_rows, *record.exploratory_rows,
-                                ) if row.method == "sampled_target"}
+                                ) if row.method == "sampled_target" and row.service_id == cur_st["service_id"]}
+                                instances = {inst.instance_id: inst for inst in cur_slot.suite.instances}
                                 brief = record.frozen_brief or cur_slot.suite.brief
                                 policy = {req.requirement_id: req.admit_estimated for req in brief.requirements if req.method == "sampled_target"}
                                 values = []
+                                inspect_points = {}
                                 for trace in traces:
+                                    finding = finding_rows.get(trace.requirement_id)
                                     for point in trace.points:
                                         if not point.plane_mapped and not cur_st["include_unmapped"]:
                                             continue
@@ -833,19 +939,41 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                             else:
                                                 admission = "Exploratory · excluded"
                                                 reason = "Estimated inputs excluded by this requirement."
+                                        idx = len(values)
+                                        if finding is not None and point.instance_id in instances and point.interface_id:
+                                            inspect_points[idx] = (finding, point)
                                         values.append({
-                                            "id": len(values), "scope": names.get(trace.requirement_id, trace.requirement_id),
+                                            "id": idx, "scope": finding.scope_label if finding else trace.requirement_id,
                                             "f": frequency_mhz(point.freq_hz), "t": f"{point.temp_c:+g}",
-                                            "path": record.instance_labels.get(point.instance_id, point.instance_id or "—"),
+                                            "path": suite_path_label(record, point.instance_id, point.interface_id)
+                                            if point.instance_id and point.interface_id else "—",
                                             "v": f"{point.value:.5g} {trace.unit}" if point.value is not None else "—",
                                             "basis": admission, "reason": reason or "—",
+                                            "inspectable": idx in inspect_points,
                                         })
-                                ui.table(
+                                table = ui.table(
                                     columns=[{"name": name, "field": name, "label": label, "align": "left"}
                                              for name, label in (("scope", "Requirement"), ("f", "MHz"), ("t", "°C"),
-                                                                 ("path", "Receiver"), ("v", "Value"), ("basis", "Basis"), ("reason", "Reason"))],
+                                                                 ("path", "Path"), ("v", "Value"), ("basis", "Basis"),
+                                                                 ("reason", "Reason"), ("inspect", ""))],
                                     rows=values, row_key="id", pagination=10,
                                 ).props("dense flat wrap-cells").classes("w-full")
+
+                                def inspect_sample(index: int) -> None:
+                                    if index not in inspect_points:
+                                        return
+                                    finding, point = inspect_points[index]
+                                    instance = instances[point.instance_id]
+                                    ctx.on_focus_suite_object("receivers", {
+                                        "definition_id": instance.definition_id,
+                                        "instance_id": point.instance_id, "interface_id": point.interface_id,
+                                        "case_id": finding.case_id, "service_id": finding.service_id,
+                                        "freq_hz": point.freq_hz, "temp_c": point.temp_c,
+                                        "finding_id": finding.row_id, "finding_label": finding.scope_label,
+                                        "baseline_record": record,
+                                    })
+
+                                _add_inspection_action(table, inspect_sample)
 
                             _sampled_text()
                             sampled_details.on_value_change(lambda _: _sampled_text.refresh())

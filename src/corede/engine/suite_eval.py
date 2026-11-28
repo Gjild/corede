@@ -157,6 +157,16 @@ class SuiteSampleTrace(BaseModel):
     points: list[SuiteSamplePointRecord] = Field(default_factory=list)
 
 
+class SuiteSeamPairIssue(BaseModel):
+    """Admission issue on one or both sides of an exact metric pair."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    temp_c: float
+    from_reason: str | None = None
+    to_reason: str | None = None
+
+
 class SuiteSeamSummary(BaseModel):
     """Evaluated static handoff summary at one seam."""
 
@@ -179,6 +189,17 @@ class SuiteSeamSummary(BaseModel):
     to_value: float | None = None
     limiting_temp_c: float | None = None
     reason: str = ""
+    pair_issues: list[SuiteSeamPairIssue] = Field(default_factory=list)
+
+
+def _seam_sample_issue(sample: SamplePointEval | None, *, admit_estimated: bool) -> str | None:
+    if sample is None:
+        return "Exact sample unavailable."
+    if sample.status != "admissible":
+        return sample.reason or f"Sample status: {sample.status}."
+    if sample.is_estimated and not admit_estimated:
+        return "Estimated seam sample excluded by the requirement."
+    return None
 
 
 class SuitePowerScopeSummary(BaseModel):
@@ -2026,6 +2047,7 @@ def evaluate_suite(
             # Evaluate each seam in target_seams
             allocs_by_id = {a.allocation_id: a for a in snap.allocations}
             seam_statuses: list[ComplianceStatus] = []
+            supported_seam_failure = False
             seam_reasons: list[str] = []
             worst_step_val: float | None = None
             worst_step_mgn: float | None = None
@@ -2089,6 +2111,7 @@ def evaluate_suite(
                                     both_ok = False
                                     notes_w.extend(rsn)
                         if any_excl:
+                            supported_seam_failure = True
                             s_st = ComplianceStatus.FAIL
                             s_rsn = f"Window excluded on seam side(s) at {sm.seam_freq_hz / 1e6:.6f} MHz."
                         elif not both_ok:
@@ -2121,6 +2144,7 @@ def evaluate_suite(
                     if not (from_ok and to_ok):
                         s_st = ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH
                         s_rsn = f"Physical plane mismatch on seam side(s) at {sm.seam_freq_hz / 1e6:.6f} MHz."
+                        plane_reason = f"Native plane does not map directly to '{svc.required_plane_id}'."
                         seam_statuses.append(s_st)
                         seam_reasons.append(s_rsn)
                         seam_summaries.append(
@@ -2137,6 +2161,14 @@ def evaluate_suite(
                                 status=s_st,
                                 limit=req.max_abs_step,
                                 reason=s_rsn,
+                                pair_issues=[
+                                    SuiteSeamPairIssue(
+                                        temp_c=tc,
+                                        from_reason=None if from_ok else plane_reason,
+                                        to_reason=None if to_ok else plane_reason,
+                                    )
+                                    for tc in case.sampled_temp_corners_c
+                                ],
                             )
                         )
                         continue
@@ -2152,34 +2184,28 @@ def evaluate_suite(
                     lim_from_v: float | None = None
                     lim_to_v: float | None = None
                     lim_tc: float | None = None
-                    step_notes: list[str] = []
+                    pair_issues: list[SuiteSeamPairIssue] = []
 
                     for tc in case.sampled_temp_corners_c:
                         tc_f = float(tc)
                         sp_f = b_from.samples.get((sm.seam_freq_hz, tc_f, req.metric))
                         sp_t = b_to.samples.get((sm.seam_freq_hz, tc_f, req.metric))
-                        if sp_f is None or sp_t is None:
+                        from_reason = _seam_sample_issue(sp_f, admit_estimated=req.admit_estimated)
+                        to_reason = _seam_sample_issue(sp_t, admit_estimated=req.admit_estimated)
+                        if from_reason or to_reason:
                             s_missing = True
+                            s_invalid |= any(sample is not None and sample.status == "invalid" for sample in (sp_f, sp_t))
+                            pair_issues.append(SuiteSeamPairIssue(temp_c=tc_f, from_reason=from_reason, to_reason=to_reason))
                             continue
-                        if sp_f.status == "invalid" or sp_t.status == "invalid":
-                            s_invalid = True
-                            step_notes.append(sp_f.reason if sp_f.status == "invalid" else sp_t.reason)
-                            continue
-                        if sp_f.status != "admissible" or sp_t.status != "admissible":
-                            s_missing = True
-                            step_notes.append(sp_f.reason if sp_f.status != "admissible" else sp_t.reason)
-                            continue
-                        if (sp_f.is_estimated or sp_t.is_estimated) and not req.admit_estimated:
-                            s_missing = True
-                            step_notes.append("Estimated seam sample not admitted.")
-                            continue
-                        if sp_f.is_estimated or sp_t.is_estimated:
-                            s_est = True
+                        assert sp_f is not None and sp_t is not None
+                        estimated_pair = sp_f.is_estimated or sp_t.is_estimated
+                        s_est |= estimated_pair
                         assert sp_f.value is not None and sp_t.value is not None
                         signed_step = sp_t.value - sp_f.value
                         abs_step = abs(signed_step)
                         if abs_step > req.max_abs_step:
                             s_fail = True
+                            supported_seam_failure |= not estimated_pair
                         if max_abs_diff is None or abs_step > max_abs_diff:
                             max_abs_diff = abs_step
                             lim_from_v = sp_f.value
@@ -2198,13 +2224,14 @@ def evaluate_suite(
                         s_st = ComplianceStatus.PASS
 
                     s_mgn = (req.max_abs_step - max_abs_diff) if max_abs_diff is not None else None
-                    s_rsn = (
-                        "; ".join(sorted(set(step_notes)))
-                        if step_notes and s_st not in (ComplianceStatus.PASS, ComplianceStatus.FAIL)
-                        else f"|to - from| = {max_abs_diff:.3f} vs <= {req.max_abs_step:.3f} at {lim_tc} C"
-                        if max_abs_diff is not None
-                        else "Seam sample unavailable."
-                    )
+                    notes = []
+                    if max_abs_diff is not None:
+                        notes.append(f"|to - from| = {max_abs_diff:.3f} vs <= {req.max_abs_step:.3f} at {lim_tc} C.")
+                    if s_est:
+                        notes.append("Includes admitted estimated inputs.")
+                    if pair_issues:
+                        notes.append(f"{len(pair_issues)} required corner pair(s) could not be admitted.")
+                    s_rsn = " ".join(notes) or "No required temperature corners declared."
                     seam_statuses.append(s_st)
                     seam_reasons.append(s_rsn)
                     seam_summaries.append(
@@ -2226,6 +2253,7 @@ def evaluate_suite(
                             to_value=lim_to_v,
                             limiting_temp_c=lim_tc,
                             reason=s_rsn,
+                            pair_issues=pair_issues,
                         )
                     )
                     if s_mgn is not None and (worst_step_mgn is None or s_mgn < worst_step_mgn):
@@ -2254,7 +2282,12 @@ def evaluate_suite(
                     role="diagnostic" if req.role == "diagnostic" else "governing",
                     status=overall_ho,
                     reason="; ".join(sorted(set(seam_reasons))) or "Static handoff evaluated.",
-                    qualification="supported" if overall_ho in (ComplianceStatus.PASS, ComplianceStatus.FAIL) else "incomplete",
+                    qualification={
+                        ComplianceStatus.PASS: "supported",
+                        ComplianceStatus.FAIL: "supported" if supported_seam_failure else "assumption_qualified",
+                        ComplianceStatus.INVALID: "invalid",
+                        ComplianceStatus.PROVISIONAL_ESTIMATED: "assumption_qualified",
+                    }.get(overall_ho, "incomplete"),
                     value=worst_step_val,
                     limit=req.max_abs_step,
                     unit=("dB" if req.check_kind == "metric_step" else None),

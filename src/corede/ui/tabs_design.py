@@ -173,7 +173,7 @@ def build_design_workspace(
                     slice_lbl = (
                         f"Sliced @ {sf_mhz:g} MHz"
                         if exact_m
-                        else f"Sliced @ {sf_mhz:g} MHz (closest to {tf_mhz:g} MHz)"
+                        else f"Local grid @ {sf_mhz:g} MHz · finding @ {tf_mhz:g} MHz"
                     )
                     ui.badge(slice_lbl, color="indigo").props("outline dense")
                 if sl.is_dirty:
@@ -1263,7 +1263,7 @@ def build_design_workspace(
                         sl.last_cascade,
                         freq_idx=sl.freq_idx,
                         max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
-                        corner_temp_c=sl.doc.reference_view.ladder_corner_c,
+                        corner_temp_c=sl.inspected_ladder_corner_c,
                         adc_interface=sl.last_adc_res,
                     )
                 )

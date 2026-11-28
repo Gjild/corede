@@ -198,8 +198,11 @@ def open_new_suite_wizard(
                 errs.append("Enter a window acceptance criterion.")
         elif step_num == 4:
             for m in state["members"]:
-                if not str(m.native_plane_id).strip():
+                native_id = m.native_plane_id.strip()
+                if not m.direct_map and not native_id:
                     errs.append(f"{m.label}: Native Plane ID cannot be blank.")
+                elif not m.direct_map and native_id == state["plane_id"].strip():
+                    errs.append(f"{m.label}: use a separate native plane ID or explicitly confirm the same physical plane.")
                 _, err_miv = validate_freq_interval_mhz(m.f_lo_mhz, m.f_hi_mhz, f"Route '{m.instance_id}'")
                 if err_miv:
                     errs.append(err_miv)
@@ -225,7 +228,7 @@ def open_new_suite_wizard(
         members: list[_WizardMemberEntry] = list(state["members"])
         seen_planes = {p_id}
         for m in members:
-            np_id = str(m.native_plane_id).strip()
+            np_id = p_id if m.direct_map else m.native_plane_id.strip()
             if np_id not in seen_planes:
                 planes.append(PhysicalRFPlane(plane_id=np_id, label=f"{m.label} Native Plane"))
                 seen_planes.add(np_id)
@@ -314,7 +317,7 @@ def open_new_suite_wizard(
         allocs: list[Allocation] = []
 
         for idx, m in enumerate(members):
-            np_id = str(m.native_plane_id).strip()
+            np_id = p_id if m.direct_map else m.native_plane_id.strip()
             defs.append(ReceiverDefinition(definition_id=m.definition_id, label=m.label, design=m.design))
             insts.append(
                 ReceiverInstance(
@@ -539,6 +542,9 @@ def open_new_suite_wizard(
     ) -> None:
         idx = state["next_instance"]
         did = definition_id or _next_def_id()
+        native_id = f"p_native_rx{idx}"
+        if native_id == state["plane_id"].strip():
+            native_id += "_input"
         state["next_instance"] += 1
         state["members"].append(
             _WizardMemberEntry(
@@ -546,7 +552,7 @@ def open_new_suite_wizard(
                 label=label or (f"{doc.name} {idx}" if estimated_starter else doc.name),
                 design=doc.model_copy(deep=True),
                 instance_id=f"inst_rx{idx}",
-                native_plane_id=str(state["plane_id"]).strip() or "p_ant",
+                native_plane_id=native_id,
                 priority=idx,
                 estimated_starter=estimated_starter,
                 unresolved_assets=list(unresolved or []),
@@ -859,9 +865,16 @@ def open_new_suite_wizard(
                         for m in state["members"]:
                             with ui.card().classes("w-full p-2 border border-slate-200 mb-2"):
                                 with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                                    ui.label(f"{m.label} ({m.instance_id})").classes("text-xs font-bold")
-                                    ui.input("Native Plane", value=m.native_plane_id, on_change=lambda e, x=m: setattr(x, "native_plane_id", str(e.value or ""))).props("outlined dense").classes("w-32")
-                                    ui.checkbox("Direct same-plane match to required plane", value=m.direct_map, on_change=lambda e, x=m: setattr(x, "direct_map", bool(e.value))).classes("text-xs")
+                                    ui.label(m.label).tooltip(m.instance_id).classes("text-xs font-bold")
+                                    def _set_direct(member: _WizardMemberEntry, checked: bool) -> None:
+                                        member.direct_map = checked
+                                        _route_fields.refresh()
+
+                                    if m.direct_map:
+                                        ui.label(f"Native plane · {state['plane_label'] or state['plane_id']}").tooltip(state["plane_id"]).classes("text-xs")
+                                    else:
+                                        ui.input("Native Plane", value=m.native_plane_id, on_change=lambda e, x=m: setattr(x, "native_plane_id", str(e.value or ""))).props("outlined dense").classes("w-40")
+                                    ui.checkbox("Direct same-plane match to required plane", value=m.direct_map, on_change=lambda e, x=m: _set_direct(x, bool(e.value))).classes("text-xs")
                                 if state["acq_mode"] == "simultaneous_independent":
                                     continue
                                 with ui.row().classes("w-full gap-2 items-center flex-wrap"):

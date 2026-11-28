@@ -353,10 +353,18 @@ class OpenDesignSlot:
 
     @property
     def freq_idx(self) -> int:
+        view_idx = (self.suite_drill_context or {}).get("sliced_freq_idx", self.doc.reference_view.freq_idx)
         if self.last_record is not None and self.last_record.evaluated_grid_hz:
             n = len(self.last_record.evaluated_grid_hz)
-            return max(0, min(self.doc.reference_view.freq_idx, n - 1))
-        return max(0, self.doc.reference_view.freq_idx)
+            return max(0, min(view_idx, n - 1))
+        return max(0, view_idx)
+
+    @property
+    def inspected_ladder_corner_c(self) -> float | None:
+        requested = (self.suite_drill_context or {}).get("target_temp_c")
+        if requested is not None and self.last_cascade and requested in (self.last_cascade.corner_results or {}):
+            return requested
+        return self.doc.reference_view.ladder_corner_c
 
 
 @dataclass
@@ -619,7 +627,7 @@ class WorkbenchSession:
         slot.result_stale = False
         # Use the newly evaluated member grid, including when drill-down opens a new slot.
         self._slice_member_to_suite_coordinate(slot)
-        if rec.evaluated_grid_hz:
+        if rec.evaluated_grid_hz and (slot.suite_drill_context or {}).get("target_freq_hz") is None:
             max_idx = len(rec.evaluated_grid_hz) - 1
             if slot.doc.reference_view.freq_idx > max_idx:
                 slot.doc = slot.doc.model_copy(
@@ -1268,7 +1276,10 @@ class WorkbenchSession:
         slot = self.slots[slot_id]
         upd: dict[str, Any] = {}
         if freq_idx is not None:
-            upd["freq_idx"] = max(0, int(freq_idx))
+            if slot.suite_drill_context and slot.suite_drill_context.get("target_freq_hz") is not None:
+                self._slice_member_to_suite_coordinate(slot, freq_idx=max(0, int(freq_idx)))
+            else:
+                upd["freq_idx"] = max(0, int(freq_idx))
         if clear_ladder_corner:
             upd["ladder_corner_c"] = None
         elif ladder_corner_c is not None:
@@ -3056,7 +3067,15 @@ class WorkbenchSession:
                         valid_ids.add(d_obj.design.chain.adc.id)
                     if m_slot.selected_stage_id not in valid_ids:
                         m_slot.selected_stage_id = None
-                m_slot.suite_drill_context = self._build_drill_context(sl, sl.drilled_definition_id)
+                previous = m_slot.suite_drill_context or {}
+                same_scope = (previous.get("case_id"), previous.get("service_id")) == (sl.active_case_id, sl.active_service_id)
+                m_slot.suite_drill_context = self._build_drill_context(
+                    sl, sl.drilled_definition_id,
+                    instance_id=previous.get("selected_instance_id") if same_scope else None,
+                    interface_id=previous.get("selected_interface_id") if same_scope else None,
+                    target_freq_hz=previous.get("target_freq_hz") if same_scope else None,
+                    target_temp_c=previous.get("target_temp_c") if same_scope else None,
+                )
                 self.mark_stale(m_slot.slot_id)
 
     def authoritative_suite_for_context(self, active_workspace: str) -> OpenSuiteSlot | None:
@@ -3239,6 +3258,7 @@ class WorkbenchSession:
         case_id: str | None = None,
         service_id: str | None = None,
         instance_id: str | None = None,
+        interface_id: str | None = None,
         target_freq_hz: float | None = None,
         target_temp_c: float | None = None,
     ) -> dict[str, Any]:
@@ -3264,19 +3284,22 @@ class WorkbenchSession:
         sel_inst = next((i for i in insts if i.instance_id == instance_id), insts[0] if insts else None)
         req_plane_id = active_svc.required_plane_id if active_svc is not None else None
         native_plane_id = sel_inst.native_plane_id if sel_inst is not None else None
+        plane_labels = {plane.plane_id: plane.label for plane in suite.brief.physical_planes}
+        ifaces_by_id = {x.interface_id: x for x in suite.interfaces}
+        selected_iface = ifaces_by_id.get(interface_id) if interface_id else None
         plane_mapped = False
         if sel_inst is not None and active_svc is not None:
-            matching_allocs = [
-                a
-                for a in suite.allocations
-                if a.service_id == active_svc.service_id and a.instance_id == sel_inst.instance_id
-            ]
-            ifaces_by_id = {x.interface_id: x for x in suite.interfaces}
-            for al in matching_allocs:
-                ifc = ifaces_by_id.get(al.interface_id)
-                if ifc is not None and ifc.direct_plane_correspondence.get(sel_inst.native_plane_id) == active_svc.required_plane_id:
-                    plane_mapped = True
-                    break
+            if interface_id:
+                plane_mapped = bool(
+                    selected_iface and selected_iface.direct_plane_correspondence.get(sel_inst.native_plane_id) == req_plane_id
+                )
+            else:
+                plane_mapped = any(
+                    iface.direct_plane_correspondence.get(sel_inst.native_plane_id) == req_plane_id
+                    for allocation in suite.allocations
+                    if allocation.service_id == active_svc.service_id and allocation.instance_id == sel_inst.instance_id
+                    if (iface := ifaces_by_id.get(allocation.interface_id)) is not None
+                )
         planes = sorted({s.required_plane_id for s in svcs}) or sorted({i.native_plane_id for i in insts})
         eff_conds = []
         if s_slot.last_record is not None:
@@ -3290,6 +3313,9 @@ class WorkbenchSession:
             "definition_label": def_obj.label if def_obj is not None else definition_id,
             "affected_instances": [i.instance_id for i in insts],
             "selected_instance_id": sel_inst.instance_id if sel_inst is not None else None,
+            "selected_instance_label": sel_inst.label if sel_inst is not None else None,
+            "selected_interface_id": interface_id,
+            "selected_interface_label": selected_iface.label if selected_iface else interface_id,
             "case_id": active_case.case_id if active_case else None,
             "case_label": active_case.label if active_case else None,
             "case_role": active_case.role if active_case else None,
@@ -3297,7 +3323,9 @@ class WorkbenchSession:
             "service_label": active_svc.label if active_svc else None,
             "temp_corners_c": list(active_case.sampled_temp_corners_c) if active_case else [],
             "required_plane_id": req_plane_id,
+            "required_plane_label": plane_labels.get(req_plane_id, req_plane_id),
             "native_plane_id": native_plane_id,
+            "native_plane_label": plane_labels.get(native_plane_id, native_plane_id),
             "plane_mapped": plane_mapped,
             "planes": planes,
             "target_freq_hz": target_freq_hz,
@@ -3325,6 +3353,7 @@ class WorkbenchSession:
         case_id: str | None = None,
         service_id: str | None = None,
         instance_id: str | None = None,
+        interface_id: str | None = None,
         stage_id: str | None = None,
         target_freq_hz: float | None = None,
         target_temp_c: float | None = None,
@@ -3345,6 +3374,7 @@ class WorkbenchSession:
             case_id=case_id,
             service_id=service_id,
             instance_id=instance_id,
+            interface_id=interface_id,
             target_freq_hz=target_freq_hz,
             target_temp_c=target_temp_c,
         )
@@ -3392,19 +3422,17 @@ class WorkbenchSession:
         return m_slot
 
     @staticmethod
-    def _slice_member_to_suite_coordinate(slot: OpenDesignSlot) -> None:
+    def _slice_member_to_suite_coordinate(slot: OpenDesignSlot, *, freq_idx: int | None = None) -> None:
         context = slot.suite_drill_context
         record = slot.last_record
         if not context or context.get("target_freq_hz") is None or not record or not record.evaluated_grid_hz:
             return
         target = float(context["target_freq_hz"])
         grid = record.evaluated_grid_hz
-        best_idx = min(range(len(grid)), key=lambda index: abs(grid[index] - target))
-        slot.doc = slot.doc.model_copy(
-            update={"reference_view": slot.doc.reference_view.model_copy(update={"freq_idx": best_idx})}
-        )
-        context["sliced_freq_hz"] = grid[best_idx]
-        context["exact_freq_match"] = grid[best_idx] == target
+        index = min(range(len(grid)), key=lambda i: abs(grid[i] - target)) if freq_idx is None else min(freq_idx, len(grid) - 1)
+        context["sliced_freq_idx"] = index
+        context["sliced_freq_hz"] = grid[index]
+        context["exact_freq_match"] = grid[index] == target
 
     def create_new_suite(self, suite: SystemSuite, *, evaluate: bool = True) -> OpenSuiteSlot:
         """Create and open a new SystemSuite draft in the session."""

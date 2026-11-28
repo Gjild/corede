@@ -375,7 +375,8 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
                         al_rows = [
                             {
-                                "req": f"{ar.scope_label} ({ar.parent_requirement_id})",
+                                "req_id": ar.parent_requirement_id,
+                                "req": ar.scope_label,
                                 "method": ar.method,
                                 "st_a": suite_status_label(ar.row_a.status) if ar.row_a else "Missing",
                                 "mgn_a": f"{ar.row_a.signed_margin:+.3g}" if (ar.row_a and ar.row_a.signed_margin is not None) else "n/a",
@@ -390,9 +391,12 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             }
                             for ar in cmp_rec.aligned_rows
                         ]
-                        ui.table(columns=al_cols, rows=al_rows, row_key="req", pagination={"rowsPerPage": 0}).props(
+                        aligned_table = ui.table(columns=al_cols, rows=al_rows, row_key="req_id", pagination={"rowsPerPage": 0}).props(
                             "dense flat bordered hide-bottom wrap-cells"
                         ).classes("w-full mb-2")
+                        aligned_table.add_slot("body-cell-req", """
+                            <q-td :props="props">{{ props.value }}<q-tooltip>{{ props.row.req_id }}</q-tooltip></q-td>
+                        """)
                         for side, record in (("A", cmp_rec.record_a), ("B", cmp_rec.record_b)):
                             for scope in record.power_summaries:
                                 if subtotal := nominal_power_subtotal_label(scope, record.instance_labels):
@@ -413,6 +417,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 {"name": "missing", "label": "Missing Pair Reasons", "field": "missing", "align": "left"},
                             ]
                             sp_rows = []
+                            requirement_labels = {row.parent_requirement_id: row.scope_label for row in cmp_rec.aligned_rows}
                             for sc in cmp_rec.sampled_comparisons:
                                 paired = [p for p in sc.paired_points if p.available and p.delta_b_minus_a is not None]
                                 paired_range = "n/a"
@@ -424,7 +429,8 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     if largest.delta_b_minus_a:
                                         paired_range += f" · max |Δ| at {frequency_mhz(largest.freq_hz)} MHz, {largest.temp_c:+g} °C"
                                 sp_rows.append({
-                                    "req": f"{sc.requirement_id} ({sc.metric}, {sc.unit})",
+                                    "req_id": sc.requirement_id,
+                                    "req": f"{requirement_labels.get(sc.requirement_id, sc.requirement_id)} ({sc.metric}, {sc.unit})",
                                     "ext_a": (
                                         f"{sc.extremum_a:.5g} @ {frequency_mhz(sc.limiting_freq_a_hz)} MHz ({sc.qual_a})"
                                         if sc.extremum_a is not None and sc.limiting_freq_a_hz is not None
@@ -440,9 +446,12 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     "paired": f"{sum(1 for p in sc.paired_points if p.available)}/{len(sc.paired_points)} (extra={len(sc.extra_cross_evaluated_coords_hz)})",
                                     "missing": "; ".join(sc.missing_pair_reasons[:2]) or "none",
                                 })
-                            ui.table(columns=sp_cols, rows=sp_rows, row_key="req", pagination={"rowsPerPage": 0}).props(
+                            sampled_table = ui.table(columns=sp_cols, rows=sp_rows, row_key="req_id", pagination={"rowsPerPage": 0}).props(
                                 "dense flat bordered hide-bottom wrap-cells"
                             ).classes("w-full mb-2")
+                            sampled_table.add_slot("body-cell-req", """
+                                <q-td :props="props">{{ props.value }}<q-tooltip>{{ props.row.req_id }}</q-tooltip></q-td>
+                            """)
 
                         # Decision / Deferral Capture
                         with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5"):

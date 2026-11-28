@@ -297,18 +297,28 @@ def test_enriched_observation_ledger_html_report_and_finding_drill() -> None:
     assert "pwr_stale" in html_doc
 
     # Finding-driven drill with target freq & stage
-    lb_stage_id = ssl.suite.designs[0].design.chain.stages[0].id
+    member = ssl.suite.designs[0].design
+    lb_stage_id = member.chain.stages[0].id
+    interface_id = next(
+        a.interface_id for a in ssl.suite.allocations if a.service_id == "svc_2_8" and a.instance_id == "inst_lb"
+    )
     m_slot = sess.drill_into_suite_member(
         ssl.slot_id,
         "def_lb",
         case_id="case_dwell",
         service_id="svc_2_8",
         instance_id="inst_lb",
+        interface_id=interface_id,
         stage_id=lb_stage_id,
         target_freq_hz=3.5e9,
         target_temp_c=25.0,
         evaluate=True,
     )
+    assert m_slot.suite_drill_context["selected_interface_id"] == interface_id
+    assert m_slot.suite_drill_context["target_temp_c"] == 25.0
+    sess.reslice_display_view(m_slot.slot_id, freq_idx=1)
+    assert m_slot.doc.reference_view == member.reference_view
+    assert m_slot.doc.scenario == member.scenario
     # Re-slice after evaluate populates last_record
     m_slot = sess.drill_into_suite_member(
         ssl.slot_id,

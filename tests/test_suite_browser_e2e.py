@@ -470,6 +470,9 @@ def test_br02_br05_br06_wizard_presets_zero_values_validation_and_missing_asset_
                     ssl = sess.active_suite_slot
                     assert ssl is not None
                     assert ssl.suite.brief.services[0].ref_snr_db == 0.0
+                    required_plane = ssl.suite.brief.services[0].required_plane_id
+                    native_planes = {instance.native_plane_id for instance in ssl.suite.instances}
+                    assert len(native_planes) == 2 and required_plane not in native_planes
                     assert sorted(a.priority for a in ssl.suite.allocations) == [-1, 0]
                     assert ssl.suite.handoffs[0].seam_freq_hz == 6000.5e6
                     assert len(ssl.suite.unresolved_assets) == 1
@@ -1485,6 +1488,20 @@ def test_modeled_mds_example_produces_a_paired_trade(monkeypatch: pytest.MonkeyP
                     rows = {row.method: row for row in slot.last_record.governing_rows}
                     assert rows["instantaneous_window"].status == rf.ComplianceStatus.UNEVALUATED
                     assert rows["sampled_target"].status == rf.ComplianceStatus.PROVISIONAL_ESTIMATED
+                    seam = slot.last_record.seam_summaries[0]
+                    assert rows["static_handoff"].status == rf.ComplianceStatus.PROVISIONAL_ESTIMATED
+                    assert rows["static_handoff"].qualification == "assumption_qualified"
+                    assert seam.from_value == pytest.approx(-132.975187)
+                    assert seam.to_value == pytest.approx(-131.475187)
+                    user.find(kind=ui.tab, content="System").click()
+                    await user.should_see("Inspect handoff finding", retries=15)
+                    _click_btn(user, "Inspect handoff finding")
+                    await user.should_see("Finding Details: Crossover MDS step", retries=15)
+                    _click_btn(user, "Inspect to path frequency plan")
+                    await user.should_see("Exact suite spot 1550 MHz", retries=25)
+                    await user.should_see("RF = 1550.00 MHz", retries=15)
+                    _click_btn(user, "Back to suite finding")
+                    await user.should_see("Finding Details: Crossover MDS step", retries=15)
                     trade = rf.compare_suites(slot.suite, rf.fork_system_suite(slot.suite))
                     pairs = trade.sampled_comparisons[0].paired_points
                     assert len(pairs) == 11 and all(point.available for point in pairs)

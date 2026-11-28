@@ -329,9 +329,10 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                     if ctx.suite_tab == "receivers" and s_slot.drilled_definition_id:
                         sl_m = session.active_slot
                         dctx = (sl_m.suite_drill_context if sl_m is not None else None) or {}
-                        aff = dctx.get("affected_instances") or []
-                        req_p = dctx.get("required_plane_id") or "—"
-                        nat_p = dctx.get("native_plane_id") or "—"
+                        affected_ids = dctx.get("affected_instances") or []
+                        affected = [inst.label for inst in suite.instances if inst.instance_id in affected_ids]
+                        req_p = dctx.get("required_plane_label") or "—"
+                        nat_p = dctx.get("native_plane_label") or "—"
                         p_ok = bool(dctx.get("plane_mapped"))
                         svcs_info = dctx.get("services") or []
                         s0 = next((x for x in svcs_info if x.get("service_id") == cur_sid), svcs_info[0] if svcs_info else {})
@@ -345,11 +346,15 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                         if dctx.get("temp_corners_c"):
                             cond_bits.append(f"T={dctx['temp_corners_c']}°C")
                         cond_str = f" | {' '.join(cond_bits)}" if cond_bits else ""
+                        member_name = dctx.get("definition_label") or s_slot.drilled_definition_id
                         ui.badge(
-                            f"Suite Member: {suite.name} › {s_slot.drilled_definition_id} "
-                            f"(Instances: {', '.join(aff) or 'none'} | Req Plane: {req_p} | Native: {nat_p}{cond_str})",
+                            f"Suite Member: {suite.name} › {member_name} "
+                            f"(Instances: {', '.join(affected) or 'none'} | Required: {req_p} | Native: {nat_p}{cond_str})",
                             color="indigo",
-                        ).props("outline dense")
+                        ).props("outline dense").tooltip(
+                            f"{s_slot.drilled_definition_id} · {', '.join(affected_ids)} · "
+                            f"{dctx.get('required_plane_id')} / {dctx.get('native_plane_id')}"
+                        )
                         ui.badge(
                             "DIRECT PLANE MATCH" if p_ok else "UNMAPPED PLANE (Non-Governing Upstream)",
                             color="positive" if p_ok else "negative",
@@ -359,25 +364,37 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                         if target is not None:
                             temp = dctx.get("target_temp_c")
                             local = dctx.get("sliced_freq_hz")
+                            path = " / ".join(filter(None, (dctx.get("selected_instance_label"), dctx.get("selected_interface_label"))))
                             ui.label(
-                                f"Suite finding at {target / 1e6:.9g} MHz"
+                                f"Suite finding · {path} · {target / 1e6:.12g} MHz"
                                 + (f", {temp:+g} °C" if temp is not None else "")
-                                + (f" · local ladder grid at {local / 1e6:.9g} MHz"
-                                    + ("" if dctx.get("exact_freq_match") else " (nearest available)")
+                                + (f" · local ladder grid at {local / 1e6:.12g} MHz"
                                     if local is not None else " · locating on the member grid")
-                            ).classes("text-xs text-indigo-900")
-                        # Explicit mismatch alert if standalone saved RBW/RTBW differs from suite service
+                            ).classes("text-xs text-indigo-900").tooltip(
+                                " / ".join(filter(None, (dctx.get("selected_instance_id"), dctx.get("selected_interface_id"))))
+                            )
                         if sl_m is not None and s0:
                             mismatches = []
-                            if s0.get("rbw_hz") is not None and abs(float(sl_m.doc.scenario.rbw_hz) - float(s0["rbw_hz"])) > 1e-6:
-                                mismatches.append(f"standalone RBW={sl_m.doc.scenario.rbw_hz/1e3:.3g}kHz vs suite {s0['rbw_hz']/1e3:.3g}kHz")
-                            if s0.get("rtbw_hz") is not None and abs(float(sl_m.doc.scenario.rtbw_hz) - float(s0["rtbw_hz"])) > 1e-3:
-                                mismatches.append(f"standalone RTBW={sl_m.doc.scenario.rtbw_hz/1e6:.3g}MHz vs suite {s0['rtbw_hz']/1e6:.3g}MHz")
+                            scenario = sl_m.doc.scenario
+                            for label, saved, required, scale, unit in (
+                                ("RBW", scenario.rbw_hz, s0.get("rbw_hz"), 1e3, "kHz"),
+                                ("RTBW", scenario.rtbw_hz, s0.get("rtbw_hz"), 1e6, "MHz"),
+                                ("SNR", scenario.snr_min_db, s0.get("ref_snr_db"), 1, "dB"),
+                            ):
+                                if required is not None and saved != required:
+                                    mismatches.append(f"{label} {saved/scale:g} {unit} vs {required/scale:g} {unit} required")
+                            local_linearity = scenario.linearity_mode or scenario.conservatism.linearity_mode
+                            if s0.get("linearity_mode") and s0["linearity_mode"] != local_linearity:
+                                mismatches.append(f"{local_linearity} vs {s0['linearity_mode']} IIP3")
+                            temp = dctx.get("target_temp_c")
+                            if temp is not None and sl_m.last_cascade is not None and not sl_m.result_stale:
+                                if temp in sl_m.last_cascade.evaluated_temp_corners_c:
+                                    ui.label(f"Local ladder plot · {temp:+g} °C. Stage summary uses the saved scenario.").classes("text-xs text-slate-700")
+                                else:
+                                    corners = ", ".join(f"{t:+g} °C" for t in sl_m.last_cascade.evaluated_temp_corners_c)
+                                    mismatches.append(f"local corners {corners}; add {temp:+g} °C to run that corner locally")
                             if mismatches:
-                                ui.badge(
-                                    f"Standalone ladder uses saved scenario ({'; '.join(mismatches)})",
-                                    color="amber",
-                                ).props("dense outline")
+                                ui.label("Local scenario differs · " + " · ".join(mismatches)).classes("text-xs text-amber-900")
             if ctx.suite_tab != "receivers":
                 return
 

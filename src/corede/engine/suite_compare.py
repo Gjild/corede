@@ -531,6 +531,8 @@ def _reconcile_suite_record(
         for es, as_ in zip(exp.seam_summaries, act.seam_summaries):
             if (es.requirement_id, es.seam_freq_hz, es.status) != (as_.requirement_id, as_.seam_freq_hz, as_.status):
                 discrepancies.append(f"{label} seam_summary mismatch on '{es.requirement_id}' @ {es.seam_freq_hz}.")
+            elif es.pair_issues != as_.pair_issues:
+                discrepancies.append(f"{label} seam pair evidence differs on '{es.requirement_id}' @ {es.seam_freq_hz}.")
     if len(exp.power_summaries) != len(act.power_summaries):
         discrepancies.append(f"{label} power_summaries count mismatch.")
     else:

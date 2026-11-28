@@ -18,6 +18,7 @@ from corede.render.suite_presentation import (
     nominal_power_subtotal_label,
     render_frozen_brief,
     route_span_label,
+    suite_path_label,
     suite_status_label,
     window_conditions,
     window_interval_label,
@@ -289,23 +290,44 @@ def generate_suite_report(
 
     seam_rows = ""
     if record.seam_summaries:
+        brief = record.frozen_brief
+        planes = {plane.plane_id: plane.label for plane in brief.physical_planes} if brief else {}
+        services = {service.service_id: service for service in brief.services} if brief else {}
         s_trs_full = []
         for s in record.seam_summaries:
             v_str = f"{s.value:.4g}" if s.value is not None else "n/a"
             l_str = f"{s.limit:.4g}" if s.limit is not None else "n/a"
+            service = services.get(s.service_id)
+            plane = planes.get(service.required_plane_id, service.required_plane_id) if service else "—"
+            corner = f"{s.limiting_temp_c:+g} °C" if s.limiting_temp_c is not None else "—"
+            unit = "dBm" if s.metric == "MDS" else "dB"
+            side_cells = []
+            for instance, interface, value in (
+                (s.from_instance_id, s.from_interface_id, s.from_value),
+                (s.to_instance_id, s.to_interface_id, s.to_value),
+            ):
+                reading = f"<br>{value:.3f} {unit}" if value is not None else ""
+                path = html.escape(suite_path_label(record, instance, interface))
+                side_cells.append(f'<td title="{html.escape(f"{instance} / {interface}")}">{path}{reading}</td>')
+            reasons = [s.reason]
+            for issue in s.pair_issues:
+                reasons.extend(
+                    f"{issue.temp_c:+g} °C · {side}: {reason}"
+                    for side, reason in (("From", issue.from_reason), ("To", issue.to_reason)) if reason
+                )
             s_trs_full.append(
                 f"<tr><td><code>{html.escape(s.requirement_id)}</code></td>"
-                f"<td>{html.escape(s.service_id)}</td>"
+                f"<td>{html.escape(service.label if service else s.service_id)}</td>"
                 f"<td>{s.seam_freq_hz / 1e6:.6f} MHz</td>"
-                f"<td>{html.escape(s.from_instance_id)}/{html.escape(s.from_interface_id)}</td>"
-                f"<td>{html.escape(s.to_instance_id)}/{html.escape(s.to_interface_id)}</td>"
+                f"<td>{html.escape(plane)}<br>{corner}</td>"
+                + "".join(side_cells) +
                 f"<td>{_badge(s.status)}</td>"
                 f"<td>{html.escape(v_str)}</td>"
                 f"<td>{html.escape(l_str)}</td>"
-                f"<td>{html.escape(s.reason)}</td></tr>"
+                "<td>" + "<br>".join(html.escape(reason) for reason in reasons) + "</td></tr>"
             )
         seam_rows = (
-            "<table><thead><tr><th>Requirement</th><th>Service</th><th>Seam</th>"
+            "<table><thead><tr><th>Requirement</th><th>Service</th><th>Seam</th><th>Plane / Corner</th>"
             "<th>From Route</th><th>To Route</th><th>Status</th><th>Value</th><th>Limit</th><th>Reason</th>"
             "</tr></thead><tbody>" + "\n".join(s_trs_full) + "</tbody></table>"
         )

@@ -30,6 +30,7 @@ from corede.engine import (
     compute_budget,
     preview_routing_edit,
 )
+from corede.engine.suite_routing import classify_route_eligibility
 from corede.render import (
     plot_empty_state,
     plot_suite_coverage_layers,
@@ -952,20 +953,41 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         anchor = route_control_anchor(key, object_id)
                         ui.run_javascript(f"window.__coredeFocusSuite('{anchor}', false)")
 
-                    with ui.row().classes("w-full items-center gap-2 flex-wrap mb-2"):
+                    config_interfaces = {iface.interface_id: iface for iface in suite.interfaces}
+                    path_receivers: dict[str, set[str]] = {}
+                    for allocation in suite.allocations:
+                        if allocation.service_id == active_svc_id:
+                            path_receivers.setdefault(allocation.interface_id, set()).add(allocation.instance_id)
+                    config_labels = {
+                        **{inst.instance_id: inst.label for inst in suite.instances},
+                        **{resource.resource_id: resource.label for resource in suite.resources},
+                        **{iface.interface_id: iface.label for iface in suite.interfaces},
+                    }
+                    with ui.row().classes("w-full items-start gap-2 flex-wrap mb-2"):
                         for key, objects, kind in (
                             ("instance_modes", [(i.instance_id, i.label) for i in suite.instances], "mode"),
                             ("resource_modes", [(r.resource_id, r.label) for r in suite.resources], "mode"),
-                            ("interface_availability", [(i.interface_id, i.label) for i in suite.interfaces], "availability"),
+                            ("interface_availability", [(i.interface_id, i.label) for i in suite.interfaces], "configured availability"),
                         ):
                             for object_id, label in objects:
                                 with ui.element("div").props(f"data-suite-anchor={route_control_anchor(key, object_id)}").classes("min-w-44 flex-1"):
                                     ui.select(
                                         _AVAILABILITY if key == "interface_availability" else _MODE_OPTIONS,
                                         value=getattr(cfg, key).get(object_id, "unresolved"),
-                                        label=f"{label} ({object_id}) {kind}",
+                                        label=f"{label} · {kind}",
                                         on_change=lambda e, k=key, oid=object_id: _declare(k, oid, e.value),
-                                    ).props("outlined dense").classes("w-full")
+                                    ).props("outlined dense").classes("w-full").tooltip(object_id)
+                                    if key == "interface_availability":
+                                        receivers = sorted(path_receivers.get(object_id, ()))
+                                        if not receivers:
+                                            ui.label("No allocation in the selected service").classes("text-xs text-slate-500")
+                                        for instance_id in receivers:
+                                            eligibility, reason = classify_route_eligibility(instance_id, object_id, cfg, config_interfaces)
+                                            scope = f" · {config_labels[instance_id]}" if len(receivers) > 1 else ""
+                                            explanation = f" · {route_reason_label(reason, config_labels)}" if reason else " · before routing priority"
+                                            ui.label(f"Effective path{scope} · {eligibility.title()}{explanation}").classes(
+                                                "text-xs text-emerald-800" if eligibility == "eligible" else "text-xs text-amber-900"
+                                            )
 
             # Allocation Table with Edit / Delete
             for al in suite.allocations:
