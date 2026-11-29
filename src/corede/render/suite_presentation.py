@@ -7,8 +7,9 @@ import html
 from typing import Any
 
 from corede.engine.compliance import ComplianceStatus
+from corede.engine.spurs import compute_frequency_plan_summary
 from corede.engine.suite_eval import SuiteComplianceRow, SuiteEvaluationRecord, SuitePowerScopeSummary
-from corede.engine.suite_models import SuiteBrief
+from corede.engine.suite_models import Service, SuiteBrief, SystemSuite
 
 WINDOW_BUCKETS = (
     ("supported", "Supported", "#15803d"),
@@ -56,6 +57,93 @@ def nominal_power_subtotal_label(scope: SuitePowerScopeSummary, labels: dict[str
 def window_conditions(row: SuiteComplianceRow) -> dict[str, Any]:
     conditions = row.details.get("per_condition") or row.details.get("conditions")
     return conditions if isinstance(conditions, dict) else {}
+
+
+def window_coverage_by_path(row: SuiteComplianceRow | None) -> dict[tuple[str, str, str], tuple[str, ...]]:
+    """Render captured intervals using their exact endpoint ownership and scope."""
+    scopes = {}
+    for condition, coverage in (window_conditions(row) if row is not None else {}).items():
+        if paths := coverage.get("paths"):
+            for path in paths:
+                scopes[condition, path["instance_id"], path["interface_id"]] = tuple(
+                    f"{label} · {', '.join(spans)}"
+                    for status, label, _ in WINDOW_BUCKETS
+                    if (spans := [route_span_label(s) for s in path["segments"] if s["status"] == status])
+                )
+        else:
+            scopes[condition, "", ""] = tuple(
+                f"{label} · {', '.join(window_interval_label(lo, hi) for lo, hi in coverage[status])}"
+                for status, label, _ in WINDOW_BUCKETS if coverage.get(status)
+            )
+    return scopes
+
+
+def evidence_origin_label(record: SuiteEvaluationRecord, references: list[str]) -> str:
+    labels = {
+        "engineering_judgment": "Engineering declaration", "measured": "Measured", "modeled": "Modeled",
+        "unknown": "Unknown origin", "synthetic": "Synthetic",
+    }
+    reference_ids = set(references)
+    origins = {item.get("origin") for item in record.observation_ledger if item.get("id") in reference_ids}
+    return ", ".join(labels[origin] for origin in labels if origin in origins)
+
+
+def finding_value_label(record: SuiteEvaluationRecord, row: SuiteComplianceRow) -> str:
+    if row.value is None:
+        return "n/a"
+    value = f"{row.value:.4g} {row.unit or ''}".strip()
+    if row.method != "chassis_power":
+        return value
+    value_kind = row.details.get("value_kind")
+    references = row.evidence_refs
+    if row.limiting_condition_id:
+        matching = next((scope for scope in record.power_summaries if (
+            scope.requirement_id, scope.case_id, scope.condition_id
+        ) == (row.parent_requirement_id, row.case_id, row.limiting_condition_id)), None)
+        if matching is not None:
+            value_kind = matching.value_kind
+            references = matching.evidence_refs
+    kind = {
+        "complete_upper_bound": "upper bound",
+        "lower_bound_violation": "lower bound",
+        "lower_subtotal_incomplete": "lower subtotal",
+        "nominal_estimate": "nominal estimate",
+    }.get(value_kind)
+    return " · ".join(filter(None, (value, kind, evidence_origin_label(record, references))))
+
+
+def path_center_plan_issues(
+    suite: SystemSuite, service: Service, spans: list[dict[str, Any]],
+) -> list[tuple[str, str, float, str]]:
+    """Locate existing frequency-plan errors at selected RF centers on base-state paths."""
+    assigned = next((a.config_id for a in suite.case_assignments if a.case_id == service.case_id), None)
+    config = next((c for c in suite.configurations if c.config_id == assigned), None)
+    definitions = {d.definition_id: d.design.chain for d in suite.designs}
+    chains = {i.instance_id: definitions[i.definition_id] for i in suite.instances if i.definition_id in definitions}
+    issues = {}
+    for span in spans:
+        instance, interface = span["instance_id"], span["interface_id"]
+        chain = chains.get(instance)
+        if chain is None or (config and config.instance_rf_states.get(instance)):
+            continue
+        lo, hi = span["f_lo_hz"], span["f_hi_hz"]
+        probes = {lo + (hi - lo) / 2} if lo < hi else {lo}
+        probes = {center for center in probes if lo == hi or lo < center < hi}
+        if span.get("include_lo"):
+            probes.add(lo)
+        if span.get("include_hi"):
+            probes.add(hi)
+        for center in sorted(probes):
+            try:
+                plan = compute_frequency_plan_summary(chain, [center], occupied_window_hz=0.0)
+            except ValueError as exc:
+                issues.setdefault((instance, interface, "unavailable", ""), (instance, interface, center, str(exc)))
+                continue
+            for issue in plan["issues"]:
+                if issue["severity"] == "error":
+                    key = instance, interface, issue["code"], issue["stage_id"]
+                    issues.setdefault(key, (instance, interface, center, issue["message"]))
+    return list(issues.values())
 
 
 def frequency_mhz(hz: float) -> str:

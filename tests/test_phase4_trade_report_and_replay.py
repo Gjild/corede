@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import httpx2
@@ -145,6 +146,29 @@ def _make_2_8_ghz_suite() -> rf.SystemSuite:
     )
 
 
+def test_member_mixer_edit_validates_and_commits_as_one_revision() -> None:
+    session = WorkbenchSession()
+    suite = session.open_suite(_make_2_8_ghz_suite())
+    member = session.drill_into_suite_member(suite.slot_id, "def_hb")
+    original = next(stage for stage in member.doc.chain.stages if isinstance(stage, rf.Mixer))
+
+    with pytest.raises(ValueError, match="requires positive if_freq_hz"):
+        session.update_stage_fields(member.slot_id, original.id, {"lo_mode": "tuned_if", "if_freq_hz": None})
+    assert len(suite.undo_stack) == 0
+
+    session.update_stage_fields(
+        member.slot_id, original.id, {"lo_mode": "tuned_if", "if_freq_hz": 300e6, "lo_side": "high"},
+        scalar_updates={"conversion_gain_db": -8}, source="estimated",
+    )
+    mixer = next(stage for stage in member.doc.chain.stages if stage.id == original.id)
+    assert isinstance(mixer, rf.Mixer)
+    assert (mixer.lo_mode, mixer.if_freq_hz, mixer.lo_side, mixer.conversion_gain_db) == ("tuned_if", 300e6, "high", -8)
+    assert mixer.get_param_provenance("s_params").source == "estimated"
+    assert len(suite.undo_stack) == 1
+    assert session.undo_suite(suite.slot_id)
+    assert next(stage for stage in member.doc.chain.stages if stage.id == original.id) == original
+
+
 def test_fork_compare_omitted_band_decision_exports_and_strict_replay() -> None:
     """Full A/B trade: fork -> 6.0-6.2 GHz gap -> compare on brief A -> decide -> export -> reopen -> replay."""
     sess = WorkbenchSession()
@@ -158,6 +182,7 @@ def test_fork_compare_omitted_band_decision_exports_and_strict_replay() -> None:
         ssl_b.slot_id,
         lambda s: s.model_copy(
             update={
+                "brief": s.brief.model_copy(update={"engineering_question": "Can the alternate partition meet the original targets?"}),
                 "allocations": [
                     a.model_copy(
                         update={
@@ -184,6 +209,8 @@ def test_fork_compare_omitted_band_decision_exports_and_strict_replay() -> None:
     assert cmp_rec.frozen_brief_id
     assert cmp_rec.run_id_a
     assert cmp_rec.run_id_b
+    assert sess.diff_suite_briefs(ssl_a.suite, ssl_b.suite) == ["Engineering question changed."]
+    assert sess.describe_changes_since_comparison(cmp_entry.entry_id)["summary"] == []
 
     # B must fail MDS due to 6.0-6.2 GHz uncovered gap against A's frozen brief
     mds_aligned = next(ar for ar in cmp_rec.aligned_rows if ar.parent_requirement_id == "req_mds")
@@ -346,7 +373,13 @@ def test_nicegui_phase4_review_tab_smoke(
         exceptions.append(exc)
 
     suite_path = tmp_path / "phase4_smoke.corede-suite.json"
-    rf.save_system_suite(_make_2_8_ghz_suite(), suite_path)
+    suite = _make_2_8_ghz_suite()
+    rf.save_system_suite(suite, suite_path)
+    session = WorkbenchSession()
+    replay_source = WorkbenchSession()
+    comparison = replay_source.run_suite_comparison(suite, suite)
+    replay, _ = replay_source.build_suite_replay_bundle_json(comparison.entry_id)
+    (tmp_path / "review.suite-replay.json").write_text(replay, encoding="utf-8")
 
     async def _run() -> None:
         if not core.app.config.has_run_config:
@@ -354,6 +387,7 @@ def test_nicegui_phase4_review_tab_smoke(
         import corede.ui.app as ui_app
 
         monkeypatch.setattr(ui_app, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(ui_app, "WorkbenchSession", lambda: session)
         monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
         core.app.on_exception(_on_exc)
         async with core.app.router.lifespan_context(core.app):
@@ -362,18 +396,65 @@ def test_nicegui_phase4_review_tab_smoke(
                 base_url="http://test",
             ) as client:
                 user = User(client)
+
+                async def _open_workspace_file(filename: str) -> None:
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see(f"{filename} (")
+                    button = max(
+                        (b for b in user.find(kind=ui.button).elements if b.props.get("aria-label") == f"Open {filename}"),
+                        key=lambda b: b.id,
+                    )
+                    with button:
+                        result = next(e for e in button._event_listeners.values() if e.type == "click").handler(None)
+                        if asyncio.iscoroutine(result):
+                            await result
+
                 try:
                     await user.open("/")
-                    user.find(kind=ui.button, content="Workspace Files").click()
-                    await user.should_see("phase4_smoke.corede-suite.json")
-                    open_btn = [b for b in user.find(kind=ui.button).elements if b.text == "Open"][-1]
-                    with open_btn:
-                        next(e for e in open_btn._event_listeners.values() if e.type == "click").handler(None)
+                    await _open_workspace_file(suite_path.name)
                     await user.should_see("Aegis 2-8 GHz Baseline", retries=20)
                     user.find(kind=ui.tab, content="Review").click()
                     await user.should_see("Fork SystemSuite...")
                     user.find(kind=ui.tab, content="A/B Trade Comparison (0)").click()
                     await user.should_see("Run Common-Brief Comparison")
+                    run_button = next(iter(user.find(kind=ui.button, content="Run Common-Brief Comparison").elements))
+                    assert run_button.props.get("disable") is True
+                    assert next(iter(user.find(kind=ui.select, content="Candidate B").elements)).value is None
+                    user.find(kind=ui.tab, content="System").click()
+                    user.find(kind=ui.button, content="Edit 6000 MHz crossover").click()
+                    await user.should_see("Move Crossover Seam (Joint Edit)")
+                    assert next(iter(user.find(kind=ui.select, content="From Allocation").elements)).value == "alloc_lb"
+                    assert next(iter(user.find(kind=ui.select, content="To Allocation").elements)).value == "alloc_hb"
+                    user.find(kind=ui.button, content="Cancel").click()
+                    await _open_workspace_file("review.suite-replay.json")
+                    await user.should_see(f"Return to {suite.name}", retries=15)
+                    review_tabs = next(iter(user.find(kind=ui.tabs, marker="suite-review-tabs").elements))
+                    assert review_tabs.value == "replay"
+                    assert any(element.props.get("data-suite-anchor") == "suite-review-replay" for element in user.client.elements.values())
+                    assert session.active_suite_slot is not None
+
+                    first = replace(comparison, entry_id="first", label="First capture")
+                    second = replace(
+                        comparison, entry_id="second", label="Second capture",
+                        comparison=comparison.comparison.model_copy(update={"suite_a_name": "Second-only candidate"}),
+                    )
+                    session.suite_comparisons.update(first=first, second=second)
+                    session.active_suite_comparison_id = first.entry_id
+                    user.find(kind=ui.tab, content="Evaluate").click()
+                    user.find(kind=ui.tab, content="Review").click()
+                    await user.should_see("A/B Trade Comparison (2)")
+                    user.find(kind=ui.tab, content="A/B Trade Comparison (2)").click()
+                    rationale_label = "Mandatory Engineering Rationale"
+                    await user.should_see(rationale_label)
+                    next(iter(user.find(kind=ui.textarea, content=rationale_label).elements)).set_value("First capture rationale")
+                    next(iter(user.find(kind=ui.select, content="Captured Comparison").elements)).set_value(second.entry_id)
+                    await user.should_see("A · Second-only candidate (")
+                    assert next(iter(user.find(kind=ui.textarea, content=rationale_label).elements)).value == ""
+                    user.find(kind=ui.button, content="Commit Decision Note").click()
+                    assert second.comparison.decision_note is None
+                    next(iter(user.find(kind=ui.select, content="Captured Comparison").elements)).set_value(first.entry_id)
+                    await user.should_see(f"A · {suite.name} (")
+                    assert next(iter(user.find(kind=ui.textarea, content=rationale_label).elements)).value == "First capture rationale"
                 finally:
                     if user.client is not None:
                         user.client.delete()

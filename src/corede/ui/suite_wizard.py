@@ -50,6 +50,7 @@ from corede.engine import (
     preview_routing_edit,
     suggest_architectures,
 )
+from corede.render.suite_presentation import frequency_mhz, path_center_plan_issues
 from corede.ui.form_parsing import (
     parse_required_float,
     parse_required_int,
@@ -86,6 +87,7 @@ def open_new_suite_wizard(
     workspace_io: WorkspaceDirManager | None = None,
     on_created: Callable[[OpenSuiteSlot], None],
     on_evaluate: Callable[[str], None],
+    modeled: bool = False,
 ) -> None:
     """Open the guided New SystemSuite dialog supporting workspace files, uploads, open slots, presets & starters."""
     state: dict[str, Any] = {
@@ -592,6 +594,11 @@ def open_new_suite_wizard(
             _add_member_doc(doc)
             state["members"][-1].direct_map = True
 
+    if modeled:
+        _load_modeled_example()
+        _sync_route_defaults()
+        state["step"] = 4
+
     with ui.dialog() as dlg, ui.card().classes("w-full max-w-3xl p-4"):
         ui.label("New SystemSuite — Project Setup Wizard").classes("text-base font-bold text-slate-900 mb-2")
 
@@ -995,6 +1002,17 @@ def open_new_suite_wizard(
                             for requirement in draft.brief.requirements:
                                 scope = f" · {requirement.handoff_scope.replace('_', ' ')}" if isinstance(requirement, StaticHandoffRequirement) else ""
                                 ui.label(f"{requirement.label}{scope}").classes("text-xs")
+                            routing = preview_routing_edit(draft, draft)
+                            paths = {instance.instance_id: instance.label for instance in draft.instances}
+                            diffs = {item.service_id: item for item in routing.services}
+                            for service in draft.brief.services:
+                                diff = diffs.get(service.service_id)
+                                if diff and (issues := path_center_plan_issues(draft, service, diff.after_selected)):
+                                    ui.label("Frequency-plan diagnostics at checked RF centers · base receiver state").classes(
+                                        "text-xs font-semibold text-amber-900"
+                                    )
+                                    for iid, _, center, message in issues:
+                                        ui.label(f"{paths[iid]} · {frequency_mhz(center)} MHz RF · {message}").classes("text-xs text-amber-900")
 
                         _summarize()
                     if state["members"]:

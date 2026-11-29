@@ -67,6 +67,18 @@ def test_nicegui_root_tabs_stage_drawer_and_wizard(
                     await user.should_see("Undo")
                     await user.should_see("Redo")
                     await user.should_not_see("The restored scenario ID differs from the saved ID")
+                    user.find(kind=ui.tab, content="Frequency Response & Budget").click()
+                    traces_by_title = {
+                        plot.figure.layout.title.text: {trace.name for trace in plot.figure.data}
+                        for plot in user.find(kind=ui.plotly).elements
+                    }
+                    assert {"G_T,tot (dB)", "Max Allowed NF (dB)"} <= traces_by_title[
+                        "Frequency Response & Noise Performance"
+                    ]
+                    assert "SFDR3 Thermal (dB)" in traces_by_title[
+                        "Dynamic-Range Waterfall (COMINT / Pulsed-ELINT Sensitivity & SFDR)"
+                    ]
+                    user.find(kind=ui.tab, content="RF Level Ladder & Stage Table").click()
 
                     # Exercise workspace tab switching cleanly without NameError
                     user.find(kind=ui.tab, content="Optimize & Compare").click()
@@ -80,9 +92,14 @@ def test_nicegui_root_tabs_stage_drawer_and_wizard(
                     user.find(kind=ui.tab, content="RF Integrity Audits").click()
                     await user.should_see("Spurs & Image")
                     user.find(kind=ui.tab, content="AGC Sweep").click()
-                    await user.should_see("AGC sweep could not complete")
+                    await user.should_see("AGC sweep could not complete", retries=20)
                     await user.should_not_see("Computing AGC sweep...")
                     assert len(agc_attempts) == 1
+                    user.find(kind=ui.button, content="Add AGC State").click()
+                    user.find(kind=ui.tab, content="Frequency Plan").click()
+                    await user.should_see("Configured AGC States")
+                    await user.should_see("state_1 · Attenuation dsa1=0 dB · Bypassed none")
+                    await user.should_not_see("Frequency Plan could not be displayed.")
                     user.find(kind=ui.tab, content="Design & Ladder").click()
                     await user.should_see("RF Level Ladder & Stage Table")
 

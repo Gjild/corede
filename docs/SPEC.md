@@ -454,11 +454,12 @@ Result and comparison JSON use sorted, strict JSON and null for missing numerica
 
 ### 10.1 Browser workbench
 
-The browser session starts with a preset and offers a New Design wizard for requirements, starter selection, signal path and coherence, and first evaluation. Manual composition and preset-based work converge on the same `DesignDocument` in an `OpenDesignSlot`. The toolbar manages open designs, save/fork, inputs, and undo and redo. A slot carries its scenario, saved revision and document checkpoint, results, last error, view and per-domain caches. Undo history is bounded to 50 edits. Run tickets track both the input key and job token, so edits or newer work prevent a late result from becoming current. Diagnostic caches also check the relevant scenario and domain parameters. Imports, invalid evidence and failed reevaluation have visible errors and preserve the appropriate recoverable state. Legacy browser storage is restored by explicit action.
+The browser session starts at Project Hub, where users can open workspace files, resume an open design, try a modeled SystemSuite or open a standalone receiver preset. New Design guides requirements, starter selection, signal path and coherence, and first evaluation. Manual composition and preset-based work converge on the same `DesignDocument` in an `OpenDesignSlot`. The toolbar manages open designs, save/fork, inputs, and undo and redo. A slot carries its scenario, saved revision and document checkpoint, results, last error, view and per-domain caches. Undo history is bounded to 50 edits. Run tickets track both the input key and job token, so edits or newer work prevent a late result from becoming current. Diagnostic caches also check the relevant scenario and domain parameters. Imports, invalid evidence and failed reevaluation have visible errors and preserve the appropriate recoverable state. Legacy browser storage is restored by explicit action.
 
 | Workspace | Main operations |
 | --- | --- |
 | **Design & Ladder** | Native stage cards and drawer, edit/insert/replace/move/bypass/delete, evidence attachment, spot and band summary, stage level ladder, power and bottleneck table, budget and frequency response, audit warnings. |
+| **Frequency Plan** | RF, LO, IF, image bands, ADC input and Nyquist context, and configured gain states. |
 | **Optimize & Compare** | Candidate comparison and replay state, guided 1D and 2D/Pareto sweeps, gain leveling and gain distribution, guarded preview and adoption. |
 | **RF Integrity Audits** | Spur/image, AGC sweep and state editing, bounded LPI/EMSEC, and receiver interference and PLL views. |
 | **Coherence & Array** | Common-path inputs and phase mechanisms, array views, AOA, timing and system diagram. |

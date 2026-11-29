@@ -6,9 +6,7 @@ Zero RF physics math: delegates strictly to ``WorkbenchSession`` and ``Workbench
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
-
-from nicegui import run, ui
+from nicegui import ui
 
 from corede.designs.presets.elint_dual_superhet import get_elint_presets
 from corede.designs.presets.sub6_baseline import get_presets
@@ -36,8 +34,8 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
             with ui.card().classes("w-full p-4 bg-gradient-to-r from-slate-900 to-slate-800 text-white"):
                 ui.label("corede — Coherent RF System & Receiver Workbench").classes("text-lg font-bold")
                 ui.label(
-                    "Start an installed-system SystemSuite project from receiver files and requirements, "
-                    "open an existing workspace artifact, or launch a standalone receiver bench."
+                    "Use SystemSuite to connect installed receivers, operating cases, and evidence. "
+                    "Use New Design to build one reusable receiver chain."
                 ).classes("text-xs text-slate-300 mt-0.5 mb-3")
                 with ui.row().classes("gap-2 flex-wrap"):
                     ui.button(
@@ -55,12 +53,13 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         icon="add_circle",
                         on_click=ctx.on_open_new_design,
                     ).props("outline color=sky-3 no-caps")
+                    ui.button("Try a modeled system", icon="science", on_click=ctx.on_open_modeled_suite).props("outline no-caps")
 
             with ui.row().classes("w-full gap-3 flex-wrap items-stretch"):
                 # Workspace Files Card
                 if ctx.workspace_io is not None:
                     ws_files = ctx.workspace_io.list_workspace_files()
-                    with ui.card().classes("flex-1 min-w-[340px] p-3 border border-slate-200"):
+                    with ui.card().classes("flex-1 min-w-0 basis-80 p-3 border border-slate-200"):
                         with ui.row().classes("w-full items-center justify-between mb-2"):
                             ui.label(f"Workspace Files ({ctx.workspace_io.root.name})").classes(
                                 "text-sm font-bold text-slate-800"
@@ -70,26 +69,20 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 icon="refresh",
                                 on_click=_refresh,
                             ).props("flat dense size=sm no-caps")
+                            ui.button("Workspace Files", icon="search", on_click=ctx.on_open_workspace_picker).props(
+                                "flat dense size=sm no-caps"
+                            ).tooltip("Browse and search all workspace files")
                         if not ws_files:
                             ui.label("No .corede-suite.json or .corede.json files found in workspace.").classes(
                                 "text-xs text-slate-500"
                             )
                         else:
+                            if len(ws_files) > 15:
+                                ui.label(f"First 15 of {len(ws_files)} files by path").classes("text-xs text-slate-600")
                             for entry in ws_files[:15]:
                                 async def _open_ws(rel_p: str = entry.rel_path) -> None:
-                                    try:
-                                        raw = await run.io_bound(ctx.workspace_io.read_text, rel_p)  # type: ignore[union-attr]
-                                        prepared = await run.io_bound(
-                                            session.prepare_open_json_payload, raw, filename=Path(rel_p).name
-                                        )
-                                        ws_rel = (
-                                            rel_p
-                                            if (rel_p.endswith(".corede.json") or rel_p.endswith(".corede-suite.json"))
-                                            else None
-                                        )
-                                        ctx.on_commit_prepared_open(prepared, ws_rel)
-                                    except Exception as exc:
-                                        ui.notify(f"Open failed: {exc}", type="negative")
+                                    if ctx.on_open_workspace_file is not None:
+                                        await ctx.on_open_workspace_file(rel_p)
 
                                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1"):
                                     with ui.row().classes("items-center gap-1.5"):
@@ -101,9 +94,7 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 # Quick-Start Receiver Presets Card
                 with ui.card().classes("flex-1 min-w-[320px] p-3 border border-slate-200"):
                     ui.label("Quick-Start Standalone Receiver Presets").classes("text-sm font-bold text-slate-800 mb-2")
-                    ui.label(
-                        "Open a reference receiver chain directly in the 5-tab receiver workbench for bench studies or reuse."
-                    ).classes("text-xs text-slate-600 mb-2")
+                    ui.label("Open an evaluated reference chain for bench studies or reuse.").classes("text-xs text-slate-600 mb-2")
                     with ui.row().classes("gap-1.5 flex-wrap"):
                         for p_name in presets:
                             ui.button(
@@ -124,11 +115,11 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 icon="hub",
                                 on_click=lambda s=ssid: ctx.on_activate_suite_slot(s),
                             ).props("unelevated dense size=sm no-caps color=indigo")
-                        for sid, sl in standalone_slots.items():
+                        for sl in standalone_slots:
                             ui.button(
                                 f"Design: {sl.doc.name}",
                                 icon="stacked_line_chart",
-                                on_click=lambda s=sid: ctx.on_activate_slot(s, True),
+                                on_click=lambda s=sl.slot_id: ctx.on_activate_slot(s, True),
                             ).props("outline dense size=sm no-caps color=primary")
 
     _refresh()

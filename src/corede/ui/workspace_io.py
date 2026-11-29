@@ -6,7 +6,9 @@ Zero NiceGUI imports and zero RF physics math.
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -131,8 +133,8 @@ class WorkspaceDirManager:
             raise ValueError("Target path must name a file inside the workspace directory, not the root itself.")
         return resolved
 
-    def atomic_write_text(self, rel_or_name: str | Path, content: str) -> Path:
-        """Atomically write UTF-8 text via sibling temp file + fsync + os.replace (serialized per target)."""
+    def atomic_write_text(self, rel_or_name: str | Path, content: str, *, replace_existing: bool = True) -> Path:
+        """Publish a complete UTF-8 file, optionally requiring a new destination."""
         target = self.resolve_safe_path(rel_or_name)
         with self._sync_lock_for(target):
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -145,14 +147,13 @@ class WorkspaceDirManager:
                     fh.write(content)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp_path, target)
-            except Exception:
-                if tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
-                raise
+                if replace_existing:
+                    os.replace(tmp_path, target)
+                else:
+                    os.link(tmp_path, target)
+            finally:
+                with suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
             return target
 
     async def atomic_write_text_serialized(
@@ -161,13 +162,15 @@ class WorkspaceDirManager:
         content: str,
         *,
         writer_fn: Any = None,
+        replace_existing: bool = True,
     ) -> Path:
         """Queue-serialize async writes to the same resolved target in request order."""
         target = self.resolve_safe_path(rel_or_name)
         async with self._async_lock_for(target):
+            write = self.atomic_write_text if replace_existing else partial(self.atomic_write_text, replace_existing=False)
             if writer_fn is not None:
-                return await writer_fn(self.atomic_write_text, target, content)
-            return await asyncio.to_thread(self.atomic_write_text, target, content)
+                return await writer_fn(write, target, content)
+            return await asyncio.to_thread(write, target, content)
 
     def read_text(self, rel_or_name: str | Path) -> str:
         """Read UTF-8 text from a containment-verified path inside ``self.root``."""

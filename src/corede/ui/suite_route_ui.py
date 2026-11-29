@@ -14,6 +14,11 @@ def route_control_anchor(control: str, object_id: str) -> str:
     return f"suite-{control}-{quote(object_id, safe='')}"
 
 
+def crossover_control_anchor(service_id: str, seam: dict[str, Any]) -> str:
+    coordinate = f"{service_id}/{seam['seam_freq_hz']}/{seam['from_interface_id']}/{seam['to_interface_id']}"
+    return route_control_anchor("crossover", coordinate)
+
+
 def describe_route_preview(preview: RoutingDiffPreview, *, suite: SystemSuite | None = None) -> list[str]:
     if preview.blocking_issues:
         return ["Resolve the route conflict before saving.", *(issue.message for issue in preview.blocking_issues)]

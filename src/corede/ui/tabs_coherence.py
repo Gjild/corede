@@ -239,7 +239,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ):
                                 ui.number(
                                     lbl,
-                                    value=table_draft[key][idx],
+                                    value=float(f"{table_draft[key][idx]:.15g}"),
                                     step=step,
                                     on_change=lambda e, k=key, i=idx: table_draft[k].__setitem__(i, float(e.value or 0.0)),
                                 ).props("outlined dense").classes("w-28")

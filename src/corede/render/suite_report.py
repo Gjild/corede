@@ -13,15 +13,16 @@ from corede.engine.compliance import ComplianceStatus
 from corede.engine.suite_eval import SuiteComplianceRow, SuiteEvaluationRecord
 from corede.render.suite_diagram import render_suite_svg
 from corede.render.suite_presentation import (
-    WINDOW_BUCKETS,
+    evidence_origin_label,
+    finding_value_label,
+    frequency_mhz,
     governing_open_count,
     nominal_power_subtotal_label,
     render_frozen_brief,
     route_span_label,
     suite_path_label,
     suite_status_label,
-    window_conditions,
-    window_interval_label,
+    window_coverage_by_path,
 )
 
 
@@ -40,22 +41,16 @@ def _badge(status: ComplianceStatus) -> str:
     return f'<span class="badge {cls}" title="{status.value}">{html.escape(suite_status_label(status))}</span>'
 
 
-def _fmt_row_table(rows: list[SuiteComplianceRow]) -> str:
+def _fmt_row_table(record: SuiteEvaluationRecord, rows: list[SuiteComplianceRow]) -> str:
     if not rows:
         return "<p class='muted'>None.</p>"
     trs: list[str] = []
     for r in rows:
-        val_s = f"{r.value:.4g} {r.unit or ''}".strip() if r.value is not None else "n/a"
-        if r.method == "chassis_power" and r.value is not None:
-            vk = r.details.get("value_kind")
-            if vk == "lower_subtotal_incomplete":
-                val_s += " (lower subtotal)"
-            elif vk == "nominal_estimate":
-                val_s += " (nominal est.)"
+        val_s = finding_value_label(record, r)
         lim_s = f"{r.limit:.4g} {r.unit or ''}".strip() if r.limit is not None else "n/a"
         mgn_s = f"{r.signed_margin:+.4g}" if r.signed_margin is not None else "n/a"
         coord_s = (
-            f"{r.limiting_freq_hz / 1e6:.6f} MHz"
+            f"{frequency_mhz(r.limiting_freq_hz)} MHz"
             if r.limiting_freq_hz is not None
             else (r.limiting_condition_id or "—")
         )
@@ -156,18 +151,21 @@ def _fmt_window_support_table(record: SuiteEvaluationRecord) -> str:
         return "<p class='muted'>No instantaneous window support rows evaluated.</p>"
     trs: list[str] = []
     for r in win_rows:
-        by_cond = window_conditions(r)
-        cond_s = " · ".join(
-            f"{cid} · {label} " + ", ".join(window_interval_label(lo, hi) for lo, hi in coverage[bucket])
-            for cid, coverage in by_cond.items()
-            for bucket, label, _ in WINDOW_BUCKETS if coverage.get(bucket)
-        ) or r.reason
+        case = next((case for case in record.frozen_brief.cases if case.case_id == r.case_id), None) if record.frozen_brief else None
+        conditions = {condition.condition_id: condition.label for condition in case.conditions} if case else {}
+        lines = []
+        if origins := evidence_origin_label(record, r.evidence_refs):
+            lines.append(f"Window evidence · {origins}")
+        lines.extend(
+            " · ".join(filter(None, (conditions.get(cid, cid), suite_path_label(record, iid, ifid) if iid else None, *coverage)))
+            for (cid, iid, ifid), coverage in window_coverage_by_path(r).items() if coverage
+        )
         trs.append(
             f"<tr>"
             f"<td><code>{html.escape(r.row_id)}</code></td>"
             f"<td>{html.escape(r.service_id or '—')}</td>"
             f"<td>{_badge(r.status)}</td>"
-            f"<td>{html.escape(str(cond_s))}</td>"
+            f"<td>{'<br>'.join(map(html.escape, lines or [r.reason]))}</td>"
             f"</tr>"
         )
     return (
@@ -478,7 +476,7 @@ def generate_suite_report(
   </div>
   <div class="section">
     <h2>2. Governing Requirements Matrix</h2>
-    {_fmt_row_table(record.governing_rows)}
+    {_fmt_row_table(record, record.governing_rows)}
   </div>
   <div class="section">
     <h2>3. Exact Coverage &amp; Endpoint Ownership</h2>
@@ -506,7 +504,7 @@ def generate_suite_report(
   </div>
   <div class="section">
     <h2>9. Diagnostic &amp; Exploratory Rows</h2>
-    {_fmt_row_table(record.diagnostic_rows + record.exploratory_rows)}
+    {_fmt_row_table(record, record.diagnostic_rows + record.exploratory_rows)}
   </div>
   <div class="section">
     <h2>10. Member Evaluation References</h2>

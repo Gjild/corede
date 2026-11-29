@@ -21,12 +21,13 @@ from corede.render import (
     render_suite_svg,
 )
 from corede.render.suite_presentation import (
-    WINDOW_BUCKETS, frequency_mhz, governing_open_count, noise_source_diagnostic_lines, nominal_power_subtotal_label,
+    WINDOW_BUCKETS, evidence_origin_label, finding_value_label, frequency_mhz, governing_open_count,
+    noise_source_diagnostic_lines, nominal_power_subtotal_label, path_center_plan_issues,
     route_reason_label, route_span_label, suite_path_label,
     suite_seam_label, suite_status_label, window_conditions, window_interval_label,
 )
-from corede.ui.suite_route_ui import route_control_anchor
-from corede.ui.suite_evidence import build_suite_evidence_panel
+from corede.ui.suite_route_ui import crossover_control_anchor, route_control_anchor
+from corede.ui.suite_evidence import WindowEvidenceTask, build_suite_evidence_panel
 from corede.ui.toolbar import WorkbenchUIContext
 
 _SEVERITY_ORDER: dict[ComplianceStatus, int] = {
@@ -80,6 +81,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 "role_filter": "governing",
                 "status_filter": "all",
                 "selected_row_id": None,
+                "returning_to_finding": False,
                 "service_id": None,
                 "metric": None,
                 "temp_c": "all",
@@ -139,6 +141,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             ui.label(suite.brief.engineering_question).classes("text-xs text-slate-600")
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         if rec is not None:
+                            ui.label("Whole suite").classes("text-xs font-semibold text-slate-700")
                             color_map = {"PASS": "positive", "FAIL": "negative", "INVALID": "negative"}
                             ui.badge(
                                 suite_status_label(rec.overall_status),
@@ -202,27 +205,36 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             rec = cur_slot.last_record
             cur_st = _get_state(cur_slot.slot_id)
             active_cid = cur_slot.active_case_id
-            selected_case = cur_st["case_filter"] == "selected" and active_cid is not None
+            active_sid = cur_slot.active_service_id
+            selected_service = cur_st["case_filter"] == "service" and active_sid is not None
+            selected_case = cur_st["case_filter"] != "all" and active_cid is not None
             brief = rec.frozen_brief or cur_slot.suite.brief
             case_names = {c.case_id: c.label for c in brief.cases}
             service_names = {svc.service_id: svc.label for svc in brief.services}
             plane_names = {plane.plane_id: plane.label for plane in brief.physical_planes}
+            condition_names = {(case.case_id, c.condition_id): c.label for case in brief.cases for c in case.conditions}
 
-            with ui.card().classes("w-full p-3"):
-                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-1"):
+            def _set_matrix_filter(key: str, value: str) -> None:
+                cur_st[key] = value
+                cur_st["returning_to_finding"] = False
+                suite_findings_panel.refresh()
+
+            with ui.card().classes("w-full p-3 suite-findings-grid"):
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-1 suite-matrix-controls"):
                     ui.label("Requirements & Obligations Matrix").classes(
                         "text-sm font-bold text-slate-800"
                     )
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         ui.select(
-                            options={"selected": f"Selected Case ({case_names.get(active_cid, active_cid) or 'all'})", "all": "All Cases"},
+                            options={
+                                "selected": "All services in selected case",
+                                "service": "Selected service",
+                                "all": "All Cases",
+                            },
                             value=cur_st["case_filter"],
                             label="Case Scope",
-                            on_change=lambda e: (
-                                cur_st.__setitem__("case_filter", str(e.value)),
-                                suite_findings_panel.refresh(),
-                            ),
-                        ).props("outlined dense").classes("w-48")
+                            on_change=lambda e: _set_matrix_filter("case_filter", str(e.value)),
+                        ).props("outlined dense").classes("w-full sm:w-60")
                         ui.select(
                             options={
                                 "governing": f"Governing ({len(rec.governing_rows)})",
@@ -232,19 +244,13 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             },
                             value=cur_st["role_filter"],
                             label="Role",
-                            on_change=lambda e: (
-                                cur_st.__setitem__("role_filter", str(e.value)),
-                                suite_findings_panel.refresh(),
-                            ),
+                            on_change=lambda e: _set_matrix_filter("role_filter", str(e.value)),
                         ).props("outlined dense").classes("w-44")
                         ui.select(
                             options={"all": "All Statuses", "issues": "Failed / Open / Provisional", "pass": "Passing Only"},
                             value=cur_st["status_filter"],
                             label="Status",
-                            on_change=lambda e: (
-                                cur_st.__setitem__("status_filter", str(e.value)),
-                                suite_findings_panel.refresh(),
-                            ),
+                            on_change=lambda e: _set_matrix_filter("status_filter", str(e.value)),
                         ).props("outlined dense").classes("w-44")
 
                 rf_val = cur_st["role_filter"]
@@ -293,12 +299,28 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         elif row.case_id in (active_cid, None):
                             case_rows.append(row)
                     raw_rows = case_rows
+                if selected_service:
+                    raw_rows = [row for row in raw_rows if row.service_id in (None, active_sid)]
+                scoped_rows = raw_rows
                 if cur_st["status_filter"] == "issues":
                     raw_rows = [r for r in raw_rows if r.status not in (ComplianceStatus.PASS, ComplianceStatus.NOT_APPLICABLE)]
                 elif cur_st["status_filter"] == "pass":
                     raw_rows = [r for r in raw_rows if r.status == ComplianceStatus.PASS]
 
                 sorted_rows = sorted(raw_rows, key=lambda r: (_SEVERITY_ORDER.get(r.status, 99), r.row_id))
+                scope = case_names.get(active_cid, active_cid) if selected_case else "Whole suite"
+                if selected_service:
+                    scope = f"{scope} / {service_names.get(active_sid, active_sid)} and shared findings"
+                ui.label(f"{len(sorted_rows)} findings shown · {scope}").classes("w-full text-xs text-slate-600")
+                retained_row = None
+                selected_id = cur_st.get("selected_row_id")
+                if cur_st["returning_to_finding"] and not any(r.row_id == selected_id for r in sorted_rows):
+                    retained_row = next((r for r in scoped_rows if r.row_id == selected_id), None)
+                    if retained_row is None:
+                        retained_row = next((r for r in (*rec.governing_rows, *rec.diagnostic_rows, *rec.exploratory_rows)
+                                             if r.row_id == selected_id), None)
+                    if retained_row is None:
+                        ui.label("The original finding is absent from this run.").classes("text-xs text-amber-800")
                 cols = [
                     {"name": "scope_label", "label": "Requirement", "field": "scope_label", "align": "left"},
                     {"name": "case_svc", "label": "Case / Service / Plane", "field": "case_svc", "align": "left"},
@@ -312,22 +334,17 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 for col in cols:
                     if col["name"] not in ("scope_label", "status", "details"):
                         col.update(classes="suite-findings-extra", headerClasses="suite-findings-extra")
+                    if col["name"] == "reason":
+                        col.update(classes="suite-findings-extra suite-finding-note", headerClasses="suite-findings-extra suite-finding-note")
                 rows_data = []
                 owner_labels = {**rec.instance_labels, **{item.resource_id: item.label for item in cur_slot.suite.resources}}
-                for r in sorted_rows:
-                    val_str = f"{r.value:.4g} {r.unit or ''}".strip() if r.value is not None else "n/a"
-                    if r.method == "chassis_power" and r.value is not None:
-                        vk = r.details.get("value_kind")
-                        if vk == "lower_subtotal_incomplete":
-                            val_str += " (lower subtotal)"
-                        elif vk == "nominal_estimate":
-                            val_str += " (nominal est.)"
-                    notes = [r.reason]
+                for r in [*sorted_rows, *([retained_row] if retained_row else [])]:
+                    notes = [note for note in (r.details.get("evaluated_scope_summary"), r.reason) if note]
                     notes.extend(f"{gap['status'].capitalize()} · {route_span_label(gap)}" for gap in r.details.get("routing_gaps", []))
                     if r.method == "chassis_power":
                         notes.extend(
                             f"{case_names.get(scope.case_id, scope.case_id)} / {scope.condition_id} · {subtotal}"
-                            for scope in scopes_by_requirement[r.parent_requirement_id]
+                            for scope in scopes_by_requirement.get(r.parent_requirement_id, ())
                             if (subtotal := nominal_power_subtotal_label(scope, owner_labels))
                             and scope.nominal_subtotal_w > scope.limit_w
                         )
@@ -337,21 +354,22 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             "scope_label": r.scope_label,
                             "case_svc": " / ".join(x for x in (
                                 case_names.get(r.case_id, r.case_id), service_names.get(r.service_id, r.service_id), plane_names.get(r.plane_id, r.plane_id)
-                            ) if x) or "—",
+                            ) if x) or ("Whole suite" if r.method in ("external_obligation", "chassis_power") else "Scope unavailable"),
                             "status": suite_status_label(r.status),
-                            "value": val_str,
+                            "value": finding_value_label(rec, r),
                             "limit": f"{r.limit:.4g} {r.unit or ''}".strip() if r.limit is not None else "n/a",
-                            "margin": f"{r.signed_margin:+.4g}" if r.signed_margin is not None else "n/a",
+                            "margin": f"{r.signed_margin:+.4g} {'W' if r.unit == 'W' else 'dB'}" if r.signed_margin is not None else "n/a",
                             "reason": " · ".join(notes),
                         }
                     )
                 tbl = ui.table(
-                    columns=cols, rows=rows_data, row_key="row_id",
+                    columns=cols, rows=rows_data[:len(sorted_rows)], row_key="row_id",
                     pagination={"rowsPerPage": 0},
-                ).props("dense flat bordered wrap-cells hide-bottom").classes("w-full min-w-0 suite-findings-table")
+                ).props("dense flat bordered wrap-cells hide-bottom data-suite-anchor=suite-findings-matrix").classes("w-full min-w-0 suite-findings-table")
                 tbl.add_slot("body-cell-details", """
                     <q-td :props="props">
                         <q-btn flat dense no-caps color="primary" label="Details"
+                            :data-suite-anchor="'suite-finding-row-' + props.row.row_id"
                             :aria-label="'Details for ' + props.row.scope_label"
                             @click.stop="$parent.$emit('findingDetails', props.row.row_id)" />
                     </q-td>
@@ -359,6 +377,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
 
                 def _choose_finding(row_id: str, *, move_focus: bool) -> None:
                     cur_st["selected_row_id"] = row_id
+                    cur_st["returning_to_finding"] = False
                     suite_findings_panel.refresh()
                     if move_focus:
                         ui.run_javascript("window.__coredeFocusSuite('suite-finding-inspector')")
@@ -374,7 +393,9 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
 
                 # Finding Details Inspector Card
                 sel_rid = cur_st.get("selected_row_id")
-                sel_row = next((r for r in sorted_rows if r.row_id == sel_rid), sorted_rows[0] if sorted_rows else None)
+                sel_row = retained_row or next((r for r in sorted_rows if r.row_id == sel_rid), None)
+                if sel_row is None and not cur_st["returning_to_finding"] and sorted_rows:
+                    sel_row = sorted_rows[0]
                 if sel_row is not None:
                     routing = rec.routing_by_service.get(sel_row.service_id)
                     routing_gaps = sel_row.details.get("routing_gaps", [])
@@ -403,11 +424,21 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             if control and object_id:
                                 route_anchor = route_control_anchor(control, object_id)
                                 break
-                    with ui.card().classes("w-full p-2.5 mt-2 bg-slate-50 border border-slate-200"):
+                    inspector_classes = "w-full min-w-0 p-2.5 bg-slate-50 border border-slate-200 suite-finding-inspector"
+                    if sel_rid == sel_row.row_id:
+                        inspector_classes += " suite-inspector-selected"
+                    with ui.card().classes(inspector_classes):
                         with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
                             ui.label(f"Finding Details: {sel_row.scope_label}").tooltip(sel_row.row_id).props(
                                 'data-suite-anchor=suite-finding-inspector tabindex=-1 role=heading aria-level=3'
                             ).classes("text-xs font-bold text-slate-900 focus-visible:outline focus-visible:outline-indigo-700")
+                            if retained_row:
+                                ui.label("Returned finding · outside the current matrix filters").classes("text-xs text-amber-900")
+                            table_anchor = "suite-findings-matrix" if retained_row else f"suite-finding-row-{sel_row.row_id}"
+                            ui.button(
+                                "Back to matrix row", icon="list",
+                                on_click=lambda: ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(table_anchor)})"),
+                            ).props("flat dense size=sm no-caps")
                             with ui.row().classes("gap-1.5 flex-wrap"):
                                 instances = {i.instance_id: i for i in cur_slot.suite.instances}
                                 if sel_row.method == "sampled_target" and sel_row.instance_id in instances:
@@ -455,6 +486,8 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                         on_click=lambda: ctx.on_focus_suite_object("brief", {
                                             "anchor": route_control_anchor("requirement", sel_row.parent_requirement_id),
                                             "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                            "finding_id": sel_row.row_id, "finding_label": sel_row.scope_label,
+                                            "baseline_record": rec,
                                         }),
                                     ).props("outline dense size=sm no-caps")
 
@@ -466,6 +499,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 "definition_id": definition_id, "instance_id": instance_id,
                                 "interface_id": interface_id or sel_row.interface_id,
                                 "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                "condition_id": sel_row.limiting_condition_id,
                                 "freq_hz": freq_hz, "temp_c": temp_c, "stage_id": stage_id,
                                 "sub_tab": sub_tab,
                                 "finding_id": sel_row.row_id, "finding_label": sel_row.scope_label,
@@ -477,7 +511,37 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         ui.label(
                             f"{context['status']} · Value {context['value']} · Limit {context['limit']} · Margin {context['margin']}"
                         ).classes("text-xs font-semibold")
+                        if evaluated_scope := sel_row.details.get("evaluated_scope_summary"):
+                            ui.label(evaluated_scope).classes("text-xs font-semibold text-slate-800")
                         ui.label(sel_row.reason).classes("text-xs text-slate-800")
+                        service = next((svc for svc in brief.services if svc.service_id == sel_row.service_id), None)
+                        if routing and service and not cur_slot.result_stale:
+                            plan_spans = []
+                            if sel_row.method == "instantaneous_window":
+                                plan_spans = routing.selected_spans
+                            elif sel_row.method == "static_handoff":
+                                plan_spans = [
+                                    {"instance_id": iid, "interface_id": ifid,
+                                     "f_lo_hz": seam.seam_freq_hz, "f_hi_hz": seam.seam_freq_hz}
+                                    for seam in rec.seam_summaries if seam.requirement_id == sel_row.parent_requirement_id
+                                    for iid, ifid in ((seam.from_instance_id, seam.from_interface_id),
+                                                     (seam.to_instance_id, seam.to_interface_id))
+                                ]
+                            if plan_spans and (issues := path_center_plan_issues(cur_slot.suite, service, plan_spans)):
+                                ui.label("Frequency-plan diagnostics at checked RF centers · base receiver state").classes(
+                                    "text-xs font-semibold text-amber-900"
+                                )
+                                for iid, ifid, center, message in issues:
+                                    inst = instances[iid]
+                                    ui.label(f"{suite_path_label(rec, iid, ifid)} · {frequency_mhz(center)} MHz RF · {message}").classes(
+                                        "text-xs text-amber-900"
+                                    )
+                                    ui.button(
+                                        f"Inspect frequency plan at {frequency_mhz(center)} MHz",
+                                        on_click=lambda d=inst.definition_id, i=iid, f=center, interface=ifid: _open_receiver(
+                                            d, i, f, None, None, interface_id=interface, sub_tab="freq_plan",
+                                        ),
+                                    ).props("flat dense size=sm no-caps")
                         refinement = ctx.suite_finding_returns.get(cur_slot.slot_id, {})
                         baseline = refinement.get("baseline_record")
                         if baseline is not None and refinement.get("finding_id") == sel_row.row_id:
@@ -517,6 +581,34 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 for seam in rec.seam_summaries:
                                     if seam.requirement_id == sel_row.parent_requirement_id:
                                         ui.label(f"{suite_seam_label(rec, seam.model_dump())} · {suite_status_label(seam.status)} · {seam.reason}").classes("text-xs")
+                                        if not cur_slot.result_stale:
+                                            anchor = crossover_control_anchor(seam.service_id, seam.model_dump())
+                                            ui.button(
+                                                f"Open {frequency_mhz(seam.seam_freq_hz)} MHz crossover control",
+                                                on_click=lambda anchor=anchor: ctx.on_focus_suite_object("system", {
+                                                    "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                                    "anchor": anchor, "finding_id": sel_row.row_id,
+                                                    "finding_label": sel_row.scope_label, "baseline_record": rec,
+                                                }),
+                                            ).props("flat dense no-caps size=sm")
+                                        if seam.check_kind == "window" and seam.status not in (ComplianceStatus.PASS, ComplianceStatus.NOT_APPLICABLE):
+                                            service = next((svc for svc in brief.services if svc.service_id == seam.service_id), None)
+                                            if service and service.window_spec:
+                                                with ui.expansion("Add evidence by side and condition").classes("w-full"):
+                                                    for cid in service.window_spec.required_condition_ids:
+                                                        condition = condition_names.get((sel_row.case_id, cid), cid)
+                                                        for side, iid, ifid in (
+                                                            ("From", seam.from_instance_id, seam.from_interface_id),
+                                                            ("To", seam.to_instance_id, seam.to_interface_id),
+                                                        ):
+                                                            task = WindowEvidenceTask(iid, ifid, cid, seam.seam_freq_hz, side)
+                                                            path = suite_path_label(rec, iid, ifid)
+                                                            ui.button(
+                                                                f"{side} · {condition} · {path}", icon="add",
+                                                                on_click=lambda task=task: open_evidence(sel_row, task),
+                                                            ).props("flat dense no-caps size=sm").props.update({
+                                                                "aria-label": f"Add window evidence at {frequency_mhz(seam.seam_freq_hz)} MHz · {side} · {condition} · {path}",
+                                                            })
                                         if seam.check_kind == "metric_step":
                                             unit = "dBm" if seam.metric == "MDS" else "dB"
                                             ui.label(
@@ -567,6 +659,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                     ).props("flat dense no-caps size=sm")
                         case = next((item for item in brief.cases if item.case_id == sel_row.case_id), None)
                         condition_names = {condition.condition_id: condition.label for condition in case.conditions} if case else {}
+                        window_basis = evidence_origin_label(rec, sel_row.evidence_refs)
                         for condition_id, coverage in window_conditions(sel_row).items():
                             ui.label(condition_names.get(condition_id, condition_id)).classes("text-xs font-semibold")
                             path_scopes = coverage.get("paths", [])
@@ -588,11 +681,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                         ui.label(f"{label} · " + ", ".join(
                                             window_interval_label(lo, hi) for lo, hi in intervals
                                         )).classes("text-xs ml-3")
+                        if window_conditions(sel_row) and window_basis:
+                            ui.label(f"Window evidence in this finding · {window_basis}").classes("text-xs font-medium")
                         ui.label(f"Basis / Qualification: {sel_row.qualification} | Method: {sel_row.method}").classes("text-[11px] text-slate-700")
                         if sel_row.details.get("required_scope_summary"):
                             ui.label(f"Required Scope: {sel_row.details['required_scope_summary']}").classes("text-[11px] text-slate-700")
-                        if sel_row.details.get("evaluated_scope_summary"):
-                            ui.label(f"Evaluated Scope: {sel_row.details['evaluated_scope_summary']}").classes("text-[11px] text-slate-700")
                         if sel_row.limiting_freq_hz is not None:
                             ui.label(
                                 f"Limiting Coordinate: {sel_row.limiting_freq_hz / 1e6:.6f} MHz"
@@ -603,7 +696,8 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             aggregate = next((row for row in rec.governing_rows if row.row_id == sel_row.row_id), None)
                             if selected_case and aggregate is not None:
                                 ui.label(f"Across required cases · {aggregate.status.value} · {aggregate.reason}").classes("text-xs text-slate-600")
-                            for scope in scopes_by_requirement[sel_row.parent_requirement_id]:
+                            scopes = scopes_by_requirement.get(sel_row.parent_requirement_id, ())
+                            for scope in scopes:
                                 ui.label(
                                     f"{case_names.get(scope.case_id, scope.case_id)} · {scope.condition_id} · {scope.status.value} · {scope.reason}"
                                 ).classes("text-xs text-slate-800")
@@ -616,7 +710,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 sel_row.status, sel_row.signed_margin,
                                 adverse_nominal_subtotal=any(
                                     scope.nominal_subtotal_w is not None and scope.nominal_subtotal_w > scope.limit_w
-                                    for scope in scopes_by_requirement[sel_row.parent_requirement_id]
+                                    for scope in scopes
                                 ),
                             )
                         else:
@@ -968,6 +1062,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                         "definition_id": instance.definition_id,
                                         "instance_id": point.instance_id, "interface_id": point.interface_id,
                                         "case_id": finding.case_id, "service_id": finding.service_id,
+                                        "condition_id": finding.limiting_condition_id,
                                         "freq_hz": point.freq_hz, "temp_c": point.temp_c,
                                         "finding_id": finding.row_id, "finding_label": finding.scope_label,
                                         "baseline_record": record,
@@ -1081,13 +1176,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
         slot = session.active_suite_slot
         if slot is not None:
             state = _get_state(slot.slot_id)
-            state.update(selected_row_id=row_id, status_filter="all")
-            if record := slot.last_record:
-                for role, rows in (("governing", record.governing_rows), ("diagnostic", record.diagnostic_rows), ("exploratory", record.exploratory_rows)):
-                    if any(row.row_id == row_id for row in rows):
-                        if state["role_filter"] != "all":
-                            state["role_filter"] = role
-                        break
+            state.update(selected_row_id=row_id, returning_to_finding=True)
             _refresh()
 
     ctx.on_select_suite_finding = select_finding

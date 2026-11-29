@@ -30,7 +30,7 @@ from corede.engine import (
     compute_budget,
     preview_routing_edit,
 )
-from corede.engine.suite_routing import classify_route_eligibility
+from corede.engine.suite_routing import classify_route_eligibility, resolve_service_routing
 from corede.render import (
     plot_empty_state,
     plot_suite_coverage_layers,
@@ -43,7 +43,7 @@ from corede.ui.form_parsing import (
     validate_freq_interval_mhz,
 )
 from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
-from corede.ui.suite_route_ui import describe_route_preview, frequency_mhz, route_control_anchor, route_span_label
+from corede.ui.suite_route_ui import crossover_control_anchor, describe_route_preview, frequency_mhz, route_control_anchor, route_span_label
 from corede.ui.toolbar import WorkbenchUIContext
 
 
@@ -807,17 +807,38 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.button("New Config", icon="settings", on_click=lambda: _open_config_dialog(None)).props("outline dense size=sm no-caps")
                     ui.button("Add Route / Allocation", icon="add_road", on_click=lambda: _open_alloc_dialog(None)).props("outline dense size=sm no-caps color=primary")
                     if active_svc is not None and len([a for a in suite.allocations if a.service_id == active_svc.service_id]) >= 2:
-                        def _open_crossover_dialog() -> None:
+                        def _open_crossover_dialog(seam: dict[str, Any] | None = None) -> None:
                             svc_allocs = {a.allocation_id: a for a in suite.allocations if a.service_id == active_svc.service_id}
-                            handoff = next((item for item in suite.handoffs if item.service_id == active_svc.service_id), None)
-                            lower, upper = (
-                                (svc_allocs[handoff.from_allocation_id], svc_allocs[handoff.to_allocation_id])
-                                if handoff else tuple(svc_allocs.values())[:2]
-                            )
+                            if seam is not None:
+                                assigned = next((a.config_id for a in suite.case_assignments if a.case_id == active_svc.case_id), None)
+                                config = next((c for c in suite.configurations if c.config_id == assigned), None)
+                                routes = resolve_service_routing(
+                                    active_svc, list(svc_allocs.values()), config,
+                                    {interface.interface_id: interface for interface in suite.interfaces},
+                                )
+                                resolved = next((
+                                    item for item in routes.seams
+                                    if item.seam_freq_hz == seam["seam_freq_hz"]
+                                    and item.from_interface_id == seam["from_interface_id"]
+                                    and item.to_interface_id == seam["to_interface_id"]
+                                ), None)
+                                if resolved is None:
+                                    ui.notify("This crossover no longer resolves at the recorded coordinate.", type="warning")
+                                    return
+                                lower = svc_allocs[resolved.from_allocation_id]
+                                upper = svc_allocs[resolved.to_allocation_id]
+                                seam_hz = resolved.seam_freq_hz
+                            else:
+                                handoff = next((item for item in suite.handoffs if item.service_id == active_svc.service_id), None)
+                                lower, upper = (
+                                    (svc_allocs[handoff.from_allocation_id], svc_allocs[handoff.to_allocation_id])
+                                    if handoff else tuple(svc_allocs.values())[:2]
+                                )
+                                seam_hz = handoff.seam_freq_hz if handoff else lower.eligible_intervals_hz[-1].f_max_hz
                             box: dict[str, Any] = {
                                 "from_id": lower.allocation_id,
                                 "to_id": upper.allocation_id,
-                                "seam_mhz": (handoff.seam_freq_hz if handoff else lower.eligible_intervals_hz[-1].f_max_hz) / 1e6,
+                                "seam_mhz": seam_hz / 1e6,
                                 "from_pri": lower.priority,
                                 "to_pri": upper.priority,
                             }
@@ -899,6 +920,15 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             dlg.open()
 
                         ui.button("Move Crossover (Joint Edit)", icon="alt_route", on_click=_open_crossover_dialog).props("unelevated color=indigo dense size=sm no-caps")
+                        rec = s_slot.last_record
+                        route = rec.routing_by_service.get(active_svc.service_id) if rec and not s_slot.result_stale else None
+                        for seam in route.seams if route else ():
+                            ui.button(
+                                f"Edit {frequency_mhz(seam['seam_freq_hz'])} MHz crossover", icon="edit",
+                                on_click=lambda seam=seam: _open_crossover_dialog(seam),
+                            ).props("flat dense size=sm no-caps").props.update({
+                                "data-suite-anchor": crossover_control_anchor(active_svc.service_id, seam),
+                            })
 
             # Active Case Configuration Assignment & Modes (never fall back to configurations[0]!)
             if active_case_id:
@@ -935,9 +965,10 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             f"Case '{active_case_id}' has no assigned configuration — select or create one."
                         ).classes("text-xs text-amber-900 font-medium")
                     else:
-                        shared_cases = [x.case_id for x in suite.case_assignments if x.config_id == cfg.config_id]
+                        shared_case_ids = {x.case_id for x in suite.case_assignments if x.config_id == cfg.config_id}
+                        shared_cases = [case.label for case in suite.brief.cases if case.case_id in shared_case_ids]
                         ui.button("Edit Config", icon="edit", on_click=lambda c_obj=cfg: _open_config_dialog(c_obj)).props("flat dense size=sm no-caps")
-                        ui.label(f"(used by: {', '.join(shared_cases)})").classes("text-[11px] text-slate-500")
+                        ui.label(f"Configuration used by {', '.join(shared_cases)}").classes("text-[11px] text-slate-700")
 
                 if cfg is not None:
                     def _declare(key: str, object_id: str, value: str) -> None:

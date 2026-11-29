@@ -60,7 +60,8 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None:
             ui.label("Open or select a receiver to inspect its Frequency Plan.").classes("text-sm text-slate-500 p-4")
             return
-        chain = sl.last_resolved_chain or sl.doc.chain
+        # A reused member slot can still hold the previous receiver's resolved chain.
+        chain = sl.doc.chain if sl.result_stale else (sl.last_resolved_chain or sl.doc.chain)
         _, ev_grid = resolve_evaluation_grid(chain, sl.doc.scenario)
         rf_freqs = np.asarray(ev_grid, dtype=float)
         rf_min_mhz = float(np.min(rf_freqs)) / 1e6
@@ -291,7 +292,7 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 for st_obj in sl.doc.agc_states:
                     att_s = ", ".join(f"{k}={v:g} dB" for k, v in st_obj.dsa_attenuations_db.items()) or "none"
                     byp_s = ", ".join(st_obj.bypassed_stage_ids) or "none"
-                    ui.label(f"{st_obj.label or st_obj.state_id} ({st_obj.state_id}): DSAs=[{att_s}] · Bypassed=[{byp_s}]").classes("text-xs text-slate-700")
+                    ui.label(f"{st_obj.name} · Attenuation {att_s} · Bypassed {byp_s}").classes("text-xs text-slate-700")
 
     _panel()
 

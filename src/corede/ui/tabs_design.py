@@ -29,7 +29,7 @@ from corede.render import (
     plot_level_ladder,
     plot_sfdr_waterfall,
 )
-from corede.render.suite_presentation import frequency_mhz, noise_source_diagnostic_lines, suite_path_label
+from corede.render.suite_presentation import frequency_mhz, noise_source_diagnostic_lines, suite_path_label, suite_status_label
 from corede.ui.stage_editor import (
     open_add_stage_dialog,
     render_adc_drawer_actions,
@@ -80,6 +80,13 @@ STAGE_TABLE_GROUPS: dict[str, list[str]] = {
     "Bottleneck %": ["nf_contrib", "t_sys_contrib", "iip3_contrib"],
     "Cumulative & DC": ["cum_gt", "cum_nf", "cum_iip3", "dc_power"],
 }
+
+_ACTIVATE_STAGE_ON_KEY = """event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (!event.repeat) event.currentTarget.click();
+    }
+}"""
 
 
 def _stage_border_classes(stage: RFNode, row: StageTableRow | None, k_min: float | None = None) -> str:
@@ -159,7 +166,8 @@ def build_design_workspace(
                         if st_val == ComplianceStatus.PASS
                         else ("negative" if st_val in (ComplianceStatus.FAIL, ComplianceStatus.INVALID) else "warning")
                     )
-                    ui.badge(f"Governing: {st_val.value}", color=col).props("dense")
+                    label = f"Previous run: {suite_status_label(st_val)}" if sl.result_stale else f"Governing: {suite_status_label(st_val)}"
+                    ui.badge(label, color=col).props("dense").tooltip(st_val.value)
                     ui.badge(f"Eval {sl.last_record.full_short_id}", color="blue-grey").props("outline dense")
                 ui.badge(f"Rev {sl.doc.content_revision[:8]}", color="slate").props("outline dense")
                 if sl.suite_drill_context and sl.suite_drill_context.get("target_freq_hz") is not None:
@@ -190,6 +198,28 @@ def build_design_workspace(
                 ui.button("Sign-Off & Report", icon="verified", on_click=lambda: ctx.on_switch_workspace("signoff")).props(
                     "flat dense size=sm no-caps color=deep-purple"
                 )
+        record = sl.last_record
+        if record and not sl.result_stale and record.overall_status in (
+            ComplianceStatus.PROVISIONAL_ESTIMATED, ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
+            ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE, ComplianceStatus.UNEVALUATED,
+            ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH,
+        ):
+            title = "Why provisional?" if record.overall_status.value.startswith("PROVISIONAL") else "Why open?"
+            with ui.expansion(title, icon="help_outline").classes("w-full bg-slate-50 border border-slate-200 rounded"):
+                open_rows = [row for row in record.target_rows if row.status not in (ComplianceStatus.PASS, ComplianceStatus.NOT_APPLICABLE)]
+                if not open_rows:
+                    ui.label("No enabled governing target has a result. Review targets in Sign-Off.").classes("text-xs")
+                stage_names = {stage.id: stage.name or stage.id for stage in sl.doc.chain.stages}
+                for row in open_rows:
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                        ui.label(f"{row.metric} · {suite_status_label(row.status)}").classes("text-xs font-semibold")
+                        ui.label(row.note or row.evidence_status).classes("text-xs text-slate-700")
+                        for sid in row.affected_stages:
+                            if sid in stage_names:
+                                ui.button(
+                                    f"Evidence for {stage_names[sid]}", on_click=lambda sid=sid: ctx.on_select_stage(sid, True),
+                                ).props("flat dense size=sm no-caps")
+                ui.button("Review governing targets and audits", on_click=lambda: ctx.on_switch_workspace("signoff")).props("flat dense size=sm no-caps")
 
     @ui.refreshable
     def kpi_strip() -> None:
@@ -358,9 +388,11 @@ def build_design_workspace(
                     .classes(
                         f"min-w-[112px] max-w-[140px] p-1.5 cursor-pointer border border-slate-300 bg-slate-50 gap-0 shadow-none {sel_ant}"
                     )
-                    .props('data-stage-id="__ant__" tabindex="0"')
+                    .props('data-stage-id="__ant__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__ant__", True))
-                ):
+                    .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
+                ) as card:
+                    card.props["aria-label"] = f"Edit antenna {ant.name or ant.id}"
                     ui.label("ANTENNA").classes("text-[9px] font-bold text-slate-500")
                     ui.label(ant.name or ant.id).classes("text-xs font-bold text-slate-900 truncate")
                     ui.label(f"VSWR {ant.vswr:.2f} | {ant.t_ant_mode}").classes("text-[10px] text-slate-600")
@@ -378,9 +410,11 @@ def build_design_workspace(
                 with (
                     ui.card()
                     .classes(f"min-w-[126px] max-w-[162px] p-1.5 cursor-pointer gap-0 shadow-none {border_cls} {sel_ring}")
-                    .props(f'data-stage-id="{st.id}" tabindex="0"')
+                    .props(f'data-stage-id="{st.id}" tabindex="0" role="button"')
                     .on("click", lambda sid=st.id: ctx.on_select_stage(sid, True))
-                ):
+                    .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
+                ) as card:
+                    card.props["aria-label"] = f"Edit stage {st.name or st.id}"
                     with ui.row().classes("w-full items-center justify-between gap-1"):
                         ui.label(st.id).classes("text-[10px] font-bold text-slate-600 truncate")
                         ui.badge(st.kind, color="blue-grey").props("outline dense")
@@ -398,9 +432,11 @@ def build_design_workspace(
                     .classes(
                         f"min-w-[128px] max-w-[165px] p-1.5 cursor-pointer gap-0 shadow-none border-2 border-purple-500 bg-purple-50/40 {sel_ring}"
                     )
-                    .props('data-stage-id="__adc__" tabindex="0"')
+                    .props('data-stage-id="__adc__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__adc__", True))
-                ):
+                    .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
+                ) as card:
+                    card.props["aria-label"] = f"Edit ADC {adc.name or adc.id}"
                     ui.label("ADC ENDPOINT").classes("text-[9px] font-bold text-purple-800")
                     ui.label(adc.name or adc.id).classes("text-xs font-bold text-slate-900 truncate")
                     ui.label(f"fs={adc.fs_hz/1e9:.2g}G | NSD={adc.nsd_dbfs_hz:.0f}").classes("text-[10px] text-slate-700")
@@ -788,6 +824,8 @@ def build_design_workspace(
         draft_scalars: dict[str, Any] = {}
         draft_clear: set[str] = set()
         draft_meta: dict[str, Any] = {"source": None, "note": ""}
+        mixer_controls: dict[str, str] = {}
+        mixer_frequencies = {"lo_freq_hz": "fixed_lo", "if_freq_hz": "tuned_if"}
 
         _NULLABLE_RATINGS = frozenset({"iip3_dbm", "iip2_dbm", "p1db_dbm", "p_max_cw_dbm"})
         _CONSUMED_FIELDS = frozenset(
@@ -846,8 +884,6 @@ def build_design_workspace(
                     continue
                 if fn == "gain_delta_db" and not stage.is_sparam_backed:
                     continue
-                if isinstance(stage, Mixer) and stage.lo_mode == "tuned_if" and fn == "lo_freq_hz":
-                    continue
                 if hasattr(stage, fn):
                     visible_fields.append(fn)
 
@@ -871,39 +907,23 @@ def build_design_workspace(
                         ).props("outlined dense").classes("w-full")
                         del name_in, pn_in
                     if has_mixer_selects and isinstance(stage, Mixer):
-                        ui.select(
+                        lo_mode_select = ui.select(
                             options={"fixed_lo": "fixed_lo (Spot/Instantaneous Dwell)", "tuned_if": "tuned_if (Swept-LO Constant IF)"},
                             value=stage.lo_mode,
                             label="Mixer LO Mode",
-                            on_change=lambda e: (
-                                session.update_stage_fields(
-                                    sl.slot_id,
-                                    stage.id,
-                                    {
-                                        "lo_mode": str(e.value),
-                                        "if_freq_hz": (stage.if_freq_hz or 1.5e9) if str(e.value) == "tuned_if" else None,
-                                    },
-                                ),
-                                ctx.on_slot_mutated(sl.slot_id),
-                            ),
+                            on_change=lambda e: mixer_controls.__setitem__("lo_mode", str(e.value)),
                         ).props("outlined dense").classes("w-full")
                         ui.select(
                             options={"low": "Low-Side LO", "high": "High-Side LO"},
                             value=stage.lo_side,
                             label="LO Side",
-                            on_change=lambda e: (
-                                session.update_stage_fields(sl.slot_id, stage.id, {"lo_side": str(e.value)}),
-                                ctx.on_slot_mutated(sl.slot_id),
-                            ),
+                            on_change=lambda e: mixer_controls.__setitem__("lo_side", str(e.value)),
                         ).props("outlined dense").classes("w-full")
                         ui.select(
                             options={"diff": "Difference (|f_RF - f_LO|)", "sum": "Sum (f_RF + f_LO)"},
                             value=stage.mixing_mode,
                             label="Mixing Mode",
-                            on_change=lambda e: (
-                                session.update_stage_fields(sl.slot_id, stage.id, {"mixing_mode": str(e.value)}),
-                                ctx.on_slot_mutated(sl.slot_id),
-                            ),
+                            on_change=lambda e: mixer_controls.__setitem__("mixing_mode", str(e.value)),
                         ).props("outlined dense").classes("w-full")
 
                     for fn in visible_fields:
@@ -915,7 +935,7 @@ def build_design_workspace(
                         if cur_v is None and fn == "gain_delta_db" and stage.is_sparam_backed:
                             cur_v = 0.0
                         badge_txt, badge_col = _prov_badge_for(fn, cur_v)
-                        with ui.row().classes("w-full items-center justify-between gap-1"):
+                        with ui.row().classes("w-full items-center justify-between gap-1") as field_header:
                             with ui.row().classes("items-center gap-1"):
                                 ui.label(lbl).classes("text-[11px] font-semibold text-slate-800")
                                 ui.badge(badge_txt, color=badge_col).props("outline dense")
@@ -939,8 +959,15 @@ def build_design_workspace(
                             on_change=lambda e, f=fn: (
                                 draft_scalars.__setitem__(f, int(round(float(e.value))) if f == "order" else float(e.value)),
                                 draft_clear.discard(f),
-                            ) if e.value is not None else draft_scalars.pop(f, None),
+                            ) if e.value is not None else (
+                                draft_scalars.__setitem__(f, None) if f in mixer_frequencies else draft_scalars.pop(f, None)
+                            ),
                         ).props("outlined dense").classes("w-full")
+                        if isinstance(stage, Mixer) and fn in mixer_frequencies:
+                            mode = mixer_frequencies[fn]
+                            field_header.bind_visibility_from(lo_mode_select, "value", lambda value, m=mode: value == m)
+                            num.bind_visibility_from(lo_mode_select, "value", lambda value, m=mode: value == m)
+                            num.props["aria-label"] = lbl
                         if cur_v is None:
                             num.props('placeholder="Unknown — enter value to set"')
 
@@ -965,7 +992,8 @@ def build_design_workspace(
                 try:
                     scalar_changes = {
                         field: value for field, value in draft_scalars.items()
-                        if not field.startswith("__") and field != "z0_ohm" and value != getattr(stage, field)
+                        if not field.startswith("__") and field not in ("z0_ohm", *mixer_frequencies)
+                        and value != getattr(stage, field)
                     }
                     requires_provenance = any(
                         (group := _FIELD_TO_PROV_GROUP.get(field)) is not None
@@ -975,26 +1003,23 @@ def build_design_workspace(
                     if requires_provenance and draft_meta["source"] is None:
                         ui.notify("Choose Edit Provenance for your changed ratings before applying.", type="warning")
                         return
-                    id_updates: dict[str, Any] = {}
-                    if "__name" in draft_scalars:
-                        id_updates["name"] = draft_scalars.pop("__name")
-                    if "__part_number" in draft_scalars:
-                        id_updates["part_number"] = draft_scalars.pop("__part_number")
-                    non_scalar_keys = [k for k in draft_scalars if k in ("z0_ohm",)]
-                    for k in non_scalar_keys:
-                        id_updates[k] = draft_scalars.pop(k)
-                    if id_updates:
-                        session.update_stage_fields(sl.slot_id, stage.id, id_updates)
-                    if scalar_changes or draft_clear:
-                        src_lit = cast(Literal["datasheet", "estimated", "evb_measured", "unknown"], draft_meta["source"] or "unknown")
-                        session.update_stage_scalar_datasheet(
-                            sl.slot_id,
-                            stage.id,
-                            scalar_changes,
-                            clear_fields=sorted(draft_clear),
-                            source=src_lit,
-                            note=draft_meta["note"] or None,
-                        )
+                    updates: dict[str, Any] = dict(mixer_controls)
+                    for draft_key, field in (("__name", "name"), ("__part_number", "part_number"), ("z0_ohm", "z0_ohm")):
+                        if draft_key in draft_scalars:
+                            updates[field] = draft_scalars[draft_key]
+                    if isinstance(stage, Mixer):
+                        mode = mixer_controls.get("lo_mode", stage.lo_mode)
+                        field = "if_freq_hz" if mode == "tuned_if" else "lo_freq_hz"
+                        if field in draft_scalars:
+                            updates[field] = draft_scalars[field]
+                    updates = {field: value for field, value in updates.items() if value != getattr(stage, field)}
+                    if not (updates or scalar_changes or draft_clear):
+                        return
+                    src_lit = cast(Literal["datasheet", "estimated", "evb_measured", "unknown"], draft_meta["source"] or "unknown")
+                    session.update_stage_fields(
+                        sl.slot_id, stage.id, updates, scalar_updates=scalar_changes,
+                        clear_fields=sorted(draft_clear), source=src_lit, note=draft_meta["note"] or None,
+                    )
                     draft_scalars.clear()
                     draft_clear.clear()
                     ctx.on_slot_mutated(sl.slot_id)
@@ -1276,7 +1301,8 @@ def build_design_workspace(
             budget_summary_panel.refresh()
             caches = session.ensure_domain(sl.slot_id, "budget")
             if freq_plot is not None:
-                freq_plot.update_figure(plot_frequency_response(sl.last_cascade, budget=caches.budget))
+                active_band = caches.budget.bands.get("active") if caches.budget is not None else None
+                freq_plot.update_figure(plot_frequency_response(sl.last_cascade, budget_band=active_band))
             if sfdr_plot is not None:
                 sfdr_plot.update_figure(plot_sfdr_waterfall(sl.last_cascade, spec=sl.doc.requirements.spec))
 

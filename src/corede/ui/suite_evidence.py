@@ -8,6 +8,7 @@ incomplete drafts may be saved for repair but never govern until completed with 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 import uuid
 
@@ -39,6 +40,15 @@ _ORIGIN_OPTIONS: dict[str, str] = {
 }
 
 
+@dataclass(frozen=True)
+class WindowEvidenceTask:
+    instance_id: str
+    interface_id: str
+    condition_id: str
+    center_hz: float
+    side: str
+
+
 def _resolve_edit_basis(
     existing: Any | None,
     *,
@@ -68,12 +78,16 @@ def build_suite_evidence_panel(
     ctx: WorkbenchUIContext,
     *,
     on_mutated: Callable[[str], None],
-) -> tuple[Callable[[], None], Callable[[SuiteComplianceRow], None]]:
+) -> tuple[Callable[[], None], Callable[[SuiteComplianceRow, WindowEvidenceTask | None], None]]:
     """Build evidence editors with direct entry points for findings."""
     session = ctx.session
     editors: dict[str, Callable[[SuiteComplianceRow], None]] = {}
+    scoped_window_editor: Callable[[SuiteComplianceRow, WindowEvidenceTask], None] | None = None
 
-    def open_for_finding(row: SuiteComplianceRow) -> None:
+    def open_for_finding(row: SuiteComplianceRow, task: WindowEvidenceTask | None = None) -> None:
+        if task is not None and scoped_window_editor is not None:
+            scoped_window_editor(row, task)
+            return
         editor = editors.get(row.method)
         if editor:
             editor(row)
@@ -81,7 +95,9 @@ def build_suite_evidence_panel(
 
     @ui.refreshable
     def _panel() -> None:
+        nonlocal scoped_window_editor
         editors.clear()
+        scoped_window_editor = None
         s_slot = session.active_suite_slot
         if s_slot is None:
             return
@@ -689,6 +705,7 @@ def build_suite_evidence_panel(
         # ------------------------------------------------------------------
         def _open_window_dialog(
             existing: WindowObservation | None = None, *, finding: SuiteComplianceRow | None = None,
+            task: WindowEvidenceTask | None = None,
         ) -> None:
             service = next((svc for svc in suite.brief.services if finding and svc.service_id == finding.service_id), None)
             window = service.window_spec if service else None
@@ -713,6 +730,11 @@ def build_suite_evidence_panel(
                 )), None)
                 if seam:
                     selected_path = {"instance_id": seam.from_instance_id, "interface_id": seam.from_interface_id}
+            if task is not None:
+                selected_path = {"instance_id": task.instance_id, "interface_id": task.interface_id}
+                if task.interface_id not in connected_interfaces(task.instance_id) or window is None:
+                    ui.notify("This finding's path or window scope changed. Re-evaluate before adding scoped evidence.", type="warning")
+                    return
             selected_path = selected_path or (spans[0] if spans else {})
             instance_id = existing.instance_id if existing else selected_path.get("instance_id", inst_ids[0] if inst_ids else "")
             paths = connected_interfaces(instance_id)
@@ -743,9 +765,9 @@ def build_suite_evidence_panel(
                 "config_id": existing.config_id if existing else assigned.get(case_id) or (cfg_ids[0] if cfg_ids else ""),
                 "plane_id": existing.plane_id if existing else (service.required_plane_id if service else (plane_ids[0] if plane_ids else "")),
                 "case_id": (existing.case_id or "") if existing else case_id,
-                "condition_ids": list(existing.condition_ids) if existing else (list(window.required_condition_ids) if window else []),
+                "condition_ids": list(existing.condition_ids) if existing else ([task.condition_id] if task else list(window.required_condition_ids) if window else []),
                 "criterion": existing.criterion if existing else (window.acceptance_criterion if window else ""),
-                "support_mode": existing.support_mode if existing else "usable_rf_intervals",
+                "support_mode": existing.support_mode if existing else "verified_centers" if task else "usable_rf_intervals",
                 "f_lo_mhz": (existing.intervals_hz[0].f_min_hz / 1e6) if existing and existing.intervals_hz else None,
                 "f_hi_mhz": (existing.intervals_hz[0].f_max_hz / 1e6) if existing and existing.intervals_hz else None,
                 "extra_ivs": format_mhz_intervals(existing.intervals_hz[1:]) if existing else "",
@@ -773,6 +795,12 @@ def build_suite_evidence_panel(
                         ui.label("Affected centers · " + ", ".join(
                             window_interval_label(lo, hi) for lo, hi in sorted(set(pending))
                         )).classes("text-xs")
+                if task:
+                    condition = next((c.label for c in cases[case_id].conditions if c.condition_id == task.condition_id), task.condition_id) if case_id in cases else task.condition_id
+                    ui.label(
+                        f"{frequency_mhz(task.center_hz)} MHz crossover · {task.side} side · {condition}"
+                    ).classes("text-xs font-semibold text-indigo-900")
+                    ui.label("Enter the centers or ranges actually verified. The required center is a measurement prompt.").classes("text-xs text-slate-600")
                 ui.label(
                     "New observations start unasserted. Governing admission requires criterion, interval, window width, condition(s), origin, and citation."
                 ).classes("text-[11px] text-slate-600 mb-2")
@@ -1014,6 +1042,7 @@ def build_suite_evidence_panel(
 
         editors["instantaneous_window"] = lambda row: _open_window_dialog(finding=row)
         editors["static_handoff"] = editors["instantaneous_window"]
+        scoped_window_editor = lambda row, task: _open_window_dialog(finding=row, task=task)
 
         with ui.card().props("data-suite-anchor=suite-window-evidence").classes("w-full p-3 mb-2 scroll-mt-16"):
             with ui.row().classes("w-full items-center justify-between mb-1"):

@@ -1813,9 +1813,18 @@ class WorkbenchSession:
         slot_id: str,
         stage_id: str,
         updates: Mapping[str, Any],
+        *,
+        scalar_updates: Mapping[str, float] | None = None,
+        clear_fields: Sequence[str] = (),
+        source: Literal["datasheet", "estimated", "evb_measured", "unknown"] = "unknown",
+        note: str | None = None,
     ) -> OpenDesignSlot:
-        """Update non-scalar / structural stage fields (e.g. Mixer.lo_mode, SwitchedBank.branches)."""
+        """Validate and commit stage fields and optional rating changes in one revision."""
         def _upd(doc: DesignDocument) -> DesignDocument:
+            if scalar_updates or clear_fields:
+                doc = apply_scalar_datasheet_update(
+                    doc, stage_id, scalar_updates or {}, clear_fields=clear_fields, source=source, note=note,
+                )
             st = next((s for s in doc.chain.stages if s.id == stage_id), None)
             if st is None:
                 raise KeyError(f"Unknown stage_id '{stage_id}'.")
@@ -2926,6 +2935,9 @@ class WorkbenchSession:
     def current_suite_input_key(self, slot: OpenSuiteSlot) -> str:
         return compute_authoring_checkpoint(slot.suite)
 
+    def find_open_workspace_suite(self, relative_path: str) -> OpenSuiteSlot | None:
+        return next((slot for slot in self.suite_slots.values() if slot.workspace_rel_path == relative_path), None)
+
     def open_suite(
         self,
         suite: SystemSuite,
@@ -3073,6 +3085,7 @@ class WorkbenchSession:
                     sl, sl.drilled_definition_id,
                     instance_id=previous.get("selected_instance_id") if same_scope else None,
                     interface_id=previous.get("selected_interface_id") if same_scope else None,
+                    condition_id=previous.get("condition_id") if same_scope else None,
                     target_freq_hz=previous.get("target_freq_hz") if same_scope else None,
                     target_temp_c=previous.get("target_temp_c") if same_scope else None,
                 )
@@ -3259,6 +3272,7 @@ class WorkbenchSession:
         service_id: str | None = None,
         instance_id: str | None = None,
         interface_id: str | None = None,
+        condition_id: str | None = None,
         target_freq_hz: float | None = None,
         target_temp_c: float | None = None,
     ) -> dict[str, Any]:
@@ -3306,6 +3320,7 @@ class WorkbenchSession:
             for k, v in s_slot.last_record.effective_member_inputs.items():
                 if any(k.endswith(f":{iid}") for iid in inst_ids):
                     eff_conds.append(v)
+        condition = next((item for item in active_case.conditions if item.condition_id == condition_id), None) if active_case else None
         return {
             "suite_name": suite.name,
             "suite_run_id": s_slot.last_record.suite_run_id if s_slot.last_record is not None else None,
@@ -3321,6 +3336,8 @@ class WorkbenchSession:
             "case_role": active_case.role if active_case else None,
             "service_id": active_svc.service_id if active_svc else None,
             "service_label": active_svc.label if active_svc else None,
+            "condition_id": condition_id,
+            "condition_label": condition.label if condition else condition_id,
             "temp_corners_c": list(active_case.sampled_temp_corners_c) if active_case else [],
             "required_plane_id": req_plane_id,
             "required_plane_label": plane_labels.get(req_plane_id, req_plane_id),
@@ -3355,6 +3372,7 @@ class WorkbenchSession:
         instance_id: str | None = None,
         interface_id: str | None = None,
         stage_id: str | None = None,
+        condition_id: str | None = None,
         target_freq_hz: float | None = None,
         target_temp_c: float | None = None,
         evaluate: bool = False,
@@ -3375,6 +3393,7 @@ class WorkbenchSession:
             service_id=service_id,
             instance_id=instance_id,
             interface_id=interface_id,
+            condition_id=condition_id,
             target_freq_hz=target_freq_hz,
             target_temp_c=target_temp_c,
         )
@@ -3989,15 +4008,17 @@ class WorkbenchSession:
                 rows.append(cleaned)
         return rows
 
+    def suite_save_filename(self, slot_id: str) -> str:
+        slot = self.suite_slots[slot_id]
+        fname = slot.source_filename or _safe_suite_filename(slot.suite.name)
+        return fname if fname.endswith(".corede-suite.json") else _safe_suite_filename(Path(fname).stem)
+
     def prepare_suite_save(self, slot_id: str) -> tuple[str, str, str]:
         """Prepare serialized JSON, filename, and exact authoring checkpoint for atomic save."""
         sl = self.suite_slots[slot_id]
         raw_json = serialize_system_suite(sl.suite)
         prepared_checkpoint = compute_authoring_checkpoint(sl.suite)
-        fname = sl.source_filename or _safe_suite_filename(sl.suite.name)
-        if not fname.endswith(".corede-suite.json"):
-            fname = _safe_suite_filename(Path(fname).stem)
-        return raw_json, fname, prepared_checkpoint
+        return raw_json, self.suite_save_filename(slot_id), prepared_checkpoint
 
     def mark_suite_saved(
         self,
@@ -4040,12 +4061,15 @@ class WorkbenchSession:
         *,
         rel_path: str | None = None,
         writer_fn: Any = None,
+        replace_existing: bool = True,
     ) -> Path:
         """Capture prepared snapshot and persist via request-ordered serialized atomic write."""
         sl = self.suite_slots[slot_id]
         raw_json, fname, prepared_checkpoint = self.prepare_suite_save(slot_id)
         target_rel = rel_path or sl.workspace_rel_path or fname
-        written = await ws_io.atomic_write_text_serialized(target_rel, raw_json, writer_fn=writer_fn)
+        written = await ws_io.atomic_write_text_serialized(
+            target_rel, raw_json, writer_fn=writer_fn, replace_existing=replace_existing,
+        )
         if slot_id in self.suite_slots:
             self.mark_suite_saved(
                 slot_id,
@@ -4079,14 +4103,19 @@ class WorkbenchSession:
         *,
         rel_path: str | None = None,
     ) -> tuple[str, bool, bool]:
-        """Return (target_rel_path, target_exists, is_unlinked_upload_collision)."""
+        """Return the canonical relative path, existence, and whether replacement needs approval."""
         sl = self.suite_slots[slot_id]
-        _, fname, _ = self.prepare_suite_save(slot_id)
-        target_rel = rel_path or sl.workspace_rel_path or fname
+        target_rel = rel_path or sl.workspace_rel_path or self.suite_save_filename(slot_id)
         resolved = ws_io.resolve_safe_path(target_rel)
+        if resolved.is_dir():
+            raise ValueError("Choose a file name, not a directory.")
+        relative_path = resolved.relative_to(ws_io.root).as_posix()
+        other = self.find_open_workspace_suite(relative_path)
+        if other is not None and other.slot_id != slot_id:
+            raise ValueError(f"'{relative_path}' is open in another suite editor. Choose a different filename.")
         exists = resolved.exists()
-        is_unlinked_collision = rel_path is None and sl.workspace_rel_path is None and exists
-        return target_rel, exists, is_unlinked_collision
+        linked = ws_io.resolve_safe_path(sl.workspace_rel_path) if sl.workspace_rel_path else None
+        return relative_path, exists, exists and resolved != linked
 
     def export_suite_member_copy(self, suite_slot_id: str, definition_id: str) -> tuple[str, str]:
         """Serialize an embedded ReceiverDefinition as a standalone .corede.json copy."""
@@ -4302,6 +4331,9 @@ class WorkbenchSession:
             return {"kind": "suite_replay", "entry": entry}
 
         if kind == "suite":
+            if ws_rel_path and (existing := self.find_open_workspace_suite(ws_rel_path)) is not None:
+                self.switch_suite_slot(existing.slot_id)
+                return {"kind": "suite", "slot": existing, "already_open": True}
             sl = self.open_suite(
                 prepared["suite"],
                 saved_checkpoint=prepared["saved_checkpoint"],
@@ -4949,6 +4981,7 @@ class WorkbenchSession:
         brief_from: Literal["a", "b"] = "a",
         slot_a_id: str | None = None,
         slot_b_id: str | None = None,
+        activate: bool = True,
     ) -> ImportedSuiteComparisonEntry:
         """Compare two SystemSuite candidates against a frozen brief and store the captured result."""
         cmp_rec = compare_suites(suite_a, suite_b, brief_from=brief_from)
@@ -4965,7 +4998,8 @@ class WorkbenchSession:
             inspection_only=False,
         )
         self.suite_comparisons[entry_id] = entry
-        self.active_suite_comparison_id = entry_id
+        if activate:
+            self.active_suite_comparison_id = entry_id
         return entry
 
     def record_suite_comparison_decision(
@@ -4999,19 +5033,21 @@ class WorkbenchSession:
         a_changed = False
         b_changed = False
         summary: list[str] = []
-        if entry.source_slot_a_id and entry.source_slot_a_id in self.suite_slots:
+        if entry.source_slot_a_id in self.suite_slots and entry.snapshot_a is not None:
             cur_cp_a = compute_authoring_checkpoint(self.suite_slots[entry.source_slot_a_id].suite)
-            if cur_cp_a != entry.comparison.record_a.authoring_checkpoint:
+            captured_a = compute_authoring_checkpoint(entry.snapshot_a)
+            if cur_cp_a != captured_a:
                 a_changed = True
                 summary.append(
-                    f"Candidate A modified since capture ({entry.comparison.record_a.authoring_checkpoint[:8]} -> {cur_cp_a[:8]})."
+                    f"Candidate A modified since capture ({captured_a[:8]} -> {cur_cp_a[:8]})."
                 )
-        if entry.source_slot_b_id and entry.source_slot_b_id in self.suite_slots:
+        if entry.source_slot_b_id in self.suite_slots and entry.snapshot_b is not None:
             cur_cp_b = compute_authoring_checkpoint(self.suite_slots[entry.source_slot_b_id].suite)
-            if cur_cp_b != entry.comparison.record_b.authoring_checkpoint:
+            captured_b = compute_authoring_checkpoint(entry.snapshot_b)
+            if cur_cp_b != captured_b:
                 b_changed = True
                 summary.append(
-                    f"Candidate B modified since capture ({entry.comparison.record_b.authoring_checkpoint[:8]} -> {cur_cp_b[:8]})."
+                    f"Candidate B modified since capture ({captured_b[:8]} -> {cur_cp_b[:8]})."
                 )
         return {"a_changed": a_changed, "b_changed": b_changed, "summary": summary}
 

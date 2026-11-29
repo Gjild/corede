@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from corede import engine as rf
 from corede.render import plot_suite_chassis_power, plot_suite_sampled_metric, render_suite_svg
 from corede.ui.session import WorkbenchSession
@@ -453,6 +455,13 @@ def test_ux13_and_coherence_preservation_and_guarded_promotion(tmp_path: Path) -
     _, exists, is_collision = sess.suite_save_target_info(ssl.slot_id, ws)
     assert exists is True
     assert is_collision is True
+    sess.mark_suite_saved(ssl.slot_id, sess.current_suite_input_key(ssl), workspace_rel_path="original.corede-suite.json")
+    target, exists, is_collision = sess.suite_save_target_info(ssl.slot_id, ws, rel_path="Two_RX_Suite.corede-suite.json")
+    assert exists and is_collision
+    with pytest.raises(FileExistsError):
+        ws.atomic_write_text(target, "other", replace_existing=False)
+    assert ws.read_text(target) == "{}"
+    assert not list(tmp_path.glob(".*.tmp"))
 
     # Workflow §4: resize_coherence_channels preserves RF, IF1, IF2, clock skew, and DSA vectors
     sess.update_doc(

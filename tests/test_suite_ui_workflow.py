@@ -148,6 +148,8 @@ def test_nicegui_suite_async_open_drilldown_and_superseded_run(
         allocations=[rf.Allocation(allocation_id="a1", service_id="s1", instance_id="i1", interface_id="if1", eligible_intervals_hz=[rf.FreqIntervalHz(f_min_hz=1e9, f_max_hz=2e9)], priority=1)],
     )
     rf.save_system_suite(suite, tmp_path / "ui_smoke.corede-suite.json")
+    rf.save_system_suite(rf.fork_system_suite(suite, new_name="Second Suite"), tmp_path / "second.corede-suite.json")
+    session = WorkbenchSession()
 
     exceptions: list[BaseException] = []
 
@@ -157,6 +159,7 @@ def test_nicegui_suite_async_open_drilldown_and_superseded_run(
         import corede.ui.app as app_mod
 
         monkeypatch.setattr(app_mod, "_ACTIVE_WORKSPACE_DIR", tmp_path)
+        monkeypatch.setattr(app_mod, "WorkbenchSession", lambda: session)
         monkeypatch.setattr(core.app, "_exception_handlers", list(core.app._exception_handlers))
         core.app.on_exception(lambda exc: exceptions.append(exc))
         async with core.app.router.lifespan_context(core.app):
@@ -168,7 +171,8 @@ def test_nicegui_suite_async_open_drilldown_and_superseded_run(
                     user.find(kind=ui.button, content="Workspace Files").click()
                     await user.should_see("ui_smoke.corede-suite.json (suite)")
                     open_btn = next(
-                        b for b in user.find(kind=ui.button).elements if getattr(b, "text", None) == "Open"
+                        b for b in user.find(kind=ui.button).elements
+                        if b.props.get("aria-label") == "Open ui_smoke.corede-suite.json"
                     )
                     click_ev = next(e for e in open_btn._event_listeners.values() if e.type == "click")
                     with open_btn:
@@ -179,6 +183,37 @@ def test_nicegui_suite_async_open_drilldown_and_superseded_run(
                     await user.should_see("Open in Member Workbench")
                     user.find(kind=ui.button, content="Open in Member Workbench").click()
                     await user.should_see("Suite Member: UI Smoke Suite", retries=15)
+                    first = session.active_suite_slot
+                    assert first is not None
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("second.corede-suite.json (suite)")
+                    open_btn = next(b for b in user.find(kind=ui.button).elements if b.props.get("aria-label") == "Open second.corede-suite.json")
+                    with open_btn:
+                        result = next(e for e in open_btn._event_listeners.values() if e.type == "click").handler(None)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    await user.should_see("Suite Member: Second Suite", retries=15)
+                    second = session.active_suite_slot
+                    assert second is not None and second is not first
+                    assert session.active_slot_id == second.drilled_member_slot_id
+                    user.find(kind=ui.button, content="UI Smoke Suite").click()
+                    await user.should_see("Suite Member: UI Smoke Suite", retries=15)
+                    assert session.active_slot_id == first.drilled_member_slot_id
+                    assert session.authoritative_suite_for_context("design") is first
+                    session.rename_suite(first.slot_id, "Unsaved UI Smoke Suite")
+                    user.find(kind=ui.button, content="Workspace Files").click()
+                    await user.should_see("ui_smoke.corede-suite.json (suite)")
+                    open_btn = next(
+                        b for b in user.find(kind=ui.button).elements
+                        if b.props.get("aria-label") == "Open ui_smoke.corede-suite.json"
+                    )
+                    with open_btn:
+                        result = next(e for e in open_btn._event_listeners.values() if e.type == "click").handler(None)
+                        if asyncio.iscoroutine(result):
+                            await result
+                    assert session.active_suite_slot is first
+                    assert first.suite.name == "Unsaved UI Smoke Suite" and first.is_dirty
+                    assert len(session.suite_slots) == 2
                 finally:
                     if user.client is not None:
                         user.client.delete()

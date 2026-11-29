@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from nicegui import background_tasks, run, ui
@@ -20,7 +21,7 @@ from corede.designs.presets.sub6_baseline import get_presets
 from corede.engine import evaluate_design_with_details, evaluate_suite, import_legacy_workspace
 from corede.ui.freq_plan_view import build_freq_plan_workspace
 from corede.ui.project_hub import build_project_hub
-from corede.ui.session import OpenDesignSlot, WorkbenchSession
+from corede.ui.session import OpenDesignSlot, OpenSuiteSlot, WorkbenchSession
 from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
 from corede.ui.suite_brief import build_suite_brief_workspace
 from corede.ui.suite_evaluate import build_suite_evaluate_workspace
@@ -51,8 +52,10 @@ _HEAD_CSS_AND_JS = """
   .corede-stage-table tr:has(.corede-row-selected) td { background: #dbeafe; }
   #corede-stage-wrap { position: relative; padding: 8px; }
   #corede-stage-cards { display: flex; flex-wrap: wrap; gap: 10px; position: relative; z-index: 2; }
+  #corede-stage-cards [role="button"]:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 3px; }
   .corede-stage-threads-host { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
   svg.corede-stage-threads { width: 100%; height: 100%; display: block; }
+  .corede-suite-nav { position: sticky; top: var(--corede-header-offset, 105px); z-index: 5; }
   table.corede-rail-table { border-collapse: collapse; width: 100%; font-size: 12px; }
   table.corede-rail-table th, table.corede-rail-table td {
     border: 1px solid #e2e8f0; padding: 6px 10px; white-space: nowrap; text-align: right;
@@ -62,7 +65,18 @@ _HEAD_CSS_AND_JS = """
   table.corede-rail-table th { background: #f1f5f9; font-weight: 600; color: #1e293b; }
   table.corede-rail-table tr.row-total td { font-weight: 700; background: #f1f5f9; }
   table.corede-rail-table tr.row-overcurrent td { background: #fef2f2; color: #991b1b; font-weight: 600; }
+  @media (min-width: 681px) {
+    .corede-mobile-file-actions { display: none !important; }
+  }
+  @media (min-width: 1280px) {
+    .suite-findings-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; }
+    .suite-findings-grid > :not(.suite-findings-table, .suite-finding-inspector) { grid-column: 1 / -1; }
+    .suite-finding-inspector { position: sticky; top: calc(var(--corede-header-offset, 105px) + var(--corede-suite-nav-height, 0px) + 8px); }
+    .suite-findings-table .suite-finding-note { display: none; }
+  }
   @media (max-width: 680px) {
+    .corede-desktop-file-actions { display: none !important; }
+    .suite-findings-grid:has(.suite-inspector-selected) > .suite-findings-table { order: 1; }
     .suite-findings-table .suite-findings-extra { display: none; }
     .suite-findings-table td:first-child { overflow-wrap: anywhere; }
     .suite-findings-table td:last-child { white-space: nowrap; padding-inline: 6px; }
@@ -73,8 +87,30 @@ _HEAD_CSS_AND_JS = """
   }
 </style>
 <script>
-  window.__coredeFocusSuite = function (id, scroll = true) {
+  document.addEventListener('keydown', event => {
+    if (event.key.toLowerCase() !== 's' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+    event.preventDefault();
+    if (!event.repeat && !Array.from(document.querySelectorAll('.q-dialog')).some(dialog => dialog.getClientRects().length)) {
+      document.querySelector('.corede-save-action:not(:disabled)')?.click();
+    }
+  });
+  window.__coredeObserveSuiteNavigation = function () {
+    const header = document.querySelector('.q-header');
+    const nav = document.querySelector('.corede-suite-nav');
+    if (!header || !nav) return;
+    const observer = new ResizeObserver(() => {
+      document.documentElement.style.setProperty('--corede-header-offset', `${header.offsetHeight}px`);
+      document.documentElement.style.setProperty('--corede-suite-nav-height', `${nav.offsetHeight}px`);
+    });
+    observer.observe(header);
+    observer.observe(nav);
+  };
+  window.__coredeFocusSuite = function (id, scroll = true, waitForDialog = false) {
     function focusWhenRendered(attempts) {
+      if (waitForDialog && Array.from(document.querySelectorAll('.q-dialog')).some(dialog => dialog.getClientRects().length)) {
+        if (attempts > 0) requestAnimationFrame(() => focusWhenRendered(attempts - 1));
+        return;
+      }
       const target = Array.from(document.querySelectorAll(`[data-suite-anchor="${CSS.escape(id)}"]`))
         .find(element => element.getClientRects().length);
       if (!target) {
@@ -82,12 +118,13 @@ _HEAD_CSS_AND_JS = """
         return;
       }
       const header = document.querySelector('.q-header');
+      const nav = document.querySelector('.corede-suite-nav');
       const focusable = target.matches('input, button, [tabindex]')
         ? target : target.querySelector('input[role="combobox"], input:not([type="hidden"]), button');
       focusable?.focus({preventScroll: true});
-      if (scroll) window.scrollBy({top: target.getBoundingClientRect().top - (header?.getBoundingClientRect().bottom || 0) - 8});
+      if (scroll) window.scrollBy({top: target.getBoundingClientRect().top - (header?.getBoundingClientRect().bottom || 0) - (nav?.offsetHeight || 0) - 8});
     }
-    requestAnimationFrame(() => focusWhenRendered(12));
+    requestAnimationFrame(() => focusWhenRendered(waitForDialog ? 60 : 12));
   };
   window.__coredeInitStageThreads = function () {
     const wrap = document.getElementById('corede-stage-wrap');
@@ -149,6 +186,8 @@ def index() -> None:
     session = WorkbenchSession()
     page_client = ui.context.client
     ctx = WorkbenchUIContext(session=session, workspace_io=ws_io, ui_mode="hub", active_workspace="hub")
+    receiver_tabs: dict[str, str] = {}
+    receiver_workspaces = {"design", "freq_plan", "optimize", "audits", "coherence", "signoff"}
     drawer_content_ref: dict[str, Any] = {}
     drawer = ui.right_drawer(value=False, bordered=True).props("width=380").classes("bg-white p-3")
 
@@ -246,15 +285,15 @@ def index() -> None:
 
     def _activate_slot(slot_id: str, evaluate_if_needed: bool = False) -> None:
         slot = session.switch_slot(slot_id)
-        if evaluate_if_needed and (slot.last_record is None or slot.result_stale):
-            session.evaluate_slot_sync(slot_id)
+        if evaluate_if_needed and not slot.is_evaluating and (slot.last_record is None or slot.result_stale):
+            _schedule_slot_eval(slot_id)
+        ctx.reviewing_suite_artifact = False
         if slot.parent_suite_slot_id and slot.parent_suite_slot_id in session.suite_slots:
-            ctx.ui_mode = "suite"
-            ctx.suite_tab = "receivers"
-            ctx.active_workspace = "suite_receivers"
+            session.switch_suite_slot(slot.parent_suite_slot_id)
+            ctx.on_switch_suite_tab("receivers")
         else:
             ctx.ui_mode = "standalone"
-            ctx.active_workspace = ctx.receiver_tab
+            ctx.on_switch_workspace(receiver_tabs.get(slot_id, "design"))
         drawer.value = bool(slot.selected_stage_id)
         _refresh_all(rebuild_drawer=True)
 
@@ -293,8 +332,10 @@ def index() -> None:
 
     def _activate_suite_slot(suite_slot_id: str) -> None:
         session.switch_suite_slot(suite_slot_id)
+        was_reviewing = ctx.reviewing_suite_artifact
+        ctx.reviewing_suite_artifact = False
         ctx.ui_mode = "suite"
-        if ctx.suite_tab not in ("brief", "system", "receivers", "evaluate", "review"):
+        if was_reviewing:
             ctx.suite_tab = "evaluate"
         for workspace in ("system", "review"):
             if workspace != ctx.suite_tab:
@@ -310,10 +351,13 @@ def index() -> None:
         instance_id: str | None = None,
         interface_id: str | None = None,
         stage_id: str | None = None,
+        condition_id: str | None = None,
         target_freq_hz: float | None = None,
         target_temp_c: float | None = None,
-        sub_tab: str = "design",
+        sub_tab: str | None = None,
     ) -> None:
+        session.switch_suite_slot(suite_slot_id)
+        ctx.reviewing_suite_artifact = False
         m_slot = session.drill_into_suite_member(
             suite_slot_id,
             definition_id,
@@ -322,18 +366,18 @@ def index() -> None:
             instance_id=instance_id,
             interface_id=interface_id,
             stage_id=stage_id,
+            condition_id=condition_id,
             target_freq_hz=target_freq_hz,
             target_temp_c=target_temp_c,
             evaluate=False,
         )
+        drawer.value = False
         _schedule_slot_eval(m_slot.slot_id)
         ctx.ui_mode = "suite"
         ctx.suite_tab = "receivers"
-        target_ws = sub_tab if sub_tab in ("design", "freq_plan", "optimize", "audits", "coherence", "signoff") else "design"
-        ctx.receiver_tab = target_ws  # type: ignore[assignment]
+        if sub_tab in receiver_workspaces:
+            receiver_tabs[suite_slot_id] = sub_tab
         ctx.on_switch_suite_tab("receivers")
-        ctx.on_switch_workspace(target_ws)
-        _refresh_all(rebuild_drawer=False)
         if stage_id is not None and m_slot.selected_stage_id == stage_id:
             _select_stage(stage_id)
 
@@ -367,15 +411,21 @@ def index() -> None:
             on_created=lambda sl: _activate_slot(sl.slot_id, False),
         )
 
-    def _open_new_suite() -> None:
+    def _open_new_suite(*, modeled: bool = False) -> None:
+        def _open_created_suite(ssl: OpenSuiteSlot) -> None:
+            ctx.suite_tab = "evaluate"
+            _activate_suite_slot(ssl.slot_id)
+
         open_new_suite_wizard(
             session,
             workspace_io=ctx.workspace_io,
-            on_created=lambda ssl: _activate_suite_slot(ssl.slot_id),
+            on_created=_open_created_suite,
             on_evaluate=_schedule_suite_eval,
+            modeled=modeled,
         )
 
     def _go_hub() -> None:
+        ctx.reviewing_suite_artifact = False
         ctx.ui_mode = "hub"
         ctx.active_workspace = "hub"
         drawer.value = False
@@ -387,7 +437,9 @@ def index() -> None:
         if kind == "suite":
             ssl = res["slot"]
             _activate_suite_slot(ssl.slot_id)
-            if ssl.last_error:
+            if res.get("already_open"):
+                ui.notify(f"Focused the open editor for '{ssl.suite.name}'.", type="info")
+            elif ssl.last_error:
                 ui.notify(
                     f"Opened suite '{ssl.suite.name}' in repair mode: {ssl.last_error}",
                     type="warning",
@@ -410,10 +462,16 @@ def index() -> None:
             ctx.on_switch_workspace("optimize")
             ui.notify(f"Imported result '{res['entry'].label}' for inspection.", type="info")
         elif kind in ("suite_result", "suite_comparison", "suite_replay"):
+            ctx.reviewing_suite_artifact = True
             ctx.ui_mode = "suite"
-            ctx.suite_tab = "review"
+            review_tab, anchor = {
+                "suite_result": ("artifacts", "suite-review-result"),
+                "suite_comparison": ("compare", "suite-review-comparison"),
+                "suite_replay": ("replay", "suite-review-replay"),
+            }[kind]
+            ctx.on_open_suite_review(review_tab)
             ctx.on_switch_suite_tab("review")
-            _refresh_all(rebuild_drawer=False)
+            ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(anchor)}, true, true)")
             ui.notify(f"Loaded read-only {kind.replace('_', ' ')}: '{res['entry'].label}'.", type="info")
 
     def _open_file_dialog() -> None:
@@ -444,6 +502,33 @@ def index() -> None:
                 ui.button("Close", on_click=dlg.close).props("flat dense")
         dlg.open()
 
+    async def _open_workspace_file(rel_path: str, *, on_opened: Callable[[], None] | None = None) -> None:
+        workspace = ctx.workspace_io
+        if workspace is None:
+            return
+        try:
+            target = workspace.resolve_safe_path(rel_path)
+            relative_path = target.relative_to(workspace.root).as_posix()
+            if existing := session.find_open_workspace_suite(relative_path):
+                _activate_suite_slot(existing.slot_id)
+                ui.notify(f"Focused the open editor for '{existing.suite.name}'.", type="info")
+                if on_opened:
+                    on_opened()
+                return
+            raw = await run.io_bound(workspace.read_text, relative_path)
+            prepared = await run.io_bound(session.prepare_open_json_payload, raw, filename=target.name)
+            if page_client.is_deleted:
+                return
+            with page_client:
+                ws_rel = relative_path if prepared["kind"] == "suite" or rel_path.endswith((".corede.json", ".corede-suite.json")) else None
+                _apply_prepared_open(prepared, ws_rel_path=ws_rel)
+                if on_opened:
+                    on_opened()
+        except Exception as exc:
+            if not page_client.is_deleted:
+                with page_client:
+                    ui.notify(f"Open failed: {exc}", type="negative")
+
     def _open_workspace_picker() -> None:
         if ctx.workspace_io is None:
             return
@@ -453,74 +538,104 @@ def index() -> None:
             if not files:
                 ui.label("No JSON files found in workspace directory.").classes("text-xs text-slate-500")
             else:
-                for entry in files:
-                    async def _open_ws_entry(rel_p: str = entry.rel_path) -> None:
-                        try:
-                            raw = await run.io_bound(ctx.workspace_io.read_text, rel_p)  # type: ignore[union-attr]
-                            prepared = await run.io_bound(
-                                session.prepare_open_json_payload, raw, filename=Path(rel_p).name
-                            )
-                            if getattr(page_client, "is_deleted", False):
-                                return
-                            ws_rel = rel_p if (rel_p.endswith(".corede.json") or rel_p.endswith(".corede-suite.json")) else None
-                            with page_client:
-                                _apply_prepared_open(prepared, ws_rel_path=ws_rel)
-                                dlg.close()
-                        except Exception as exc:
-                            with page_client:
-                                ui.notify(f"Open failed: {exc}", type="negative")
+                search = ui.input("Search workspace files").props("dense outlined clearable").classes("w-full")
+                with ui.column().classes("w-full max-h-[55vh] overflow-auto"):
+                    for entry in files:
+                        async def _open_ws_entry(rel_p: str = entry.rel_path) -> None:
+                            await _open_workspace_file(rel_p, on_opened=dlg.close)
 
-                    with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1"):
-                        ui.label(f"{entry.rel_path} ({entry.kind})").classes("text-xs text-slate-800")
-                        ui.button(
-                            "Open",
-                            on_click=_open_ws_entry,
-                        ).props("flat dense size=sm no-caps color=primary")
+                        searchable = f"{entry.rel_path} {entry.kind}".casefold()
+                        with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-1").bind_visibility_from(
+                            search, "value", lambda value, text=searchable: str(value or "").strip().casefold() in text,
+                        ):
+                            ui.label(f"{entry.rel_path} ({entry.kind})").classes("text-xs text-slate-800 break-all flex-1")
+                            ui.button("Open", on_click=_open_ws_entry).props(
+                                "flat dense size=sm no-caps color=primary"
+                            ).props.update({"aria-label": f"Open {entry.rel_path}"})
             with ui.row().classes("w-full justify-end mt-2"):
                 ui.button("Close", on_click=dlg.close).props("flat dense")
+        dlg.on("hide", dlg.delete)
         dlg.open()
 
-    def _execute_suite_save(suite_slot_id: str, *, rel_path: str | None = None) -> None:
-        ssl = session.suite_slots.get(suite_slot_id)
-        if ssl is None:
-            return
+    def _request_suite_save(
+        ssl: OpenSuiteSlot, *, rel_path: str | None = None, on_saved: Callable[[], None] | None = None,
+    ) -> None:
+        workspace = ctx.workspace_io
         try:
-            if ctx.workspace_io is not None:
-                async def _do_async_save(sid: str = ssl.slot_id, rp: str | None = rel_path) -> None:
-                    try:
-                        written = await session.save_suite_to_workspace_async(
-                            sid, ctx.workspace_io, rel_path=rp  # type: ignore[arg-type]
-                        )
-                        if getattr(page_client, "is_deleted", False):
-                            return
-                        with page_client:
-                            ctx.refresh_chrome()
-                            for fn in ctx.suite_status_refreshers:
-                                fn()
-                            ui.notify(f"Saved suite '{ssl.suite.name}' to {written.name}", type="positive")
-                    except Exception as exc:
-                        if not getattr(page_client, "is_deleted", False):
-                            with page_client:
-                                ui.notify(f"Suite save error: {exc}", type="negative")
-
-                background_tasks.create(_do_async_save(), name=f"suite-save-{ssl.slot_id}")
-            else:
-                raw_json, fname, prep_cp = session.prepare_suite_save(ssl.slot_id)
-                session.mark_suite_saved(ssl.slot_id, prep_cp, filename=fname)
+            if workspace is None:
+                raw_json, fname, checkpoint = session.prepare_suite_save(ssl.slot_id)
+                session.mark_suite_saved(ssl.slot_id, checkpoint, filename=fname)
                 ui.download(raw_json.encode("utf-8"), filename=fname)
                 ctx.refresh_chrome()
                 ui.notify(f"Downloaded {fname}.", type="positive")
-        except Exception as exc:
+                return
+            destination, exists, needs_confirmation = session.suite_save_target_info(
+                ssl.slot_id, workspace, rel_path=rel_path,
+            )
+        except (OSError, ValueError, KeyError) as exc:
             ui.notify(f"Suite save error: {exc}", type="negative")
+            return
 
-    def _save_suite_as() -> None:
-        ssl = session.authoritative_suite_for_context(ctx.active_workspace)
+        def _write(*, replace_existing: bool) -> None:
+            async def _worker() -> None:
+                try:
+                    written = await session.save_suite_to_workspace_async(
+                        ssl.slot_id, workspace, rel_path=destination, replace_existing=replace_existing,
+                    )
+                except FileExistsError:
+                    if not page_client.is_deleted:
+                        with page_client:
+                            ui.notify(f"'{destination}' appeared while saving. Review the destination and retry.", type="warning")
+                    return
+                except Exception as exc:
+                    if not page_client.is_deleted:
+                        with page_client:
+                            ui.notify(f"Suite save error: {exc}", type="negative")
+                    return
+                if not page_client.is_deleted:
+                    with page_client:
+                        if on_saved:
+                            on_saved()
+                        ctx.refresh_chrome()
+                        for refresh in ctx.suite_status_refreshers:
+                            refresh()
+                        ui.notify(
+                            f"Saved suite '{ssl.suite.name}' to {written.relative_to(workspace.root).as_posix()}",
+                            type="positive",
+                        )
+
+            background_tasks.create(_worker(), name=f"suite-save-{ssl.slot_id}")
+
+        if not needs_confirmation:
+            _write(replace_existing=exists)
+            return
+
+        with ui.dialog() as confirm, ui.card().classes("w-96 p-4"):
+            ui.label(f"Overwrite '{destination}'?").classes("text-sm font-bold break-all")
+            ui.label(f"Replace the existing workspace file with {ssl.suite.name}.").classes("text-xs text-slate-600")
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button("Cancel", on_click=confirm.close).props("flat dense")
+                if rel_path is None:
+                    ui.button("Save As...", on_click=lambda: (confirm.close(), _save_suite_as(ssl))).props("outline dense")
+                ui.button(
+                    "Overwrite", color="warning",
+                    on_click=lambda: (confirm.close(), _write(replace_existing=True)),
+                ).props("unelevated dense")
+        confirm.open()
+
+    def _save_suite_as(ssl: OpenSuiteSlot | None = None) -> None:
+        if ssl is None:
+            if not ctx.can_edit_current:
+                return
+            ssl = session.authoritative_suite_for_context(ctx.edit_workspace)
         if ssl is None or ctx.workspace_io is None:
             return
-        _, default_fname, _ = session.prepare_suite_save(ssl.slot_id)
+        default_fname = session.suite_save_filename(ssl.slot_id)
         with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
             ui.label("Save SystemSuite As...").classes("text-base font-bold text-slate-900 mb-2")
-            fname_in = ui.input("Workspace Filename", value=ssl.workspace_rel_path or default_fname).props("outlined dense").classes("w-full mb-3")
+            fname_in = ui.input("Workspace Filename", value=ssl.workspace_rel_path or default_fname).props(
+                "outlined dense"
+            ).classes("w-full mb-3")
 
             def _do_save_as() -> None:
                 rel = str(fname_in.value or "").strip()
@@ -529,8 +644,7 @@ def index() -> None:
                     return
                 if not rel.endswith(".corede-suite.json"):
                     rel = f"{rel}.corede-suite.json"
-                dlg.close()
-                _execute_suite_save(ssl.slot_id, rel_path=rel)
+                _request_suite_save(ssl, rel_path=rel, on_saved=dlg.close)
 
             with ui.row().classes("w-full justify-end gap-2"):
                 ui.button("Cancel", on_click=dlg.close).props("flat dense")
@@ -538,52 +652,25 @@ def index() -> None:
         dlg.open()
 
     def _save_active_slot() -> None:
-        ssl = session.authoritative_suite_for_context(ctx.active_workspace)
+        if not ctx.can_edit_current:
+            return
+        ssl = session.authoritative_suite_for_context(ctx.edit_workspace)
         if ssl is not None:
-            def _proceed_after_error_check() -> None:
-                if ctx.workspace_io is not None:
-                    try:
-                        target_rel, _, is_collision = session.suite_save_target_info(ssl.slot_id, ctx.workspace_io)
-                    except Exception as exc:
-                        ui.notify(f"Suite save error: {exc}", type="negative")
-                        return
-                    if is_collision:
-                        with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
-                            ui.label(f"Overwrite '{target_rel}'?").classes("text-sm font-bold text-slate-900 mb-1")
-                            ui.label(
-                                "This uploaded suite is not linked to a workspace file, and a file with that name already exists."
-                            ).classes("text-xs text-slate-600 mb-3")
-                            with ui.row().classes("w-full justify-end gap-2"):
-                                ui.button("Cancel", on_click=dlg.close).props("flat dense")
-                                ui.button(
-                                    "Save As...",
-                                    on_click=lambda: (dlg.close(), _save_suite_as()),
-                                ).props("outline dense")
-                                ui.button(
-                                    "Overwrite",
-                                    color="warning",
-                                    on_click=lambda: (dlg.close(), _execute_suite_save(ssl.slot_id)),
-                                ).props("unelevated dense")
-                        dlg.open()
-                        return
-                _execute_suite_save(ssl.slot_id)
-
             if ssl.last_error:
-                with ui.dialog() as edlg, ui.card().classes("w-96 p-4"):
-                    ui.label("Save Draft with Evaluation Error?").classes("text-sm font-bold text-amber-900 mb-1")
+                with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
+                    ui.label("Save Draft with Evaluation Error?").classes("text-sm font-bold text-amber-900")
                     ui.label(
                         f"Current evaluation failed ({ssl.last_error}). The saved draft will reopen in editable repair mode."
-                    ).classes("text-xs text-slate-700 mb-3")
+                    ).classes("text-xs text-slate-700")
                     with ui.row().classes("w-full justify-end gap-2"):
-                        ui.button("Cancel", on_click=edlg.close).props("flat dense")
+                        ui.button("Cancel", on_click=dlg.close).props("flat dense")
                         ui.button(
-                            "Save Draft Anyway",
-                            color="warning",
-                            on_click=lambda: (edlg.close(), _proceed_after_error_check()),
+                            "Save Draft Anyway", color="warning",
+                            on_click=lambda: (dlg.close(), _request_suite_save(ssl)),
                         ).props("unelevated dense")
-                edlg.open()
-                return
-            _proceed_after_error_check()
+                dlg.open()
+            else:
+                _request_suite_save(ssl)
             return
         sl = session.active_slot
         if sl is None:
@@ -641,9 +728,21 @@ def index() -> None:
         sl = session.slots.get(slot_id)
         if sl is None:
             return
-        if not sl.is_dirty:
+        def _close() -> None:
+            was_active = ctx.ui_mode == "standalone" and session.active_slot_id == slot_id
             session.close_slot(slot_id)
-            _refresh_all(rebuild_drawer=True)
+            receiver_tabs.pop(slot_id, None)
+            if was_active:
+                next_slot = next((item for item in session.slots.values() if not item.parent_suite_slot_id), None)
+                if next_slot:
+                    _activate_slot(next_slot.slot_id, True)
+                else:
+                    _go_hub()
+            else:
+                _refresh_all(rebuild_drawer=True)
+
+        if not sl.is_dirty:
+            _close()
             return
         with ui.dialog() as dlg, ui.card().classes("w-80 p-4"):
             ui.label(f"Close unsaved '{sl.doc.name}'?").classes("text-sm font-bold mb-2")
@@ -652,7 +751,7 @@ def index() -> None:
                 ui.button(
                     "Discard & Close",
                     color="negative",
-                    on_click=lambda: (session.close_slot(slot_id), dlg.close(), _refresh_all(rebuild_drawer=True)),
+                    on_click=lambda: (dlg.close(), _close()),
                 ).props("unelevated dense")
         dlg.open()
 
@@ -661,14 +760,20 @@ def index() -> None:
         if ssl is None:
             return
         def _close_suite() -> None:
+            was_active = ctx.ui_mode == "suite" and session.active_suite_slot_id == suite_slot_id
             session.close_suite_slot(suite_slot_id)
             ctx.suite_finding_returns.pop(suite_slot_id, None)
+            receiver_tabs.pop(suite_slot_id, None)
+            if was_active and not ctx.reviewing_suite_artifact:
+                if session.active_suite_slot_id:
+                    _activate_suite_slot(session.active_suite_slot_id)
+                else:
+                    _go_hub()
+            else:
+                _refresh_all(rebuild_drawer=True)
 
         if not ssl.is_dirty:
             _close_suite()
-            if ctx.active_workspace == "suite" and session.active_suite_slot is None:
-                ctx.on_switch_workspace("design")
-            _refresh_all(rebuild_drawer=True)
             return
         with ui.dialog() as dlg, ui.card().classes("w-80 p-4"):
             ui.label(f"Close unsaved suite '{ssl.suite.name}'?").classes("text-sm font-bold mb-2")
@@ -677,17 +782,14 @@ def index() -> None:
                 ui.button(
                     "Discard & Close",
                     color="negative",
-                    on_click=lambda: (
-                        _close_suite(),
-                        dlg.close(),
-                        ctx.on_switch_workspace("design") if session.active_suite_slot is None else None,
-                        _refresh_all(rebuild_drawer=True),
-                    ),
+                    on_click=lambda: (dlg.close(), _close_suite()),
                 ).props("unelevated dense")
         dlg.open()
 
     def _rename_suite_slot() -> None:
-        ssl = session.authoritative_suite_for_context(ctx.active_workspace)
+        if not ctx.can_edit_current:
+            return
+        ssl = session.authoritative_suite_for_context(ctx.edit_workspace)
         if ssl is None:
             ui.notify("Open a SystemSuite to rename it.", type="info")
             return
@@ -719,7 +821,9 @@ def index() -> None:
         _download_copy()
 
     def _do_undo() -> None:
-        changed, s_sid, d_sid = session.undo_context(ctx.active_workspace)
+        if not ctx.can_edit_current:
+            return
+        changed, s_sid, d_sid = session.undo_context(ctx.edit_workspace)
         if not changed:
             return
         if s_sid:
@@ -730,7 +834,9 @@ def index() -> None:
         ui.notify("Undid last edit.", type="info")
 
     def _do_redo() -> None:
-        changed, s_sid, d_sid = session.redo_context(ctx.active_workspace)
+        if not ctx.can_edit_current:
+            return
+        changed, s_sid, d_sid = session.redo_context(ctx.edit_workspace)
         if not changed:
             return
         if s_sid:
@@ -757,10 +863,11 @@ def index() -> None:
     ctx.on_ensure_domain_async = _ensure_domain_async
     ctx.on_open_new_design = _open_new_design
     ctx.on_open_new_suite = _open_new_suite
+    ctx.on_open_modeled_suite = lambda: _open_new_suite(modeled=True)
     ctx.on_go_hub = _go_hub
     ctx.on_open_file_dialog = _open_file_dialog
     ctx.on_open_workspace_picker = _open_workspace_picker
-    ctx.on_commit_prepared_open = lambda prep, rel=None: _apply_prepared_open(prep, ws_rel_path=rel)
+    ctx.on_open_workspace_file = _open_workspace_file
     ctx.on_save_active_slot = _save_active_slot
     ctx.on_save_suite_as = _save_suite_as
     ctx.on_rename_suite_slot = _rename_suite_slot
@@ -777,18 +884,6 @@ def index() -> None:
     ctx.on_drill_into_suite_member = _drill_into_suite_member
     ctx.on_activate_suite_slot = _activate_suite_slot
 
-    # Keyboard Ctrl+S / Cmd+S shortcut
-    ui.keyboard(
-        on_key=lambda e: (
-            _save_active_slot()
-            if (e.action.keydown and e.key == "s" and (e.modifiers.ctrl or e.modifiers.meta))
-            else None
-        )
-    )
-
-    # ------------------------------------------------------------------
-    # Page Shell: Header, Open Docs, Scenario Bar & 5 Workspaces
-    # ------------------------------------------------------------------
     build_header_and_scenario_bar(ctx)
 
     with ui.column().classes("w-full max-w-[1600px] mx-auto px-2 py-1.5 gap-1.5"):
@@ -842,7 +937,7 @@ def index() -> None:
         with suite_shell:
             with ui.tabs(value="evaluate").props(
                 "dense inline-label outside-arrows mobile-arrows align=left"
-            ).classes("w-full bg-white rounded shadow-sm") as suite_tabs:
+            ).classes("corede-suite-nav w-full bg-white rounded shadow-sm") as suite_tabs:
                 st_brief = ui.tab("brief", label="Brief", icon="assignment")
                 st_system = ui.tab("system", label="System", icon="account_tree")
                 st_receivers = ui.tab("receivers", label="Receivers", icon="memory")
@@ -888,7 +983,7 @@ def index() -> None:
                 with ui.tab_panel(st_review).classes("p-1"):
                     ctx.workspace_refreshers["suite_review"] = build_suite_review_workspace(ctx)
 
-        # Mode 3 (shared with Suite -> Receivers): Single 5-Tab Receiver Workbench
+        # Mode 3: Receiver workbench shared by standalone and embedded designs
         receiver_workbench_panel = ui.column().classes("w-full gap-1.5")
         with receiver_workbench_panel:
             with ui.tabs(value="design").props(
@@ -923,7 +1018,9 @@ def index() -> None:
             hub_panel.set_visibility(ctx.ui_mode == "hub")
             suite_shell.set_visibility(ctx.ui_mode == "suite")
             receiver_workbench_panel.set_visibility(
-                ctx.ui_mode == "standalone" or (ctx.ui_mode == "suite" and ctx.suite_tab == "receivers")
+                ctx.ui_mode == "standalone" or (
+                    ctx.ui_mode == "suite" and ctx.suite_tab == "receivers" and session.active_slot is not None
+                )
             )
 
         def _switch_ws(ws_name: str) -> None:
@@ -931,8 +1028,11 @@ def index() -> None:
                 ctx.ui_mode = "suite"
                 _switch_suite_tab(ctx.suite_tab)
                 return
-            if ws_name not in ("design", "freq_plan", "optimize", "audits", "coherence", "signoff"):
+            if ws_name not in receiver_workspaces:
                 return
+            owner_id = session.active_suite_slot_id if ctx.ui_mode == "suite" and ctx.suite_tab == "receivers" else session.active_slot_id
+            if owner_id and ctx.ui_mode != "hub":
+                receiver_tabs[owner_id] = ws_name
             ctx.receiver_tab = ws_name  # type: ignore[assignment]
             ctx.active_workspace = ws_name
             if ws_tabs.value != ws_name:
@@ -945,19 +1045,32 @@ def index() -> None:
             if tab_name not in ("brief", "system", "receivers", "evaluate", "review"):
                 return
             ctx.ui_mode = "suite"
+            if tab_name != "review":
+                ctx.reviewing_suite_artifact = False
             ctx.suite_tab = tab_name  # type: ignore[assignment]
             if suite_tabs.value != tab_name:
                 suite_tabs.set_value(tab_name)
             if tab_name == "receivers":
                 s_slot = session.active_suite_slot
-                if s_slot is not None and s_slot.suite.designs and s_slot.drilled_definition_id is None:
-                    m_slot = session.drill_into_suite_member(
-                        s_slot.slot_id, s_slot.suite.designs[0].definition_id, evaluate=False
-                    )
-                    _schedule_slot_eval(m_slot.slot_id)
-                ctx.active_workspace = ctx.receiver_tab
-                if "suite_receivers" in ctx.workspace_refreshers:
-                    ctx.workspace_refreshers["suite_receivers"]()
+                prior_member_id = session.active_slot_id
+                member = session.slots.get(s_slot.drilled_member_slot_id or "") if s_slot else None
+                if s_slot and s_slot.suite.designs:
+                    if member and any(item.definition_id == member.parent_definition_id for item in s_slot.suite.designs):
+                        session.switch_slot(member.slot_id)
+                    else:
+                        member = session.drill_into_suite_member(s_slot.slot_id, s_slot.suite.designs[0].definition_id)
+                    if not member.is_evaluating and (member.last_record is None or member.result_stale):
+                        _schedule_slot_eval(member.slot_id)
+                    target_tab = receiver_tabs.get(s_slot.slot_id, "design")
+                    ctx.receiver_tab = target_tab  # type: ignore[assignment]
+                    ctx.active_workspace = target_tab
+                    ws_tabs.set_value(target_tab)
+                else:
+                    session.active_slot_id = None
+                    ctx.active_workspace = "suite_receivers"
+                if session.active_slot_id != prior_member_id or member is None:
+                    drawer.value = False
+                ctx.workspace_refreshers["suite_receivers"]()
             else:
                 drawer.value = False
                 ctx.active_workspace = f"suite_{tab_name}"
@@ -970,16 +1083,18 @@ def index() -> None:
             s_slot = session.active_suite_slot
             if s_slot is None:
                 return
-            if meta.get("case_id") or meta.get("service_id"):
-                session.set_suite_active_context(
-                    s_slot.slot_id,
-                    case_id=meta.get("case_id"),
-                    service_id=meta.get("service_id"),
-                )
-            if target in ("receivers", "system") and meta.get("finding_id"):
+            if target in ("receivers", "system", "brief") and meta.get("finding_id"):
                 ctx.suite_finding_returns[s_slot.slot_id] = {
                     **meta, "target": target, "anchor": "suite-finding-inspector",
+                    "return_case_id": s_slot.active_case_id, "return_service_id": s_slot.active_service_id,
                 }
+            returning = target == "evaluate" and "return_case_id" in meta
+            case_id = meta.get("return_case_id" if returning else "case_id")
+            service_id = meta.get("return_service_id" if returning else "service_id")
+            if case_id or service_id:
+                session.set_suite_active_context(
+                    s_slot.slot_id, case_id=case_id, service_id=service_id,
+                )
             if target == "receivers" and meta.get("definition_id"):
                 _drill_into_suite_member(
                     s_slot.slot_id,
@@ -989,6 +1104,7 @@ def index() -> None:
                     instance_id=meta.get("instance_id"),
                     interface_id=meta.get("interface_id"),
                     stage_id=meta.get("stage_id"),
+                    condition_id=meta.get("condition_id"),
                     target_freq_hz=meta.get("freq_hz"),
                     target_temp_c=meta.get("temp_c"),
                     sub_tab=str(meta.get("sub_tab") or "design"),
@@ -1012,6 +1128,7 @@ def index() -> None:
         _sync_mode_visibility()
         _refresh_all(rebuild_drawer=True)
         ui.timer(0, _check_legacy_local_storage, once=True)
+        ui.timer(0, lambda: ui.run_javascript("window.__coredeObserveSuiteNavigation()"), once=True)
         ui.timer(0.05, lambda: ui.run_javascript("window.__coredeInitStageThreads?.()"), once=True)
 
 

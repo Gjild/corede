@@ -23,6 +23,7 @@ from corede.render import (
     render_chain_svg,
     render_system_svg,
 )
+from corede.render.suite_presentation import suite_status_label
 from corede.ui.toolbar import WorkbenchUIContext
 from corede.ui.workspace_io import safe_filename
 
@@ -138,7 +139,7 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             )
             with ui.row().classes("w-full items-center gap-2 mb-1"):
                 ui.label("Governing Targets Compliance").classes("text-sm font-bold text-slate-900")
-                ui.badge(st.value, color=st_col).props("dense")
+                ui.badge(suite_status_label(st), color=st_col).props("dense").tooltip(st.value)
 
             gov_rows = comp.governing_rows
             if gov_rows:
@@ -149,7 +150,7 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
                         "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
                         "yield": f"{r.yield_pct:.1f}%" if r.yield_pct is not None else "-",
-                        "status": r.status.value,
+                        "status": suite_status_label(r.status),
                         "conditions": r.evaluated_conditions,
                     }
                     for r in gov_rows
@@ -182,7 +183,7 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
                         "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
                         "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
-                        "status": r.status.value,
+                        "status": suite_status_label(r.status),
                         "note": r.note or r.evidence_status,
                     }
                     for r in diag_rows

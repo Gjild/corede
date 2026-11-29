@@ -54,6 +54,8 @@ uv run pytest -v
 
 ## Guided Coherent Trade Workflow
 
+Open the [5 MHz–18 GHz coherent receiver example](examples/coherent_bench/README.md) for a portable eight-channel SystemSuite with direct, single-conversion and dual-conversion receiver boards, shared timing, and a replayable crossover trade.
+
 ### Try a modeled SystemSuite crossover
 
 1. In the browser, choose **New SystemSuite → Load modeled MDS example**. Step through the brief, receivers and route preview, then choose **Create & Evaluate Suite**.

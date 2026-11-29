@@ -13,9 +13,10 @@ from nicegui import run, ui
 from corede.engine.suite_eval import SuiteEvaluationRecord
 from corede.render import plot_empty_state, plot_suite_chassis_power, plot_suite_sampled_metric
 from corede.render.suite_presentation import (
-    frequency_mhz, governing_open_count, nominal_power_subtotal_label, render_frozen_brief, route_span_label, suite_path_label,
-    suite_seam_label, suite_status_label,
+    evidence_origin_label, finding_value_label, frequency_mhz, governing_open_count, nominal_power_subtotal_label,
+    render_frozen_brief, route_span_label, suite_path_label, suite_seam_label, suite_status_label, window_coverage_by_path,
 )
+from corede.ui.suite_route_ui import crossover_control_anchor
 from corede.ui.toolbar import WorkbenchUIContext
 
 
@@ -26,18 +27,16 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         "subtab": "current",
         "slot_a_id": None,
         "slot_b_id": None,
+        "allow_self_comparison": False,
         "brief_from": "a",
         "comparing": False,
         "compare_error": None,
         "replaying": False,
         "replay_error": None,
-        "dec_choice": "defer",
-        "dec_rationale": "",
-        "dec_req": "",
-        "dec_lims": "",
         "res_service_id": None,
         "res_metric": None,
     }
+    decision_drafts: dict[str, dict[str, str]] = {}
 
     def _download_comparison(entry_id: str) -> None:
         contents, filename = session.build_suite_comparison_json(entry_id)
@@ -76,23 +75,21 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         rendered_run = None
         refresh_run = None
         panel_pending = False
-        # Auto-select subtab when a read-only artifact was just opened and no live suite is active
-        if session.active_imported_suite_result_id and local_state["subtab"] == "current" and session.active_suite_slot is None:
-            local_state["subtab"] = "artifacts"
-        elif session.active_suite_replay_id and local_state["subtab"] == "current" and session.active_suite_slot is None:
-            local_state["subtab"] = "replay"
-        elif session.active_suite_comparison_id and local_state["subtab"] == "current" and session.active_suite_slot is None:
-            local_state["subtab"] = "compare"
-
         with ui.tabs(value=local_state["subtab"]).props(
             "dense inline-label align=left"
-        ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2") as rev_tabs:
+        ).classes("w-full bg-slate-50 border border-slate-200 rounded mb-2").mark("suite-review-tabs") as rev_tabs:
             t_cur = ui.tab("current", label="Current Run & Fork", icon="fact_check")
             t_cmp = ui.tab("compare", label=f"A/B Trade Comparison ({len(session.suite_comparisons)})", icon="compare_arrows")
             t_art = ui.tab("artifacts", label=f"Read-Only Results ({len(session.imported_suite_results)})", icon="inventory_2")
             t_rep = ui.tab("replay", label=f"Strict Replay ({len(session.imported_suite_replays)})", icon="replay")
 
-        rev_tabs.on_value_change(lambda e: local_state.__setitem__("subtab", str(e.value)))
+        def _change_subtab(value: str) -> None:
+            local_state["subtab"] = value
+            if value == "current" and ctx.reviewing_suite_artifact:
+                ctx.reviewing_suite_artifact = False
+                ctx.refresh_chrome()
+
+        rev_tabs.on_value_change(lambda e: _change_subtab(str(e.value)))
 
         with ui.tab_panels(rev_tabs, value=local_state["subtab"]).props("animated=false").classes("w-full p-0"):
             # ------------------------------------------------------------------
@@ -130,7 +127,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         if box["switch"]:
                                             ctx.on_activate_suite_slot(forked_slot.slot_id)
                                         else:
-                                            _refresh_panel()
+                                            ctx.on_activate_suite_slot(s_slot.slot_id)
                                         ui.notify(f"Forked '{forked_slot.suite.name}'.", type="positive")
 
                                     with ui.row().classes("w-full justify-end gap-2"):
@@ -192,11 +189,13 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 if suite_opts:
                     if local_state["slot_a_id"] not in suite_opts:
                         local_state["slot_a_id"] = session.active_suite_slot_id or next(iter(suite_opts))
-                    if local_state["slot_b_id"] not in suite_opts:
-                        local_state["slot_b_id"] = next(
-                            (slot_id for slot_id in suite_opts if slot_id != local_state["slot_a_id"]),
-                            local_state["slot_a_id"],
-                        )
+                    a_id = local_state["slot_a_id"]
+                    b_opts = dict(suite_opts)
+                    if not local_state["allow_self_comparison"]:
+                        b_opts.pop(a_id, None)
+                    if local_state["slot_b_id"] not in b_opts:
+                        local_state["slot_b_id"] = next((sid for sid in b_opts if sid != a_id), None)
+                    b_id = local_state["slot_b_id"]
 
                     with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
                         ui.label("Common-Brief A/B Suite Comparison").classes("text-sm font-bold text-slate-800 mb-1")
@@ -208,7 +207,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 on_change=lambda e: (local_state.__setitem__("slot_a_id", str(e.value)), _refresh_panel()),
                             ).props("outlined dense").classes("w-60")
                             ui.select(
-                                options=suite_opts,
+                                options=b_opts,
                                 value=local_state["slot_b_id"],
                                 label="Candidate B",
                                 on_change=lambda e: (local_state.__setitem__("slot_b_id", str(e.value)), _refresh_panel()),
@@ -221,40 +220,49 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ).props("outlined dense").classes("w-44")
 
                             async def _run_cmp() -> None:
+                                if not b_id or local_state["comparing"]:
+                                    return
+                                active_comparison = session.active_suite_comparison_id
                                 local_state["comparing"] = True
                                 local_state["compare_error"] = None
                                 _refresh_panel()
                                 try:
-                                    sa = session.suite_slots[local_state["slot_a_id"]].suite
-                                    sb = session.suite_slots[local_state["slot_b_id"]].suite
+                                    sa = session.suite_slots[a_id].suite
+                                    sb = session.suite_slots[b_id].suite
                                     bf: Literal["a", "b"] = local_state["brief_from"]
                                     entry = await run.io_bound(
                                         session.run_suite_comparison,
                                         sa,
                                         sb,
                                         brief_from=bf,
-                                        slot_a_id=local_state["slot_a_id"],
-                                        slot_b_id=local_state["slot_b_id"],
+                                        slot_a_id=a_id,
+                                        slot_b_id=b_id,
+                                        activate=False,
                                     )
-                                    session.active_suite_comparison_id = entry.entry_id
+                                    if session.active_suite_comparison_id == active_comparison:
+                                        session.active_suite_comparison_id = entry.entry_id
                                 except Exception as exc:
                                     local_state["compare_error"] = str(exc)
                                 finally:
                                     local_state["comparing"] = False
                                     _refresh_panel()
 
-                            ui.button("Run Common-Brief Comparison", icon="compare_arrows", on_click=_run_cmp).props(
+                            run_button = ui.button("Run Common-Brief Comparison", icon="compare_arrows", on_click=_run_cmp).props(
                                 "unelevated color=primary dense no-caps"
                             )
+                            run_button.set_enabled(bool(b_id) and not local_state["comparing"])
                             if ctx.workspace_io is not None:
                                 ui.button("Open Candidate from Workspace...", on_click=ctx.on_open_workspace_picker).props(
                                     "flat dense size=sm no-caps"
                                 )
 
-                        # Brief Diff Preview
-                        sa_cur = session.suite_slots[local_state["slot_a_id"]].suite
-                        sb_cur = session.suite_slots[local_state["slot_b_id"]].suite
-                        b_diffs = session.diff_suite_briefs(sa_cur, sb_cur)
+                        ui.checkbox(
+                            "Allow diagnostic self-comparison", value=local_state["allow_self_comparison"],
+                            on_change=lambda e: (local_state.__setitem__("allow_self_comparison", e.value), _refresh_panel()),
+                        ).classes("text-xs")
+                        if not b_id:
+                            ui.label("Open or fork a second candidate, then select it as B.").classes("text-xs text-slate-600")
+                        b_diffs = session.diff_suite_briefs(session.suite_slots[a_id].suite, session.suite_slots[b_id].suite) if b_id else []
                         if b_diffs:
                             with ui.card().classes("w-full bg-amber-50 border border-amber-200 p-2 gap-0.5"):
                                 ui.label(f"Brief Divergence Preview ({len(b_diffs)} difference(s) between A and B):").classes(
@@ -294,11 +302,13 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 if cmp_entry.inspection_only:
                                     ui.badge("READ-ONLY IMPORTED COMPARISON", color="blue-grey").props("dense")
                             with ui.row().classes("gap-1.5 flex-wrap"):
+                                if cmp_rec.decision_note and not cmp_entry.inspection_only:
+                                    ui.badge("Decision in session · save a copy to keep it", color="amber-8").props("outline")
                                 ui.button(
-                                    "Export .suite-comparison.json",
+                                    "Save Comparison with Decision" if cmp_rec.decision_note and not cmp_entry.inspection_only else "Export .suite-comparison.json",
                                     icon="download",
                                     on_click=lambda eid=cmp_entry.entry_id: _download_comparison(eid),
-                                ).props("outline dense size=sm no-caps color=primary")
+                                ).props('outline dense size=sm no-caps color=primary data-suite-anchor="suite-review-comparison"')
                                 if cmp_entry.snapshot_a is not None and cmp_entry.snapshot_b is not None:
                                     ui.button(
                                         "Export Strict Replay (.suite-replay.json)",
@@ -328,11 +338,20 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 _run_status(record)
                         if cmp_rec.frozen_brief.engineering_question:
                             ui.label(f"Frozen engineering question · {cmp_rec.frozen_brief.engineering_question}").classes("text-xs text-slate-700")
+                        def _open_crossover(slot_id: str, service_id: str, anchor: str) -> None:
+                            ctx.on_activate_suite_slot(slot_id)
+                            ctx.on_focus_suite_object("system", {"service_id": service_id, "anchor": anchor})
+
                         for service in cmp_rec.frozen_brief.services:
                             with ui.card().classes("w-full gap-1 p-2 bg-slate-50 border border-slate-200"):
                                 ui.label(f"Realized routing · {service.label}").classes("text-xs font-semibold")
                                 with ui.row().classes("w-full gap-2"):
-                                    for side, record in (("A", cmp_rec.record_a), ("B", cmp_rec.record_b)):
+                                    for side, record, source_id in (
+                                        ("A", cmp_rec.record_a, cmp_entry.source_slot_a_id),
+                                        ("B", cmp_rec.record_b, cmp_entry.source_slot_b_id),
+                                    ):
+                                        live = session.suite_slots.get(source_id or "")
+                                        live_route = live.last_record.routing_by_service.get(service.service_id) if live and live.last_record and not live.result_stale else None
                                         with ui.column().classes("min-w-48 flex-1 gap-0.5"):
                                             ui.label(f"{side} · {record.suite_name}").classes("text-xs font-semibold")
                                             routing = record.routing_by_service.get(service.service_id)
@@ -344,6 +363,12 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                                 ui.label(f"{route_span_label(span)} · {path}").classes("text-xs")
                                             for seam in routing.seams:
                                                 ui.label(f"Crossover · {suite_seam_label(record, seam)}").classes("text-xs text-indigo-900")
+                                                if live and live_route and seam in live_route.seams:
+                                                    anchor = crossover_control_anchor(service.service_id, seam)
+                                                    ui.button(
+                                                        f"Open {side} crossover at {frequency_mhz(seam['seam_freq_hz'])} MHz",
+                                                        on_click=lambda sid=live.slot_id, svc=service.service_id, anchor=anchor: _open_crossover(sid, svc, anchor),
+                                                    ).props("flat dense size=sm no-caps")
                                             for title, spans in (("Uncovered", routing.uncovered_spans), ("Unresolved", routing.unresolved_spans)):
                                                 for span in spans:
                                                     ui.label(f"{title} · {route_span_label(span)}").classes("text-xs text-amber-900")
@@ -397,6 +422,47 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         aligned_table.add_slot("body-cell-req", """
                             <q-td :props="props">{{ props.value }}<q-tooltip>{{ props.row.req_id }}</q-tooltip></q-td>
                         """)
+                        compared_sides = (("A", cmp_rec.record_a), ("B", cmp_rec.record_b))
+                        for aligned in cmp_rec.aligned_rows:
+                            row_a, row_b = aligned.row_a, aligned.row_b
+                            if aligned.method == "chassis_power":
+                                with ui.row().classes("w-full gap-3 flex-wrap"):
+                                    for (side, record), row in zip(compared_sides, (row_a, row_b), strict=True):
+                                        if row is not None:
+                                            ui.label(f"{row.scope_label} · {side} · {finding_value_label(record, row)}").classes("text-xs")
+                            if aligned.method != "instantaneous_window":
+                                continue
+                            coverage_a = window_coverage_by_path(row_a)
+                            coverage_b = window_coverage_by_path(row_b)
+                            if not (coverage_a or coverage_b):
+                                continue
+                            changed = coverage_a != coverage_b
+                            with ui.expansion(
+                                f"{aligned.scope_label} · {'Window coverage changed' if changed else 'Same captured window coverage'}",
+                                value=changed,
+                            ).classes("w-full border border-slate-200 rounded"):
+                                row = row_a or row_b
+                                case = next((c for c in cmp_rec.frozen_brief.cases if c.case_id == row.case_id), None)
+                                conditions = {c.condition_id: c.label for c in case.conditions} if case else {}
+                                for (side, record), finding in zip(compared_sides, (row_a, row_b), strict=True):
+                                    if finding and (origins := evidence_origin_label(record, finding.evidence_refs)):
+                                        ui.label(f"{side} · Window evidence · {origins}").classes("text-xs text-slate-700")
+                                for key in sorted(coverage_a.keys() | coverage_b.keys()):
+                                    cid, iid, ifid = key
+                                    if changed and coverage_a.get(key) == coverage_b.get(key):
+                                        continue
+                                    path_labels = list(dict.fromkeys(
+                                        suite_path_label(record, iid, ifid)
+                                        for (_, record), coverage in zip(compared_sides, (coverage_a, coverage_b), strict=True)
+                                        if key in coverage and iid
+                                    ))
+                                    ui.label(" · ".join([conditions.get(cid, cid), *path_labels])).classes("text-xs font-semibold mt-1")
+                                    with ui.row().classes("w-full flex-wrap border-b border-slate-200 pb-1"):
+                                        for (side, _), coverage in zip(compared_sides, (coverage_a, coverage_b), strict=True):
+                                            with ui.column().classes("flex-1 min-w-56 gap-0.5"):
+                                                lines = coverage.get(key) or ("No selected coverage captured",)
+                                                for line in lines:
+                                                    ui.label(f"{side} · {line}").classes("text-xs")
                         for side, record in (("A", cmp_rec.record_a), ("B", cmp_rec.record_b)):
                             for scope in record.power_summaries:
                                 if subtotal := nominal_power_subtotal_label(scope, record.instance_labels):
@@ -466,51 +532,57 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     ui.label(f"Coverage Limitations: {', '.join(dn.coverage_limitations)}").classes("text-[11px] text-slate-600")
                                 if not cmp_entry.inspection_only:
                                     ui.label("Decision recorded on this session's frozen comparison. Save the comparison file to reopen it later.").classes("text-xs text-slate-700")
-                                    ui.button(
-                                        "Save Comparison with Decision", icon="download",
-                                        on_click=lambda eid=cmp_entry.entry_id: _download_comparison(eid),
-                                    ).props("outline dense no-caps color=primary")
                             elif not cmp_entry.inspection_only:
+                                draft = decision_drafts.setdefault(cmp_entry.entry_id, {
+                                    "choice": "defer", "rationale": "", "requirement": "", "limitations": "",
+                                })
+                                ui.label(
+                                    f"A · {cmp_rec.suite_a_name} ({cmp_rec.run_id_a[:12]}) | "
+                                    f"B · {cmp_rec.suite_b_name} ({cmp_rec.run_id_b[:12]})"
+                                ).classes("text-xs text-slate-700")
                                 with ui.row().classes("w-full gap-2 flex-wrap"):
                                     ui.select(
                                         options={"select_a": "Select Candidate A", "select_b": "Select Candidate B", "defer": "Defer Decision"},
-                                        value=local_state["dec_choice"],
+                                        value=draft["choice"],
                                         label="Decision",
-                                        on_change=lambda e: local_state.__setitem__("dec_choice", str(e.value)),
+                                        on_change=lambda e: draft.__setitem__("choice", str(e.value)),
                                     ).props("outlined dense").classes("w-44")
                                     ui.input(
                                         "Decisive Requirement (optional)",
-                                        value=local_state["dec_req"],
-                                        on_change=lambda e: local_state.__setitem__("dec_req", str(e.value or "")),
+                                        value=draft["requirement"],
+                                        on_change=lambda e: draft.__setitem__("requirement", str(e.value or "")),
                                     ).props("outlined dense").classes("w-56")
                                     ui.input(
                                         "Coverage Limitations (comma-separated)",
-                                        value=local_state["dec_lims"],
-                                        on_change=lambda e: local_state.__setitem__("dec_lims", str(e.value or "")),
+                                        value=draft["limitations"],
+                                        on_change=lambda e: draft.__setitem__("limitations", str(e.value or "")),
                                     ).props("outlined dense").classes("flex-1 min-w-[180px]")
                                 ui.textarea(
                                     "Mandatory Engineering Rationale",
-                                    value=local_state["dec_rationale"],
-                                    on_change=lambda e: local_state.__setitem__("dec_rationale", str(e.value or "")),
+                                    value=draft["rationale"],
+                                    on_change=lambda e: draft.__setitem__("rationale", str(e.value or "")),
                                 ).props("outlined dense rows=2").classes("w-full mt-1")
 
                                 def _commit_decision() -> None:
-                                    rat = str(local_state["dec_rationale"] or "").strip()
+                                    if session.active_suite_comparison_id != cmp_entry.entry_id:
+                                        return
+                                    rat = draft["rationale"].strip()
                                     if not rat:
                                         ui.notify("Rationale is required to record a decision.", type="warning")
                                         return
-                                    lims = [x.strip() for x in str(local_state["dec_lims"] or "").split(",") if x.strip()]
+                                    lims = [x.strip() for x in draft["limitations"].split(",") if x.strip()]
                                     try:
                                         session.record_suite_comparison_decision(
                                             cmp_entry.entry_id,
-                                            decision=local_state["dec_choice"],
+                                            decision=draft["choice"],
                                             rationale=rat,
-                                            decisive_requirement=local_state["dec_req"],
+                                            decisive_requirement=draft["requirement"],
                                             coverage_limitations=lims,
                                         )
                                     except ValueError as exc:
                                         ui.notify(str(exc), type="warning")
                                         return
+                                    decision_drafts.pop(cmp_entry.entry_id, None)
                                     _refresh_panel()
                                     ui.notify("Decision recorded for this session. Save the comparison with its decision to keep it.", type="positive")
 
@@ -554,7 +626,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 on_click=lambda rec_obj=r_rec: (
                                     lambda h, fn: ui.download(h.encode("utf-8"), filename=fn)
                                 )(*session.build_suite_report_html_from_record(rec_obj)),
-                            ).props("unelevated dense size=sm no-caps color=deep-purple")
+                            ).props('unelevated dense size=sm no-caps color=deep-purple data-suite-anchor="suite-review-result"')
 
                         if r_rec.export_context is not None and r_rec.export_context.is_stale:
                             ui.label(f"Stale Export Banner: {r_rec.export_context.stale_reason}").classes(
@@ -590,7 +662,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 "id": row.row_id,
                                 "lbl": row.scope_label,
                                 "st": suite_status_label(row.status),
-                                "val": f"{row.value:.4g} {row.unit or ''}".strip() if row.value is not None else "n/a",
+                                "val": finding_value_label(r_rec, row),
                                 "mgn": f"{row.signed_margin:+.4g}" if row.signed_margin is not None else "n/a",
                             }
                             for row in (*r_rec.governing_rows, *r_rec.diagnostic_rows)
@@ -667,6 +739,8 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 ui.badge("READ-ONLY REPLAY BUNDLE", color="indigo").props("dense")
 
                             async def _do_replay(rid: str = rep_entry.entry_id) -> None:
+                                if local_state["replaying"]:
+                                    return
                                 local_state["replaying"] = True
                                 local_state["replay_error"] = None
                                 _refresh_panel()
@@ -679,8 +753,8 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     _refresh_panel()
 
                             ui.button("Run Strict Replay", icon="play_arrow", on_click=_do_replay).props(
-                                "unelevated color=primary dense size=sm no-caps"
-                            )
+                                'unelevated color=primary dense size=sm no-caps data-suite-anchor="suite-review-replay"'
+                            ).set_enabled(not local_state["replaying"])
 
                         ui.label(
                             f"Frozen Brief: {bnd.expected_comparison.frozen_brief_id[:12]} · "
@@ -729,5 +803,10 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         elif refresh_run is not None and rendered_run != _run_key():
             refresh_run()
 
+    def open_review(tab: str) -> None:
+        local_state["subtab"] = tab
+        _refresh_panel()
+
+    ctx.on_open_suite_review = open_review
     _panel()
     return refresh_review
