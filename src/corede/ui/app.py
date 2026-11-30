@@ -15,7 +15,8 @@ from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
-from nicegui import background_tasks, run, ui
+from nicegui import app, background_tasks, run, ui
+from starlette.responses import FileResponse
 
 from corede.designs.presets.sub6_baseline import get_presets
 from corede.engine import evaluate_design_with_details, evaluate_suite, import_legacy_workspace
@@ -42,6 +43,16 @@ WORKBENCH_WORKSPACES: tuple[str, ...] = ("design", "optimize", "audits", "cohere
 _EDITABLE_STAGE_FIELDS = EDITABLE_STAGE_FIELDS
 _safe_filename = safe_filename
 _ACTIVE_WORKSPACE_DIR: Path | None = None
+_GUIDE_DIR = Path(__file__).with_name("guide")
+
+
+@app.get("/guide/")
+async def workflow_guide() -> FileResponse:
+    """Serve the browser guide without creating a workbench session."""
+    return FileResponse(_GUIDE_DIR / "index.html")
+
+
+app.add_static_files("/guide", _GUIDE_DIR)
 
 _HEAD_CSS_AND_JS = """
 <style>

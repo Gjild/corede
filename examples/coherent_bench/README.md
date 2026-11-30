@@ -80,7 +80,7 @@ In the browser, open both editable files and compare them in **Review → A/B Tr
 
 ## Evolve the example
 
-Edit `receivers.py` for the embedded members and `build.py` for the system and its common brief. Regenerate A and replace the checked-in snapshot. Keep the tuning-center support, window observations, member calibration scope, and measured versus modeled provenance explicit when extending the design. The regression checks snapshot reproducibility, exact-point member parity and coherence, fixed-dwell window probes, evidence gates, and replay.
+Edit `receivers.py` for the embedded members and `build.py` for the system and its common brief. Regenerate A and replace the checked-in snapshot and the [browser guide's downloadable copy](../../src/corede/ui/guide/bench-a.corede-suite.json). If the example results change, update the guide's expected results and figures. Keep the tuning-center support, window observations, member calibration scope, and measured versus modeled provenance explicit when extending the design. The regression checks snapshot reproducibility, exact-point member parity and coherence, fixed-dwell window probes, evidence gates, and replay.
 
 ```bash
 uv run pytest -q tests/test_coherent_bench_example.py

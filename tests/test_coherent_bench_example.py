@@ -18,6 +18,21 @@ from examples.coherent_bench.receivers import BOARDS
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "coherent_bench" / "bench-a.corede-suite.json"
 
 
+def test_browser_guide_serves_the_practice_suite() -> None:
+    from corede.ui.app import app
+
+    async def check_guide() -> None:
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://test") as client:
+            guide = await client.get("/guide/")
+            assert guide.status_code == 200
+            assert "Design a coherent receiver system" in guide.text
+            practice = await client.get(f"/guide/{EXAMPLE.name}")
+            assert practice.status_code == 200
+            assert practice.content == EXAMPLE.read_bytes()
+
+    asyncio.run(check_guide())
+
+
 def test_example_frequency_plan_opens_with_named_gain_states(monkeypatch: pytest.MonkeyPatch) -> None:
     from corede.ui import app as app_mod
 

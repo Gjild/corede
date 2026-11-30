@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A browser workflow guide for designing, verifying, and comparing coherent multi-receiver systems in Corede.">
+  <title>Design a coherent receiver system · Corede workflow guide</title>
+  <link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to guide</a>
+<header id="top">
+  <div class="masthead"><strong>corede / Workflow guide</strong><a href="../" target="_blank" rel="noopener">Open workbench ↗</a></div>
+  <div class="hero">
+    <h1>Design a coherent receiver system</h1>
+    <p>Plan an installed system, assign receiver paths, inspect the member models, and trace every system finding to its scope and evidence. Work entirely in the browser, from the first routing preview to a replayable architecture decision.</p>
+    <div class="actions">
+      <a class="primary" href="#first-run">Run the first example</a>
+      <a href="bench-a.corede-suite.json" download>Download eight-channel practice suite</a>
+    </div>
+  </div>
+</header>
+<div class="layout">
+  <nav aria-label="Guide contents">
+    <strong>Contents</strong>
+    <ol>
+      <li><a href="#orientation">Find your way</a></li>
+      <li><a href="#first-run">Run a first example</a></li>
+      <li><a href="#plan">Write the system brief</a></li>
+      <li><a href="#author">Build the candidate</a></li>
+      <li><a href="#routing">Verify routing</a></li>
+      <li><a href="#receiver">Engineer a receiver</a></li>
+      <li><a href="#coherence">Design for coherence</a></li>
+      <li><a href="#evaluate">Read the run</a></li>
+      <li><a href="#evidence">Qualify the evidence</a></li>
+      <li><a href="#trade">Compare and replay</a></li>
+      <li><a href="#release">Handoff checklist</a></li>
+      <li><a href="#reference">Terms and recovery</a></li>
+    </ol>
+  </nav>
+  <main id="main">
+    <section id="orientation">
+      <h2>Find your way around Corede</h2>
+      <p class="lead">Start in the Project Hub on your running Corede server. Home brings you back to the Hub. Use the document chips or Open Sessions to resume a project. Keep the guide in a second tab and do the exercises in one workbench tab.</p>
+      <div class="cards">
+        <div><strong>New SystemSuite</strong><p>Build the installed system and test which paths serve its operating cases.</p></div>
+        <div><strong>New Design</strong><p>Build one reusable receiver definition. Import or embed it in a suite when ready.</p></div>
+        <div><strong>Open File</strong><p>Upload an editable document or an exported review artifact. Workspace Files appears when the host has configured a workspace directory.</p></div>
+      </div>
+      <figure>
+        <a class="frame" href="img/hub.webp"><img src="img/hub.webp" alt="Project Hub with New SystemSuite, Open File, New Design, Try a modeled system, and Workflow guide." width="1875" height="590"></a>
+        <figcaption>The Project Hub is the starting point for a system, an independent chain, or a saved artifact. Select any screenshot to view it at full size.</figcaption>
+      </figure>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="SystemSuite workspace map">
+        <table>
+          <thead><tr><th scope="col">Tab</th><th scope="col">Question it answers</th><th scope="col">Typical action</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Brief</th><td>What must the system do, where, and under which conditions?</td><td>Define cases, service ranges, planes, decision criteria, and sources.</td></tr>
+            <tr><th scope="row">System</th><td>Which hardware and interfaces implement each service?</td><td>Assign configurations, inspect RF paths, and preview route or crossover edits.</td></tr>
+            <tr><th scope="row">Receivers</th><td>How does one installed path produce its result?</td><td>Open an embedded receiver and inspect or edit its chain and diagnostics.</td></tr>
+            <tr><th scope="row">Evaluate</th><td>Which requirements pass, fail, or need more work?</td><td>Filter findings, inspect exact samples or coverage, and enter evidence.</td></tr>
+            <tr><th scope="row">Review</th><td>Which revision should the team carry forward?</td><td>Fork, run a common-brief comparison, record a decision, and reopen or replay artifacts.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The context strip identifies the active suite, case, service or project selection, required plane, and run. In <strong>Evaluate</strong>, check the matrix filters separately. A case-filtered matrix can show fewer rows than the whole-suite counters. In <strong>Receivers</strong>, distinguish the member’s local scenario from the exact suite scope when you arrive from a finding.</p>
+      <p><strong>Saving.</strong> Use <strong>Save Editable Suite</strong> or <kbd>Ctrl</kbd>+<kbd>S</kbd> (<kbd>Cmd</kbd>+<kbd>S</kbd> on macOS). In a configured workspace, check the target and any replacement prompt. Otherwise, keep the browser download and reopen it to continue in a new session. Save in the embedded member view writes the owning suite. Use the member export action to take an independent <code>.corede.json</code> copy. Save A and B under distinct names.</p>
+    </section>
+
+    <section id="first-run">
+      <h2>Run a first example</h2>
+      <p class="lead">The built-in matched-source exercise gives you one service, two receiver paths, one handoff, and an open evidence obligation. You can inspect the whole chain of reasoning before authoring a system.</p>
+      <ol>
+        <li>From Home select <strong>Try a modeled system</strong>. This opens the loaded wizard at its route review. To inspect the earlier screens, use <strong>Back</strong>. You can also start at <strong>New SystemSuite → Load modeled MDS example</strong> and step forward with <strong>Next</strong>.</li>
+        <li>In <strong>Planes &amp; Routes</strong>, confirm the two paths use the same required physical reference, the low receiver owns 1500 up to 1550 MHz, and the high receiver owns 1550 through 1600 MHz. Check the resolved RBW, RTBW, SNR, 50 Ω source, 290 K source noise, 25 °C corner, and 10 MHz window. Select <strong>Create &amp; Evaluate Suite</strong>.</li>
+        <li>In <strong>Evaluate</strong>, read the four governing rows. Allocated Centers passes. MDS and the 1.5 dB handoff step are provisionally estimated. Instantaneous Window remains open.</li>
+        <li>Select <strong>Details</strong> on <strong>Crossover MDS step</strong>. Read the two sides at the same 1550 MHz and 25 °C. Inspect the to-path frequency plan using the finding action and use <strong>Back to suite finding</strong> to restore context.</li>
+        <li>Select the open window finding. Read the pending intervals and the evidence action. Try the form if you want to see the fields, then close it unless you have a real observation to enter.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/wizard.webp"><img src="img/wizard.webp" alt="Loaded modeled example at the Planes and Routes review, showing a 1550 MHz handoff and the resolved assumptions." width="970" height="1090" loading="lazy"></a>
+        <figcaption>Read the resolved inputs before creating the suite. Here the routes cover every required center and the high-band receiver owns the exact endpoint.</figcaption>
+      </figure>
+      <figure>
+        <a class="frame" href="img/modeled-evaluate.webp"><img src="img/modeled-evaluate.webp" alt="Evaluation matrix showing one open instantaneous window, two provisional findings, and one passing allocated-center finding." width="1856" height="1160" loading="lazy"></a>
+        <figcaption>The routing pass, the provisional performance results, and the missing full-window evidence describe three different claims.</figcaption>
+      </figure>
+      <div class="callout"><p><strong>Check your reading.</strong> Both receivers can be evaluated at the seam. The higher-priority path owns that exact center for normal use. The window row still needs applicable full-path coverage at every required center and condition.</p></div>
+    </section>
+
+    <section id="plan">
+      <h2>Write the system brief</h2>
+      <p class="lead">Write a decision you can revisit after a bench campaign. For the worked eight-channel instrument, ask whether moving two static crossovers improves linearity enough to justify any loss of sensitivity, while preserving capture, timing, and power requirements.</p>
+      <p>Download <a href="bench-a.corede-suite.json" download>bench-a.corede-suite.json</a> and open it through <strong>Open File</strong>. It is editable practice data for a cabled 5 MHz–18 GHz instrument. Its receiver and power inputs are engineering estimates, and its outstanding measurements remain explicit. Review A as supplied, then work on a fork in the trade exercise.</p>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Worked system brief">
+        <table>
+          <caption>Translate the instrument brief into Corede objects</caption>
+          <thead><tr><th scope="col">Design question</th><th scope="col">Author it in Corede</th><th scope="col">Worked example</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Where is performance promised?</th><td>Required physical plane per service. Map each receiver’s native available-input plane.</td><td>Calibrated 50 Ω launch moved to the selected board input. A fixture added after the launch changes the mapping.</td></tr>
+            <tr><th scope="row">When and what must we acquire?</th><td>Operating case, one or more services, independently tunable center ranges, named conditions, and any required guarded width.</td><td>Separate-dwell wideband survey, and a simultaneous case centered around 250 MHz, 2.4 GHz, and 12 GHz, each with ±10 MHz tune tolerance.</td></tr>
+            <tr><th scope="row">Which window is usable?</th><td>Occupied width, guard per side, acceptance criterion, and dwell conditions.</td><td>2 MHz plus 250 kHz on either side from the 5 MHz endpoint. 100 MHz plus 5 MHz on either side from 100 MHz. One 25 °C dwell, ≤2 dB gain variation, with clipping and aliasing checks.</td></tr>
+            <tr><th scope="row">Which sampled performance drives the trade?</th><td>MDS maxima and SFDR3 minima on fixed frequency scopes, with an explicit grid, corners, RF state, and source assumptions.</td><td>10 kHz RBW, 10 dB reference SNR, nominal gain, 50 Ω and 290 K source, −75 dBm available stimulus, 0/25/55 °C. Sampled limits vary by fixed brief region.</td></tr>
+            <tr><th scope="row">What must be checked at a crossover?</th><td>Use a static handoff requirement for each physical change if the check should follow a moved crossover.</td><td>≤2.5 dB absolute MDS step and explicit wide-window obligations. Record inter-board phase transfer and retune behavior separately.</td></tr>
+            <tr><th scope="row">How much power may we draw?</th><td>Set the chassis boundary and limit, required cases and named conditions, and the inventory of loads.</td><td>≤75 W at the 12 V inlet in named 25 °C steady conditions, including all three boards, timing, and backplane.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>Define the system’s reference planes first</h3>
+      <p>A <strong>physical plane</strong> is an installed location such as a calibrated connector or a named port. Two member inputs with the same metric label can be different locations. Confirm direct correspondence only when the required plane and native member input denote the same reference location and use compatible quantity and power conventions.</p>
+      <p>If a selector, feeder, splitter, or preamplifier sits between the required plane and a path, account for it exactly once. Model the applicable RF cascade at the required plane when the member representation supports it. Otherwise keep the native result visible for diagnosis and leave upstream sampled performance open. A full-path window observation can still answer its own question at the upstream plane. An internal calibration coupler observes the path from its injection point onward. A measurement reference plane is established through the calibration and fixture treatment. <a href="https://www.keysight.com/us/en/assets/7018-01375/application-notes/5989-4840.pdf">Keysight VNA calibration reference</a></p>
+      <h3>Write requirements that lead to specific work</h3>
+      <p>In <strong>Brief</strong>, add or edit cases and services, source documents, planes, and requirements. <strong>Import Spec Table</strong> accepts pasted CSV or TSV with fields such as <code>label</code>, <code>metric</code>, <code>limit</code>, <code>service</code>, <code>source_ref</code>, and <code>raw_text</code>. Use <strong>Parse &amp; Preview</strong>, check units, directions, limits, and scope, and confirm the rows that should govern before <strong>Import Rows</strong>. Review unresolved rows under unmapped clauses so the original requirement stays traceable.</p>
+      <p>Use <strong>Governing</strong> for a requirement used in the decision and <strong>Diagnostic</strong> for engineering visibility. Use an <strong>External</strong> obligation when the browser can track the check but has no governing method for it. A derived allocation records a design budget or rationale to trace back to its source. If a required metric applies only over part of a service, narrow the requirement’s scope rather than shortening the service’s center coverage.</p>
+      <p>Put tuning bands and sampled limits in the brief, physical choices and priorities in the candidate, and observed facts in the evidence ledger. Keep source revisions and stable IDs meaningful. If a case is exploratory, mark it accordingly so it can inform engineering without masquerading as an acceptance gate.</p>
+    </section>
+
+    <section id="author">
+      <h2>Build the installed candidate</h2>
+      <p class="lead">An embedded definition is reusable receiver engineering. An instance is a specific installed, independently tunable assembly, with its own availability and power ownership. One assembly can model several synchronous common-path channels.</p>
+      <h3>Author a new suite in the browser</h3>
+      <ol>
+        <li><strong>New SystemSuite → Brief &amp; Planes.</strong> Enter a name, engineering question, required plane, and source revision. Add a chassis boundary and limit if the decision needs them.</li>
+        <li><strong>Case &amp; Service.</strong> Choose separate dwells or simultaneous independent tuning. Enter required centers, sampled corners, RBW, RTBW, and reference SNR. For a window, enter occupied width, guard, and criterion. Expand dwell and source assumptions. Verify the separate named dwell temperature and explicit RF source/noise context. Use Brief to refine each service after setup.</li>
+        <li><strong>Receivers.</strong> Add a preset or estimated starter, upload an existing receiver design, choose an open receiver, or use Workspace when available. Estimate early and keep the provenance visible. You can use <strong>Create Draft Now</strong> and finish the inventory after the wizard.</li>
+        <li><strong>Planes &amp; Routes.</strong> Verify each direct plane checkbox, set eligibility and route role, and declare initial crossovers. Use <strong>Preview Routing</strong> and inspect the resolved input summary, including any frequency-plan diagnostics. Choose <strong>Create &amp; Evaluate Suite</strong> for a first run.</li>
+      </ol>
+      <h3>Finish the installation in System</h3>
+      <ol>
+        <li>Draw the installed input paths, shared items, and independently tunable assemblies on paper or in the project brief. In <strong>System</strong>, use <strong>New Receiver</strong> or <strong>Import Receiver</strong>, then <strong>Add Instance</strong> when a second physical unit uses an existing definition. Use <strong>Clone for an instance</strong> when you want that one unit to diverge. Inspect all affected instances before editing a shared definition.</li>
+        <li>Use <strong>Add Resource</strong> for shared timing, selectors, backplane, or other inventory. Add or edit each <strong>Interface</strong>, specifying the connected endpoints, role, and planes. Use internal stage/port attachments only at known locations. If a member edit changes an attachment, repair it or explicitly leave it unresolved and re-check its dependents.</li>
+        <li>Use <strong>New Config</strong> or <strong>Edit Config</strong>. Set electrical modes independently from interface availability. An energized receiver with an unselected switch leg cannot serve that leg. Assign the configuration to the case, and select a modeled RF gain state for each applicable receiver. A missing selection or connection can leave results open.</li>
+        <li>Use <strong>Add Route / Allocation</strong> to bind service, installed instance, interface, eligible ranges, and priority. Use a diagnostic allocation to inspect alternatives without changing the governing owner.</li>
+        <li>Open <strong>Top-Down Service Budget &amp; Starter Feasibility</strong> to size a first design from the service’s need and review the input assumptions. Use the estimated allocation to decide where gain, NF, linearity, and ADC margin need attention. Refine it with actual stage data and downstream loading.</li>
+      </ol>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Installed channels in the practice suite">
+        <table>
+          <caption>One installed tuner per board, eight channels within the three boards</caption>
+          <thead><tr><th scope="col">Instance</th><th scope="col">Member model centers</th><th scope="col">Channels</th><th scope="col">Signal path</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Direct sampling</th><td>5 MHz–1.10 GHz</td><td>2</td><td>Input gain and ganged pad, anti-alias lowpass, balun, ADC.</td></tr>
+            <tr><th scope="row">Tuned single conversion</th><td>0.90–6.35 GHz</td><td>2</td><td>Switched RF preselection, tuned high-side LO, 450 MHz IF, ADC.</td></tr>
+            <tr><th scope="row">Microwave dual conversion</th><td>6.06–18.00 GHz</td><td>4</td><td>RF filter bank, tuned high-side LO to 3.2 GHz, fixed second LO to 800 MHz, ADC.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>The stepped configuration uses nominal gain. The simultaneous case uses the 12 dB pad state where authored and shares the timing module and acquisition backplane. In the example the instances meet the tuner assignment check. The addressed independent tuners do not by themselves establish data throughput, timing, or simultaneous operation.</p>
+    </section>
+
+    <section id="routing">
+      <h2>Verify routing before performance</h2>
+      <p class="lead">The system chooses a primary receiver at each required center from active, available paths. Suitability at that frequency is evaluated after routing. An alternate trace with better MDS does not change ownership.</p>
+      <ol>
+        <li>Choose the case and service in Project Context, then open <strong>System</strong>. Inspect the installed interface, its plane mapping, case assignment, and each receiver’s RF state.</li>
+        <li>Check <strong>Coverage Layers</strong> and the route intervals. Locate the exact lower and upper endpoints, any positive-width gaps, unresolved ownership, and the winning primary at each common boundary. Hover for precise coordinates and use the intervals or finding details when boundaries are too close to distinguish graphically.</li>
+        <li>At overlap, the highest integer priority wins among eligible primary routes. A winning tie needs repair. A path with unknown mode or availability leaves ownership unresolved where it could change the result. A gap separates adjacent spans without establishing a static seam across it.</li>
+        <li>At each actual physical crossover, check the declared ordered from/to paths and eligibility on both sides at the exact frequency. The same assembly can have a handoff if the active interface changes. Abutting allocations through the same instance and interface can represent a single continuous route.</li>
+        <li>In the simultaneous case, check all combinations of independently selectable centers. If one tuner can win any required center in each of two simultaneous services, those two requests can collide. Verify joint operation separately using a scoped declaration for the selected paths and shared resources.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/bench-routing.webp"><img src="img/bench-routing.webp" alt="Corede coverage plot for the bench's 5 MHz to 18 GHz survey, with three selected receiver spans and both static crossovers." width="1731" height="400" loading="lazy"></a>
+        <figcaption>In the stepped survey, the direct, midband, and microwave paths meet at 1000 and 6150 MHz. The higher-frequency path owns each shared endpoint. Read the full-window and sampled coverage layers independently from the route segments.</figcaption>
+      </figure>
+      <h3>Apply the one-dwell window test</h3>
+      <p>The <strong>required guarded width</strong> equals occupied bandwidth plus both guards. It specifies what the installed path has to capture around each center, in one acquisition setting. If a full-path observation establishes one jointly usable interval [L, H], a centered width W is supported on [L + W/2, H − W/2]. If the bounds meet, exactly one center is supported. Apply the calculation to each jointly usable interval before intersecting with the selected path.</p>
+      <figure>
+        <a class="frame" href="img/guarded-window.webp"><img src="img/guarded-window.webp" alt="Teaching plot showing a usable RF interval from 3945 to 4055 MHz, and the narrowed interval of supported centers from 3975 to 4025 MHz for a 60 MHz guarded window." width="2200" height="840" loading="lazy"></a>
+        <figcaption>Illustrative numbers. A 50 MHz signal with 5 MHz per-side guard needs 60 MHz. The demonstrated RF interval provides 50 MHz of supported center range. A center just outside that range requires an RF edge beyond the observed support.</figcaption>
+      </figure>
+      <p>At the bench’s 5 MHz endpoint the 2.5 MHz full window reaches down to 3.75 MHz. Around a 100 MHz occupied service center, verify all 110 MHz with the LO, filter-bank branch and gain state held or selected as the criterion specifies for that dwell. Two overlapping filter measurements made with incompatible settings do not establish coverage across their union. Use exact demonstrated centers where an interval bound cannot describe the criterion.</p>
+      <p>One eligible center on both paths supports a <strong>static point check</strong>. Track a required crossover overlap width, transfer calibration, dynamic switching interruption, retune latency, or phase continuity as separate obligations with defined acceptance tests.</p>
+    </section>
+
+    <section id="receiver">
+      <h2>Engineer a receiver in system context</h2>
+      <p class="lead">Open <strong>Receivers</strong> and pick the embedded definition, or use a finding’s member action. Define the front end to satisfy its assigned work, including the parts of its native range needed for overlap and calibration.</p>
+      <h3>Choose a topology and build the signal path</h3>
+      <p>For a new definition use <strong>New Receiver</strong> inside the suite or <strong>New Design</strong> in the Hub. The standalone wizard takes you through requirements, architecture, signal paths and coherence, and a first evaluation. Use a starter for estimates, a preset as a reference design, or author a chain stage by stage. Plan direct sampling around the analog input, Nyquist zones, anti-alias rejection, and clock requirements. In a superhet, assign IFs, LO side and tuning, and image or roofing filters before optimizing net gain.</p>
+      <p>In <strong>Design &amp; Ladder</strong> click a stage card or table row to open its drawer. Add, move, insert, replace, bypass, or delete stages as appropriate. Use sections to organize a long path. Add or restore the ADC endpoint separately, and model the load at the correct interface. Start with gains, loss, NF, intercept/compression, port impedance, applicable frequency range, temperatures, and ratings. Record unknown values explicitly. Re-check the downstream translation and any internal attachments after topology changes.</p>
+      <figure>
+        <a class="frame" href="img/receiver-ladder.webp"><img src="img/receiver-ladder.webp" alt="Direct sampling receiver in Design and Ladder with the RF level ladder and its stage table for a 5 MHz spot." width="1821" height="1110" loading="lazy"></a>
+        <figcaption>The stage cards, ladder, and table share stage IDs. At this 5 MHz local spot, the input gain block dominates the IEEE NF contribution and the ADC driver dominates the modeled IIP3 contribution. The level ladder associates the noise and blocker traces with their own displayed conditions.</figcaption>
+      </figure>
+      <h3>Use the ladder and frequency response together</h3>
+      <ol>
+        <li>Expand the scenario bar and confirm the grid, bandwidths, source and reference SNR, stimulus, temperatures, corner/solver settings, and analysis spot. <strong>Why provisional?</strong> points to limiting inputs or missing scope. In the embedded view the saved standalone scenario remains local. If a finding supplies a suite spot, read its frequency, corner, state, and plane separately before trying to explain a difference.</li>
+        <li>Read <strong>RF Level Ladder &amp; Stage Table</strong> to find the limiting stage and available operating margin. Look at delivered signal power and stress at the indicated port, and compare the relevant delivered level with the applicable rating at that same plane. Inspect voltage/current when the interface is reactive.</li>
+        <li>Use <strong>Frequency Response &amp; Budget</strong> for gain, NF, sensitivity, and linearity trends and bottleneck changes over the selected grid. Check the reported limiting frequency, temperature, and missing samples. Use denser samples and known edges where a narrow feature could be missed, then verify actual measured coverage when required.</li>
+        <li>Inspect <strong>Solver AuditWarnings</strong> before interpreting finite values. Out-of-range evidence, unresolved inputs, invalid networks, compression, reactive terminations, and interpolation can change or qualify the conclusion. Compare the same quantity at the same physical reference and state throughout.</li>
+      </ol>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Receiver quantities and how to use them">
+        <table>
+          <thead><tr><th scope="col">Quantity</th><th scope="col">How to read it in Corede</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">G<sub>A</sub> and G<sub>T</sub></th><td>Available gain and transducer gain have distinct power references. Use the chart labels and planes. Stage mismatch and the final ADC load can change the delivered level even when available gain looks adequate.</td></tr>
+            <tr><th scope="row">IEEE NF and operating noise</th><td>IEEE NF uses a 290 K reference. Operating noise uses the scenario’s source and stage conditions. IEEE noise contribution, operating system-temperature contribution, and IIP3 contribution each have their own denominator. Compare like columns.</td></tr>
+            <tr><th scope="row">MDS (RBW)</th><td>Minimum detectable signal at the available antenna-input reference and declared SNR, with modeled receiver and ADC noise as applicable. More negative is better. At 290 K and 10 kHz RBW, thermal input noise alone is about −133.98 dBm. A 10 dB required SNR gives −123.98 dBm before receiver and ADC noise.</td></tr>
+            <tr><th scope="row">Thermal SFDR3</th><td>Third-order dynamic range based on the input-referred noise and applicable IIP3 model at the specified RBW. In the usual small-signal convention it is 2/3 of the difference between IIP3 and the input-referred noise floor in dB. Treat incoherent versus coherent IM3 combination as an explicit modeling assumption. ADC spurs and strong-signal compression need their own checks.</td></tr>
+            <tr><th scope="row">Compression, CW rating and ADC headroom</th><td>Stage P1dB margin and safe CW margin answer different questions. ADC composite headroom compares modeled die-pin peak voltage with limits under its own stimulus, load, and noise scope. Nominal ADC full-scale and RBW/RTBW integrated noise density are references. Review gain and pad states under both weak signal and credible stress.</td></tr>
+            <tr><th scope="row">RBW, RTBW and guarded width</th><td>RBW is the resolution noise bandwidth for metrics such as MDS. RTBW is the receiver-analysis bandwidth used by applicable noise, loading, and dispersion calculations. The guarded service width establishes the separate one-dwell capture obligation.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>Trace translation and sampling</h3>
+      <ol>
+        <li>Open <strong>Frequency Plan</strong>. Use the local probe for an illustrative spot, or use an exact suite finding’s frequency-plan action at a decisive center. Follow RF to the selected LO and IF for each mixer, the image band, any spectral inversion, and the ADC input frequency and Nyquist zone.</li>
+        <li>Check band edges, bank transitions, LO range, image and half-IF risks, and downstream filter response. The example uses 3 GS/s, giving a 1.5 GHz first Nyquist boundary. The ADC’s analog bandwidth describes a different constraint. In the microwave example the first image extends past the desired band, so a desired-band S-parameter file alone gives no out-of-band rejection measurement.</li>
+        <li>Review the mapped edges under the fixed acquisition setting. For a 110 MHz centered window, the bench’s 450 MHz IF would span 395–505 MHz and its 800 MHz IF would span 745–855 MHz under ideal translation. Confirm the usable response, folded products and overload at those edges with appropriate evidence. A diagnostic at swept tuning centers can use a different LO at every point.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/receiver-frequency.webp"><img src="img/receiver-frequency.webp" alt="Frequency Plan for the microwave dual-conversion receiver showing two conversions, images, and the ADC input." width="1850" height="1015" loading="lazy"></a>
+        <figcaption>Read conversion products and the sampling plane from the same probe. The translated ADC input frequency is the one used for the corresponding clock-skew phase term.</figcaption>
+      </figure>
+      <h3>Use the other member workspaces when the decision calls for them</h3>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Member diagnostic workflows">
+        <table>
+          <thead><tr><th scope="col">Tool</th><th scope="col">What to do</th><th scope="col">Interpret its scope</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Optimize &amp; Compare</th><td>Compare receiver documents as evaluated or in a shared scenario. In the 1D/2D sweep, select stage and field, range, and target or feasibility scope. Use gain leveling to explore loading and gain synthesis to explore attenuator settings. Preview changes before adoption.</td><td>As-evaluated deltas require compatible conditions. A guided sweep uses its resolved scope, sometimes one selected corner, and feasible points need full adopted-design reevaluation. A Pareto point trades one objective against another. A Touchstone stage’s gain delta is the tunable offset.</td></tr>
+            <tr><th scope="row">Spurs &amp; Image</th><td>Inspect orders, image or half-IF flags, LO harmonics, and ADC folding across the selected tuning grid. Explore an IF plan and review collision and amplitude qualifications.</td><td>A predicted collision and its modeled amplitude are distinct. Table origin, drive level, and missing isolation or spur data affect amplitude confidence.</td></tr>
+            <tr><th scope="row">AGC Sweep</th><td>Author gain states, run the power sweep, and check the weak-signal, strong-signal and transition regions. Confirm pad state and bypass intent for the selected system configuration.</td><td>Test the state’s frequency, corner and stimulus. Dynamic state handover and phase discontinuity need scoped measurements when important.</td></tr>
+            <tr><th scope="row">LPI / EMSEC</th><td>Inspect the conducted reverse-isolation estimate at the antenna port for modeled LO, subharmonic and ADC clock leakage. Check state and missing or floor-limited reverse data.</td><td>The reported bound uses modeled emitters and isolation assumptions. Radiated or installed compliance needs separate evidence.</td></tr>
+            <tr><th scope="row">Co-Site EW &amp; PLL</th><td>Enter a credible interference profile at the specified coupling plane, and inspect compression, stress, desense and reciprocal mixing. Use PLL inputs to examine settling and phase-noise tradeoffs where available.</td><td>Peak stress, recovery time, RBW noise degradation, and RTBW loading describe different outcomes. Use measured interference and phase-noise inputs where they decide the result.</td></tr>
+            <tr><th scope="row">Sign-Off &amp; Export</th><td>Review member targets, warnings, Monte Carlo, one-at-a-time sensitivity, EVB characterization where applicable, supply rail rollups, and PDR/CDR HTML or design and result exports.</td><td>Read tolerance sources, seed and sample count. Invalid trials and finite-run statistical uncertainty matter. The rail rollup describes the member and selected channel scaling. Chassis acceptance uses the system ledger.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Keep receiver comparison artifacts separate from the system trade. The common-scenario receiver comparison uses matched settings and a governing target set for that model. The SystemSuite comparison evaluates installed paths and shared obligations under a frozen system brief. Run the affected suite again after adopting any member edit.</p>
+    </section>
+
+    <section id="coherence">
+      <h2>Design for coherence at four scopes</h2>
+      <p class="lead">Shared timing is an architecture choice. Coherence is a measured or modeled relationship at specific planes, frequencies, states, and times. Start with the quantity that the system actually needs to preserve.</p>
+      <ol>
+        <li><strong>Within one assembly.</strong> In <strong>Receivers → Coherence &amp; Array</strong>, set channels and antennas, geometry where relevant, ganged or independent AGC, corners, and the per-channel RF/IF delay, clock skew and attenuator offsets. Apply the channel table. Use the common-path model for channels with the same basic chain and declared differential terms. An assembly with materially different paths needs separate models and external cross-path characterization.</li>
+        <li><strong>Distribution and calibration.</strong> Author LO1, LO2, ADC clock, and calibration trees as applicable. Enter branch gain/loss, delay and drive constraints, calibration injection, and pertinent ambiguity, skew or noise terms. Check drive at representative tunes, common and differential phase-noise behavior, and which blocks lie before the injection plane. System interfaces identify installed connections. The member model consumes its separately authored trees.</li>
+        <li><strong>Simultaneous independent capture.</strong> Define the cases and RF states at suite level. After tuner assignment, characterize shared clock/reference, triggering, deterministic sample alignment, data paths, and loads across independent tunes and required conditions. Record applicable joint operation in <strong>Evaluate</strong>.</li>
+        <li><strong>Between assemblies and across handoffs.</strong> Make a phase and amplitude transfer plan with a common traceable reference, then define a residual limit and verification procedure for all needed paths and conditions. Include retune, gain state and power-cycle repeatability, temperature, dwell, switched paths, calibration interval and error. The static MDS step and window checks address their named metrics. Use <strong>Brief</strong> external obligations to track phase transfer and dynamic continuity where required.</li>
+      </ol>
+      <h3>Read the phase mechanisms at the right frequency</h3>
+      <p class="formula">Clock-skew phase spread in degrees = 360 × mapped ADC input frequency × channel clock skew spread.<br>RF-delay excursion from center in degrees = 360 × (RTBW/2) × RF delay spread.</p>
+      <p>Use Hz and seconds. For a 1 ps channel-to-channel skew, the phase spread at an 800 MHz ADC input equals 0.288°. The same 1 ps at the 2.4 GHz input of a direct sampler would give 0.864°. For 50 ps RF delay spread, a 100 MHz RTBW gives 0.90° excursion from center to either edge. The excursion is a slope term about the calibrated center, so specify whether the acceptance limit applies relative to the center or across both edges. Inspect model temperature drift at each applicable corner.</p>
+      <p>Static skew is channel alignment. Random aperture and sampling-clock jitter contribute noise, with stronger SNR impact at higher analog ADC input frequencies for a given RMS time jitter. Also budget gain-state phase, filter group delay, LO distribution, residual calibration and timing drift as appropriate. Add phase terms according to their definition and correlation. <a href="https://www.analog.com/media/en/training-seminars/tutorials/mt-007.pdf">Analog Devices MT-007</a></p>
+      <figure>
+        <a class="frame" href="img/receiver-coherence.webp"><img src="img/receiver-coherence.webp" alt="Corede coherence phase-mechanisms chart separating mapped ADC clock-skew phase from RF delay excursion." width="1815" height="520" loading="lazy"></a>
+        <figcaption>The member’s phase-mechanisms chart uses its local scenario. Follow the tab’s separate scopes for channel-relative terms, distribution and calibration trees, shared-resource acquisition, and cross-receiver obligations.</figcaption>
+      </figure>
+      <p>For array applications, review AOA (angle of arrival), ambiguity and geometry, SNR and dwell, calibration, and TDOA (time difference of arrival) synchronization. The guided common-path reference uses two antennas and two simultaneous channels. Extended arrays can have different scope labels and channel extremes. For this cabled bench, use the phase and timing diagnostics relevant to waveform capture and leave antenna-bearing interpretation outside the decision.</p>
+      <h3>Turn the bench’s phase target into a test</h3>
+      <p>For the bench’s ≤0.5 dB residual magnitude spread and ≤3° residual phase spread, split a coherent reference into characterized leads and establish the calibration plane at the receiver inputs. Capture a reference and apply the intended calibration. Then repeat the capture over the occupied window after changing tune and returning, under the required gain states, temperatures, and synchronization conditions. Compare complex channel responses with the designated reference channel, using consistent phase unwrapping and stated uncertainty. For inter-board phase transfer, compare the two eligible paths at the same crossover center using the common reference. Record retune or power-cycle history, branch and gain state, the reference channel, and the worst residual with its coordinate. An internal coupler downstream of the first RF stage can help track drift. An input-plane check must also cover the stages before that coupler.</p>
+    </section>
+
+    <section id="evaluate">
+      <h2>Read the system run</h2>
+      <p class="lead">Start with the requirements matrix, then move from the limiting or missing coordinate to the route, member or observation that explains it. After an edit, wait for the current run or select <strong>Re-evaluate</strong>. A stale run still describes its captured inputs.</p>
+      <ol>
+        <li>Open <strong>Evaluate</strong>. Start at <strong>Whole suite</strong>, then view all cases and governing roles. Use the case, service and status filters to focus work. Check the number of findings actually shown, then restore broad scope before review.</li>
+        <li>Open <strong>Details</strong> on a decisive row. Read the case, configuration, service, plane, temperature or named condition, requirement and limit, result and margin, attribution, and evidence qualification. At a handoff, check both sides and all applicable corners. Use the finding’s direct path or remedy action where available.</li>
+        <li>Use the routing schematic and <strong>Routing intervals and crossover points</strong> to locate installed paths. For the sampled plot select service, MDS or SFDR3, and corner. Expand <strong>Sampled values and scope</strong> to inspect exact points and gaps. Use <strong>Show unmapped native</strong> to diagnose an input plane problem.</li>
+        <li>Inspect <strong>Chassis power values by condition</strong> when power governs. Read the provenance and bound type for the limiting condition. Return to the finding after changes and check that the intended scope refreshed.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/bench-sampled.webp"><img src="img/bench-sampled.webp" alt="The Corede MDS plot for the bench survey, showing modeled temperature traces, selected-path breaks, seam points and scoped limits." width="856" height="400" loading="lazy"></a>
+        <figcaption>Candidate A, selected-path MDS across the survey grid. Hover or read the coordinate table for exact samples. The plot can break at route changes and missing or incompatible samples. Curves between markers add no coverage.</figcaption>
+      </figure>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Interpretation of run statuses">
+        <table>
+          <thead><tr><th scope="col">Status</th><th scope="col">Interpretation and response</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Pass</th><td>The implemented check has admissible support over its evaluated obligation. State the method and scope when reporting it. An allocation pass establishes authored routing, and a sampled pass establishes supported samples.</td></tr>
+            <tr><th scope="row">Fail</th><td>An admissible violation exists. Inspect the limiting route or condition and whether the failure carries an assumption qualification.</td></tr>
+            <tr><th scope="row">Invalid</th><td>The modeled state cannot be used for the claimed result. Inspect solver warnings, hardware bounds or the scenario and rerun after repair.</td></tr>
+            <tr><th scope="row">Provisional</th><td>Read the qualification such as estimated, extrapolated, or partial coverage. A displayed positive margin can still require more input or measurements.</td></tr>
+            <tr><th scope="row">Open</th><td>Corede has insufficient applicable inputs, evidence, or a governing method. Unresolved plane mapping, a missing condition, absent exact samples, or stale evidence can leave this state.</td></tr>
+            <tr><th scope="row">Not applicable</th><td>The check does not apply to this scope, for example a fixed-frequency handoff at a coordinate traversed by one physical route. Review validation and applicability before relying on it.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>Reduce and interpret the numbers</h3>
+      <p>For MDS Corede takes the least favorable <strong>maximum</strong> admissible dBm value over the required coordinates. For thermal SFDR3 it takes the <strong>minimum</strong> admissible dB value. A positive margin means the value is on the acceptable side of its limit. For a static metric step Corede pairs the two exact seam samples by condition, calculates the signed change as <strong>to − from</strong>, then judges the largest admissible absolute step. Keep missing pairs visible. Review an every-change requirement if the location should track the realized path in each candidate.</p>
+      <p>In the bench, the narrow survey has both metrics. The wide service carries a full-window obligation and its own two-sided handoffs. The concurrent case has three independent RF services plus tuner assignment and joint acquisition. The external phase, residual calibration, and headroom requirements remain visible in the governing set. The favorable sampled margins in this starting suite still have estimated inputs.</p>
+    </section>
+
+    <section id="evidence">
+      <h2>Qualify the evidence</h2>
+      <p class="lead">Use member evidence for component and cascade inputs. Use suite observations for installed results at a path, plane, configuration and operating condition. Capture the origin and citation when you enter the evidence.</p>
+      <h3>Upgrade the member model</h3>
+      <ol>
+        <li>Open the stage drawer. For a Touchstone two-port upload, preview frequency coverage, the reference impedance, applicable ports or operating condition, and impact at the same scenario. Choose <strong>Refine Same Part</strong> when the identity and existing ratings still apply, or <strong>Replace with Different Part</strong> and supply the new verified ratings. A gain delta applies on top of a Touchstone response.</li>
+        <li>For an LNA <strong>Bench / EVB NF Table</strong>, enter the measured or declared origin, source, impedance applicability, range, and conditions. Verify that the table characterizes the intended assembly and bias. Passive filters derive their modeled noise from loss and physical temperature. Use the ADC load attachment for applicable one-port S-parameter evidence.</li>
+        <li>Apply the change after the preview, inspect the ladder, warnings, frequency plan and targets, and rerun the parent suite. Corede can embed machine-consumed evidence with integrity digests in portable documents. If a legacy external artifact is unresolved, use <strong>Relink Missing Artifact</strong> in its drawer and verify identity and range before proceeding.</li>
+      </ol>
+      <h3>Enter a full-window observation</h3>
+      <ol>
+        <li>In <strong>Evaluate</strong>, select the open window row and use <strong>Add evidence for this finding</strong>, or go to <strong>Instantaneous Window Observations → Add Window Observation</strong>. For a handoff expand <strong>Add evidence by side and condition</strong> where available and open the matching task. Repeat for both physical routes and every required condition.</li>
+        <li>Confirm the selected instance and connected interface, required plane, configuration, case and named conditions. Record the actual setting or setting rule, guarded width demonstrated, and criterion. Choose usable RF intervals, verified tuning centers, or the offered exclusion/exhaustive form that matches what was established.</li>
+        <li>Enter only the centers or support measured or declared by the source. Check <strong>Covers full acquisition path</strong> only when it covers the required upstream plane through downstream capture. Add the origin and precise citation, then <strong>Save Observation</strong>.</li>
+        <li>Review the supported, pending, excluded and disputed parts in the reevaluated finding. Partial positive observations leave remaining scope pending. A defensible exclusion can fail the obligation. Applicable contradictory support and exclusion need reconciliation. A measured-only check requires eligible measured origin and provenance.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/window-evidence.webp"><img src="img/window-evidence.webp" alt="Window Observation dialog with physical path, plane, configuration, and condition controls and an unasserted scope." width="650" height="1038" loading="lazy"></a>
+        <figcaption>A finding can suggest scope and guarded width. Enter the actual measurement and its citation. Leave the provided bench’s unsupported window findings open until you have the evidence.</figcaption>
+      </figure>
+      <h3>Declare joint acquisition</h3>
+      <p>Open the simultaneous case and its <strong>Joint Acquisition</strong> finding or the joint declarations ledger. Select <strong>Add Joint Declaration</strong>. Confirm the configuration and required conditions. Include the selected instance/interface pairs and the clock, sync and acquisition hardware involved. Choose the supported or conflict outcome only where the source establishes it, then record origin and citation. For the three-board bench, the lab record needs to characterize capture over its independently selectable tuning scope. Capturing one convenient triple demonstrates that triple.</p>
+      <h3>Build a chassis power bound</h3>
+      <ol>
+        <li>In <strong>System</strong>, include each installed owner drawing from the named inlet and confirm its electrical mode in each assigned configuration. Check standby and off draw as applicable, including explicit justified zero draw. Power follows electrical inventory rather than whichever path owns a frequency.</li>
+        <li>In <strong>Evaluate → Chassis Power Entries &amp; Owner Bounds</strong>, use <strong>Add Power Entry</strong>. Choose an installed owner or whole-boundary scope. Enter the applicable case/configuration/condition, nominal or lower/upper/interval value in W, source, and origin. A whole-boundary observation must identify the covered loads. Use equivalent contributions at the same boundary for a ledger, including conversion losses.</li>
+        <li>Review compatible lower and upper bounds and completeness. Count each load once. A complete admissible upper bound at or below the limit supports a pass across the required conditions. An admissible lower bound above the limit can establish a failure even when other loads are still unknown. A 75.0 W reading with ±0.3 W uncertainty straddles a 75 W limit. Conflicting applicable bounds leave disputed scope open.</li>
+      </ol>
+      <p>The practice suite’s nominal stepped sum is 70 W (9 + 12 + 28 + 4 + 17). The concurrent sum is 74 W because the backplane estimate increases to 21 W. Record the resulting 1 W nominal margin as provisional and plan a complete inlet bound at the required conditions.</p>
+      <div class="callout">
+        <p><strong>When evidence goes stale.</strong> Compare the old and current basis and check changes to the actual path, hardware, configuration, conditions, or attachments. If the original observation still applies, use <strong>Revalidate</strong> and document why. If it needs a new measurement or a broader scope, submit a new observation or declaration with its own source. Correcting a citation by itself leaves the previous basis in place. Check the reevaluated finding for remaining gaps.</p>
+      </div>
+    </section>
+
+    <section id="trade">
+      <h2>Compare two system candidates</h2>
+      <p class="lead">Fork the working candidate so the trade can isolate the architectural change. Compare the captured versions under one brief, then retain the data and evidence scope that informed the decision.</p>
+      <h3>Move both crossovers in the practice suite</h3>
+      <ol>
+        <li>Activate the supplied <strong>Wideband coherent bench A</strong>. Go to <strong>Review → Current Run &amp; Fork → Fork SystemSuite…</strong>. Name the fork <strong>Wideband coherent bench B</strong>, activate it, and wait for evaluation.</li>
+        <li>In <strong>System</strong>, choose case <strong>Stepped frequency characterization</strong> and service <strong>5 MHz–18 GHz tuning and narrow-window characterization</strong>. Select <strong>Move Crossover (Joint Edit)</strong>. Set From Allocation to <code>survey_direct</code>, To Allocation to <code>survey_mid</code>, New Seam Frequency to <strong>1050</strong> MHz, and priorities to <strong>10</strong> and <strong>20</strong>. Read the preview, then choose <strong>Apply Move</strong>. Repeat with <code>survey_mid</code> to <code>survey_high</code> at <strong>6250</strong> MHz, with priorities <strong>20</strong> and <strong>30</strong>. If the screen shows a specific <strong>Edit … MHz crossover</strong> shortcut, it preselects the recorded pair for that seam.</li>
+        <li>In Project Context switch Service to <strong>100 MHz–18 GHz wide-window characterization</strong>. Repeat both edits using <code>wide_direct</code> to <code>wide_mid</code> and <code>wide_mid</code> to <code>wide_high</code>, with the same respective frequencies and priorities. The survey owns the sampled limits and MDS steps. The wide service needs its own matching path partition for the guarded-window handoffs. Recheck both service rows in the comparison.</li>
+        <li>Inspect the realized routes and any open or stale evidence. Save the fork to a distinct <code>.corede-suite.json</code> file. The practice A and B use the same hardware. They differ in the stepped path partition.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/joint-edit.webp"><img src="img/joint-edit.webp" alt="Joint crossover editor preview for moving the direct-to-midband seam to 1050 MHz while retaining the two priorities." width="492" height="740" loading="lazy"></a>
+        <figcaption>The joint edit previews changes to both neighboring allocations, exact ownership, and handoff scope before you commit.</figcaption>
+      </figure>
+      <h3>Compare under the frozen brief</h3>
+      <ol>
+        <li>Keep both candidates open. In <strong>Review → A/B Trade Comparison</strong>, select the original as <strong>Candidate A</strong>, the fork as <strong>Candidate B</strong>, and <strong>Frozen Brief from A</strong>. Review any reported briefing differences, then choose <strong>Run Common-Brief Comparison</strong>.</li>
+        <li>Check the A/B run IDs, frozen brief, realized survey and wide crossovers, and per-candidate obligations. Read the limiting coordinates and the paired <strong>B − A</strong> deltas under matched settings. A negative MDS delta improves sensitivity. A positive SFDR3 delta improves third-order dynamic range. A change of band worst values can compare different coordinates. One side missing or inadmissible leaves that pair without a numeric delta.</li>
+        <li>Use <strong>Defer Decision</strong> for the supplied estimates and open obligations. Under <strong>Decisive Requirement</strong> enter <code>seam_wide</code>. In the rationale explain the nominal trade and the still-needed tests. For example, recheck guarded capture on both routes at both candidate seam pairs, phase transfer and retune repeatability, joint capture, and the steady-state inlet bound. Use <strong>Commit Decision Note</strong>.</li>
+      </ol>
+      <figure>
+        <a class="frame" href="img/bench-trade.webp"><img src="img/bench-trade.webp" alt="Common-brief comparison in Corede with distinct candidate selectors, frozen brief from A, and both candidates' run identities and realized routes." width="1875" height="1150" loading="lazy"></a>
+        <figcaption>Read the captured candidate and brief IDs above the routes. Current editable candidates may have moved on since capture.</figcaption>
+      </figure>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Expected numerical outcomes of the practice trade">
+        <table>
+          <caption>Expected results after all four edits, rounded to 0.01. Numerical values are provisional.</caption>
+          <thead><tr><th scope="col">Governing sample or estimate</th><th class="num" scope="col">A</th><th class="num" scope="col">B</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Worst MDS, 5 MHz–1 GHz</th><td class="num">−119.32 dBm</td><td class="num">−119.32 dBm</td></tr>
+            <tr><th scope="row">Worst MDS, 1–6.15 GHz</th><td class="num">−120.44 dBm</td><td class="num">−119.99 dBm</td></tr>
+            <tr><th scope="row">Worst MDS, 6.15–18 GHz</th><td class="num">−120.13 dBm</td><td class="num">−120.13 dBm</td></tr>
+            <tr><th scope="row">Minimum thermal SFDR3, 5 MHz–1 GHz</th><td class="num">90.42 dB</td><td class="num">91.58 dB</td></tr>
+            <tr><th scope="row">Minimum thermal SFDR3, 1–6.15 GHz</th><td class="num">86.29 dB</td><td class="num">90.07 dB</td></tr>
+            <tr><th scope="row">Minimum thermal SFDR3, 6.15–18 GHz</th><td class="num">86.24 dB</td><td class="num">86.24 dB</td></tr>
+            <tr><th scope="row">Largest absolute static MDS step</th><td class="num">0.77 dB</td><td class="num">0.78 dB</td></tr>
+            <tr><th scope="row">Worst nominal chassis power</th><td class="num">74 W</td><td class="num">74 W</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>B improves the middle-region minimum thermal SFDR3 by about 3.78 dB and makes its worst MDS about 0.45 dB less sensitive. The brief’s region boundaries stay at 1000 and 6150 MHz, so both candidates face the same scoped limits. The difference is driven by which board supplies the samples near the moved seams. Review exact paired samples as well as the worst values.</p>
+      <figure>
+        <a class="frame" href="img/paired-trade.webp"><img src="img/paired-trade.webp" alt="Paired B minus A MDS and SFDR3 samples at 25 degrees Celsius near both edges of the fixed middle brief region." width="2200" height="1240" loading="lazy"></a>
+        <figcaption>Exact pairs from the middle-region requirements at 25 °C, derived from the frozen-brief comparison. At the lower edge, positive MDS and positive SFDR3 carry opposite engineering implications. At 6150 MHz both changes favor B for this corner, where changing the route switches the supplying board.</figcaption>
+      </figure>
+      <h3>Save, reopen and replay</h3>
+      <ol>
+        <li>Use <strong>Save Comparison with Decision</strong> to make the annotation durable. Export the <strong>Strict Replay</strong> bundle while the captured snapshots are available. Export the <strong>B Offline HTML (with Decision)</strong> for a readable review of B with comparison references, and capture A’s Offline Review HTML separately if needed.</li>
+        <li>Open the <code>.suite-comparison.json</code> through <strong>Open File</strong> and verify the captured A/B and decision. Open the <code>.suite-replay.json</code> and choose <strong>Run Strict Replay</strong> in <strong>Review → Strict Replay</strong>. Inspect the replay outcome and any reported mismatches. Reopening an editable candidate and evaluating can reflect later authoring changes.</li>
+        <li>Open a <code>.suite-result.json</code> in <strong>Read-Only Results</strong> to inspect a specific recorded run. Use <strong>Return to</strong> the live suite if one is open. Replay verifies the captured numerical and evidence inputs through the supported solver. The engineering decision still needs review of the adopted evidence and hardware scope.</li>
+      </ol>
+    </section>
+
+    <section id="release">
+      <h2>Prepare the engineering handoff</h2>
+      <ol>
+        <li><strong>Brief.</strong> Each required operating case, tune interval, window, plane, sampled scope, named condition and external obligation has an owner and acceptance criterion.</li>
+        <li><strong>Installed candidate.</strong> The editable suite captures installed definitions and instances, resources, interfaces, case assignments, modes and RF states. Every intended seam has the correct two-sided check. Attachment changes have been resolved or logged.</li>
+        <li><strong>Review.</strong> Evaluate the saved candidate. Inspect failed, invalid, provisional, and open governing findings across all cases. Record limiting frequencies, conditions, margins, plane and evidence origin. Confirm the distinction between sampled model results and characterized full-path acquisition.</li>
+        <li><strong>Coherence and power.</strong> Review member budgets, installed timing and calibration scope, joint acquisition, phase transfer, and complete inlet power for the applicable conditions. Name the remaining measurements and what result would change the decision.</li>
+        <li><strong>Artifacts.</strong> Retain the frozen brief, editable candidates, reviewed run and human-readable report, decision-bearing comparison and replay bundle. Preserve accessible bench sources referenced by the evidence ledger. Check that the files reopen and replay as intended.</li>
+      </ol>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Browser file formats">
+        <table>
+          <thead><tr><th scope="col">File</th><th scope="col">Use it for</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>.corede-suite.json</code></th><td>Editable installed system, including its embedded receiver designs, inputs and observations.</td></tr>
+            <tr><th scope="row"><code>.corede.json</code></th><td>Editable standalone receiver definition. Saving or editing an exported copy has its own lifecycle.</td></tr>
+            <tr><th scope="row"><code>.suite-result.json</code> / <code>.results.json</code></th><td>Recorded findings for a system or evaluated results for a receiver. Inspect the recorded revision and any stale export context.</td></tr>
+            <tr><th scope="row"><code>.suite-comparison.json</code> / <code>.comparison.json</code></th><td>Captured system trade or receiver comparison. The receiver common-scenario comparison carries evaluated snapshots for its own replay workflow. An as-evaluated receiver comparison opens for inspection.</td></tr>
+            <tr><th scope="row"><code>.suite-replay.json</code></th><td>Portable, strict system trade replay with captured candidate snapshots.</td></tr>
+            <tr><th scope="row"><code>.html</code></th><td>Offline review for distribution. The report describes the recorded result, scope and remaining obligations.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="reference">
+      <h2>Terms and recovery</h2>
+      <dl>
+        <dt>Case, service, condition and configuration</dt><dd>A case is an operating scenario. Its services declare what and where to tune. A named condition specifies the measurement or evaluation scope. The assigned configuration specifies which hardware, interfaces, RF states and electrical modes implement the case.</dd>
+        <dt>Definition, instance and interface</dt><dd>The definition is the editable model. An instance is a physical assembly using it. The interface identifies its connected physical path or resource connection. An allocation assigns the applicable path to a service under eligibility and priority rules.</dd>
+        <dt>Corner, spot, grid and dwell</dt><dd>A corner is a specified evaluation condition such as temperature. A spot is one exact analysis coordinate. A grid is the evaluated set of frequency points. A dwell is a fixed acquisition setting or an explicitly declared setting rule for one tuned capture.</dd>
+        <dt>Evidence origin, applicability and freshness</dt><dd>Origin tells how the data was obtained. Applicability ties it to the required physical path and operating scope. Freshness ties it to the current inputs or to a recorded revalidation. A source can be relevant while leaving a particular obligation open.</dd>
+        <dt>Guard, image and alias</dt><dd>Guard is additional RF width required outside the occupied signal. A mixer image is another RF input that can translate to the same IF. Aliasing folds analog input frequencies into sampled frequencies. Use the mapped path and appropriate measurements to distinguish each.</dd>
+      </dl>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Troubleshooting the workbench">
+        <table>
+          <thead><tr><th scope="col">If you see</th><th scope="col">Check</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Centers open with a populated receiver</th><td>Case assignment, active mode, interface availability, interval endpoints, and winning priority.</td></tr>
+            <tr><th scope="row">Native metric but no governing suite sample</th><td>Physical plane mapping, exact sample and corner, supported hardware/state, reference SNR and RBW, source/noise, applicable evidence and required basis.</td></tr>
+            <tr><th scope="row">Ladder and suite result differ</th><td>Check the suite stamp against the local ladder’s exact coordinate, stimulus, state, reference plane, linearity mode and bandwidth. A nearby local point may represent a different scenario.</td></tr>
+            <tr><th scope="row">Window or chassis result reopened after an edit</th><td>Inspect pending scope and revision freshness. Use a supported revalidation or replace the observation when its scope or subject changed.</td></tr>
+            <tr><th scope="row">Comparison traces appear empty or unavailable</th><td>Check which brief governs, case/service definition and plane compatibility, distinct candidates, and the availability of exact pairs. Read the listed reason for each unavailable pair.</td></tr>
+            <tr><th scope="row">An imported file refers to missing data</th><td>Use the correct editable file. Legacy sidecars can require missing scenario fields and artifact relinking. Keep the repaired document and verify the captured evidence before reusing its results.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+<footer><div>Corede browser workflow guide · <a href="#top">Back to top</a></div></footer>
+</body>
+</html>
