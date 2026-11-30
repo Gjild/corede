@@ -54,7 +54,7 @@ uv run pytest -v
 
 ## Guided Coherent Trade Workflow
 
-Open **Workflow guide** in the browser's Project Hub, or visit `/guide/` on the running Corede server. The illustrated guide covers the complete browser workflow, including a downloadable eight-channel practice suite, receiver diagnostics, evidence entry, and A/B review.
+Open **Workflow guide** in the browser's Project Hub, or visit `/guide/` on the running Corede server. Start with the built-in modeled example, build a two-receiver suite from a brief, then use the downloadable eight-channel bench to study receiver diagnostics, evidence, and a replayable A/B decision.
 
 Open the [5 MHz–18 GHz coherent receiver example](examples/coherent_bench/README.md) for a portable eight-channel SystemSuite with direct, single-conversion and dual-conversion receiver boards, shared timing, and a replayable crossover trade.
 

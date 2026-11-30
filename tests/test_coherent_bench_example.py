@@ -29,6 +29,15 @@ def test_browser_guide_serves_the_practice_suite() -> None:
             practice = await client.get(f"/guide/{EXAMPLE.name}")
             assert practice.status_code == 200
             assert practice.content == EXAMPLE.read_bytes()
+            for receiver, expected_nf in (("low", 1.0), ("high", 2.5)):
+                lab_path = f"lab/lab-{receiver}.corede.json"
+                assert f'href="{lab_path}"' in guide.text
+                response = await client.get(f"/guide/{lab_path}")
+                assert response.status_code == 200
+                design = rf.load_design_document(response.text)
+                assert design.chain.stages[0].nf_db == expected_nf
+                assert design.scenario.f_min_hz == 1.5e9
+                assert design.scenario.f_max_hz == 1.6e9
 
     asyncio.run(check_guide())
 
