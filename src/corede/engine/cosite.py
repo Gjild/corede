@@ -569,10 +569,15 @@ def evaluate_reciprocal_mixing(
         for b in profile.cw_blockers
     ]
 
-    # Collect barrage interval breakpoints
-    bar_bps: list[float] = []
-    for bar in profile.barrage_blockers:
-        bar_bps.extend([float(bar.f_low_hz), float(bar.f_high_hz)])
+    # Integrate the summed PSD over its union, once per disjoint interval.
+    bar_bps = sorted({edge for bar in profile.barrage_blockers for edge in
+                      (float(bar.f_low_hz), float(bar.f_high_hz))})
+    bar_spans = []
+    for lo, hi in sorted((float(bar.f_low_hz), float(bar.f_high_hz)) for bar in profile.barrage_blockers):
+        if bar_spans and lo <= bar_spans[-1][1]:
+            bar_spans[-1] = (bar_spans[-1][0], max(hi, bar_spans[-1][1]))
+        else:
+            bar_spans.append((lo, hi))
 
     def _plane_gt(stages: Sequence[RFNode], f_arr: np.ndarray) -> np.ndarray:
         return _eval_plane_gt(chain, stages, f_arr, temp_c=temp_c, conservatism=conservatism)
@@ -650,28 +655,28 @@ def evaluate_reciprocal_mixing(
                         )
                         return psd_ant * gt_fb * ((2.0 * np.pi * fb_vec * float(adc.sigma_t_int_s)) ** 2) / (0.5 * fs)
 
-                    for bar in profile.barrage_blockers:
+                    for bar_lo, bar_hi in bar_spans:
                         # Split around nearest Nyquist mirror center inside/near [f_low, f_high]
                         c_near = min(
                             nyq_centers,
                             key=lambda c: 0.0
-                            if bar.f_low_hz <= c <= bar.f_high_hz
-                            else min(abs(c - bar.f_low_hz), abs(c - bar.f_high_hz)),
+                            if bar_lo <= c <= bar_hi
+                            else min(abs(c - bar_lo), abs(c - bar_hi)),
                         )
-                        bps = [bp for bp in [*bar_bps, *nyq_centers] if bar.f_low_hz < bp < bar.f_high_hz]
+                        bps = [bp for bp in [*bar_bps, *nyq_centers] if bar_lo < bp < bar_hi]
                         # Also refine around c_near +/- rbw/2
                         n_rec_bar = integrate_log_offset(
                             _bar_integrand,
-                            bar.f_low_hz,
-                            bar.f_high_hz,
+                            bar_lo,
+                            bar_hi,
                             c_near,
                             rbw_guard_hz=0.0,
                             breakpoints=bps,
                         )
                         n_int_bar = integrate_log_offset(
                             _bar_int_only,
-                            bar.f_low_hz,
-                            bar.f_high_hz,
+                            bar_lo,
+                            bar_hi,
                             c_near,
                             rbw_guard_hz=0.0,
                             breakpoints=bps,
@@ -791,12 +796,12 @@ def evaluate_reciprocal_mixing(
                         ) / r_irm1
                         return psd_ant * gt_fb * k_i
 
-                    for bar in profile.barrage_blockers:
+                    for bar_lo, bar_hi in bar_spans:
                         n_s = integrate_log_offset(
-                            _super_sig, bar.f_low_hz, bar.f_high_hz, f_sig, rbw_guard_hz=rbw, breakpoints=bar_bps
+                            _super_sig, bar_lo, bar_hi, f_sig, rbw_guard_hz=rbw, breakpoints=bar_bps
                         )
                         n_i = integrate_log_offset(
-                            _super_im, bar.f_low_hz, bar.f_high_hz, f_im, rbw_guard_hz=rbw, breakpoints=bar_bps
+                            _super_im, bar_lo, bar_hi, f_im, rbw_guard_hz=rbw, breakpoints=bar_bps
                         )
                         p_recip_rbw_w[idx] += ((n_s + n_i) * rbw) / gt_v
                         p_recip_rtbw_w[idx] += ((n_s + n_i) * rtbw) / gt_v

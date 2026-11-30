@@ -71,7 +71,7 @@ def test_strict_extra_forbid_rejects_typos_on_persisted_models() -> None:
 
 
 def test_v1_aegis_artifacts_load_and_replay_under_strict_schema() -> None:
-    """All v1 Aegis-WB2 .corede.json, .results.json, and .comparison.json artifacts load and replay cleanly."""
+    """Historical v1 artifacts still load and disclose the changed solver during replay."""
     design_paths = sorted(AEGIS_DIR.glob("*.corede.json"))
     res_paths = sorted(AEGIS_DIR.glob("cli_*.results.json"))
     cmp_paths = sorted(AEGIS_DIR.glob("*.comparison.json"))
@@ -91,7 +91,9 @@ def test_v1_aegis_artifacts_load_and_replay_under_strict_schema() -> None:
     for cmp_path in cmp_paths:
         cmp_rec = rf.load_comparison_json(cmp_path)
         rep = rf.replay_comparison(cmp_rec)
-        assert rep.reconciled is True, f"{cmp_path.name}: {rep.discrepancies}"
+        assert rep.solver_version_changed
+        assert not rep.reconciled
+        assert any("ADC_CLIPPING_HEADROOM" in discrepancy for discrepancy in rep.discrepancies)
 
 
 def test_guided_report_tracks_blocker_and_rejects_stale_temperature() -> None:

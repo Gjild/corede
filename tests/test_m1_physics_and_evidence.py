@@ -394,8 +394,9 @@ def test_adc_headroom_evidence_corners_superhet_and_invalid_stimulus() -> None:
         vswr_out=1.0,
         iip3_dbm=15.0,
     )
-    lna_wide = lna_narrow.model_copy(update={"nf_vs_freq_hz": [(1e6, 2.0), (5.0e9, 2.0)]})
     adc = doc.chain.adc.model_copy(update={"f_adc_bw_hz": 4.0e9})
+    # Cover the modeled ADC roll-off and its residual tail.
+    lna_wide = lna_narrow.model_copy(update={"nf_vs_freq_hz": [(1e6, 2.0), (4e12, 2.0)]})
     ch_n = rf.Chain(name="n", antenna=rf.Antenna(id="ant", vswr=1.0), stages=[lna_narrow], adc=adc)
     ch_w = rf.Chain(name="w", antenna=rf.Antenna(id="ant", vswr=1.0), stages=[lna_wide], adc=adc)
 

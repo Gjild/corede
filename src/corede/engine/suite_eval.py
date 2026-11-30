@@ -1752,18 +1752,23 @@ def evaluate_suite(
                         )
                         continue
 
+                    status = sp.status
+                    reason = sp.reason
+                    if status == "admissible" and sp.is_estimated and not req.admit_estimated:
+                        status = "estimated_not_admitted"
+                        reason = "Estimated inputs excluded by the requirement."
                     traces_by_temp[tc_f].append(
                         SuiteSamplePointRecord(
                             freq_hz=pc.freq_hz,
                             temp_c=tc_f,
                             value=sp.value,
-                            status=sp.status,
+                            status=status,
                             mandatory=pc.mandatory,
                             is_estimated=sp.is_estimated,
                             plane_mapped=plane_ok,
                             instance_id=pc.owner_instance_id,
                             interface_id=pc.owner_interface_id,
-                            reason=sp.reason,
+                            reason=reason,
                         )
                     )
 
@@ -1779,27 +1784,13 @@ def evaluate_suite(
                         continue
 
                     # Check admissibility
-                    if sp.status != "admissible":
+                    if status != "admissible":
                         if pc.mandatory:
                             has_missing_mandatory = True
-                            open_reasons.append(sp.reason)
+                            open_reasons.append(reason)
                             _rec_inadm(
                                 pc.freq_hz, tc_f, pc.owner_instance_id, pc.owner_interface_id,
-                                sp.status, sp.reason, True, sp.stage_ids, sp.value,
-                            )
-                        continue
-                    if sp.is_estimated and not req.admit_estimated:
-                        if pc.mandatory:
-                            has_missing_mandatory = True
-                            open_reasons.append("Estimated inputs not admitted by requirement.")
-                            _rec_inadm(
-                                pc.freq_hz,
-                                tc_f,
-                                pc.owner_instance_id,
-                                pc.owner_interface_id,
-                                "estimated_not_admitted",
-                                "Estimated inputs not admitted by requirement.",
-                                True,
+                                status, reason, True, sp.stage_ids, sp.value,
                             )
                         continue
 

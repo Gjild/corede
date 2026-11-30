@@ -13,7 +13,7 @@
 - `src/corede/engine/` — 100% generic RF physics, budgeter, and comparison library (zero vendor/program hardcoding).
 - `src/corede/render/` — Plotly plots, terminal/HTML tables, and pure-Python SVG diagrams.
 - `src/corede/ui/` — Thin NiceGUI web workbench (`src/corede/ui/app.py`, zero physics logic).
-- `src/corede/parts/cots/` — Human-verified COTS component YAML and Touchstone `.s2p`/`.s1p` files (bundled package data; EVB data in `parts/evb/`).
+- `src/corede/parts/cots/` — Bundled component definitions and Touchstone data. The shipped definitions are synthetic demos. See each definition's evidence declaration. EVB examples live in `parts/evb/`.
 - `src/corede/designs/presets/` — Domain presets (Infozahyst/Unwave/MITS reference archetypes).
 - `src/corede/tools/` — COTS onboarding tooling (`import_s2p.py`).
 - `src/corede/cli.py` — `corede` console entry point (`uv run corede ...` / `uv run python -m corede ...`).

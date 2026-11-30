@@ -18,12 +18,215 @@ from corede.engine import (
     ComparisonRecord,
     DesignDocument,
     EvidenceOrigin,
+    Mixer,
+    MixerSpurTable,
     RFNode,
     S2PAttachmentPreview,
     parse_nf_table_csv_bytes,
+    parse_mixer_spur_csv,
     preview_evidence_impact,
 )
 from corede.ui.session import WorkbenchSession
+
+
+def open_mixer_spur_dialog(
+    session: WorkbenchSession, slot_id: str, stage: Mixer, *,
+    table_index: int | None = None, on_applied: Callable[[], None],
+) -> None:
+    """Preview and apply one characterized mixer spur dataset."""
+    tables = list(stage.spur_tables or ())
+    original = tables[table_index] if table_index is not None else None
+    revision = session.slots[slot_id].doc.content_revision
+    source_csv = original.source_csv if original else None
+    imported_rows = original.rows if original and source_csv else None
+    axes = ("rf", "lo", "output")
+
+    def grid_row(row: Any) -> dict[str, Any]:
+        data = row.model_dump(exclude={f"{axis}_span_hz" for axis in axes})
+        for axis in axes:
+            span = getattr(row, f"{axis}_span_hz")
+            if span is not None:
+                data[f"{axis}_min_hz"], data[f"{axis}_max_hz"] = span
+        return data
+
+    with ui.dialog().props("persistent") as dialog, ui.card().classes("w-[74rem] max-w-[95vw] max-h-[90vh] overflow-auto"):
+        ui.label(f"Mixer Spur Data · {stage.name or stage.id}").classes("text-lg font-semibold")
+        ui.label("Enter positive suppression for a spur below the desired IF. A blank level leaves the product uncharacterized.").classes("text-sm")
+        source = ui.input("Source and revision", value=original.source_ref if original else "").props("outlined dense").classes("w-full")
+        with ui.row().classes("w-full gap-3"):
+            origin = ui.select(
+                {"datasheet": "Datasheet", "evb_measured": "Measured EVB", "estimated": "Engineering estimate"},
+                value=original.origin if original else "datasheet", label="Origin",
+            ).props("outlined dense")
+            basis = ui.select(
+                {"typical": "Typical", "measurement": "Measurement", "lower_bound": "Lower bound"},
+                value=original.basis if original else "typical", label="Evidence basis",
+            ).props("outlined dense")
+            plane = ui.select(
+                {"mixer_output": "Mixer output", "evb_output": "EVB output"},
+                value=original.reference_plane if original else "mixer_output", label="Reference plane",
+            ).props("outlined dense")
+            uncertainty = ui.number("Uncertainty (dB, optional)", value=original.uncertainty_db if original else None, min=0).props("outlined dense")
+            interpolation = ui.select(
+                {"none": "Exact data / declared ranges", "linear_rf": "Interpolate measured RF sweeps (exploratory)"},
+                value=original.interpolation if original else "none", label="Frequency interpolation",
+            ).props("outlined dense")
+        with ui.row().classes("w-full gap-3"):
+            power_basis = ui.select(
+                {"available_50ohm": "Available from 50 Ω", "delivered": "Delivered at mixer input"},
+                value=original.rf_power_basis if original else "available_50ohm", label="RF drive basis",
+            ).props("outlined dense")
+            reference = ui.number("Reference RF drive (dBm)", value=original.reference_rf_dbm if original else -10.0).props("outlined dense")
+        bounds = {}
+        for key, label in (
+            ("rf_power_span_dbm", "RF drive (dBm)"),
+            ("lo_drive_span_dbm", "LO drive (dBm)"),
+            ("temp_span_c", "Temperature (°C)"),
+        ):
+            values = getattr(original, key) if original else None
+            with ui.row().classes("gap-3"):
+                lo = ui.number(f"Minimum {label}", value=values[0] if values else None).props("outlined dense")
+                hi = ui.number(f"Maximum {label}", value=values[1] if values else None).props("outlined dense")
+            bounds[key] = (lo, hi)
+        ui.label("Equal frequency bounds describe a measured point. Use Hz in the grid and imported CSV.").classes("text-sm")
+        column_names = {
+            "rf_order": "RF order", "lo_order": "LO order", "sign": "Product",
+            "suppression_db": "Suppression (dB)",
+            **{f"{axis}_{edge}_hz": f"{axis.upper()} {edge} (Hz)" for axis in axes for edge in ("min", "max")},
+        }
+        grid = ui.aggrid({
+            "columnDefs": [
+                {"field": k, "headerName": v, "editable": True, "minWidth": 104,
+                 **({"cellEditor": "agSelectCellEditor",
+                     "cellEditorParams": {"values": ["difference", "sum", "either"]}} if k == "sign" else
+                    {"cellDataType": "number"})}
+                for k, v in column_names.items()
+            ],
+            "rowData": [grid_row(row) for row in original.rows] if original else [],
+            "rowSelection": {"mode": "multiRow"},
+            "stopEditingWhenCellsLoseFocus": True,
+        }).classes("w-full h-52")
+
+        async def add_row() -> None:
+            grid.options["rowData"] = [*await grid.get_client_data(), {"rf_order": 2, "lo_order": 2, "sign": "either"}]
+            grid.update()
+
+        async def remove_rows() -> None:
+            selected = await grid.get_selected_rows()
+            grid.options["rowData"] = [row for row in await grid.get_client_data() if row not in selected]
+            grid.update()
+
+        def import_csv(text: str) -> None:
+            nonlocal source_csv, imported_rows
+            rows = parse_mixer_spur_csv(text)
+            source_csv, imported_rows = text, rows
+            grid.options["rowData"] = [grid_row(row) for row in rows]
+            grid.update()
+            preview.set_text(f"Imported {len(rows)} characterized products. Review the conditions and preview before applying.")
+
+        async def upload_csv(event: Any) -> None:
+            try:
+                import_csv((await event.file.read()).decode("utf-8-sig"))
+                if not source.value:
+                    source.set_value(event.file.name)
+            except (UnicodeError, ValueError) as exc:
+                preview.set_text(str(exc))
+
+        with ui.row().classes("w-full items-center gap-2"):
+            ui.button("Add row", on_click=add_row).props("outline dense")
+            ui.button("Remove selected rows", on_click=remove_rows).props("outline dense")
+            ui.upload(label="Import spur CSV", on_upload=upload_csv, auto_upload=True).props("accept=.csv")
+        with ui.expansion("Paste CSV").classes("w-full"):
+            pasted = ui.textarea(
+                "CSV", placeholder="rf_order,lo_order,sign,suppression_db,rf_hz,lo_hz,output_hz",
+            ).props("outlined dense").classes("w-full")
+
+            def load_pasted() -> None:
+                try:
+                    import_csv(pasted.value)
+                except ValueError as exc:
+                    preview.set_text(str(exc))
+
+            ui.button("Load CSV rows", on_click=load_pasted).props("outline dense")
+        preview = ui.label("").classes("text-sm break-words")
+
+        async def prepare() -> MixerSpurTable:
+            import csv
+            import io
+
+            for key, (lo, hi) in bounds.items():
+                if (lo.value is None) != (hi.value is None):
+                    raise ValueError(f"Enter both bounds for {key.replace('_', ' ')}.")
+            text = io.StringIO()
+            writer = csv.DictWriter(text, fieldnames=list(column_names), extrasaction="ignore")
+            writer.writeheader()
+            # Numeric cells in the browser can be floats. Preserve integer order
+            # values and let the shared parser validate the result.
+            for row in await grid.get_client_data():
+                for key in ("rf_order", "lo_order"):
+                    value = row.get(key)
+                    if isinstance(value, float) and value.is_integer():
+                        row[key] = int(value)
+                writer.writerow(row)
+            rows = parse_mixer_spur_csv(text.getvalue())
+            return MixerSpurTable(
+                source_ref=source.value.strip(), origin=origin.value, basis=basis.value,
+                reference_plane=plane.value, uncertainty_db=uncertainty.value,
+                rf_power_basis=power_basis.value, reference_rf_dbm=reference.value,
+                interpolation=interpolation.value,
+                rows=rows, source_csv=source_csv if rows == imported_rows else None,
+                **{key: (lo.value, hi.value) if lo.value is not None else None for key, (lo, hi) in bounds.items()},
+            )
+
+        candidate = None
+
+        async def show_preview() -> None:
+            nonlocal candidate
+            try:
+                candidate = await prepare()
+                plane_note = "EVB output requires de-embedding before the mixer solver can use it." if candidate.reference_plane == "evb_output" else "Applies at the mixer output."
+                preview.set_text(f"{len(candidate.rows)} products from {candidate.source_ref} at {candidate.reference_rf_dbm:g} dBm RF drive. {plane_note}")
+                apply.enable()
+            except (ValueError, TimeoutError) as exc:
+                candidate = None
+                apply.disable()
+                preview.set_text(str(exc))
+
+        def commit(next_tables: list[MixerSpurTable]) -> None:
+            if session.slots[slot_id].doc.content_revision != revision:
+                raise ValueError("The receiver changed while this editor was open. Reopen Mixer Spur Data.")
+            session.update_stage_fields(slot_id, stage.id, {"spur_tables": next_tables or None})
+            dialog.close()
+            on_applied()
+
+        async def apply_table() -> None:
+            try:
+                checked = await prepare()
+                if checked != candidate:
+                    raise ValueError("The dataset changed after preview. Preview it again before applying.")
+                updated = list(tables)
+                if table_index is None:
+                    updated.append(checked)
+                else:
+                    updated[table_index] = checked
+                commit(updated)
+            except (ValueError, TimeoutError) as exc:
+                preview.set_text(str(exc))
+
+        def remove_dataset() -> None:
+            try:
+                commit([table for idx, table in enumerate(tables) if idx != table_index])
+            except ValueError as exc:
+                preview.set_text(str(exc))
+
+        with ui.row().classes("w-full justify-end gap-2"):
+            if table_index is not None:
+                ui.button("Remove dataset", on_click=remove_dataset, color="negative").props("flat dense")
+            ui.button("Cancel", on_click=dialog.close).props("flat dense")
+            ui.button("Preview", on_click=show_preview).props("outline dense")
+            apply = ui.button("Apply spur data", on_click=apply_table).props("unelevated dense")
+            apply.disable()
+    dialog.open()
 
 
 def _format_impact_summary(cmp_rec: ComparisonRecord) -> list[str]:

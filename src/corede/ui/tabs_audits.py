@@ -12,7 +12,7 @@ import numpy as np
 from nicegui import ui
 
 from corede.designs.presets.cosite_coherence import get_cosite_profiles
-from corede.engine import AGCState, DSA
+from corede.engine import AGCState, DSA, Mixer
 from corede.render import (
     plot_agc_sweep,
     plot_cosite_desense_breakdown,
@@ -73,7 +73,72 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 with ui.row().classes("gap-2 flex-wrap mb-1"):
                     ui.badge(f"In-RTBW Spurs: {len(sr.in_band_spurs)} / {len(sr.spurs)}", color="blue-grey").props("outline dense")
                     ui.badge(f"Worst Fixed-Spur SFDR: {min_fix:.1f} dB", color="primary").props("outline dense")
-                    ui.badge(f"Worst Effective SFDR: {min_eff:.1f} dB", color="deep-purple").props("outline dense")
+                    ui.badge(f"Thermal / fixed-spur SFDR: {min_eff:.1f} dB", color="deep-purple").props("outline dense")
+                from corede.ui.evidence_dialog import open_mixer_spur_dialog
+
+                blocker = sl.doc.effective_audit_settings.mixer_spur_blocker
+
+                def edit_blocker() -> None:
+                    with ui.dialog() as dialog, ui.card().classes("w-96"):
+                        ui.label("Mixer spur blocker").classes("font-semibold")
+                        freq = ui.number("Blocker input frequency (MHz)", value=blocker[0] / 1e6 if blocker else None)
+                        power = ui.number("Available blocker power (dBm)", value=blocker[1] if blocker else None)
+
+                        def commit(value: tuple[float, float] | None) -> None:
+                            session.update_audit_settings(sl.slot_id, mixer_spur_blocker=value)
+                            dialog.close()
+                            ctx.on_slot_mutated(sl.slot_id)
+
+                        def apply() -> None:
+                            if freq.value is None or freq.value <= 0 or power.value is None:
+                                ui.notify("Enter a positive frequency and available input power.", type="warning")
+                                return
+                            commit((float(freq.value) * 1e6, float(power.value)))
+
+                        with ui.row().classes("gap-2"):
+                            if blocker is not None:
+                                ui.button("Clear blocker", on_click=lambda: commit(None)).props("flat dense")
+                            ui.button("Cancel", on_click=dialog.close).props("flat dense")
+                            ui.button("Apply", on_click=apply).props("unelevated dense")
+                    dialog.open()
+
+                with ui.row().classes("w-full gap-2"):
+                    if any(isinstance(stage, Mixer) and not stage.bypassed for stage in sl.doc.chain.stages):
+                        ui.button("Mixer spur blocker", on_click=edit_blocker).props("outline dense no-caps")
+                    for mixer in (stage for stage in sl.doc.chain.stages if isinstance(stage, Mixer) and not stage.bypassed):
+                        ui.button(
+                            f"Add spur data · {mixer.name or mixer.id}",
+                            on_click=lambda stage=mixer: open_mixer_spur_dialog(
+                                session, sl.slot_id, stage, on_applied=lambda: ctx.on_slot_mutated(sl.slot_id),
+                            ),
+                        ).props("outline dense no-caps")
+                products = sorted(
+                    (spur for spur in sr.in_band_spurs if spur.product_sign is not None),
+                    key=lambda spur: spur.rejection_dbc,
+                )
+                if products:
+                    ui.label(f"In-channel mixer products at {sr.p_rf_dbm:g} dBm available RF").classes("text-sm font-semibold")
+                    if sr.blocker_tone is not None:
+                        blocker_hz, blocker_dbm = sr.blocker_tone
+                        ui.label(f"Blocker {blocker_hz / 1e6:g} MHz at {blocker_dbm:g} dBm").classes("text-sm")
+                    columns = {
+                        "mixer": "Mixer", "order": "Order", "input": "Local input / LO (MHz)",
+                        "output": "Analog / folded (MHz)", "level": "Suppression (dB)", "basis": "Evidence",
+                    }
+                    ui.table(
+                        columns=[{"name": key, "label": label, "field": key, "align": "left"} for key, label in columns.items()],
+                        rows=[
+                            {"row": i, "mixer": spur.source_id,
+                             "order": f"{spur.m_order}RF {'−' if spur.product_sign == 'difference' else '+'} {spur.n_order}LO",
+                             "input": f"{spur.local_input_hz / 1e6:.6g} / {spur.lo_hz / 1e6:.6g}",
+                             "output": f"{spur.spur_if_freq_hz / 1e6:.6g} / {spur.spur_folded_hz / 1e6:.6g}",
+                             "level": f"{spur.rejection_dbc:.2f}",
+                             "basis": " · ".join(filter(None, (
+                                 spur.evidence_source, spur.evidence_basis, spur.evidence_reason,
+                             )))}
+                            for i, spur in enumerate(products)
+                        ], row_key="row", pagination={"rowsPerPage": 10},
+                    ).props("dense flat wrap-cells").classes("w-full")
 
             spurs_summary()
             spur_plot = ui.plotly(plot_empty_state("Spur & Image Plan", "Open Spurs sub-tab to evaluate.")).classes("w-full")

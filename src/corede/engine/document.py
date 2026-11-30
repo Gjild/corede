@@ -13,7 +13,7 @@ from typing import Any, Literal, Sequence
 import uuid
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
 from corede.engine.evidence import (
     EmbeddedArtifact,
@@ -361,6 +361,14 @@ class AuditSettings(BaseModel):
     mc_trials: int = Field(default=200, ge=1)
     evb_overlay_enabled: bool = False
     evb_deembed_enabled: bool = False
+    mixer_spur_blocker: tuple[float, float] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @field_validator("mixer_spur_blocker")
+    @classmethod
+    def _validate_mixer_spur_blocker(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
+        if value is not None and value[0] <= 0.0:
+            raise ValueError("Mixer spur blocker frequency must be positive.")
+        return value
 
 
 def _collect_all_stage_ids(chain: Chain) -> set[str]:

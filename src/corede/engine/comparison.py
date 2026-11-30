@@ -31,7 +31,7 @@ from corede.engine.evaluation import (
     resolve_evaluation_grid,
 )
 from corede.engine.evidence import embed_chain_artifacts
-from corede.engine.identity import get_solver_version
+from corede.engine.identity import get_solver_code_revision
 
 _METRIC_REDUCTION: dict[str, Literal["max", "min", "point"]] = {
     "G_T": "min",
@@ -93,7 +93,7 @@ class ComparisonRecord(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
 
     record_version: Literal[1] = 1
-    solver_version: str = Field(default_factory=get_solver_version)
+    solver_version: str = Field(default_factory=get_solver_code_revision)
     mode: Literal["as_evaluated", "common_scenario"]
     replay_capability: Literal["replayable", "inspection_only"]
     design_a_id: str
@@ -622,7 +622,7 @@ def replay_comparison(source: ComparisonRecord | str | Path) -> ReplayVerificati
         )
 
     replayed = _run(mode_a or "guided")
-    cur_ver = get_solver_version()
+    cur_ver = get_solver_code_revision()
     ver_changed = cur_ver != orig.solver_version
     if ver_changed:
         discrepancies.append(f"Solver version changed: recorded={orig.solver_version}, replay={cur_ver}.")

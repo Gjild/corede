@@ -183,6 +183,7 @@ def test_omitted_switched_bank_iip3_rbw_control_and_synthetic_origin() -> None:
         id="bank_nl",
         name="Active Bank",
         switch_loss_db=1.0,
+        switch_vswr=1.0,
         switch_isolation_db=60.0,
         branches=[
             rf.FilterBranch(

@@ -1426,8 +1426,23 @@ def generate_pdr_cdr_report(
             parts.append(
                 f"<p><b>Spur Plan (P_RF={spur_result.p_rf_dbm:.1f} dBm):</b> "
                 f"In-RTBW Spurs={len(spur_result.in_band_spurs)} (Total={len(spur_result.spurs)}) | "
-                f"Worst Fixed-Spur SFDR={min_fix:.1f} dB | Worst Effective SFDR={min_eff:.1f} dB</p>"
+                f"Worst Fixed-Spur SFDR={min_fix:.1f} dB | Thermal / fixed-spur SFDR={min_eff:.1f} dB</p>"
             )
+            if spur_result.blocker_tone is not None:
+                hz, dbm = spur_result.blocker_tone
+                parts.append(f"<p>Spur stimulus blocker {hz / 1e6:g} MHz at {dbm:g} dBm available input.</p>")
+            mixer_products = [spur for spur in spur_result.in_band_spurs if spur.product_sign is not None]
+            if mixer_products:
+                worst = min(mixer_products, key=lambda spur: spur.rejection_dbc)
+                evidence = html.escape(" · ".join(filter(None, (
+                    worst.evidence_source, worst.evidence_basis, worst.evidence_reason,
+                ))))
+                parts.append(
+                    f"<p>Limiting mixer product {html.escape(worst.source_id)}, "
+                    f"{worst.m_order}RF {'−' if worst.product_sign == 'difference' else '+'} {worst.n_order}LO, "
+                    f"{worst.rejection_dbc:.2f} dB suppression, analog {worst.spur_if_freq_hz/1e6:.6g} MHz, "
+                    f"folded {worst.spur_folded_hz/1e6:.6g} MHz. {evidence}</p>"
+                )
         if lpi_result is not None:
             if lpi_result.audit_status == "unevaluated_missing_inputs":
                 missing_str = html.escape("; ".join(lpi_result.unevaluated_emitters) or "ADC clock_kickback_dbm unset")

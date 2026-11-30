@@ -51,7 +51,8 @@ from corede.engine.models import (
 )
 
 GUIDED_EVALUATED_TARGETS: frozenset[str] = frozenset(
-    {"MDS", "FIELD_SENSITIVITY", "ELINT_MDS", "SFDR3", "RF_DELAY_PHASE", "ADC_CLIPPING_HEADROOM"}
+    {"MDS", "FIELD_SENSITIVITY", "ELINT_MDS", "SFDR3", "RF_DELAY_PHASE", "ADC_CLIPPING_HEADROOM",
+     "MIXER_SPUR_SUPPRESSION"}
 )
 
 
@@ -499,6 +500,16 @@ def evaluate_design_with_details(
 
     # Unified governing vs. diagnostic compliance
     enabled_list = list(eff_reqs.enabled_targets)
+    required_spur_drive = eff_reqs.spec.mixer_spur_input_dbm
+    if "MIXER_SPUR_SUPPRESSION" in enabled_list and required_spur_drive is not None:
+        from corede.engine.spurs import analyze_spurs
+
+        # A cached diagnostic can describe a different gain state or scenario override.
+        spur_result = analyze_spurs(
+            sens_chain, ev_grid, p_rf_dbm=required_spur_drive,
+            temp_c=float(casc.evaluated_temp_corners_c[0]), conservatism=cfg_eval,
+            blocker_tone=doc.effective_audit_settings.mixer_spur_blocker,
+        )
     comp = evaluate_compliance(
         sens_chain,
         ev_grid,
@@ -802,6 +813,8 @@ def evaluate_design_with_details(
         all_warnings.extend(adc_res.warnings)
     all_warnings.extend(coh.warnings)
     all_warnings.extend(comp.warnings)
+    if spur_result is not None:
+        all_warnings.extend(spur_result.warnings)
     if mode == "guided" and not in_guided_scope and scope_note is not None:
         all_warnings.append(
             AuditWarning(

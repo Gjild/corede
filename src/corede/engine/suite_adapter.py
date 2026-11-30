@@ -14,8 +14,11 @@ import numpy as np
 
 from corede.engine.cascade import (
     CascadeResult,
+    FrequencyPlanError,
     apply_agc_state,
     evaluate_cascade,
+    map_single_mixer_freqs,
+    split_domain_segments,
     validate_chain_topology,
 )
 from corede.engine.evidence import ArtifactMaterializer
@@ -28,6 +31,7 @@ from corede.engine.models import (
     RFNode,
     SwitchedBank,
     T0_K,
+    WarningSeverity,
 )
 from corede.engine.suite_models import (
     ReceiverDefinition,
@@ -219,7 +223,7 @@ def _resolve_chain_for_state(
     )
     errs = validate_chain_topology(chain)
     if errs:
-        raise ValueError(f"Invalid chain topology on '{def_obj.definition_id}': {' '.join(errs)}")
+        return None, f"Unsupported chain topology on '{def_obj.definition_id}': {' '.join(errs)}"
     return chain, None
 
 
@@ -481,17 +485,47 @@ def evaluate_member_exact_samples(
 
     freqs_arr = np.asarray([float(f) for f in freqs_hz], dtype=np.float64)
     has_estimated, has_synthetic, has_unverified_legacy_nf = _analyze_definition_origins(def_obj, chain)
-    omitted_bank_iip3_mask = detect_omitted_bank_nonlinearity(chain, freqs_arr)
 
     samples = {}
     member_eval_ids: dict[float, str] = {}
     all_warnings: list[AuditWarning] = []
+    _, mixers, _ = split_domain_segments(chain)
+    while freqs_arr.size:
+        local = freqs_arr
+        try:
+            for previous_index, previous in enumerate(mixers):
+                local, _ = map_single_mixer_freqs(
+                    local, previous, allow_nonpositive_image=previous_index > 0,
+                )
+        except FrequencyPlanError as exc:
+            for freq in freqs_arr[exc.invalid_mask]:
+                warning = AuditWarning(
+                    code="INVALID_MIXER_FREQUENCY_PLAN",
+                    severity=WarningSeverity.CRITICAL,
+                    stage_id=exc.stage_id,
+                    freq_hz=float(freq),
+                    message=str(exc),
+                )
+                all_warnings.append(warning)
+                for temp in temp_corners_c:
+                    for metric in ("MDS", "SFDR3"):
+                        samples[(float(freq), float(temp), metric)] = SamplePointEval(
+                            freq_hz=float(freq), temp_c=float(temp), metric=metric,
+                            value=None, status="invalid", reason=str(exc),
+                            warnings=(warning.code,), stage_ids=(exc.stage_id,),
+                        )
+            freqs_arr = freqs_arr[~exc.invalid_mask]
+        else:
+            break
+    omitted_bank_iip3_mask = detect_omitted_bank_nonlinearity(chain, freqs_arr)
     noise_source_diagnostics: list[dict[str, Any]] = []
     active_stages = [stage for stage in chain.stages if not stage.bypassed]
     preceding_stage = {stage.id: prev.name or prev.id for prev, stage in zip(active_stages, active_stages[1:])}
     stage_labels = {stage.id: stage.name or stage.id for stage in active_stages}
 
     for tc in temp_corners_c:
+        if not freqs_arr.size:
+            break
         tc_f = float(tc)
         res: CascadeResult = evaluate_cascade(
             chain,
@@ -538,8 +572,10 @@ def evaluate_member_exact_samples(
             else np.zeros(freqs_arr.shape, dtype=bool)
         )
         iip3_extrap_mask = np.zeros(freqs_arr.shape, dtype=bool)
-        for lo_e, hi_e in res.iip3_extrapolated_stages.values():
-            iip3_extrap_mask |= (freqs_arr < lo_e) | (freqs_arr > hi_e)
+        for stage, local_freqs in zip(chain.stages, res.stage_freqs_hz, strict=True):
+            if stage.id in res.iip3_extrapolated_stages:
+                lo_e, hi_e = res.iip3_extrapolated_stages[stage.id]
+                iip3_extrap_mask |= (local_freqs < lo_e) | (local_freqs > hi_e)
 
         ambig_mds = [w.message for w in res.warnings if _warning_scope_is_ambiguous(w, "MDS")]
         ambig_sfdr = [w.message for w in res.warnings if _warning_scope_is_ambiguous(w, "SFDR3")]
@@ -580,6 +616,9 @@ def evaluate_member_exact_samples(
                 elif metric == "SFDR3" and omitted_bank_iip3_mask[i]:
                     status = "open_omitted_bank_iip3"
                     reason = "Selected SwitchedBank branch contains nonlinear stage(s) omitted from top-level linearity."
+                elif not val_finite and any(w.code == "ACTIVE_BANK_NOISE_UNAVAILABLE" for w in res.warnings):
+                    status = "open_unavailable"
+                    reason = "Noise evidence is unavailable for the active switched-bank topology."
                 elif not val_finite:
                     status = "invalid"
                     reason = "Non-finite physical result."

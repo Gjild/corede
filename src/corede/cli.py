@@ -521,8 +521,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 spur_res = analyze_spurs(
                     report_chain,
                     freqs,
-                    p_rf_dbm=float(doc.scenario.max_blocker_dbm),
+                    p_rf_dbm=float(
+                        doc.requirements.spec.mixer_spur_input_dbm
+                        if doc.requirements.spec.mixer_spur_input_dbm is not None else doc.scenario.max_blocker_dbm
+                    ),
                     temp_c=float(casc.evaluated_temp_corners_c[0]),
+                    blocker_tone=audit.mixer_spur_blocker,
+                    conservatism=cfg,
                 )
                 dsa_ids = [s.id for s in eff_chain.stages if isinstance(s, DSA) and not s.bypassed]
                 agc_states = list(doc.agc_states) or [

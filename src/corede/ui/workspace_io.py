@@ -9,11 +9,12 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
 import threading
-from typing import Literal
+from typing import Any, Literal
 import uuid
 
 
@@ -21,6 +22,10 @@ def safe_filename(name: str, suffix: str) -> str:
     """Sanitize a design name into a cross-platform safe filename."""
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
     return f"{cleaned or 'corede_export'}{suffix}"
+
+
+def workspace_text_digest(text: str) -> str:
+    return sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -75,6 +80,9 @@ def _classify_json_kind(
 class WorkspaceDirManager:
     """Containment-enforced atomic file reader/writer scoped to a local directory."""
 
+    _sync_guard = threading.Lock()
+    _sync_locks: dict[Path, threading.Lock] = {}
+
     def __init__(self, root_dir: Path | str) -> None:
         raw = Path(root_dir)
         if not raw.exists():
@@ -83,11 +91,10 @@ class WorkspaceDirManager:
             raise NotADirectoryError(f"Workspace path is not a directory: {raw}")
         self.root: Path = raw.resolve(strict=True)
         self._guard = threading.Lock()
-        self._sync_locks: dict[Path, threading.Lock] = {}
         self._async_locks: dict[Path, asyncio.Lock] = {}
 
     def _sync_lock_for(self, target: Path) -> threading.Lock:
-        with self._guard:
+        with self._sync_guard:
             lk = self._sync_locks.get(target)
             if lk is None:
                 lk = threading.Lock()
@@ -133,7 +140,10 @@ class WorkspaceDirManager:
             raise ValueError("Target path must name a file inside the workspace directory, not the root itself.")
         return resolved
 
-    def atomic_write_text(self, rel_or_name: str | Path, content: str, *, replace_existing: bool = True) -> Path:
+    def atomic_write_text(
+        self, rel_or_name: str | Path, content: str, *,
+        replace_existing: bool = True, expected_digest: str | None = None,
+    ) -> Path:
         """Publish a complete UTF-8 file, optionally requiring a new destination."""
         target = self.resolve_safe_path(rel_or_name)
         with self._sync_lock_for(target):
@@ -148,6 +158,14 @@ class WorkspaceDirManager:
                     fh.flush()
                     os.fsync(fh.fileno())
                 if replace_existing:
+                    if expected_digest is not None and (
+                        not target.is_file()
+                        or workspace_text_digest(target.read_text(encoding="utf-8")) != expected_digest
+                    ):
+                        raise FileExistsError(
+                            f"Workspace file '{target.name}' changed since it was opened or saved. "
+                            "Reopen the file or save under a new name."
+                        )
                     os.replace(tmp_path, target)
                 else:
                     os.link(tmp_path, target)

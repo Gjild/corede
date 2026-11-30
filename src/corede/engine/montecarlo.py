@@ -30,6 +30,7 @@ from corede.engine.cascade import (
     _interp_power_table_w,
     _map_if_to_rf_pair,
     _mixer_equiv_noise_temp,
+    _mixer_noise_on_image,
     _mixer_ports_and_gain,
     _propagate_segment_noise,
     _resolve_ant_gamma,
@@ -558,8 +559,8 @@ def _eval_mc_single_temp(
             rf_stages, freqs_rf, rf_res, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         t_e_stage = _apply_nf_tol_to_stage_te(rf_stages, t_e_base, draws)
-        t_out_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_stage_b, t_e_stage)
-        t_out_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_stage_b, t_e_stage)
+        t_out_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_stage_b, t_e_stage, rf_stages, temp_c)
+        t_out_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_stage_b, t_e_stage, rf_stages, temp_c)
 
         osc_mask = np.broadcast_to(rf_res.oscillation_hazard_mask, batch_shape).copy()
         g_a_tot = np.where(~osc_mask & (rf_res.g_a_tot > 0.0), rf_res.g_a_tot, np.nan)
@@ -579,11 +580,7 @@ def _eval_mc_single_temp(
         freqs_if, freqs_im = map_single_mixer_freqs(freqs_rf, mix)
         z0_if = mix.if_z0_ohm
 
-        rf_bank_locks = (
-            (_resolve_signal_bank_branches(rf_stages, freqs_rf) or None)
-            if mix.lo_mode == "tuned_if"
-            else None
-        )
+        rf_bank_locks = _resolve_signal_bank_branches(rf_stages, freqs_rf) or None
         rf_pert = _build_perturbed_segment_stages(
             rf_stages, freqs_rf, draws, n_trials, z0_ohm=50.0, temp_c=temp_c, conservatism=conservatism
         )
@@ -646,10 +643,10 @@ def _eval_mc_single_temp(
         )
         t_e_rf_im = _apply_nf_tol_to_stage_te(rf_stages, t_e_rf_im, draws)
 
-        t_out_rf_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_b, t_e_rf)
-        t_out_rf_op, _ = _propagate_segment_noise(t_ant_sig_b, ga_rf_b, t_e_rf)
-        t_out_im_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_im_b, t_e_rf_im)
-        t_out_im_op, _ = _propagate_segment_noise(t_ant_im_b, ga_rf_im_b, t_e_rf_im)
+        t_out_rf_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_b, t_e_rf, rf_stages, temp_c)
+        t_out_rf_op, _ = _propagate_segment_noise(t_ant_sig_b, ga_rf_b, t_e_rf, rf_stages, temp_c)
+        t_out_im_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_im_b, t_e_rf_im, rf_stages, temp_c)
+        t_out_im_op, _ = _propagate_segment_noise(t_ant_im_b, ga_rf_im_b, t_e_rf_im, rf_stages, temp_c)
 
         t_mix_nom, w_mix = _mixer_equiv_noise_temp(mix, temp_c, freqs_in_hz=freqs_rf)
         warnings.extend(w_mix)
@@ -670,8 +667,8 @@ def _eval_mc_single_temp(
             if_stages, freqs_if, if_res, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism
         )
         t_e_if = _apply_nf_tol_to_stage_te(if_stages, t_e_if, draws)
-        t_out_tot_ieee, _ = _propagate_segment_noise(t_out_m_ieee, ga_if_b, t_e_if)
-        t_out_tot_op, _ = _propagate_segment_noise(t_out_m_op, ga_if_b, t_e_if)
+        t_out_tot_ieee, _ = _propagate_segment_noise(t_out_m_ieee, ga_if_b, t_e_if, if_stages, temp_c)
+        t_out_tot_op, _ = _propagate_segment_noise(t_out_m_op, ga_if_b, t_e_if, if_stages, temp_c)
 
         g_a_tot_raw = rf_sig.g_a_tot * g_ca_b * if_res.g_a_tot
         g_a_tot = np.where(~osc_mask & (g_a_tot_raw > 0.0), g_a_tot_raw, np.nan)
@@ -717,16 +714,8 @@ def _eval_mc_single_temp(
         f_im2_sig_safe = np.where(im2_sig_valid, freqs_im2_sig, 1.0)
         f_im2_im1_safe = np.where(im2_im1_valid, freqs_im2_im1, 1.0)
 
-        rf_bank_locks = (
-            (_resolve_signal_bank_branches(rf_stages, freqs_rf) or None)
-            if mix1.lo_mode == "tuned_if"
-            else None
-        )
-        if1_bank_locks = (
-            (_resolve_signal_bank_branches(if1_stages, freqs_if1) or None)
-            if (mix1.lo_mode == "tuned_if" or mix2.lo_mode == "tuned_if")
-            else None
-        )
+        rf_bank_locks = _resolve_signal_bank_branches(rf_stages, freqs_rf) or None
+        if1_bank_locks = _resolve_signal_bank_branches(if1_stages, freqs_if1) or None
 
         def _slice_locks(locks: dict[str, list[str]] | None, m: np.ndarray) -> dict[str, list[str]] | None:
             if locks is None:
@@ -828,14 +817,14 @@ def _eval_mc_single_temp(
         te_rf_2s = _apply_nf_tol_to_stage_te(rf_stages, te_rf_2s, draws)
         te_rf_2i = _apply_nf_tol_to_stage_te(rf_stages, te_rf_2i, draws)
 
-        t_out_rf_s_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_s, te_rf_s)
-        t_out_rf_s_op, _ = _propagate_segment_noise(t_ant_sig_b, ga_rf_s, te_rf_s)
-        t_out_rf_i1_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_i1, te_rf_i1)
-        t_out_rf_i1_op, _ = _propagate_segment_noise(t_ant_im1_b, ga_rf_i1, te_rf_i1)
-        t_out_2s_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_2s, te_rf_2s)
-        t_out_2s_op, _ = _propagate_segment_noise(t_ant_im2s_b, ga_rf_2s, te_rf_2s)
-        t_out_2i_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_2i, te_rf_2i)
-        t_out_2i_op, _ = _propagate_segment_noise(t_ant_im2i_b, ga_rf_2i, te_rf_2i)
+        t_out_rf_s_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_s, te_rf_s, rf_stages, temp_c)
+        t_out_rf_s_op, _ = _propagate_segment_noise(t_ant_sig_b, ga_rf_s, te_rf_s, rf_stages, temp_c)
+        t_out_rf_i1_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_i1, te_rf_i1, rf_stages, temp_c)
+        t_out_rf_i1_op, _ = _propagate_segment_noise(t_ant_im1_b, ga_rf_i1, te_rf_i1, rf_stages, temp_c)
+        t_out_2s_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_2s, te_rf_2s, rf_stages, temp_c)
+        t_out_2s_op, _ = _propagate_segment_noise(t_ant_im2s_b, ga_rf_2s, te_rf_2s, rf_stages, temp_c)
+        t_out_2i_ieee, _ = _propagate_segment_noise(t_ieee_b, ga_rf_2i, te_rf_2i, rf_stages, temp_c)
+        t_out_2i_op, _ = _propagate_segment_noise(t_ant_im2i_b, ga_rf_2i, te_rf_2i, rf_stages, temp_c)
 
         t_term_1 = _resolve_t_phys(mix1, temp_c)
         t_out_2s_ieee = np.where(im2_sig_valid[None, :], t_out_2s_ieee, t_term_1)
@@ -845,6 +834,8 @@ def _eval_mc_single_temp(
 
         tm1_nom, wm1 = _mixer_equiv_noise_temp(mix1, temp_c, freqs_in_hz=freqs_rf)
         tm2_nom, wm2 = _mixer_equiv_noise_temp(mix2, temp_c, freqs_in_hz=freqs_if1)
+        tm1_im_nom, wm1_im = _mixer_noise_on_image(mix1, temp_c, freqs_im2_sig, im2_sig_valid)
+        warnings.extend(wm1_im)
         warnings.extend(wm1)
         warnings.extend(wm2)
         tm1_nom_b = np.broadcast_to(np.asarray(tm1_nom, dtype=float), batch_shape)
@@ -854,6 +845,9 @@ def _eval_mc_single_temp(
             T0_K * (np.maximum(1.0, (1.0 + tm1_nom_b / T0_K) * (10.0 ** (draws[mix1.id]["nf_db"][:, None] / 10.0))) - 1.0),
             np.nan,
         )
+        tm1_im_eq = T0_K * (np.maximum(
+            1.0, (1.0 + tm1_im_nom / T0_K) * (10.0 ** (draws[mix1.id]["nf_db"][:, None] / 10.0)),
+        ) - 1.0)
         tm2_eq = np.where(
             np.isfinite(tm2_nom_b),
             T0_K * (np.maximum(1.0, (1.0 + tm2_nom_b / T0_K) * (10.0 ** (draws[mix2.id]["nf_db"][:, None] / 10.0))) - 1.0),
@@ -875,18 +869,18 @@ def _eval_mc_single_temp(
 
         t_m1_sig_ieee = g_ca_m1_b * (t_out_rf_s_ieee + t_out_rf_i1_ieee / r_irm1 + tm1_eq)
         t_m1_sig_op = g_ca_m1_b * (t_out_rf_s_op + t_out_rf_i1_op / r_irm1 + tm1_eq)
-        t_m1_im2_ieee = np.where(im2_sig_valid[None, :], g_ca_m1_im2s * (t_out_2s_ieee + t_out_2i_ieee / r_irm1 + tm1_eq), t_term_1)
-        t_m1_im2_op = np.where(im2_sig_valid[None, :], g_ca_m1_im2s * (t_out_2s_op + t_out_2i_op / r_irm1 + tm1_eq), t_term_1)
+        t_m1_im2_ieee = np.where(im2_sig_valid[None, :], g_ca_m1_im2s * (t_out_2s_ieee + t_out_2i_ieee / r_irm1 + tm1_im_eq), t_term_1)
+        t_m1_im2_op = np.where(im2_sig_valid[None, :], g_ca_m1_im2s * (t_out_2s_op + t_out_2i_op / r_irm1 + tm1_im_eq), t_term_1)
 
         te_if1_s, ga_if1_s, _ = _eval_segment_noise_temps(if1_stages, freqs_if1, if1_sig, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism)
         te_if1_i2, ga_if1_i2, _ = _eval_segment_noise_temps(if1_stages, f_if1_im2_safe, if1_im2, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism)
         te_if1_s = _apply_nf_tol_to_stage_te(if1_stages, te_if1_s, draws)
         te_if1_i2 = _apply_nf_tol_to_stage_te(if1_stages, te_if1_i2, draws)
 
-        t_if1_s_ieee, _ = _propagate_segment_noise(t_m1_sig_ieee, ga_if1_s, te_if1_s)
-        t_if1_s_op, _ = _propagate_segment_noise(t_m1_sig_op, ga_if1_s, te_if1_s)
-        t_if1_i2_ieee, _ = _propagate_segment_noise(t_m1_im2_ieee, ga_if1_i2, te_if1_i2)
-        t_if1_i2_op, _ = _propagate_segment_noise(t_m1_im2_op, ga_if1_i2, te_if1_i2)
+        t_if1_s_ieee, _ = _propagate_segment_noise(t_m1_sig_ieee, ga_if1_s, te_if1_s, if1_stages, temp_c)
+        t_if1_s_op, _ = _propagate_segment_noise(t_m1_sig_op, ga_if1_s, te_if1_s, if1_stages, temp_c)
+        t_if1_i2_ieee, _ = _propagate_segment_noise(t_m1_im2_ieee, ga_if1_i2, te_if1_i2, if1_stages, temp_c)
+        t_if1_i2_op, _ = _propagate_segment_noise(t_m1_im2_op, ga_if1_i2, te_if1_i2, if1_stages, temp_c)
 
         t_term_if1 = _resolve_t_phys(mix2, temp_c)
         t_if1_i2_ieee = np.where(if1_im2_valid[None, :], t_if1_i2_ieee, t_term_if1)
@@ -897,8 +891,8 @@ def _eval_mc_single_temp(
 
         te_if2, ga_if2, _ = _eval_segment_noise_temps(if2_stages, freqs_if2, if2_res, batch_shape, temp_c, collect_warnings=False, conservatism=conservatism)
         te_if2 = _apply_nf_tol_to_stage_te(if2_stages, te_if2, draws)
-        t_out_tot_ieee, _ = _propagate_segment_noise(t_m2_ieee, ga_if2, te_if2)
-        t_out_tot_op, _ = _propagate_segment_noise(t_m2_op, ga_if2, te_if2)
+        t_out_tot_ieee, _ = _propagate_segment_noise(t_m2_ieee, ga_if2, te_if2, if2_stages, temp_c)
+        t_out_tot_op, _ = _propagate_segment_noise(t_m2_op, ga_if2, te_if2, if2_stages, temp_c)
 
         g_a_tot_raw = rf_sig.g_a_tot * g_ca_m1_b * if1_sig.g_a_tot * g_ca_m2_b * if2_res.g_a_tot
         g_a_tot = np.where(~osc_mask & (g_a_tot_raw > 0.0), g_a_tot_raw, np.nan)

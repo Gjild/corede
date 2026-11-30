@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
@@ -889,6 +890,64 @@ class LOBuffer(RFNode):
     group_delay_s: float = Field(default=0.0, ge=0.0)
 
 
+class MixerSpurRow(BaseModel):
+    """One characterized RF/LO product, with optional row-specific frequency scope."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    rf_order: int = Field(ge=0, le=64)
+    lo_order: int = Field(ge=0, le=64)
+    sign: Literal["difference", "sum", "either"] = "either"
+    suppression_db: float
+    rf_span_hz: tuple[float, float] | None = None
+    lo_span_hz: tuple[float, float] | None = None
+    output_span_hz: tuple[float, float] | None = None
+
+    @model_validator(mode="after")
+    def _validate_row(self) -> Self:
+        if self.rf_order == self.lo_order == 0:
+            raise ValueError("A mixer spur needs at least one nonzero order.")
+        for span in (self.rf_span_hz, self.lo_span_hz, self.output_span_hz):
+            if span is not None and not (0.0 < span[0] <= span[1]):
+                raise ValueError("Spur frequency spans must be positive and ordered.")
+        return self
+
+
+class MixerSpurTable(BaseModel):
+    """Datasheet or EVB suppression data at a declared mixer measurement plane."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    source_ref: str = Field(min_length=1)
+    basis: Literal["typical", "measurement", "lower_bound"] = "typical"
+    origin: Literal["datasheet", "evb_measured", "estimated"] = "datasheet"
+    reference_rf_dbm: float = -10.0
+    rf_power_basis: Literal["available_50ohm", "delivered"] = "available_50ohm"
+    rf_power_span_dbm: tuple[float, float] | None = None
+    lo_drive_span_dbm: tuple[float, float] | None = None
+    temp_span_c: tuple[float, float] | None = None
+    reference_plane: Literal["mixer_output", "evb_output"] = "mixer_output"
+    uncertainty_db: float | None = Field(default=None, ge=0.0)
+    interpolation: Literal["none", "linear_rf"] = Field(
+        default="none", exclude_if=lambda value: value == "none",
+    )
+    rows: list[MixerSpurRow] = Field(min_length=1)
+    source_csv: str | None = Field(default=None, exclude_if=lambda value: value is None, repr=False)
+
+    @model_validator(mode="after")
+    def _validate_table(self) -> Self:
+        if not self.source_ref.strip():
+            raise ValueError("A spur table needs a traceable source reference.")
+        for span in (self.rf_power_span_dbm, self.lo_drive_span_dbm, self.temp_span_c):
+            if span is not None and span[0] > span[1]:
+                raise ValueError("Spur characterization spans must be ordered.")
+        if self.rf_power_span_dbm is not None and not (
+            self.rf_power_span_dbm[0] <= self.reference_rf_dbm <= self.rf_power_span_dbm[1]
+        ):
+            raise ValueError("The spur reference RF drive must be within its declared span.")
+        return self
+
+
 class Mixer(RFNode):
     """Frequency-translating mixer (passive or active, SSB or DSB noise spec)."""
 
@@ -920,6 +979,7 @@ class Mixer(RFNode):
     group_delay_s: float = Field(default=0.0, ge=0.0)
     spur_table_dbc: dict[tuple[int, int], float] | None = None
     spur_ref_rf_dbm: float = -10.0
+    spur_tables: list[MixerSpurTable] | None = Field(default=None, exclude_if=lambda value: value is None)
     lo_multiplier: Multiplier | None = None
     lo_source: LO | None = None
     pll_ref_hz: float | None = Field(default=None, gt=0.0)
@@ -928,6 +988,23 @@ class Mixer(RFNode):
     nf_tempco_db_per_c: float = 0.0
     # Strictly optional plugin field (inert unless populated)
     lo_drive_derating_curve: Any = None
+
+    @field_validator("spur_table_dbc", mode="before")
+    @classmethod
+    def _decode_legacy_spur_keys(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        data = {}
+        for key, suppression in value.items():
+            if isinstance(key, str):
+                match = re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", key)
+                if match is None:
+                    raise ValueError(f"Invalid legacy spur order key {key!r}.")
+                key = tuple(int(part) for part in match.groups())
+            if key in data:
+                raise ValueError(f"Duplicate spur order {key!r}.")
+            data[key] = suppression
+        return data
 
     @model_validator(mode="after")
     def _validate_mixer(self) -> Self:
@@ -1454,6 +1531,12 @@ class RequirementSpec(BaseModel):
     sfdr3_db: float = Field(default=70.0, gt=0.0)
     sfdr2_db: float = Field(default=70.0, gt=0.0)
     fixed_spur_sfdr_db: float = Field(default=75.0, gt=0.0)
+    min_mixer_spur_suppression_db: float | None = Field(
+        default=None, allow_inf_nan=False, exclude_if=lambda value: value is None,
+    )
+    mixer_spur_input_dbm: float | None = Field(
+        default=None, allow_inf_nan=False, exclude_if=lambda value: value is None,
+    )
     image_rejection_db: float = Field(default=70.0, ge=0.0)
     max_lpi_dbm: float = -90.0
     temp_min_c: float = -40.0

@@ -52,6 +52,16 @@ def get_solver_version() -> str:
         return "0.1.0"
 
 
+def get_solver_code_revision() -> str:
+    """Fingerprint the installed engine implementation for decision replay."""
+    version = get_solver_version()
+    digest = hashlib.sha256(version.encode("utf-8"))
+    for source in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        digest.update(source.name.encode("utf-8"))
+        digest.update(source.read_bytes())
+    return f"{version}+{digest.hexdigest()[:12]}"
+
+
 class EvaluationIdentity(BaseModel):
     """Immutable identity attached to solver outputs to guarantee cache/export consistency."""
 

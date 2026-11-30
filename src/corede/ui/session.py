@@ -184,7 +184,7 @@ from corede.engine import (
 )
 from corede.engine.identity import canonical_digest, resolve_eval_temp_corners
 from corede.render import StageTableData, build_stage_table, generate_pdr_cdr_report, generate_suite_report
-from corede.ui.workspace_io import WorkspaceDirManager, safe_filename
+from corede.ui.workspace_io import WorkspaceDirManager, safe_filename, workspace_text_digest
 
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 UNDO_HISTORY_LIMIT = 50
@@ -309,6 +309,7 @@ class OpenDesignSlot:
     source_preset_name: str | None = None
     source_preset_chain: Chain | None = None
     workspace_rel_path: str | None = None
+    workspace_file_digest: str | None = None
     selected_stage_id: str | None = None
     last_selected_stage_id: str | None = None
     last_adc: ADC | None = None
@@ -679,6 +680,7 @@ class WorkbenchSession:
         source_preset_name: str | None = None,
         source_preset_chain: Chain | None = None,
         workspace_rel_path: str | None = None,
+        workspace_file_digest: str | None = None,
         eval_mode: Literal["guided", "legacy"] = "guided",
         legacy_missing_fields: list[str] | None = None,
         evaluate: bool = True,
@@ -693,6 +695,7 @@ class WorkbenchSession:
             source_preset_name=source_preset_name,
             source_preset_chain=source_preset_chain,
             workspace_rel_path=workspace_rel_path,
+            workspace_file_digest=workspace_file_digest,
             last_adc=doc.chain.adc,
             eval_mode=eval_mode,
             legacy_missing_fields=list(legacy_missing_fields or []),
@@ -1148,7 +1151,9 @@ class WorkbenchSession:
         return self.update_doc(
             slot_id,
             lambda doc: doc.model_copy(
-                update={"audit_settings": doc.effective_audit_settings.model_copy(update=updates)}
+                update={"audit_settings": type(doc.effective_audit_settings).model_validate(
+                    doc.effective_audit_settings.model_dump() | updates
+                )}
             ),
         )
 
@@ -1176,6 +1181,7 @@ class WorkbenchSession:
         limit: float | None = None,
         temp_scope_c: tuple[float, float] | None = None,
         rtbw_hz: float | None = None,
+        spur_input_dbm: float | None = None,
     ) -> OpenDesignSlot:
         """Promote a diagnostic audit metric into Governing Targets with explicit optional limit/scope."""
         def _upd(doc: DesignDocument) -> DesignDocument:
@@ -1209,6 +1215,13 @@ class WorkbenchSession:
                     spec_upd["max_group_delay_ripple_ns"] = float(limit)
                 elif doc.requirements.spec.max_group_delay_ripple_ns is None:
                     spec_upd["max_group_delay_ripple_ns"] = 2.0
+            elif metric == "MIXER_SPUR_SUPPRESSION":
+                spec_upd["min_mixer_spur_suppression_db"] = float(
+                    limit if limit is not None else doc.requirements.spec.min_mixer_spur_suppression_db or 60.0
+                )
+                spec_upd["mixer_spur_input_dbm"] = float(
+                    spur_input_dbm if spur_input_dbm is not None else doc.scenario.max_blocker_dbm
+                )
             new_spec = doc.requirements.spec.model_copy(update=spec_upd) if spec_upd else doc.requirements.spec
             req_upd: dict[str, Any] = {
                 "spec": new_spec,
@@ -2406,8 +2419,13 @@ class WorkbenchSession:
                 caches.spurs = analyze_spurs(
                     chain,
                     freqs,
-                    p_rf_dbm=max_blk,
+                    p_rf_dbm=(
+                        doc.requirements.spec.mixer_spur_input_dbm
+                        if doc.requirements.spec.mixer_spur_input_dbm is not None else max_blk
+                    ),
                     temp_c=eff_temp,
+                    blocker_tone=audit.mixer_spur_blocker,
+                    conservatism=cfg_eval,
                 )
                 caches.keys["spurs"] = key
                 caches.revisions["spurs"] = rev
@@ -2855,8 +2873,17 @@ class WorkbenchSession:
         revision = slot.doc.content_revision
         raw_json, fname, unresolved = self._prepare_slot_save(slot)
         rel = filename or slot.workspace_rel_path or fname
-        written = ws_io.atomic_write_text(rel, raw_json)
+        target = ws_io.resolve_safe_path(rel)
+        relative_path = target.relative_to(ws_io.root).as_posix()
+        other = self.find_open_workspace_design(relative_path)
+        if other is not None and other.slot_id != slot_id:
+            raise FileExistsError(f"Another receiver editor owns '{relative_path}'.")
+        expected = slot.workspace_file_digest if slot.workspace_rel_path == relative_path else None
+        written = ws_io.atomic_write_text(
+            relative_path, raw_json, replace_existing=expected is not None, expected_digest=expected,
+        )
         slot.saved_revision = revision
+        slot.workspace_file_digest = workspace_text_digest(raw_json)
         slot.workspace_rel_path = written.relative_to(ws_io.root).as_posix()
         slot.source_filename = written.name
         return written, unresolved
@@ -2937,6 +2964,9 @@ class WorkbenchSession:
 
     def find_open_workspace_suite(self, relative_path: str) -> OpenSuiteSlot | None:
         return next((slot for slot in self.suite_slots.values() if slot.workspace_rel_path == relative_path), None)
+
+    def find_open_workspace_design(self, relative_path: str) -> OpenDesignSlot | None:
+        return next((slot for slot in self.slots.values() if slot.workspace_rel_path == relative_path), None)
 
     def open_suite(
         self,
@@ -4241,6 +4271,7 @@ class WorkbenchSession:
                 "kind": "design",
                 "doc": doc,
                 "saved_revision": doc.content_revision,
+                "workspace_file_digest": workspace_text_digest(raw_text),
                 "outcome": outcome,
                 "filename": filename,
             }
@@ -4267,6 +4298,7 @@ class WorkbenchSession:
             return {
                 "kind": "legacy_sidecar",
                 "doc": doc,
+                "workspace_file_digest": workspace_text_digest(raw_text),
                 "missing_fields": missing,
                 "outcome": outcome,
                 "filename": filename,
@@ -4347,12 +4379,16 @@ class WorkbenchSession:
 
         if kind in ("design", "legacy_sidecar"):
             is_leg = kind == "legacy_sidecar"
+            if ws_rel_path and (existing := self.find_open_workspace_design(ws_rel_path)) is not None:
+                self.switch_slot(existing.slot_id)
+                return {"kind": kind, "slot": existing, "already_open": True}
             slot = self.open_document(
                 prepared["doc"],
                 saved_revision=None if is_leg else prepared.get("saved_revision"),
                 source_filename=filename,
                 source_origin="legacy_sidecar" if is_leg else "file",
                 workspace_rel_path=ws_rel_path,
+                workspace_file_digest=prepared.get("workspace_file_digest") if ws_rel_path else None,
                 eval_mode="legacy" if is_leg else "guided",
                 legacy_missing_fields=prepared.get("missing_fields", []),
                 evaluate=False,

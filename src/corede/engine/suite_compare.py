@@ -333,16 +333,21 @@ def compare_suites(
 
         paired_pts: list[SuitePairedPointDelta] = []
         miss_reasons: set[str] = set()
-        common_temps = sorted(set(tr_a) & set(tr_b))
+        common_temps = sorted(set(tr_a) | set(tr_b))
         for tc in common_temps:
-            fa_map = tr_a[tc]
-            fb_map = tr_b[tc]
+            fa_map = tr_a.get(tc, {})
+            fb_map = tr_b.get(tc, {})
             for f_hz in sorted(set(fa_map) | set(fb_map)):
                 pa = fa_map.get(f_hz)
                 pb = fb_map.get(f_hz)
                 if pa is None or pb is None:
-                    if f_hz in extra_coords:
-                        miss_reasons.add(f"Missing coordinate {f_hz:.3f} Hz on one candidate.")
+                    rsn = f"Exact sample unavailable on candidate {'A' if pa is None else 'B'}."
+                    miss_reasons.add(rsn)
+                    paired_pts.append(SuitePairedPointDelta(
+                        freq_hz=f_hz, temp_c=tc,
+                        value_a=pa.value if pa else None, value_b=pb.value if pb else None,
+                        unavailable_reason=rsn,
+                    ))
                     continue
                 if not pa.plane_mapped or not pb.plane_mapped:
                     rsn = "Incompatible physical plane mapping."
@@ -359,7 +364,11 @@ def compare_suites(
                     )
                     continue
                 if pa.status != "admissible" or pb.status != "admissible" or pa.value is None or pb.value is None:
-                    rsn = pa.reason if pa.status != "admissible" else pb.reason
+                    rsn = " ".join(
+                        f"{side}: {point.reason or 'No admissible value.'}"
+                        for side, point in (("A", pa), ("B", pb))
+                        if point.status != "admissible" or point.value is None
+                    )
                     miss_reasons.add(rsn)
                     paired_pts.append(
                         SuitePairedPointDelta(
@@ -440,6 +449,21 @@ def create_suite_replay_bundle(comparison: SuiteComparisonRecord, suite_a: Syste
     )
 
 
+def _reconcile_fields(
+    expected: BaseModel, actual: BaseModel, fields: set[str], label: str,
+    discrepancies: list[str], *, rtol: float, atol: float, exclude: set[str] | None = None,
+) -> None:
+    ignored = fields | (exclude or set())
+    if expected.model_dump(mode="json", exclude=ignored) != actual.model_dump(mode="json", exclude=ignored):
+        discrepancies.append(f"{label} metadata or scope mismatch.")
+    for name in sorted(fields):
+        ev, av = getattr(expected, name), getattr(actual, name)
+        if (ev is None) != (av is None):
+            discrepancies.append(f"{label} {name} availability mismatch.")
+        elif ev is not None and av is not None and not math.isclose(ev, av, rel_tol=rtol, abs_tol=atol):
+            discrepancies.append(f"{label} {name} mismatch: {ev} vs {av}.")
+
+
 def _reconcile_suite_record(
     label: str,
     exp: SuiteEvaluationRecord,
@@ -482,27 +506,15 @@ def _reconcile_suite_record(
     ):
         e_map = {r.row_id: r for r in e_list}
         a_map = {r.row_id: r for r in a_list}
+        if len(e_map) != len(e_list):
+            discrepancies.append(f"{label} {grp_name} contains duplicate row keys.")
         if set(e_map) != set(a_map):
             discrepancies.append(f"{label} {grp_name} keys differ: {sorted(set(e_map) ^ set(a_map))}.")
-            continue
-        for rid, er in e_map.items():
-            ar = a_map[rid]
-            if (
-                er.status != ar.status
-                or er.qualification != ar.qualification
-                or er.scope_label != ar.scope_label
-                or er.evidence_refs != ar.evidence_refs
-                or er.limiting_freq_hz != ar.limiting_freq_hz
-                or er.limiting_temp_c != ar.limiting_temp_c
-                or er.limiting_condition_id != ar.limiting_condition_id
-            ):
-                discrepancies.append(f"{label} {grp_name}['{rid}'] metadata/status/scope mismatch.")
-            for fld in ("value", "limit", "signed_margin"):
-                ev, av = getattr(er, fld), getattr(ar, fld)
-                if (ev is None) != (av is None):
-                    discrepancies.append(f"{label} {grp_name}['{rid}'].{fld} availability mismatch.")
-                elif ev is not None and av is not None and not math.isclose(ev, av, rel_tol=rtol, abs_tol=atol):
-                    discrepancies.append(f"{label} {grp_name}['{rid}'].{fld} mismatch: {ev} vs {av}.")
+        for rid in sorted(set(e_map) & set(a_map)):
+            _reconcile_fields(
+                e_map[rid], a_map[rid], {"value", "limit", "signed_margin"},
+                f"{label} {grp_name}['{rid}']", discrepancies, rtol=rtol, atol=atol,
+            )
 
     # Sample traces (exact coordinates, statuses, values)
     e_tr = {(t.service_id, t.requirement_id, t.metric, t.temp_c): t for t in exp.sample_traces}
@@ -515,30 +527,23 @@ def _reconcile_suite_record(
             if [p.freq_hz for p in et.points] != [p.freq_hz for p in at.points]:
                 discrepancies.append(f"{label} sample_trace {k} exact grid coordinates differ.")
                 continue
-            for ep, ap in zip(et.points, at.points):
-                if (ep.status != ap.status or ep.plane_mapped != ap.plane_mapped
-                        or ep.instance_id != ap.instance_id or ep.interface_id != ap.interface_id):
-                    discrepancies.append(f"{label} sample_trace {k} @ {ep.freq_hz} Hz status/route mismatch.")
-                elif (ep.value is None) != (ap.value is None):
-                    discrepancies.append(f"{label} sample_trace {k} @ {ep.freq_hz} Hz value availability mismatch.")
-                elif ep.value is not None and ap.value is not None and not math.isclose(ep.value, ap.value, rel_tol=rtol, abs_tol=atol):
-                    discrepancies.append(f"{label} sample_trace {k} @ {ep.freq_hz} Hz value mismatch.")
+            _reconcile_fields(et, at, set(), f"{label} sample_trace {k}", discrepancies,
+                              exclude={"points"}, rtol=rtol, atol=atol)
+            for ep, ap in zip(et.points, at.points, strict=True):
+                _reconcile_fields(ep, ap, {"value"}, f"{label} sample_trace {k} @ {ep.freq_hz} Hz",
+                                  discrepancies, rtol=rtol, atol=atol)
 
-    # Seam & power summaries
-    if len(exp.seam_summaries) != len(act.seam_summaries):
-        discrepancies.append(f"{label} seam_summaries count mismatch.")
-    else:
-        for es, as_ in zip(exp.seam_summaries, act.seam_summaries):
-            if (es.requirement_id, es.seam_freq_hz, es.status) != (as_.requirement_id, as_.seam_freq_hz, as_.status):
-                discrepancies.append(f"{label} seam_summary mismatch on '{es.requirement_id}' @ {es.seam_freq_hz}.")
-            elif es.pair_issues != as_.pair_issues:
-                discrepancies.append(f"{label} seam pair evidence differs on '{es.requirement_id}' @ {es.seam_freq_hz}.")
-    if len(exp.power_summaries) != len(act.power_summaries):
-        discrepancies.append(f"{label} power_summaries count mismatch.")
-    else:
-        for ep, ap in zip(exp.power_summaries, act.power_summaries):
-            if (ep.requirement_id, ep.case_id, ep.condition_id, ep.status) != (ap.requirement_id, ap.case_id, ap.condition_id, ap.status):
-                discrepancies.append(f"{label} power_summary mismatch on '{ep.requirement_id}' ({ep.case_id}:{ep.condition_id}).")
+    for group, expected, actual, numeric in (
+        ("seam_summaries", exp.seam_summaries, act.seam_summaries,
+         {"value", "limit", "signed_margin", "from_value", "to_value"}),
+        ("power_summaries", exp.power_summaries, act.power_summaries,
+         {"limit_w", "lower_bound_w", "upper_bound_w", "nominal_estimate_w", "nominal_subtotal_w"}),
+    ):
+        if len(expected) != len(actual):
+            discrepancies.append(f"{label} {group} count mismatch.")
+        else:
+            for i, (before, after) in enumerate(zip(expected, actual, strict=True)):
+                _reconcile_fields(before, after, numeric, f"{label} {group}[{i}]", discrepancies, rtol=rtol, atol=atol)
 
 
 def replay_suite_bundle(
@@ -590,48 +595,54 @@ def replay_suite_bundle(
     # Reconcile aligned rows
     exp_rows = {r.parent_requirement_id: r for r in exp.aligned_rows}
     act_rows = {r.parent_requirement_id: r for r in recomputed.aligned_rows}
+    if len(exp_rows) != len(exp.aligned_rows):
+        discrepancies.append("Duplicate aligned row keys in the export.")
     if set(exp_rows) != set(act_rows):
         discrepancies.append(f"Aligned row keys differ: {sorted(set(exp_rows) ^ set(act_rows))}.")
-    else:
-        for rid, er in exp_rows.items():
-            ar = act_rows[rid]
-            for side, r_e, r_a in (("A", er.row_a, ar.row_a), ("B", er.row_b, ar.row_b)):
-                if (r_e is None) != (r_a is None):
-                    discrepancies.append(f"Row '{rid}' presence mismatch on {side}.")
-                    continue
-                if r_e is not None and r_a is not None:
-                    if r_e.status != r_a.status:
-                        discrepancies.append(
-                            f"Row '{rid}' ({side}) status mismatch: expected={r_e.status.value}, actual={r_a.status.value}."
-                        )
-                    if (r_e.value is None) != (r_a.value is None):
-                        discrepancies.append(f"Row '{rid}' ({side}) value availability mismatch.")
-                    elif r_e.value is not None and r_a.value is not None:
-                        if not math.isclose(r_e.value, r_a.value, rel_tol=rtol, abs_tol=atol):
-                            discrepancies.append(
-                                f"Row '{rid}' ({side}) value mismatch: expected={r_e.value}, actual={r_a.value}."
-                            )
+    for rid in sorted(set(exp_rows) & set(act_rows)):
+        er, ar = exp_rows[rid], act_rows[rid]
+        _reconcile_fields(er, ar, set(), f"Aligned row '{rid}'", discrepancies, rtol=rtol, atol=atol,
+                          exclude={"row_a", "row_b", "seams_a", "seams_b"})
+        for side, r_e, r_a, s_e, s_a in (
+            ("A", er.row_a, ar.row_a, er.seams_a, ar.seams_a),
+            ("B", er.row_b, ar.row_b, er.seams_b, ar.seams_b),
+        ):
+            if (r_e is None) != (r_a is None):
+                discrepancies.append(f"Aligned row '{rid}' presence mismatch on {side}.")
+            elif r_e is not None and r_a is not None:
+                _reconcile_fields(r_e, r_a, {"value", "limit", "signed_margin"}, f"Aligned row '{rid}' ({side})",
+                                  discrepancies, rtol=rtol, atol=atol)
+            if len(s_e) != len(s_a):
+                discrepancies.append(f"Aligned row '{rid}' seam count mismatch on {side}.")
+            else:
+                for e_seam, a_seam in zip(s_e, s_a, strict=True):
+                    _reconcile_fields(e_seam, a_seam, {"value", "limit", "signed_margin", "from_value", "to_value"},
+                                      f"Aligned seam '{rid}' @ {e_seam.seam_freq_hz} ({side})",
+                                      discrepancies, rtol=rtol, atol=atol)
 
     # Reconcile sampled paired coordinates and values
     exp_sc = {s.requirement_id: s for s in exp.sampled_comparisons}
     act_sc = {s.requirement_id: s for s in recomputed.sampled_comparisons}
-    for rid, es in exp_sc.items():
-        as_ = act_sc.get(rid)
-        if as_ is None:
-            discrepancies.append(f"Missing sampled comparison '{rid}'.")
-            continue
+    if len(exp_sc) != len(exp.sampled_comparisons):
+        discrepancies.append("Duplicate sampled comparison keys in the export.")
+    if set(exp_sc) != set(act_sc):
+        discrepancies.append(f"Sampled comparison keys differ: {sorted(set(exp_sc) ^ set(act_sc))}.")
+
+    for rid in sorted(set(exp_sc) & set(act_sc)):
+        es, as_ = exp_sc[rid], act_sc[rid]
+        _reconcile_fields(es, as_, {"extremum_a", "extremum_b", "extremum_delta_b_minus_a"},
+                          f"Sampled comparison '{rid}'", discrepancies, exclude={"paired_points"}, rtol=rtol, atol=atol)
         e_pts = {(p.freq_hz, p.temp_c): p for p in es.paired_points}
         a_pts = {(p.freq_hz, p.temp_c): p for p in as_.paired_points}
+        if len(e_pts) != len(es.paired_points):
+            discrepancies.append(f"Duplicate sampled pair coordinates on '{rid}'.")
         if set(e_pts) != set(a_pts):
             discrepancies.append(f"Sampled grid coordinates differ on '{rid}'.")
             continue
         for k, ep in e_pts.items():
             ap = a_pts[k]
-            if ep.available != ap.available:
-                discrepancies.append(f"Sampled pair {k} on '{rid}' availability mismatch.")
-            elif ep.available and ep.delta_b_minus_a is not None and ap.delta_b_minus_a is not None:
-                if not math.isclose(ep.delta_b_minus_a, ap.delta_b_minus_a, rel_tol=rtol, abs_tol=atol):
-                    discrepancies.append(f"Sampled pair {k} on '{rid}' delta mismatch.")
+            _reconcile_fields(ep, ap, {"value_a", "value_b", "delta_b_minus_a"},
+                              f"Sampled pair {k} on '{rid}'", discrepancies, rtol=rtol, atol=atol)
 
     return SuiteReplayVerificationResult(
         reconciled=(len(discrepancies) == 0),

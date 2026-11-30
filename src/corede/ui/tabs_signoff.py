@@ -220,6 +220,7 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         "GROUP_DELAY_RIPPLE": spec.max_group_delay_ripple_ns if spec.max_group_delay_ripple_ns is not None else 2.0,
                         "RF_DELAY_PHASE": req.max_rf_delay_phase_deg if req.max_rf_delay_phase_deg is not None else 3.0,
                         "ADC_CLIPPING_HEADROOM": req.min_adc_headroom_db if req.min_adc_headroom_db is not None else 3.0,
+                        "MIXER_SPUR_SUPPRESSION": spec.min_mixer_spur_suppression_db if spec.min_mixer_spur_suppression_db is not None else 60.0,
                     }
                     cur_scope = req.target_temp_scopes_c.get(metric_name)
                     if cur_scope is None:
@@ -240,6 +241,13 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             tmin_in = ui.number("T_min (°C)", value=float(cur_scope[0]), step=5.0).props("outlined dense").classes("flex-1")
                             tmax_in = ui.number("T_max (°C)", value=float(cur_scope[1]), step=5.0).props("outlined dense").classes("flex-1")
                         rtbw_in = None
+                        drive_in = None
+                        if metric_name == "MIXER_SPUR_SUPPRESSION":
+                            drive_in = ui.number(
+                                "Available RF stimulus (dBm)",
+                                value=spec.mixer_spur_input_dbm if spec.mixer_spur_input_dbm is not None else scen.max_blocker_dbm,
+                            ).props("outlined dense").classes("w-full mb-2")
+                            ui.label(f"Required channel width {spec.rtbw_hz / 1e6:g} MHz").classes("text-xs")
                         if metric_name == "RF_DELAY_PHASE":
                             rtbw_in = ui.number(
                                 "Ref RTBW (MHz)",
@@ -252,12 +260,16 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             if lim_in.value is None or tmin_in.value is None or tmax_in.value is None:
                                 ui.notify("Limit and temperature scope are required.", type="warning")
                                 return
+                            if drive_in is not None and drive_in.value is None:
+                                ui.notify("Enter the required RF stimulus level.", type="warning")
+                                return
                             session.promote_diagnostic_target(
                                 sl.slot_id,
                                 metric_name,
                                 limit=float(lim_in.value),
                                 temp_scope_c=(float(tmin_in.value), float(tmax_in.value)),
                                 rtbw_hz=(float(rtbw_in.value) * 1e6 if rtbw_in is not None and rtbw_in.value is not None else None),
+                                spur_input_dbm=float(drive_in.value) if drive_in is not None else None,
                             )
                             pdlg.close()
                             ctx.on_slot_mutated(sl.slot_id)

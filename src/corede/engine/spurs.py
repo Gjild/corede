@@ -15,15 +15,21 @@ Implements docs/SPEC.md §8.1:
 
 from __future__ import annotations
 
+import csv
+import io
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from corede.engine.cascade import (
-    _resolve_signal_bank_branches,
+    _adc_analog_bw_mag_sq,
+    _conversion_path_transfer,
+    _cw_conversion_paths,
+    _mixer_ports_and_gain,
+    _walk_conversion_paths,
     dbm_to_w,
     evaluate_cascade,
     map_single_mixer_freqs,
@@ -35,7 +41,11 @@ from corede.engine.models import (
     AuditWarning,
     Balun,
     Chain,
+    ConservatismConfig,
     Mixer,
+    MixerSpurRow,
+    MixerSpurTable,
+    T_REF_C,
     SwitchedBank,
     WarningSeverity,
     replace_stage,
@@ -96,6 +106,15 @@ class SpurProduct(BaseModel):
     in_rtbw: bool
     unreliable_nonlinear: bool = False
     estimated_table: bool = False
+    product_sign: Literal["difference", "sum"] | None = None
+    local_input_hz: float | None = None
+    local_input_power_dbm: float | None = None
+    lo_hz: float | None = None
+    output_dbm: float | None = None
+    evidence_source: str | None = None
+    evidence_basis: str | None = None
+    evidence_reason: str | None = None
+    lower_bound_dbc: float | None = None
 
 
 class SpurPlanResult(BaseModel):
@@ -114,6 +133,10 @@ class SpurPlanResult(BaseModel):
     fixed_spur_sfdr_db: np.ndarray
     effective_sfdr_db: np.ndarray
     worst_inband_spur_dbc: float
+    mixer_spur_suppression_db: np.ndarray | None = None
+    mixer_spur_bound_db: np.ndarray | None = None
+    rtbw_hz: float | None = None
+    blocker_tone: tuple[float, float] | None = None
     evaluated_temp_c: float | None = None
     warnings: list[AuditWarning] = Field(default_factory=list)
 
@@ -131,6 +154,139 @@ class IFPlanCandidate(BaseModel):
     n_inband_spurs: int
 
 
+
+def parse_mixer_spur_csv(text: str) -> list[MixerSpurRow]:
+    """Read order, suppression and optional exact or bounded frequency coordinates."""
+    reader = csv.DictReader(io.StringIO(text.strip().lstrip("\ufeff")))
+    required = {"rf_order", "lo_order", "suppression_db"}
+    axes = ("rf", "lo", "output")
+    fields = required | {"sign"} | {
+        f"{axis}{suffix}_hz" for axis in axes for suffix in ("", "_min", "_max")
+    }
+    if reader.fieldnames is None or not required <= set(reader.fieldnames):
+        raise ValueError("CSV must include rf_order, lo_order and suppression_db columns.")
+    if len(set(reader.fieldnames)) != len(reader.fieldnames) or set(reader.fieldnames) - fields:
+        raise ValueError("CSV contains unknown or duplicate column names.")
+    rows = []
+    for line, record in enumerate(reader, start=2):
+        try:
+            if None in record or any(value is None for value in record.values()):
+                raise ValueError("Wrong number of columns.")
+            if not record["suppression_db"].strip():
+                continue
+            spans = {}
+            for axis in axes:
+                point = record.get(f"{axis}_hz", "").strip()
+                lo = record.get(f"{axis}_min_hz", "").strip()
+                hi = record.get(f"{axis}_max_hz", "").strip()
+                if (lo or hi) and (not lo or not hi or point):
+                    raise ValueError(f"Use one {axis} frequency or a complete pair of bounds.")
+                if point or lo:
+                    spans[f"{axis}_span_hz"] = (float(point or lo), float(point or hi))
+            rows.append(MixerSpurRow(
+                rf_order=int(record["rf_order"]), lo_order=int(record["lo_order"]),
+                suppression_db=float(record["suppression_db"]),
+                sign=record.get("sign", "").strip() or "either", **spans,
+            ))
+        except ValueError as exc:
+            raise ValueError(f"Spur CSV line {line}: {exc}") from exc
+    if not rows:
+        raise ValueError("No characterized spur rows were supplied.")
+    return rows
+
+
+def _in_spur_scope(value: float, span: tuple[float, float] | None) -> bool:
+    return span is None or span[0] - 1e-6 <= value <= span[1] + 1e-6
+
+
+def _interpolate_spur_rf(
+    table: MixerSpurTable, m: int, n: int, sign: str, rf_hz: float, lo_hz: float, output_hz: float,
+) -> float | None:
+    """Interpolate a measured sweep along its characterized LO and IF trajectory."""
+    if table.interpolation != "linear_rf" or table.origin != "evb_measured" or table.basis != "measurement":
+        return None
+    knots: dict[float, list[tuple[float, float, float]]] = {}
+    for row in table.rows:
+        if (row.rf_order, row.lo_order, row.sign) != (m, n, sign):
+            continue
+        f, lo, out = row.rf_span_hz, row.lo_span_hz, row.output_span_hz
+        if f and lo and out and f[0] == f[1] and lo[0] == lo[1] and out[0] == out[1]:
+            knots.setdefault(f[0], []).append((lo[0], out[0], row.suppression_db))
+    if len(knots) < 2:
+        return None
+    freqs = sorted(knots)
+    index = int(np.searchsorted(freqs, rf_hz))
+    if index == 0 or index == len(freqs):
+        return None
+    left, right = freqs[index - 1:index + 1]
+    if len(knots[left]) != 1 or len(knots[right]) != 1:
+        return None
+    weight = (rf_hz - left) / (right - left)
+    lo_left, out_left, dbc_left = knots[left][0]
+    lo_right, out_right, dbc_right = knots[right][0]
+    if not (
+        math.isclose(lo_hz, (1 - weight) * lo_left + weight * lo_right, rel_tol=0.0, abs_tol=1.0)
+        and math.isclose(output_hz, (1 - weight) * out_left + weight * out_right, rel_tol=0.0, abs_tol=1.0)
+    ):
+        return None
+    # Suppression is minus the log of the power ratio.
+    power_ratio = (1 - weight) * 10.0 ** (-dbc_left / 10.0) + weight * 10.0 ** (-dbc_right / 10.0)
+    return -10.0 * math.log10(max(1e-300, power_ratio))
+
+
+def _mixer_spur_level(
+    mixer: Mixer, m: int, n: int, sign: str,
+    local_hz: float, lo_hz: float, output_hz: float,
+    delivered_dbm: float, s11: complex, temp_c: float,
+) -> tuple[float, str | None, str, str | None, float | None]:
+    available_50 = delivered_dbm - 10.0 * math.log10(max(1.0 - abs(s11)**2, 1e-30))
+    candidates = []
+    for table in mixer.spur_tables or ():
+        drive = delivered_dbm if table.rf_power_basis == "delivered" else available_50
+        drive_span = table.rf_power_span_dbm or (table.reference_rf_dbm, table.reference_rf_dbm)
+        if (
+            table.reference_plane != "mixer_output"
+            or not _in_spur_scope(drive, drive_span)
+            or not _in_spur_scope(mixer.lo_drive_nom_dbm, table.lo_drive_span_dbm)
+            or not _in_spur_scope(temp_c, table.temp_span_c)
+        ):
+            continue
+        applicable = False
+        for row in table.rows:
+            if (
+                (row.rf_order, row.lo_order) != (m, n) or row.sign not in (sign, "either")
+                or not _in_spur_scope(local_hz, row.rf_span_hz)
+                or not _in_spur_scope(lo_hz, row.lo_span_hz)
+                or not _in_spur_scope(output_hz, row.output_span_hz)
+            ):
+                continue
+            applicable = True
+            value = row.suppression_db + (m - 1) * (table.reference_rf_dbm - drive)
+            bounded = (
+                table.origin != "estimated" and row.rf_span_hz is not None
+                and table.lo_drive_span_dbm is not None and table.temp_span_c is not None
+                and (table.basis == "lower_bound" or (
+                    table.basis == "measurement" and table.origin == "evb_measured" and table.uncertainty_db is not None
+                ))
+            )
+            bound = value - (table.uncertainty_db or 0.0) if bounded else None
+            basis = "estimated" if table.origin == "estimated" else table.basis
+            candidates.append((value, table.source_ref, basis, bound))
+        if not applicable:
+            interpolated = _interpolate_spur_rf(table, m, n, sign, local_hz, lo_hz, output_hz)
+            if interpolated is not None:
+                value = interpolated + (m - 1) * (table.reference_rf_dbm - drive)
+                candidates.append((value, table.source_ref, "interpolated_measurement", None))
+    if candidates:
+        value, source, basis, bound = min(candidates, key=lambda item: (item[2] == "estimated", item[0]))
+        return value, source, basis, (None if bound is not None else "No applicable suppression bound."), bound
+    if mixer.spur_table_dbc and (m, n) in mixer.spur_table_dbc:
+        value = mixer.spur_table_dbc[(m, n)] + (m - 1) * (mixer.spur_ref_rf_dbm - available_50)
+        return value, None, "legacy_table", "Legacy entry has no verified condition or provenance.", None
+    value = _default_spur_rejection_dbc(m, n) + (m - 1) * (-10.0 - available_50)
+    return value, None, "estimated", "No applicable characterized product row.", None
+
+
 def analyze_spurs(
     chain: Chain,
     freqs_rf_hz: Sequence[float] | np.ndarray,
@@ -138,6 +294,8 @@ def analyze_spurs(
     p_rf_dbm: float = -30.0,
     max_order: int = 9,
     temp_c: float | None = None,
+    blocker_tone: tuple[float, float] | None = None,
+    conservatism: ConservatismConfig | None = None,
 ) -> SpurPlanResult:
     """Analyze mixer, LO-cross, multiplier, PLL IBS, and ADC spurs across ``freqs_rf_hz``.
 
@@ -149,8 +307,20 @@ def analyze_spurs(
       PLL_IBS_COLLISION on fractional-N boundary hits, DITHER_BAND_COLLISION, and
       REACTIVE_MIXER_IF_TERMINATION when passive mixer |Gamma_IF| > 0.7.
     """
+    if blocker_tone is not None and (
+        not all(math.isfinite(value) for value in blocker_tone) or blocker_tone[0] <= 0.0
+    ):
+        raise ValueError("Spur blocker needs a positive frequency and finite input power.")
     freqs_rf = np.asarray(freqs_rf_hz, dtype=float)
-    res = evaluate_cascade(chain, freqs_rf, p_avail_s_dbm=p_rf_dbm, temp_c=temp_c)
+    evaluated_temp = float(temp_c) if temp_c is not None else T_REF_C
+    if temp_c is None and conservatism is not None:
+        evaluated_temp = {
+            "min": conservatism.temp_min_c, "max": conservatism.temp_max_c,
+        }.get(conservatism.temp_corner, conservatism.temp_nom_c)
+    temp_c = evaluated_temp
+    res = evaluate_cascade(
+        chain, freqs_rf, p_avail_s_dbm=p_rf_dbm, temp_c=temp_c, conservatism=conservatism,
+    )
     warnings: list[AuditWarning] = list(res.warnings)
 
     segments, mixers, mixer_indices = split_domain_segments(chain)
@@ -161,26 +331,9 @@ def analyze_spurs(
     spurs: list[SpurProduct] = []
     image_rej_db = np.full((n_freq,), np.inf, dtype=float)
     half_if_rej_db = np.full((n_freq,), np.inf, dtype=float)
-
-    # Helper to evaluate passive filter rejection (dB positive loss difference) at spot frequencies
-    def _seg_gain_db(
-        seg_idx: int,
-        f_spots: np.ndarray,
-        z0_seg: float,
-        *,
-        bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
-    ) -> np.ndarray:
-        seg = segments[seg_idx]
-        if len(seg.stages) == 0:
-            return np.zeros(f_spots.shape, dtype=float)
-        ev = evaluate_linear_segment(
-            seg.stages,
-            f_spots,
-            z0_ohm=z0_seg,
-            temp_c=temp_c,
-            bank_branch_overrides=bank_branch_overrides,
-        )
-        return 10.0 * np.log10(np.maximum(ev.g_t_tot, 1e-30))
+    mixer_spur_rejection = np.full((n_freq,), np.inf, dtype=float)
+    mixer_spur_bound = np.full((n_freq,), np.inf, dtype=float)
+    coincident_amplitudes: dict[tuple[int, float], float] = {}
 
     # -----------------------------------------------------------------------
     # 1. Mixer m*f_RF +/- n*f_LO spurs, image/half-IF, multipliers & PLL IBS
@@ -207,7 +360,7 @@ def analyze_spurs(
                     ),
                 )
             )
-        if m1.spur_table_dbc is None:
+        if not m1.spur_table_dbc and not m1.spur_tables:
             warnings.append(
                 AuditWarning(
                     code="SPUR_TABLE_ESTIMATED",
@@ -219,26 +372,48 @@ def analyze_spurs(
 
         # Image and half-IF rejection across freqs_rf (signal-locked SwitchedBank)
         lo1_freqs = resolve_mixer_lo_freqs_hz(freqs_rf, m1)
-        f_if1, f_im1 = map_single_mixer_freqs(freqs_rf, m1)
+        f_if1, _ = map_single_mixer_freqs(freqs_rf, m1)
         lo2_freqs = resolve_mixer_lo_freqs_hz(f_if1, mixers[1]) if n_mix == 2 else None
-        rf_bank_locks = (
-            (_resolve_signal_bank_branches(segments[0].stages, freqs_rf) or None)
-            if m1.lo_mode == "tuned_if"
-            else None
-        )
-        rf_gain_sig_db = _seg_gain_db(0, freqs_rf, 50.0)
-        rf_gain_im1_db = _seg_gain_db(0, f_im1, 50.0, bank_branch_overrides=rf_bank_locks)
-        image_rej_db = np.maximum(0.0, (rf_gain_sig_db - rf_gain_im1_db) + m1.r_irm_db)
+        lo_vectors = [lo1_freqs] + ([lo2_freqs] if lo2_freqs is not None else [])
+        desired_axes = [freqs_rf, f_if1] + ([res.freqs_if_hz] if n_mix == 2 else [])
+        strongest_image = np.zeros(freqs_rf.shape)
+        image_paths = []
+        for image_flags, axes in _walk_conversion_paths(res.freqs_if_hz, mixers, lo_vectors):
+            if not any(image_flags):
+                continue
+            path_gt, _, path_warnings = _conversion_path_transfer(
+                chain, axes, image_flags, lock_freqs=desired_axes, temp_c=temp_c, conservatism=conservatism,
+            )
+            warnings.extend(path_warnings)
+            image_paths.append((axes[0], path_gt))
+        for rf_image, gain in image_paths:
+            amplitudes = sum(
+                np.where(np.isclose(rf_image, other_rf, rtol=0.0, atol=1e-6), np.sqrt(other_gain), 0.0)
+                for other_rf, other_gain in image_paths
+            )
+            strongest_image = np.maximum(strongest_image, np.where(rf_image > 0.0, amplitudes**2, 0.0))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            image_rej_db = 10.0 * np.log10(res.g_t_tot / strongest_image)
 
-        # Half-IF spurious RF frequency (2*f_RF - 2*f_LO = f_IF -> f_half_if = f_LO +/- f_IF/2)
+        # The conventional half-IF source is on the wanted side of the LO.
+        half_if_estimated = False
         if m1.mixing_mode == "diff":
             f_half_if = (lo1_freqs - 0.5 * f_if1) if m1.lo_side == "high" else (lo1_freqs + 0.5 * f_if1)
-            f_half_if_safe = np.maximum(f_half_if, 1.0)
-            rf_gain_hif_db = _seg_gain_db(0, f_half_if_safe, 50.0, bank_branch_overrides=rf_bank_locks)
-            table_22 = (m1.spur_table_dbc or {}).get((2, 2), _default_spur_rejection_dbc(2, 2))
-            p_m1_hif = p_rf_dbm + rf_gain_hif_db
-            backoff_22 = (2 - 1) * (m1.spur_ref_rf_dbm - p_m1_hif)
-            half_if_rej_db = table_22 + backoff_22 + (rf_gain_sig_db - rf_gain_hif_db)
+            front = Chain(stages=chain.stages[:m1_idx], antenna=chain.antenna)
+            s11, _, _ = _mixer_ports_and_gain(m1, temp_c)
+            gain_hif, _, input_warnings = _conversion_path_transfer(
+                front, [f_half_if], (), lock_freqs=[freqs_rf], temp_c=temp_c,
+                conservatism=conservatism, final_gamma_l=s11,
+            )
+            warnings.extend(input_warnings)
+            half_if_rej_db[np.isnan(gain_hif)] = np.nan
+            for idx in np.flatnonzero((gain_hif > 0.0) & np.isfinite(gain_hif)):
+                drive = p_rf_dbm + 10.0 * math.log10(gain_hif[idx])
+                value, _, basis, _, _ = _mixer_spur_level(
+                    m1, 2, 2, "difference", f_half_if[idx], lo1_freqs[idx], f_if1[idx], drive, s11, evaluated_temp,
+                )
+                half_if_estimated |= basis == "estimated"
+                half_if_rej_db[idx] = value + p_in_m1_dbm[idx] - drive
 
         # Passive mixer IF termination check
         for m_i, mix in enumerate(mixers):
@@ -253,6 +428,7 @@ def analyze_spurs(
                 f_all_chk,
                 z0_ohm=mix.if_z0_ohm,
                 temp_c=temp_c,
+                conservatism=conservatism,
             )
             max_gamma_if = float(np.max(np.abs(ev_if.gamma_in_stage[0])))
             if max_gamma_if > 0.7:
@@ -268,78 +444,170 @@ def analyze_spurs(
                     )
                 )
 
-        # Enumerate m*f_RF +/- n*f_LO for Mixer 1 (and propagate through IF1 if Dual-Superhet)
-        z0_if1 = m1.if_z0_ohm
-        if1_sig_gain_db = _seg_gain_db(1, f_if1, z0_if1)
-        f_if_final_arr = res.freqs_if_hz
 
-        for f_idx, f_rf in enumerate(freqs_rf):
-            f_if1_des = float(f_if1[f_idx])
-            f_if_final_des = float(f_if_final_arr[f_idx])
-            p_m1 = float(p_in_m1_dbm[f_idx])
-            f_lo1_i = float(lo1_freqs[f_idx])
+        # Generate products at either mixer, then propagate the remaining path.
+        for k, (mix, stage_index) in enumerate(zip(mixers, mixer_indices, strict=True)):
+            downstream = Chain(stages=chain.stages[stage_index + 1:], adc=chain.adc)
+            order_pairs = {(m, n) for m in range(1, max_order + 1) for n in range(max_order + 1 - m)}
+            order_pairs.update(
+                (row.rf_order, row.lo_order) for table in mix.spur_tables or () for row in table.rows
+            )
+            order_pairs.update((m, n) for m, n in (mix.spur_table_dbc or {}) if 0 < m + n <= max_order)
+            s11_nom, s22, s21_sq = _mixer_ports_and_gain(mix, temp_c)
+            upstream = Chain(stages=chain.stages[:stage_index], antenna=chain.antenna)
+            # Refer the table's fundamental to available mixer output power.
+            g_conversion_del_to_available = s21_sq / ((1.0 - abs(s11_nom)**2) * (1.0 - abs(s22)**2))
+            for f_idx, f_rf in enumerate(freqs_rf):
+                lo_hz = float(lo_vectors[k][f_idx])
+                f_des = float(res.freqs_if_hz[f_idx])
+                f_my_if = float(desired_axes[k + 1][f_idx])
+                locks = [np.array([float(axis[f_idx])]) for axis in desired_axes[k + 1:]]
+                rest = [
+                    m.model_copy(update={"lo_mode": "fixed_lo", "lo_freq_hz": float(lo_vectors[j][f_idx])})
+                    for j, m in enumerate(mixers) if j > k
+                ]
+                folded_desired = _fold_to_nyquist1(f_des, chain.adc.fs_hz) if chain.adc is not None else f_des
+                cached: dict[tuple[tuple[bool, ...], tuple[float, ...]], tuple[float, bool]] = {}
 
-            for m_ord in range(1, max_order + 1):
-                for n_ord in range(0, max_order - m_ord + 1):
-                    if m_ord == 1 and n_ord == 1:
-                        continue
-                    base_dbc = (
-                        m1.spur_table_dbc[(m_ord, n_ord)]
-                        if (m1.spur_table_dbc is not None and (m_ord, n_ord) in m1.spur_table_dbc)
-                        else _default_spur_rejection_dbc(m_ord, n_ord)
-                    )
-                    backoff_scale = (m_ord - 1) * (m1.spur_ref_rf_dbm - p_m1)
-                    for sign in (+1, -1):
-                        if n_ord == 0 and sign == -1:
-                            continue
-                        f_spur_if1 = abs(m_ord * float(f_rf) + sign * n_ord * f_lo1_i)
-                        if f_spur_if1 <= 0.0:
-                            continue
-                        if1_spur_gain_db = float(_seg_gain_db(1, np.array([f_spur_if1]), z0_if1)[0])
-                        if1_sel_db = float(if1_sig_gain_db[f_idx]) - if1_spur_gain_db
-                        rej_dbc = base_dbc + backoff_scale + if1_sel_db
-
-                        if n_mix == 1:
-                            in_band = abs(f_spur_if1 - f_if_final_des) <= half_rtbw
-                            f_final = f_spur_if1
-                        else:
-                            # Mixer 2 re-mixes IF1 spur: check direct translation through Mix2
-                            m2 = mixers[1]
-                            f_lo2_i = float(lo2_freqs[f_idx]) if lo2_freqs is not None else float(m2.lo_freq_hz)
-                            f_spur_if2 = (
-                                abs(f_spur_if1 - f_lo2_i)
-                                if m2.mixing_mode == "diff"
-                                else f_spur_if1 + f_lo2_i
-                            )
-                            z0_if2 = m2.if_z0_ohm
-                            if2_sig_db = float(_seg_gain_db(2, np.array([f_if_final_des]), z0_if2)[0])
-                            if2_spur_db = float(_seg_gain_db(2, np.array([max(f_spur_if2, 1.0)]), z0_if2)[0])
-                            rej_dbc += if2_sig_db - if2_spur_db
-                            f_final = f_spur_if2
-                            in_band = abs(f_spur_if2 - f_if_final_des) <= half_rtbw
-
-                        f_fold = (
-                            _fold_to_nyquist1(f_final, chain.adc.fs_hz)
-                            if chain.adc is not None
-                            else f_final
+                def downstream_transfer(images, axes):
+                    key = (images, tuple(float(axis[0]) for axis in axes))
+                    if key not in cached:
+                        gt, _, path_warnings = _conversion_path_transfer(
+                            downstream, axes, images, lock_freqs=locks, temp_c=temp_c,
+                            initial_gamma=s22, initial_z0=mix.if_z0_ohm, conservatism=conservatism,
                         )
-                        if in_band or abs(f_spur_if1 - f_if1_des) <= 2.0 * half_rtbw:
-                            spurs.append(
-                                SpurProduct(
-                                    source_id=m1.id,
-                                    category="mixer_mn" if n_mix == 1 else "mixer_re_mix",
-                                    is_fixed_spur=False,
-                                    m_order=m_ord,
-                                    n_order=n_ord,
-                                    rf_freq_hz=float(f_rf),
-                                    spur_if_freq_hz=f_final,
-                                    spur_folded_hz=f_fold,
-                                    rejection_dbc=float(rej_dbc),
-                                    in_rtbw=in_band,
-                                    unreliable_nonlinear=m1_nonlinear,
-                                    estimated_table=(m1.spur_table_dbc is None),
-                                )
-                            )
+                        warnings.extend(path_warnings)
+                        response = float(gt[0])
+                        if chain.adc is not None:
+                            response *= float(_adc_analog_bw_mag_sq(chain.adc, axes[-1])[0])
+                        covered = np.isfinite(response) and not any(
+                            w.code in ("OOB_SPARAM_EXTRAPOLATED", "OSCILLATION_HAZARD") for w in path_warnings
+                        )
+                        cached[key] = (response, covered)
+                    return cached[key]
+
+                desired_gain, desired_covered = downstream_transfer((False,) * len(rest), locks)
+                desired_drive = float(res.p_del_stage_dbm[stage_index, f_idx])
+                wanted_covered = res.gain_extrapolated_mask is None or not res.gain_extrapolated_mask[f_idx]
+                stimulus_inputs = [(float(desired_axes[k][f_idx]), desired_drive, wanted_covered)]
+                if blocker_tone is not None:
+                    stimulus_inputs = []
+                    parked_upstream = [
+                        m.model_copy(update={"lo_mode": "fixed_lo", "lo_freq_hz": float(lo_vectors[j][f_idx])})
+                        for j, m in enumerate(mixers[:k])
+                    ]
+                    upstream_locks = [np.array([float(axis[f_idx])]) for axis in desired_axes[:k + 1]]
+                    for prior_images, prior_axes in _cw_conversion_paths(blocker_tone[0], parked_upstream):
+                        gt, _, input_warnings = _conversion_path_transfer(
+                            upstream, prior_axes, prior_images, lock_freqs=upstream_locks,
+                            temp_c=temp_c, conservatism=conservatism, final_gamma_l=s11_nom,
+                        )
+                        warnings.extend(input_warnings)
+                        if not math.isfinite(float(gt[0])):
+                            mixer_spur_bound[f_idx] = np.nan
+                            continue
+                        if gt[0] <= 0.0:
+                            continue
+                        coverage = not any(w.code == "OOB_SPARAM_EXTRAPOLATED" for w in input_warnings)
+                        stimulus_inputs.append((
+                            float(prior_axes[-1][0]), blocker_tone[1] + 10.0 * math.log10(float(gt[0])), coverage,
+                        ))
+                for local_hz, drive, input_covered in stimulus_inputs:
+                    p1db = mix.p1db_dbm
+                    available_50 = drive - 10.0 * math.log10(max(1.0 - abs(s11_nom)**2, 1e-30))
+                    nonlinear = p1db is None or not math.isfinite(available_50) or available_50 > p1db - 10.0
+                    # The transfer ratio is relative to the wanted carrier. A blocker has
+                    # an independent input power and therefore a different fundamental reference.
+                    carrier_delta_db = 0.0
+                    if blocker_tone is not None:
+                        wanted = float(res.p_del_load_dbm[f_idx])
+                        if chain.adc is not None:
+                            wanted += 10.0 * math.log10(max(1e-300, float(_adc_analog_bw_mag_sq(chain.adc, np.array([f_des]))[0])))
+                        if not math.isfinite(wanted) or desired_gain <= 0.0:
+                            mixer_spur_bound[f_idx] = np.nan
+                            continue
+                        carrier_delta_db = wanted - drive - 10.0 * math.log10(g_conversion_del_to_available * desired_gain)
+                    for m, n in sorted(order_pairs):
+                        for sign in (("difference", "sum") if m and n else ("sum",)):
+                            generated = abs(m * local_hz + (-1 if sign == "difference" else 1) * n * lo_hz)
+                            if generated <= 0.0:
+                                continue
+                            if blocker_tone is None and (m, n) == (1, 1) and (
+                                sign == ("sum" if mix.mixing_mode == "sum" else "difference")
+                            ):
+                                continue
+                            for images, axes in _cw_conversion_paths(generated, rest):
+                                f_final = float(axes[-1][0])
+                                folded = _fold_to_nyquist1(f_final, chain.adc.fs_hz) if chain.adc is not None else f_final
+                                in_band = abs(folded - folded_desired) <= half_rtbw
+                                if not in_band and abs(generated - f_my_if) > 2.0 * half_rtbw:
+                                    continue
+                                fundamental_sign = "sum" if mix.mixing_mode == "sum" else "difference"
+                                if blocker_tone is not None and (m, n) == (1, 1) and sign == fundamental_sign:
+                                    if k > 0:
+                                        continue
+                                    is_image = mix.mixing_mode == "diff" and (
+                                        (local_hz < lo_hz) if mix.lo_side == "low" else (local_hz > lo_hz)
+                                    )
+                                    suppression = mix.r_irm_db if is_image else 0.0
+                                    source, basis, reason, bound = None, "modeled_conversion", None, None
+                                else:
+                                    suppression, source, basis, reason, bound = _mixer_spur_level(
+                                        mix, m, n, sign, local_hz, lo_hz, generated, drive, s11_nom, evaluated_temp,
+                                    )
+                                limits_mixer_spur = m > 0 and basis != "modeled_conversion"
+                                product_gain, covered = downstream_transfer(images, axes)
+                                if not np.isfinite(product_gain) or not np.isfinite(desired_gain) or desired_gain <= 0.0:
+                                    if in_band and limits_mixer_spur:
+                                        mixer_spur_bound[f_idx] = np.nan
+                                    continue
+                                downstream_rejection = 10.0 * math.log10(desired_gain / max(product_gain, 1e-300))
+                                rejection = suppression + downstream_rejection + carrier_delta_db
+                                propagation_covered = covered and desired_covered and input_covered and wanted_covered
+                                if not propagation_covered or nonlinear:
+                                    reason = "Propagation evidence unavailable." if not propagation_covered else "Small-signal drive applicability unavailable."
+                                    bound = None
+                                bound_dbc = None if bound is None else bound + downstream_rejection + carrier_delta_db
+                                if in_band and limits_mixer_spur:
+                                    mixer_spur_rejection[f_idx] = min(mixer_spur_rejection[f_idx], rejection)
+                                    if bound_dbc is None:
+                                        mixer_spur_bound[f_idx] = np.nan
+                                    else:
+                                        # Coincident deterministic products can add in phase.
+                                        folded_key = (f_idx, round(folded, 6))
+                                        amplitude = 10.0 ** (-bound_dbc / 20.0)
+                                        coincident_amplitudes[folded_key] = coincident_amplitudes.get(folded_key, 0.0) + amplitude
+                                output_dbm = float(res.p_del_load_dbm[f_idx]) - rejection
+                                if chain.adc is not None:
+                                    output_dbm += 10.0 * math.log10(max(1e-300, float(_adc_analog_bw_mag_sq(
+                                        chain.adc, np.array([f_des]),
+                                    )[0])))
+                                spurs.append(SpurProduct(
+                                    source_id=mix.id, category="mixer_re_mix" if rest else "mixer_mn",
+                                    is_fixed_spur=m == 0, m_order=m, n_order=n, rf_freq_hz=float(f_rf),
+                                    spur_if_freq_hz=f_final, spur_folded_hz=folded, rejection_dbc=rejection,
+                                    in_rtbw=in_band, unreliable_nonlinear=nonlinear, estimated_table=basis == "estimated",
+                                    product_sign=sign, local_input_hz=local_hz, local_input_power_dbm=drive,
+                                    lo_hz=lo_hz, output_dbm=output_dbm if np.isfinite(output_dbm) else None,
+                                    evidence_source=source, evidence_basis=basis, evidence_reason=reason,
+                                    lower_bound_dbc=bound_dbc,
+                                ))
+
+        for (f_idx, _), amplitude in coincident_amplitudes.items():
+            if not np.isnan(mixer_spur_bound[f_idx]):
+                mixer_spur_bound[f_idx] = min(mixer_spur_bound[f_idx], -20.0 * math.log10(max(amplitude, 1e-300)))
+
+        for mix in mixers:
+            missing_data = (mix is m1 and half_if_estimated) or any(
+                s.source_id == mix.id and s.estimated_table for s in spurs
+            )
+            if missing_data and not any(
+                w.code == "SPUR_TABLE_ESTIMATED" and w.stage_id == mix.id for w in warnings
+            ):
+                warnings.append(AuditWarning(
+                    code="SPUR_TABLE_ESTIMATED", severity=WarningSeverity.INFO, stage_id=mix.id,
+                    message="Some modeled spur products lack applicable characterized rows.",
+                ))
 
         # Dual-Superhet LO1-LO2 cross-products & Mixer 2 spurs
         if n_mix == 2:
@@ -613,6 +881,10 @@ def analyze_spurs(
         thermal_sfdr3_db=res.sfdr3_thermal_db,
         fixed_spur_sfdr_db=fixed_spur_sfdr_db,
         effective_sfdr_db=effective_sfdr_db,
+        mixer_spur_suppression_db=mixer_spur_rejection,
+        mixer_spur_bound_db=mixer_spur_bound,
+        rtbw_hz=chain.rtbw_hz,
+        blocker_tone=blocker_tone,
         worst_inband_spur_dbc=float(worst_inband_dbc),
         evaluated_temp_c=float(res.evaluated_temp_corners_c[0]),
         warnings=warnings,

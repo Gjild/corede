@@ -95,6 +95,7 @@ class SegmentEvalResult:
     raw_mu_min: dict[str, float] = field(default_factory=dict)
     extrapolated_mask: np.ndarray | None = None
     extrapolated_stages: dict[str, tuple[float, float]] = field(default_factory=dict)
+    bank_branch_overrides: Mapping[str, Sequence[str]] = field(default_factory=dict)
 
 
 PASSIVE_PASSIVITY_EPS: float = 1e-12
@@ -156,7 +157,7 @@ def _load_touchstone(path: Path) -> skrf.Network:
 @lru_cache(maxsize=64)
 def _load_touchstone_noise_cached(
     resolved_path: str, size_bytes: int, mtime_ns: int, content_sha256: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, float] | None:
     """Load Touchstone noise parameters strictly in SI Ohms (v1.0 r_n*Z0 vs v2.0 R_n)."""
     del size_bytes, mtime_ns, content_sha256
     from skrf.io import touchstone as skrf_touchstone
@@ -164,8 +165,8 @@ def _load_touchstone_noise_cached(
     ts = skrf_touchstone.Touchstone(resolved_path)
     if ts.noise is None or len(ts.noise) == 0:
         return None
-    net = skrf.Network(resolved_path)
-    z0_ohm = float(np.real(net.z0[0, 0]))
+    # Noise data use the option-line port-1 reference. [Reference] governs network data.
+    z0_ohm = float(np.real(np.asarray(ts.resistance).flat[0]))
     arr = np.asarray(ts.noise, dtype=float)
     f_noise = arr[:, 0].copy()
     fmin_db = arr[:, 1].copy()
@@ -173,14 +174,21 @@ def _load_touchstone_noise_cached(
     raw_ver = str(getattr(ts, "_version", "1.0"))
     version_str = "2.0" if "2" in raw_ver else "1.0"
     rn_ohm = arr[:, 4] * z0_ohm if version_str == "1.0" else arr[:, 4].copy()
-    return f_noise, fmin_db, gopt, rn_ohm, version_str
+    return f_noise, fmin_db, gopt, rn_ohm, version_str, z0_ohm
+
+
+def _load_touchstone_noise_with_reference(
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, float] | None:
+    return _load_touchstone_noise_cached(*_file_cache_key(path))
 
 
 def load_touchstone_noise_si(
     path: Path,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
     """Return cached (freqs_hz, f_min_db, gamma_opt, rn_ohm, version) or None."""
-    return _load_touchstone_noise_cached(*_file_cache_key(path))
+    data = _load_touchstone_noise_with_reference(path)
+    return data[:5] if data is not None else None
 
 
 def _shunt_capacitance_sparams(
@@ -231,6 +239,15 @@ def _y_to_s(y: np.ndarray, z0: float) -> np.ndarray:
     s[..., 1, 0] = (-2.0 * y21) / safe_den
     s[..., 1, 1] = ((1.0 + y11) * (1.0 - y22) + y12 * y21) / safe_den
     return s
+
+
+def _has_active_bank_branch(stage: RFNode) -> bool:
+    return isinstance(stage, SwitchedBank) and not stage.bypassed and any(
+        not sub.bypassed and not sub.is_passive
+        for branch in stage.branches
+        if stage.active_branch_id is None or stage.active_branch_id == branch.branch_id
+        for sub in branch.stages
+    )
 
 
 def switched_bank_sparams(
@@ -968,7 +985,7 @@ def stage_to_sparams(
             stability_info["raw_k_min"] = raw_k_min
             stability_info["raw_mu_min"] = raw_mu_min
 
-        if stage.is_passive:
+        if stage.is_passive and not _has_active_bank_branch(stage):
             s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz, strict_boundary=True)
             warnings.extend(clamp_warns)
         return s, warnings, stability_info
@@ -1112,7 +1129,11 @@ def stage_to_sparams(
     else:
         raise TypeError(f"Unsupported RFNode type '{type(stage).__name__}' in evaluate_linear_segment.")
 
-    if stage.is_passive:
+    if _has_active_bank_branch(stage):
+        stab_warns, k_min, mu_min = _audit_full_span_active_stability(stage.id, freqs_hz, s)
+        warnings.extend(stab_warns)
+        stability_info.update(k_min=k_min, mu_min=mu_min)
+    elif stage.is_passive:
         s, clamp_warns = enforce_passive_passivity(s, stage.id, freqs_hz, strict_boundary=False)
         warnings.extend(clamp_warns)
 
@@ -1130,6 +1151,7 @@ def evaluate_linear_segment(
     temp_c: float | None = None,
     conservatism: ConservatismConfig | None = None,
     bank_branch_overrides: Mapping[str, Sequence[str]] | None = None,
+    calculate_group_delay: bool = True,
 ) -> SegmentEvalResult:
     """Evaluate a single-frequency-domain linear RF segment using forward power waves.
 
@@ -1272,7 +1294,8 @@ def evaluate_linear_segment(
     )
 
     # Track whether segment has any active stage (unbypassed non-passive)
-    has_active_stage = any((not st.is_passive) and (not st.bypassed) for st in stages)
+    active_stages = [not st.bypassed and (not st.is_passive or _has_active_bank_branch(st)) for st in stages]
+    has_active_stage = any(active_stages)
 
     # 1. Forward reflection sweep: Gamma_out,k
     gamma_s_stage = np.empty((m_stages, *batch_shape), dtype=np.complex128)
@@ -1292,7 +1315,7 @@ def evaluate_linear_segment(
         gamma_out = s22 + (s12 * s21 * gamma_s_curr) / safe_denom_f
         gamma_out_stage[k] = gamma_out
 
-        stage_is_active = (not stages[k].is_passive) and (not stages[k].bypassed)
+        stage_is_active = active_stages[k]
         if has_active_stage and (stage_is_active or np.any(np.abs(gamma_out) >= 1.0)):
             bad_out = (np.abs(gamma_out) >= 1.0) | sing_f
             if np.any(bad_out):
@@ -1330,7 +1353,7 @@ def evaluate_linear_segment(
         gamma_in = s11 + (s12 * s21 * gamma_l_curr) / safe_denom_b
         gamma_in_stage[k] = gamma_in
 
-        stage_is_active = (not stages[k].is_passive) and (not stages[k].bypassed)
+        stage_is_active = active_stages[k]
         if has_active_stage and (stage_is_active or np.any(np.abs(gamma_in) >= 1.0)):
             bad_in = (np.abs(gamma_in) >= 1.0) | sing_b
             if np.any(bad_in):
@@ -1412,11 +1435,54 @@ def evaluate_linear_segment(
     for k in range(1, m_stages):
         s_casc = redheffer_star(s_casc, s_stages[k])
 
-    if freqs.size >= 2 and np.all(np.abs(np.diff(freqs)) > 0.0):
+    analytic = all(
+        not st.s_params and not st.s2p_path and not st.state_s2p_paths and not isinstance(st, SwitchedBank)
+        for st in stages
+    )
+    line_delays = [
+        st.length_m / (C_LIGHT * st.velocity_factor)
+        * (1.0 + st.phase_tempco_ppm_per_c * 1e-6 * (0.0 if temp_c is None else temp_c - T_REF_C))
+        for st in stages if isinstance(st, TransmissionLine) and not st.bypassed
+    ]
+    matched_lines = analytic and all(
+        st.bypassed or (isinstance(st, TransmissionLine) and st.z0_line_ohm == z_ref_stage[k])
+        for k, st in enumerate(stages)
+    )
+    phase_undersampled = bool(
+        line_delays and freqs.size > 1
+        and np.max(np.abs(np.diff(freqs))) * abs(sum(line_delays)) >= 0.5
+    )
+    if not calculate_group_delay:
+        group_delay_s = np.zeros(batch_shape, dtype=float)
+    elif matched_lines:
+        group_delay_s = np.full(batch_shape, sum(line_delays))
+    elif analytic and (freqs.size == 1 or phase_undersampled):
+        df = np.maximum(freqs * 1e-6, np.spacing(freqs) * 16)
+        local = evaluate_linear_segment(
+            stages, np.concatenate((freqs - df, freqs + df)), z0_ohm=z0_ohm,
+            temp_c=temp_c, conservatism=conservatism, calculate_group_delay=False,
+        )
+        pair = local.s_casc[..., 1, 0]
+        left, right = np.split(pair, 2, axis=-1)
+        derivative = -np.angle(right * np.conj(left)) / (4.0 * np.pi * df)
+        group_delay_s = np.broadcast_to(derivative, batch_shape)
+    elif freqs.size >= 2 and (np.all(np.diff(freqs) > 0.0) or np.all(np.diff(freqs) < 0.0)):
         phase = np.unwrap(np.angle(s_casc[..., 1, 0]), axis=-1)
         group_delay_s = -np.gradient(phase, freqs, axis=-1) / (2.0 * np.pi)
+        if phase_undersampled:
+            all_warnings.append(AuditWarning(
+                code="GROUP_DELAY_PHASE_UNDERSAMPLED", severity=WarningSeverity.WARNING,
+                message="The frequency spacing cannot resolve the known transmission-line phase advance.",
+            ))
     else:
-        group_delay_s = np.zeros(batch_shape, dtype=float)
+        group_delay_s = np.full(batch_shape, np.nan)
+    if calculate_group_delay:
+        group_delay_s = np.where(np.abs(s_casc[..., 1, 0]) > 1e-15, group_delay_s, np.nan)
+        if np.any(~np.isfinite(group_delay_s)):
+            all_warnings.append(AuditWarning(
+                code="GROUP_DELAY_UNAVAILABLE", severity=WarningSeverity.INFO,
+                message="Group delay requires a resolvable transmission phase; some samples have no derivative.",
+            ))
 
     return SegmentEvalResult(
         freqs_hz=freqs,
@@ -1453,6 +1519,7 @@ def evaluate_linear_segment(
         raw_mu_min=raw_mu_min,
         extrapolated_mask=extrapolated_mask,
         extrapolated_stages=extrapolated_stages,
+        bank_branch_overrides=bank_branch_overrides or {},
     )
 
 

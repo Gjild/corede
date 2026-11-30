@@ -731,7 +731,7 @@ def plot_sfdr_waterfall(
             go.Scatter(
                 x=sx,
                 y=spur_result.effective_sfdr_db,
-                name="Effective SFDR Ceiling (dB)",
+                name="Thermal / Fixed-Spur SFDR (dB)",
                 line=dict(color="#0f172a", width=2, dash="dot"),
             ),
             row=2,

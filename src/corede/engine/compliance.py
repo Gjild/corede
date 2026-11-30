@@ -90,6 +90,7 @@ SUPPORTED_COMPLIANCE_METRICS: dict[str, ComplianceMetricSpec] = {
     "SFDR2": ComplianceMetricSpec("SFDR2", "min", "dB", "dB", mc_metric=None, requires_rbw=True),
     "P1dB_margin": ComplianceMetricSpec("P1dB_margin", "min", "dB", "dB", mc_metric="P1dB_margin"),
     "FIXED_SPUR_SFDR": ComplianceMetricSpec("FIXED_SPUR_SFDR", "min", "dB", "dB", mc_metric=None),
+    "MIXER_SPUR_SUPPRESSION": ComplianceMetricSpec("MIXER_SPUR_SUPPRESSION", "min", "dB", "dB", mc_metric=None),
     "IMAGE_REJECTION": ComplianceMetricSpec("IMAGE_REJECTION", "min", "dB", "dB", mc_metric=None),
     "MAX_LPI": ComplianceMetricSpec("MAX_LPI", "max", "dBm", "dB", mc_metric=None),
     "MAX_DC_POWER": ComplianceMetricSpec(
@@ -790,6 +791,8 @@ def evaluate_compliance(
         req_limits["SFDR3"] = float(spec.sfdr3_db)
         req_limits["SFDR2"] = float(spec.sfdr2_db)
         req_limits["FIXED_SPUR_SFDR"] = float(spec.fixed_spur_sfdr_db)
+        if spec.min_mixer_spur_suppression_db is not None:
+            req_limits["MIXER_SPUR_SUPPRESSION"] = float(spec.min_mixer_spur_suppression_db)
         req_limits["IMAGE_REJECTION"] = float(spec.image_rejection_db)
         req_limits["MAX_LPI"] = float(spec.max_lpi_dbm)
         if spec.max_dc_power_w is not None:
@@ -802,6 +805,8 @@ def evaluate_compliance(
         req_limits["RF_DELAY_PHASE"] = float(rf_delay_phase_limit_deg)
     if min_adc_headroom_db is not None:
         req_limits["ADC_CLIPPING_HEADROOM"] = float(min_adc_headroom_db)
+    if spur_result is not None and enabled_set is not None and include_diagnostics:
+        req_limits.setdefault("MIXER_SPUR_SUPPRESSION", 60.0)
 
     for k, v in validated_overrides.items():
         req_limits[k] = v
@@ -958,6 +963,55 @@ def evaluate_compliance(
                 p1_margins.append(float(np.min(m_arr)) if np.all(np.isfinite(m_arr)) else float("nan"))
             val_p1 = min(p1_margins) if p1_margins else None
             rows.append(_make_row(metric, limit, val_p1))
+        elif metric == "MIXER_SPUR_SUPPRESSION":
+            bounds = spur_result.mixer_spur_bound_db if spur_result is not None else None
+            required_drive = spec.mixer_spur_input_dbm if spec is not None else None
+            if required_drive is None and spur_result is not None and row_role == "diagnostic":
+                required_drive = spur_result.p_rf_dbm
+            if not mixers:
+                rows.append(_make_row(metric, limit, None, force_not_applicable_reason="The signal path has no mixers."))
+            elif bounds is None or required_drive is None:
+                rows.append(_make_row(
+                    metric, limit, None,
+                    force_unevaluated_reason="Mixer spur audit and a required available RF stimulus level are needed.",
+                ))
+            elif (
+                not math.isclose(spur_result.p_rf_dbm, required_drive, abs_tol=1e-9)
+                or (spec is not None and spur_result.rtbw_hz != spec.rtbw_hz)
+            ):
+                rows.append(_make_row(metric, limit, None, row_cond_mismatch_override=True,
+                                      extra_note="The spur audit RF stimulus or channel bandwidth differs from the requirement."))
+            elif not np.array_equal(spur_result.freqs_rf_hz, freqs) or not np.any(in_band_mask):
+                rows.append(_make_row(metric, limit, None, force_unevaluated_reason="Spur audit grid does not cover the requirement."))
+            else:
+                scoped = bounds[in_band_mask]
+                if np.any(np.isnan(scoped)):
+                    rows.append(_make_row(
+                        metric, limit, None,
+                        force_unevaluated_reason="Some in-channel mixer products lack an applicable suppression bound.",
+                    ))
+                elif np.all(np.isposinf(scoped)):
+                    rows.append(_make_row(
+                        metric, limit, None,
+                        force_not_applicable_reason="No modeled signal-dependent mixer product falls within the channel.",
+                    ))
+                else:
+                    scoped_freqs = freqs[in_band_mask]
+                    limiting_index = int(np.argmin(scoped))
+                    value = float(scoped[limiting_index])
+                    if value < limit:
+                        rows.append(_make_row(
+                            metric, limit, None,
+                            force_unevaluated_reason=(
+                                f"The available {value:.2f} dB lower bound is below the required {limit:.2f} dB. "
+                                "A stronger bound or direct verification is needed."
+                            ),
+                        ))
+                    else:
+                        rows.append(_audit_row(
+                            metric, limit, value, spur_result.evaluated_temp_c, freq=float(scoped_freqs[limiting_index]),
+                            note=f"RF stimulus {required_drive:g} dBm, RTBW {spur_result.rtbw_hz:g} Hz.",
+                        ))
         elif metric == "FIXED_SPUR_SFDR":
             if spur_result is None:
                 rows.append(
@@ -1099,7 +1153,12 @@ def evaluate_compliance(
                 )
         elif metric == "GROUP_DELAY_RIPPLE":
             gd_slice = _in_band_slice(casc.group_delay_tot_s)
-            if gd_slice is None or gd_slice.size < 2:
+            if any(w.code == "GROUP_DELAY_PHASE_UNDERSAMPLED" for w in casc.warnings):
+                rows.append(_make_row(
+                    metric, limit, None,
+                    force_unevaluated_reason="Frequency spacing is inadequate for the modeled phase advance.",
+                ))
+            elif gd_slice is None or gd_slice.size < 2:
                 rows.append(
                     _make_row(
                         metric,

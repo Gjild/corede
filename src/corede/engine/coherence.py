@@ -816,8 +816,7 @@ def evaluate_coherence(
         dt_if_tot = float(np.max(tau_if1 + tau_if2) - np.min(tau_if1 + tau_if2))
         tau_emit = tau_geom + dt_rf_max + dt_if_tot
         em_lo = LO(id="target_emitter", freq_hz=float(np.median(freqs_rf)), pn_table_dbc_hz=channel_array.emitter_pn_dbc_hz)
-        # Single-channel emitter variance is 2 * integral L(df)*(1 - cos(2*pi*df*tau))
-        emitter_decorr_val = _lo_decorr_phase_deg(em_lo, tau_emit, df_min_hz=df_min, df_max_hz=df_max) / math.sqrt(2.0)
+        emitter_decorr_val = _lo_decorr_phase_deg(em_lo, tau_emit, df_min_hz=df_min, df_max_hz=df_max)
     emitter_decorr_arr = np.full(n_freq, emitter_decorr_val, dtype=float)
 
     # 4. Time-Multiplexed DF non-canceling LO phase noise & inter-dwell Doppler skew

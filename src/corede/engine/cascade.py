@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Any, Literal
 
 import numpy as np
@@ -48,6 +49,7 @@ from corede.engine.models import (
     ConservatismConfig,
     DomainSegment,
     Filter,
+    InlineSParams,
     Limiter,
     Mixer,
     RFNode,
@@ -57,6 +59,11 @@ from corede.engine.models import (
 )
 from corede.engine.sparam import (
     SegmentEvalResult,
+    _load_touchstone,
+    _load_touchstone_noise_with_reference,
+    _has_active_bank_branch,
+    _shunt_capacitance_sparams,
+    _scalar_passive_sparams,
     adc_load_reflection_coeff,
     evaluate_linear_segment,
     load_touchstone_noise_si,
@@ -199,6 +206,7 @@ class CascadeResult:
     iip3_missing_stages: list[str] = field(default_factory=list)
     iip3_extrapolated_stages: dict[str, tuple[float, float]] = field(default_factory=dict)
     nf_source_by_stage: dict[str, str] = field(default_factory=dict)
+    final_segment_source_noise_k: np.ndarray | None = None
 
 
 class TopologyClassification(BaseModel):
@@ -369,6 +377,15 @@ def split_domain_segments(
     return segments, mixers, mixer_indices
 
 
+class FrequencyPlanError(ValueError):
+    """A configured mixer cannot translate the indicated frequency samples."""
+
+    def __init__(self, message: str, stage_id: str, invalid_mask: np.ndarray):
+        super().__init__(message)
+        self.stage_id = stage_id
+        self.invalid_mask = invalid_mask
+
+
 def resolve_mixer_lo_freqs_hz(
     freqs_in_hz: np.ndarray,
     mixer: Mixer,
@@ -385,9 +402,10 @@ def resolve_mixer_lo_freqs_hz(
     else:
         f_lo = f_if - f_in
     if np.any(f_lo <= 0.0):
-        raise ValueError(
+        raise FrequencyPlanError(
             f"Mixer '{mixer.id}' (lo_mode='tuned_if', if_freq_hz={f_if:.3e}, lo_side={mixer.lo_side}, "
-            f"mode={mixer.mixing_mode}) produced non-positive LO frequency."
+            f"mode={mixer.mixing_mode}) produced non-positive LO frequency.",
+            mixer.id, f_lo <= 0.0,
         )
     return f_lo
 
@@ -449,13 +467,15 @@ def map_single_mixer_freqs(
             f_im = freqs_rf_hz + 2.0 * f_lo_s
 
     if np.any(f_if <= 0.0):
-        raise ValueError(
+        raise FrequencyPlanError(
             f"Mixer '{mixer.id}' (lo_mode={mixer.lo_mode}, lo_freq_hz={mixer.lo_freq_hz:.3e}, "
-            f"lo_side={mixer.lo_side}, mode={mixer.mixing_mode}) produced non-positive IF frequency."
+            f"lo_side={mixer.lo_side}, mode={mixer.mixing_mode}) produced non-positive IF frequency.",
+            mixer.id, f_if <= 0.0,
         )
     if not allow_nonpositive_image and np.any(f_im <= 0.0):
-        raise ValueError(
-            f"Mixer '{mixer.id}' produced non-positive image frequency (f_RF == 2*f_LO?)."
+        raise FrequencyPlanError(
+            f"Mixer '{mixer.id}' produced non-positive image frequency (f_RF == 2*f_LO?).",
+            mixer.id, f_im <= 0.0,
         )
     return f_if, f_im
 
@@ -574,6 +594,22 @@ def _nf_source_comparison(
     }}
 
 
+def _reflection_at_reference(gamma: np.ndarray | complex, old_z0: float, new_z0: float) -> np.ndarray:
+    """Express a physical impedance with a different real wave reference."""
+    g = np.asarray(gamma, dtype=complex)
+    delta = (old_z0 - new_z0) / (old_z0 + new_z0)
+    return (g + delta) / (1.0 + delta * g)
+
+
+def _noise_factor(f_min_db, rn_ohm, gamma_opt, gamma_s, evidence_z0, solver_z0):
+    gamma_s = _reflection_at_reference(gamma_s, solver_z0, evidence_z0)
+    denom = (1.0 - np.abs(gamma_s) ** 2) * np.abs(1.0 + gamma_opt) ** 2
+    return 10.0 ** (f_min_db / 10.0) + (
+        (4.0 * rn_ohm / evidence_z0) * np.abs(gamma_s - gamma_opt) ** 2
+        / np.maximum(denom, 1e-30)
+    )
+
+
 def _stage_noise_temp(
     stage: RFNode,
     freqs_hz: np.ndarray,
@@ -582,6 +618,7 @@ def _stage_noise_temp(
     z0_k: float,
     temp_c: float | None,
     conservatism: ConservatismConfig | None = None,
+    bank_branch_ids: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, list[AuditWarning]]:
     """Compute single-stage input-referred excess noise temperature T_e,k (Kelvin).
 
@@ -598,9 +635,14 @@ def _stage_noise_temp(
     """
     warnings: list[AuditWarning] = []
 
+    if isinstance(stage, SwitchedBank) and _has_active_bank_branch(stage):
+        return _active_bank_noise_temp(
+            stage, freqs_hz, g_a_k, gamma_s_k, z0_k, temp_c, conservatism, bank_branch_ids,
+        )
+
     if stage.is_passive or stage.bypassed:
         t_phys = _resolve_t_phys(stage, temp_c)
-        with np.errstate(divide="ignore", invalid="ignore"):
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
             t_e = np.where(
                 np.isnan(g_a_k),
                 np.nan,
@@ -725,19 +767,15 @@ def _stage_noise_temp(
         gopt_re = np.interp(freqs_hz, raw_f, np.real(stage.s_params.gamma_opt))
         gopt_im = np.interp(freqs_hz, raw_f, np.imag(stage.s_params.gamma_opt))
         gamma_opt = gopt_re + 1j * gopt_im
-        f_min = 10.0 ** (fmin_db / 10.0)
-        denom = (1.0 - np.abs(gamma_s_k) ** 2) * (np.abs(1.0 + gamma_opt) ** 2)
-        f_lin = f_min + (4.0 * (rn_ohm / z0_k) * (np.abs(gamma_s_k - gamma_opt) ** 2)) / np.maximum(
-            denom, 1e-30
-        )
+        f_lin = _noise_factor(fmin_db, rn_ohm, gamma_opt, gamma_s_k, stage.s_params.z0_ohm, z0_k)
         t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
         return t_e, warnings
 
     # 2. File-backed Touchstone .s2p noise parameters (audited SI Ohms)
     if stage.s2p_path is not None:
-        noise_tuple = load_touchstone_noise_si(stage.s2p_path)
+        noise_tuple = _load_touchstone_noise_with_reference(stage.s2p_path)
         if noise_tuple is not None:
-            raw_f, raw_fmin_db, raw_gopt, raw_rn_ohm, _ = noise_tuple
+            raw_f, raw_fmin_db, raw_gopt, raw_rn_ohm, _, evidence_z0 = noise_tuple
             if np.any(freqs_hz < raw_f[0]) or np.any(freqs_hz > raw_f[-1]):
                 warnings.append(
                     AuditWarning(
@@ -758,11 +796,7 @@ def _stage_noise_temp(
             gopt_re = np.interp(freqs_hz, raw_f, np.real(raw_gopt))
             gopt_im = np.interp(freqs_hz, raw_f, np.imag(raw_gopt))
             gamma_opt = gopt_re + 1j * gopt_im
-            f_min = 10.0 ** (fmin_db / 10.0)
-            denom = (1.0 - np.abs(gamma_s_k) ** 2) * (np.abs(1.0 + gamma_opt) ** 2)
-            f_lin = f_min + (4.0 * (rn_ohm / z0_k) * (np.abs(gamma_s_k - gamma_opt) ** 2)) / np.maximum(
-                denom, 1e-30
-            )
+            f_lin = _noise_factor(fmin_db, rn_ohm, gamma_opt, gamma_s_k, evidence_z0, z0_k)
             t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
             if is_synthetic and np.any(np.abs(gamma_s_k) > 0.05):
                 worst = int(np.argmax(np.abs(gamma_s_k)))
@@ -784,11 +818,9 @@ def _stage_noise_temp(
 
     # 3. Scalar LNA full noise fields
     if stage.f_min_db is not None and stage.gamma_opt is not None and stage.rn_ohm is not None:
-        f_min = 10.0 ** ((stage.f_min_db + delta_nf_db) / 10.0)
-        denom = (1.0 - np.abs(gamma_s_k) ** 2) * (np.abs(1.0 + stage.gamma_opt) ** 2)
-        f_lin = f_min + (
-            4.0 * (stage.rn_ohm / z0_k) * (np.abs(gamma_s_k - stage.gamma_opt) ** 2)
-        ) / np.maximum(denom, 1e-30)
+        f_lin = _noise_factor(
+            stage.f_min_db + delta_nf_db, stage.rn_ohm, stage.gamma_opt, gamma_s_k, stage.z0_ohm, z0_k,
+        )
         t_e = np.where(np.isnan(g_a_k), np.nan, T0_K * (f_lin - 1.0))
         return t_e, warnings
 
@@ -924,6 +956,17 @@ def _mixer_equiv_noise_temp(
         return float("nan"), warnings
 
     return max(0.0, float(t_mix_raw)), warnings
+
+
+def _mixer_noise_on_image(
+    mixer: Mixer, temp_c: float | None, freqs: np.ndarray, valid: np.ndarray,
+) -> tuple[np.ndarray, list[AuditWarning]]:
+    result = np.zeros(freqs.shape)
+    if not np.any(valid):
+        return result, []
+    noise, warnings = _mixer_equiv_noise_temp(mixer, temp_c, freqs_in_hz=freqs[valid])
+    result[valid] = noise
+    return result, warnings
 
 
 def _dedup_warnings(warnings: Sequence[AuditWarning]) -> list[AuditWarning]:
@@ -1095,13 +1138,108 @@ def _eval_masked_image_segment(
             else np.zeros((n_freq,), dtype=bool)
         ),
         extrapolated_stages=dict(seg_v.extrapolated_stages),
+        bank_branch_overrides=bank_branch_overrides or {},
     )
+
+
+def _advance_noise(
+    incoming: np.ndarray, gain: np.ndarray, input_noise: np.ndarray, stage: RFNode, temp_c: float | None,
+) -> np.ndarray:
+    if stage.is_passive or stage.bypassed:
+        received = np.multiply(incoming, gain, out=np.zeros_like(gain), where=gain != 0)
+        physical = _resolve_t_phys(stage, temp_c)
+        if not _has_active_bank_branch(stage):
+            return received + (1.0 - gain) * physical
+        # A switched bank with active branches has a separately solved intrinsic temperature.
+        added = np.multiply(input_noise, gain, out=np.full_like(gain, physical), where=gain != 0)
+        return received + added
+    return (incoming + input_noise) * gain
+
+
+def _active_bank_noise_temp(
+    bank: SwitchedBank,
+    freqs_hz: np.ndarray,
+    gain: np.ndarray,
+    gamma_s: np.ndarray,
+    z0_ohm: float,
+    temp_c: float | None,
+    conservatism: ConservatismConfig | None,
+    branch_ids: Sequence[str] | None,
+) -> tuple[np.ndarray, list[AuditWarning]]:
+    ids = np.asarray(branch_ids if branch_ids is not None else [
+        bank.select_branch_for_freq(float(freq)).branch_id for freq in freqs_hz
+    ])
+    result = np.full_like(gain, np.nan)
+    warnings: list[AuditWarning] = []
+    # An externally supplied bank response or simultaneously connected active paths
+    # need an associated noise model at their shared boundary.
+    unsupported = bool(bank.s_params is not None or bank.s2p_path is not None or bank.state_s2p_paths)
+    if branch_ids is None and bank.recombine_adjacent and bank.active_branch_id is None:
+        for crossover in bank.crossover_frequencies_hz():
+            unsupported = unsupported or bool(np.any(
+                np.abs(freqs_hz - crossover) <= bank.crossover_guard_frac * crossover
+            ))
+    if unsupported:
+        return result, [AuditWarning(
+            code="ACTIVE_BANK_NOISE_UNAVAILABLE", severity=WarningSeverity.WARNING, stage_id=bank.id,
+            message="Active bank noise needs a single selected, modeled branch with known port references.",
+        )]
+
+    for branch in bank.branches:
+        selected = ids == branch.branch_id
+        if not np.any(selected):
+            continue
+        local_freqs = freqs_hz[selected]
+        knots = np.unique(local_freqs)
+        switch = DSA(
+            id=f"{bank.id}:switch",
+            s_params=InlineSParams(
+                freqs_hz=knots, s=_scalar_passive_sparams(
+                    knots.size, loss_db=bank.switch_loss_db, vswr=bank.switch_vswr,
+                ),
+                z0_ohm=z0_ohm,
+            ),
+            t_phys_k=bank.t_phys_k,
+        )
+        path = [switch, *branch.stages, switch]
+        if bank.c_junc_f:
+            capacitance = DSA(
+                id=f"{bank.id}:junction",
+                s_params=InlineSParams(
+                    freqs_hz=knots, s=_shunt_capacitance_sparams(knots, bank.c_junc_f, z0_ohm),
+                    z0_ohm=z0_ohm,
+                ),
+                t_phys_k=bank.t_phys_k,
+            )
+            path = [capacitance, *path, capacitance]
+        segment = evaluate_linear_segment(
+            path, local_freqs, gamma_s=gamma_s[..., selected], z0_ohm=z0_ohm,
+            temp_c=temp_c, conservatism=conservatism, calculate_group_delay=False,
+        )
+        warnings.extend(segment.warnings)
+        noise, local_gain, local_warnings = _eval_segment_noise_temps(
+            path, local_freqs, segment, gain[..., selected].shape, temp_c, conservatism=conservatism,
+        )
+        warnings.extend(local_warnings)
+        output, _ = _propagate_segment_noise(np.zeros_like(segment.g_a_tot), local_gain, noise, path, temp_c)
+        effective_gain = gain[..., selected]
+        consistent = np.isclose(segment.g_a_tot, effective_gain, rtol=1e-6, atol=1e-15)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            result[..., selected] = np.where(consistent, output / effective_gain, np.nan)
+        if np.any(~consistent & np.isfinite(effective_gain)):
+            warnings.append(AuditWarning(
+                code="ACTIVE_BANK_NOISE_UNAVAILABLE", severity=WarningSeverity.WARNING, stage_id=bank.id,
+                message="The modeled active bank path cannot account for the composite response at some samples.",
+            ))
+    return result, warnings
 
 
 def _propagate_segment_noise(
     t_in_k: np.ndarray,
     g_a_stage: np.ndarray,
     t_e_stage: np.ndarray,
+    stages: Sequence[RFNode],
+    temp_c: float | None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Propagate input noise temperature forward through a segment's stages.
 
@@ -1114,7 +1252,7 @@ def _propagate_segment_noise(
     g_pre_curr = np.ones(batch_shape, dtype=float)
     for k in range(m):
         g_a_pre[k] = g_pre_curr
-        t_curr = (t_curr + t_e_stage[k]) * g_a_stage[k]
+        t_curr = _advance_noise(t_curr, g_a_stage[k], t_e_stage[k], stages[k], temp_c)
         g_pre_curr = g_pre_curr * g_a_stage[k]
     return t_curr, g_a_pre
 
@@ -1145,6 +1283,7 @@ def _eval_segment_noise_temps(
             float(seg_res.z_ref_stage[k]),
             temp_c,
             conservatism=conservatism,
+            bank_branch_ids=seg_res.bank_branch_overrides.get(st.id),
         )
         t_e_arr[k] = te_k
         if collect_warnings:
@@ -1388,6 +1527,28 @@ def _resolve_final_load_gamma(
     return adc_load_reflection_coeff(chain.adc, freqs_final, z_ref_load=z_load)
 
 
+def _adc_load_scope_warnings(adc: ADC, freqs_hz: np.ndarray) -> list[AuditWarning]:
+    if adc.s1p_params is not None:
+        data_hz = adc.s1p_params.freqs_hz
+    elif adc.s1p_path is not None:
+        from corede.engine.sparam import _load_touchstone
+
+        data_hz = _load_touchstone(adc.s1p_path).f
+    else:
+        return []
+    data_min, data_max = float(data_hz[0]), float(data_hz[-1])
+    eval_min, eval_max = float(np.min(freqs_hz)), float(np.max(freqs_hz))
+    if eval_min >= data_min and eval_max <= data_max:
+        return []
+    return [AuditWarning(
+        code="OOB_SPARAM_EXTRAPOLATED", severity=WarningSeverity.WARNING, stage_id=adc.id,
+        message=(f"ADC '{adc.id}' load reflection data [{data_min:.3e}, {data_max:.3e}] Hz "
+                 f"extrapolated on [{eval_min:.3e}, {eval_max:.3e}] Hz."),
+        details={"data_f_min_hz": data_min, "data_f_max_hz": data_max,
+                 "eval_f_min_hz": eval_min, "eval_f_max_hz": eval_max},
+    )]
+
+
 def _resolve_ant_noise(
     chain: Chain,
     freqs: np.ndarray,
@@ -1410,6 +1571,80 @@ def _resolve_ant_gamma(
     if chain.antenna is not None:
         return chain.antenna.reflection_coeff(freqs)
     return np.zeros(freqs.shape, dtype=np.complex128)
+
+
+def _walk_conversion_paths(
+    output_hz: np.ndarray, mixers: Sequence[Mixer], lo_freqs: Sequence[np.ndarray | float],
+) -> list[tuple[tuple[bool, ...], list[np.ndarray]]]:
+    """Trace the desired and folded image paths backward at the same LO dwell."""
+    branches = []
+    for images in product((False, True), repeat=len(mixers)):
+        freqs = [np.asarray(output_hz, dtype=float)]
+        for mixer, lo, image in reversed(list(zip(mixers, lo_freqs, images, strict=True))):
+            pair = _map_if_to_rf_pair(freqs[-1], mixer, lo_freqs_hz=np.asarray(lo))
+            freqs.append(pair[image])
+        branches.append((images, freqs[::-1]))
+    return branches
+
+
+def _conversion_path_transfer(
+    chain: Chain,
+    domain_freqs: Sequence[np.ndarray],
+    images: Sequence[bool],
+    *,
+    lock_freqs: Sequence[np.ndarray] | None = None,
+    temp_c: float | None = None,
+    conservatism: ConservatismConfig | None = None,
+    initial_z0: float = 50.0,
+    initial_gamma: complex | None = None,
+    final_gamma_l: complex | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[AuditWarning]]:
+    """Return delivered W/W and load peak V per sqrt(W) of available RF input."""
+    segments, mixers, _ = split_domain_segments(chain)
+    valid = np.logical_and.reduce([f > 0.0 for f in domain_freqs])
+    gt = np.zeros(valid.shape)
+    voltage = np.zeros(valid.shape)
+    warnings: list[AuditWarning] = []
+    if not np.any(valid):
+        return gt, voltage, warnings
+
+    source = _resolve_ant_gamma(chain, domain_freqs[0][valid], initial_gamma)
+    available = np.ones_like(domain_freqs[0][valid])
+    z0 = initial_z0
+    invalid = np.zeros_like(available, dtype=bool)
+    for k, (segment, axis) in enumerate(zip(segments, domain_freqs, strict=True)):
+        freqs = axis[valid]
+        if k < len(mixers):
+            s11, s22, s21_sq = _mixer_ports_and_gain(mixers[k], temp_c)
+            load = s11
+        else:
+            load = _resolve_final_load_gamma(chain, segment.stages, freqs, final_gamma_l, z0)
+            if chain.adc is not None and final_gamma_l is None:
+                warnings.extend(_adc_load_scope_warnings(chain.adc, freqs))
+        locks = None
+        if lock_freqs is not None:
+            locks = _resolve_signal_bank_branches(segment.stages, np.broadcast_to(lock_freqs[k], valid.shape)[valid])
+        resolved = evaluate_linear_segment(
+            segment.stages, freqs, gamma_s=source, gamma_l=load, z0_ohm=z0,
+            p_avail_s_w=available, temp_c=temp_c, conservatism=conservatism,
+            bank_branch_overrides=locks,
+            calculate_group_delay=False,
+        )
+        invalid |= resolved.oscillation_hazard_mask
+        warnings.extend(resolved.warnings)
+        if k < len(mixers):
+            presented = resolved.gamma_out_stage[-1] if segment.stages else source
+            gc = s21_sq * (1.0 - np.abs(presented)**2) / (
+                np.abs(1.0 - s11 * presented)**2 * (1.0 - abs(s22)**2)
+            )
+            if images[k]:
+                gc *= 10.0 ** (-mixers[k].r_irm_db / 10.0)
+            available = available * resolved.g_a_tot * gc
+            source = s22
+            z0 = mixers[k].if_z0_ohm
+    gt[valid] = np.where(invalid, np.nan, resolved.p_del_load)
+    voltage[valid] = np.where(invalid, np.nan, np.abs(resolved.v_port_load))
+    return gt, voltage, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -1456,16 +1691,37 @@ def compute_pulsed_elint_sensitivity(
         SNR_req(Pd, Pfa, N_p) via Albersheim's equation
         MDS_ELINT = 10*log10(k_B * T_sys * B_det / 1e-3) + SNR_req
     """
-    if pulse_width_s <= 0.0:
-        raise ValueError("pulse_width_s must be > 0.")
-    if not (0.0 < pd < 1.0) or not (0.0 < pfa < 1.0):
-        raise ValueError("pd and pfa must lie in (0, 1).")
-    if n_pulses < 1:
-        raise ValueError("n_pulses must be >= 1.")
+    if not math.isfinite(pulse_width_s) or pulse_width_s <= 0.0:
+        raise ValueError("pulse_width_s must be finite and positive.")
+    if not math.isfinite(bt_product) or bt_product <= 0.0:
+        raise ValueError("bt_product must be finite and positive.")
+    if not (0.0 < pfa < pd < 1.0):
+        raise ValueError("Detection probabilities must satisfy 0 < pfa < pd < 1.")
+    if not isinstance(n_pulses, (int, np.integer)) or n_pulses < 1:
+        raise ValueError("n_pulses must be a positive integer.")
 
     b_det_hz = float(bt_product) / float(pulse_width_s)
-    snr_single = _albersheim_snr_db(pd, pfa, 1)
-    snr_req = _albersheim_snr_db(pd, pfa, n_pulses)
+    if 0.1 <= pd <= 0.99 and 1e-7 <= pfa <= 1e-3 and n_pulses <= 100:
+        snr_single = _albersheim_snr_db(pd, pfa, 1)
+        snr_req = _albersheim_snr_db(pd, pfa, n_pulses)
+    else:
+        from scipy.optimize import brentq
+        from scipy.stats import chi2, ncx2
+
+        def exact_snr_db(pulses: int) -> float:
+            threshold = chi2.isf(pfa, 2 * pulses)
+
+            def residual(snr: float) -> float:
+                return pfa - pd if snr == 0.0 else ncx2.sf(threshold, 2 * pulses, 2 * pulses * snr) - pd
+
+            upper = max(1.0, threshold / pulses)
+            while residual(upper) < 0.0:
+                upper *= 2.0
+            snr = brentq(residual, 0.0, upper, xtol=np.finfo(float).tiny)
+            return 10.0 * math.log10(snr)
+
+        snr_single = exact_snr_db(1)
+        snr_req = exact_snr_db(n_pulses)
     int_gain = snr_single - snr_req
 
     t_arr = np.asarray(t_sys_k, dtype=float)
@@ -1963,8 +2219,12 @@ def evaluate_cascade(
         )
         warnings.extend(w_te)
 
-        t_out_ieee, g_a_pre = _propagate_segment_noise(t_ieee_in, g_a_stage_b, t_e_stage)
-        t_out_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_stage_b, t_e_stage)
+        t_out_ieee, g_a_pre = _propagate_segment_noise(
+            t_ieee_in, g_a_stage_b, t_e_stage, segments[0].stages, temp_c,
+        )
+        t_out_op, _ = _propagate_segment_noise(
+            t_ant_sig_b, g_a_stage_b, t_e_stage, segments[0].stages, temp_c,
+        )
 
         osc_mask = rf_res.oscillation_hazard_mask
         g_a_tot_safe = np.where(~osc_mask & (rf_res.g_a_tot > 0.0), rf_res.g_a_tot, np.nan)
@@ -2042,11 +2302,7 @@ def evaluate_cascade(
         t_ant_im = _resolve_ant_noise(chain, freqs_im, t_ant_im_k)
         s11_m, s22_m, s21_m_sq = _mixer_ports_and_gain(mixer, temp_c)
 
-        rf_bank_locks = (
-            _resolve_signal_bank_branches(rf_stages, freqs_rf)
-            if mixer.lo_mode == "tuned_if"
-            else None
-        )
+        rf_bank_locks = _resolve_signal_bank_branches(rf_stages, freqs_rf) or None
         rf_sig = evaluate_linear_segment(
             rf_stages, freqs_rf, gamma_s=gamma_s_sig, gamma_l=s11_m, p_avail_s_w=p_avail_s_w, temp_c=temp_c, conservatism=conservatism
         )
@@ -2113,10 +2369,10 @@ def evaluate_cascade(
         warnings.extend(w_rf)
         warnings.extend(w_rf_im)
 
-        t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig)
-        t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig)
-        t_out_rf_im_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im_b, t_e_rf_im)
-        t_out_rf_im_op, _ = _propagate_segment_noise(t_ant_im_b, g_a_rf_im_b, t_e_rf_im)
+        t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig, rf_stages, temp_c)
+        t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig, rf_stages, temp_c)
+        t_out_rf_im_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im_b, t_e_rf_im, rf_stages, temp_c)
+        t_out_rf_im_op, _ = _propagate_segment_noise(t_ant_im_b, g_a_rf_im_b, t_e_rf_im, rf_stages, temp_c)
 
         t_mix_val, w_mix = _mixer_equiv_noise_temp(mixer, temp_c, freqs_in_hz=freqs_rf)
         warnings.extend(w_mix)
@@ -2131,8 +2387,8 @@ def evaluate_cascade(
             if_stages, freqs_if, if_res, batch_shape, temp_c, collect_warnings=True, conservatism=conservatism
         )
         warnings.extend(w_if)
-        t_out_tot_ieee, g_a_pre_if = _propagate_segment_noise(t_out_m_ieee, g_a_if_b, t_e_if)
-        t_out_tot_op, _ = _propagate_segment_noise(t_out_m_op, g_a_if_b, t_e_if)
+        t_out_tot_ieee, g_a_pre_if = _propagate_segment_noise(t_out_m_ieee, g_a_if_b, t_e_if, if_stages, temp_c)
+        t_out_tot_op, _ = _propagate_segment_noise(t_out_m_op, g_a_if_b, t_e_if, if_stages, temp_c)
 
         g_a_rf_tot = np.broadcast_to(rf_sig.g_a_tot, batch_shape)
         g_a_if_tot = np.broadcast_to(if_res.g_a_tot, batch_shape)
@@ -2286,16 +2542,8 @@ def evaluate_cascade(
         freqs_im2_sig, freqs_im2_im1 = _map_if_to_rf_pair(
             np.maximum(freqs_if1_im2, 1.0), mix1, lo_freqs_hz=f_lo1
         )
-        rf_bank_locks = (
-            (_resolve_signal_bank_branches(rf_stages, freqs_rf) or None)
-            if mix1.lo_mode == "tuned_if"
-            else None
-        )
-        if1_bank_locks = (
-            (_resolve_signal_bank_branches(if1_stages, freqs_if1) or None)
-            if (mix1.lo_mode == "tuned_if" or mix2.lo_mode == "tuned_if")
-            else None
-        )
+        rf_bank_locks = _resolve_signal_bank_branches(rf_stages, freqs_rf) or None
+        if1_bank_locks = _resolve_signal_bank_branches(if1_stages, freqs_if1) or None
 
         s11_m1, s22_m1, s21_m1_sq = _mixer_ports_and_gain(mix1, temp_c)
         s11_m2, s22_m2, s21_m2_sq = _mixer_ports_and_gain(mix2, temp_c)
@@ -2478,17 +2726,17 @@ def evaluate_cascade(
         warnings.extend(w_rf_im2i)
 
         # Propagate RF segment on all 4 leaves (Pass 1 IEEE & Pass 2 Operating)
-        t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig)
-        t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig)
+        t_out_rf_sig_ieee, g_a_pre_rf = _propagate_segment_noise(t_ieee_b, g_a_rf_sig_b, t_e_rf_sig, rf_stages, temp_c)
+        t_out_rf_sig_op, _ = _propagate_segment_noise(t_ant_sig_b, g_a_rf_sig_b, t_e_rf_sig, rf_stages, temp_c)
 
-        t_out_rf_im1_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im1_b, t_e_rf_im1)
-        t_out_rf_im1_op, _ = _propagate_segment_noise(t_ant_im1_b, g_a_rf_im1_b, t_e_rf_im1)
+        t_out_rf_im1_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im1_b, t_e_rf_im1, rf_stages, temp_c)
+        t_out_rf_im1_op, _ = _propagate_segment_noise(t_ant_im1_b, g_a_rf_im1_b, t_e_rf_im1, rf_stages, temp_c)
 
-        t_out_rf_im2s_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im2_s_b, t_e_rf_im2_s)
-        t_out_rf_im2s_op, _ = _propagate_segment_noise(t_ant_im2_sig_b, g_a_rf_im2_s_b, t_e_rf_im2_s)
+        t_out_rf_im2s_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im2_s_b, t_e_rf_im2_s, rf_stages, temp_c)
+        t_out_rf_im2s_op, _ = _propagate_segment_noise(t_ant_im2_sig_b, g_a_rf_im2_s_b, t_e_rf_im2_s, rf_stages, temp_c)
 
-        t_out_rf_im2i_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im2_i_b, t_e_rf_im2_i)
-        t_out_rf_im2i_op, _ = _propagate_segment_noise(t_ant_im2_im1_b, g_a_rf_im2_i_b, t_e_rf_im2_i)
+        t_out_rf_im2i_ieee, _ = _propagate_segment_noise(t_ieee_b, g_a_rf_im2_i_b, t_e_rf_im2_i, rf_stages, temp_c)
+        t_out_rf_im2i_op, _ = _propagate_segment_noise(t_ant_im2_im1_b, g_a_rf_im2_i_b, t_e_rf_im2_i, rf_stages, temp_c)
 
         # Zero out non-physical negative/zero RF leaf mappings cleanly (terminated at T_phys)
         t_term_1 = _resolve_t_phys(mix1, temp_c)
@@ -2500,6 +2748,8 @@ def evaluate_cascade(
         # Mixer 1 outputs at signal IF1 and Mixer-2-image IF1
         t_m1_val, w_m1 = _mixer_equiv_noise_temp(mix1, temp_c, freqs_in_hz=freqs_rf)
         t_m2_val, w_m2 = _mixer_equiv_noise_temp(mix2, temp_c, freqs_in_hz=freqs_if1)
+        t_m1_image, w_m1_image = _mixer_noise_on_image(mix1, temp_c, freqs_im2_sig, im2_sig_valid)
+        warnings.extend(w_m1_image)
         warnings.extend(w_m1)
         warnings.extend(w_m2)
 
@@ -2531,12 +2781,12 @@ def evaluate_cascade(
         # Image-2 branch exiting Mixer 1 at f_IF1,im2 (feeds IF1 stopband at f_IF1,im2)
         t_out_m1_im2_ieee = np.where(
             im2_sig_valid,
-            g_ca_m1_im2s_b * (t_out_rf_im2s_ieee + t_out_rf_im2i_ieee / r_irm1 + t_m1_equiv),
+            g_ca_m1_im2s_b * (t_out_rf_im2s_ieee + t_out_rf_im2i_ieee / r_irm1 + t_m1_image),
             t_term_1,
         )
         t_out_m1_im2_op = np.where(
             im2_sig_valid,
-            g_ca_m1_im2s_b * (t_out_rf_im2s_op + t_out_rf_im2i_op / r_irm1 + t_m1_equiv),
+            g_ca_m1_im2s_b * (t_out_rf_im2s_op + t_out_rf_im2i_op / r_irm1 + t_m1_image),
             t_term_1,
         )
 
@@ -2550,11 +2800,11 @@ def evaluate_cascade(
         warnings.extend(w_if1)
         warnings.extend(w_if1_im2)
 
-        t_out_if1_sig_ieee, g_a_pre_if1 = _propagate_segment_noise(t_out_m1_sig_ieee, g_a_if1_b, t_e_if1)
-        t_out_if1_sig_op, _ = _propagate_segment_noise(t_out_m1_sig_op, g_a_if1_b, t_e_if1)
+        t_out_if1_sig_ieee, g_a_pre_if1 = _propagate_segment_noise(t_out_m1_sig_ieee, g_a_if1_b, t_e_if1, if1_stages, temp_c)
+        t_out_if1_sig_op, _ = _propagate_segment_noise(t_out_m1_sig_op, g_a_if1_b, t_e_if1, if1_stages, temp_c)
 
-        t_out_if1_im2_ieee, _ = _propagate_segment_noise(t_out_m1_im2_ieee, g_a_if1_im2_b, t_e_if1_im2)
-        t_out_if1_im2_op, _ = _propagate_segment_noise(t_out_m1_im2_op, g_a_if1_im2_b, t_e_if1_im2)
+        t_out_if1_im2_ieee, _ = _propagate_segment_noise(t_out_m1_im2_ieee, g_a_if1_im2_b, t_e_if1_im2, if1_stages, temp_c)
+        t_out_if1_im2_op, _ = _propagate_segment_noise(t_out_m1_im2_op, g_a_if1_im2_b, t_e_if1_im2, if1_stages, temp_c)
 
         t_term_if1 = _resolve_t_phys(mix2, temp_c)
         t_out_if1_im2_ieee = np.where(if1_im2_valid, t_out_if1_im2_ieee, t_term_if1)
@@ -2570,8 +2820,8 @@ def evaluate_cascade(
         )
         warnings.extend(w_if2)
 
-        t_out_tot_ieee, g_a_pre_if2 = _propagate_segment_noise(t_out_m2_ieee, g_a_if2_b, t_e_if2)
-        t_out_tot_op, _ = _propagate_segment_noise(t_out_m2_op, g_a_if2_b, t_e_if2)
+        t_out_tot_ieee, g_a_pre_if2 = _propagate_segment_noise(t_out_m2_ieee, g_a_if2_b, t_e_if2, if2_stages, temp_c)
+        t_out_tot_op, _ = _propagate_segment_noise(t_out_m2_op, g_a_if2_b, t_e_if2, if2_stages, temp_c)
 
         g_a_rf_tot = np.broadcast_to(rf_sig.g_a_tot, batch_shape)
         g_a_if1_tot = np.broadcast_to(if1_sig.g_a_tot, batch_shape)
@@ -2896,6 +3146,8 @@ def evaluate_cascade(
         return getattr(node, "iip3_dbm", None) is not None or bool(getattr(node, "iip3_vs_freq_hz", None))
 
     def _resolve_nf_source(node: RFNode) -> str:
+        if _has_active_bank_branch(node):
+            return "switched_bank_branch"
         if node.is_passive or node.bypassed:
             return "passive_thermal"
         if getattr(node, "nf_vs_freq_hz", None):
@@ -3001,9 +3253,9 @@ def evaluate_cascade(
             t_im_fold = (img_pct_arr / 100.0) * t_sys_k
             t_curr = (t_curr + t_im_fold * ga_cum + t_e_stage[k_st]) * g_a_stage[k_st]
         else:
-            t_curr = (t_curr + t_e_stage[k_st]) * g_a_stage[k_st]
+            t_curr = _advance_noise(t_curr, g_a_stage[k_st], t_e_stage[k_st], chain.stages[k_st], temp_c)
         ga_cum = ga_cum * g_a_stage[k_st]
-    t_avail_nodes[m_st] = t_curr
+    t_avail_nodes[m_st] = t_out_op if not mixer_indices else t_out_tot_op
     ga_cum_nodes[m_st] = ga_cum
 
     gt_nodes_lin = np.empty((m_st + 1, *b_shape), dtype=float)
@@ -3011,6 +3263,12 @@ def evaluate_cascade(
         gt_nodes_lin[:m_st] = g_t_cum_to_stage
     gt_nodes_lin[m_st] = g_t_tot
     t_del_nodes = np.where(~osc_mask[None, ...], t_avail_nodes * (gt_nodes_lin / np.maximum(ga_cum_nodes, 1e-300)), np.nan)
+    final_source = _mixer_ports_and_gain(mixers[-1], temp_c)[1] if mixers else gamma_s_sig
+    final_ref = mixers[-1].if_z0_ohm if mixers else 50.0
+    final_load = _resolve_final_load_gamma(chain, segments[-1].stages, freqs_if, gamma_l, final_ref)
+    t_del_nodes[-1] = np.where(
+        ~osc_mask, t_avail_nodes[-1] * _available_noise_to_load(segment_results[-1], final_source, final_load), np.nan,
+    )
     stage_noise_rbw = w_to_dbm(K_BOLTZMANN * chain.rbw_hz * t_del_nodes)
     stage_noise_rtbw = w_to_dbm(K_BOLTZMANN * chain.rtbw_hz * t_del_nodes)
     stage_noise_elint = (
@@ -3120,6 +3378,7 @@ def evaluate_cascade(
         iip3_missing_stages=iip3_missing_stages,
         iip3_extrapolated_stages=iip3_extrap_stages,
         nf_source_by_stage=nf_source_by_stage,
+        final_segment_source_noise_k=(t_ant_sig_b if not mixer_indices else t_out_m_op if len(mixer_indices) == 1 else t_out_m2_op),
     )
 
 
@@ -3144,6 +3403,7 @@ class ADCInterfaceResult(BaseModel):
     clipping_margin_stat_db: float
     aliased_noise_psd_dbm_hz: float
     aliasing_penalty_db: float
+    in_channel_aliasing_penalty_db: np.ndarray | None = None
     adc_loading_db: float
     nyquist_cochannel_leakage_dbm: float
     sfdr_adc_db: np.ndarray
@@ -3175,6 +3435,61 @@ def _adc_analog_bw_mag_sq(adc: ADC, freqs_hz: np.ndarray) -> np.ndarray:
     if adc.t_aperture_s > 0.0:
         h_bw_sq = h_bw_sq * (np.sinc(freqs_hz * adc.t_aperture_s) ** 2)
     return h_bw_sq
+
+
+def _available_noise_to_load(
+    segment: SegmentEvalResult, gamma_s: complex | np.ndarray, gamma_l: np.ndarray,
+) -> np.ndarray:
+    presented = segment.gamma_out_stage[-1] if segment.stage_ids else gamma_s
+    return (1.0 - np.abs(presented)**2) * (1.0 - np.abs(gamma_l)**2) / (
+        np.abs(1.0 - presented * gamma_l)**2
+    )
+
+
+def _adc_alias_penalty(
+    freqs_hz: np.ndarray, psd: np.ndarray, victims_hz: np.ndarray, fs_hz: float,
+) -> np.ndarray:
+    """Compare folded PSD with the desired analog contributor at each tuned frequency."""
+    penalty = np.full(victims_hz.shape, np.nan)
+    count = int(freqs_hz[-1] / fs_hz) + 1
+    if count > 10_000:
+        return penalty
+    offsets = np.arange(count + 1) * fs_hz
+    for i, victim in enumerate(victims_hz):
+        desired = float(np.interp(victim, freqs_hz, psd, left=0.0, right=0.0))
+        if desired <= 0.0:
+            continue
+        folded = float(_fold_freq_to_nyquist1(victim, fs_hz))
+        contributors = np.unique(np.concatenate((offsets + folded, offsets - folded)))
+        aliased = np.interp(contributors, freqs_hz, psd, left=0.0, right=0.0).sum()
+        penalty[i] = 10.0 * math.log10(max(1.0, aliased / desired))
+    return penalty
+
+
+def _cw_conversion_paths(
+    input_hz: float, mixers: Sequence[Mixer],
+) -> list[tuple[tuple[bool, ...], list[np.ndarray]]]:
+    paths = [((), [np.array([input_hz])])]
+    for mixer in mixers:
+        next_paths = []
+        lo = float(mixer.lo_freq_hz)
+        for images, axes in paths:
+            f = float(axes[-1][0])
+            if mixer.mixing_mode == "sum":
+                options = [(f + lo, False)]
+                if f > 2 * lo:
+                    options.append((f - lo, True))
+            else:
+                image = (f < lo) if mixer.lo_side == "low" else (f > lo)
+                options = [(abs(f - lo), image)]
+                if mixer.lo_side == "low":
+                    options.append((f + lo, True))
+            next_paths.extend(
+                ((*images, image), [*axes, np.array([output])])
+                for output, image in options if output > 0.0
+            )
+        paths = next_paths
+    return paths
 
 
 def _resolve_adc_sfdr_envelope(
@@ -3293,51 +3608,52 @@ def evaluate_adc_interface(
     z_in_final_seg = mixers[-1].if_z0_ohm if n_mix > 0 else 50.0
     z_load_final = res.segment_results[-1].z_ref_load
 
-    # 1. Dedicated 0 -> f_ADC,BW frequency grid for multi-Nyquist noise aliasing
-    f_grid_lo = max(1e6, 0.005 * adc.f_adc_bw_hz)
-    f_grid = np.linspace(f_grid_lo, adc.f_adc_bw_hz, max(n_if_grid, 32))
+    has_tuned_if = any(m.lo_mode == "tuned_if" for m in mixers)
+    f_ref_dwell = (
+        float(cw_blockers[0][0])
+        if has_tuned_if and cw_blockers and float(np.min(freqs_rf)) <= float(cw_blockers[0][0]) <= float(np.max(freqs_rf))
+        else float(freqs_rf[freqs_rf.size // 2])
+    )
+    parked_chain = _park_tuned_if_mixers(chain, f_ref_dwell) if has_tuned_if else chain
+    parked_mixers = split_domain_segments(parked_chain)[1]
+    lo_at_dwell = [m.lo_freq_hz for m in parked_mixers]
+    lock_freqs = [np.array([f_ref_dwell])]
+    for mixer in parked_mixers:
+        mapped, _ = map_single_mixer_freqs(lock_freqs[-1], mixer, allow_nonpositive_image=True)
+        lock_freqs.append(mapped)
+
+    # Integrate the receiver spectrum through the roll-off and its residual tail.
+    bw = float(adc.f_adc_bw_hz)
+    f_grid_lo = min(0.005 * bw, 1e6)
+    f_upper = bw * {1: 1000.0, 2: 16.0, 3: 8.0, 4: 6.0}[adc.bw_order]
+    f_grid = np.concatenate((
+        np.linspace(f_grid_lo, bw, max(n_if_grid, 32)),
+        np.geomspace(bw, f_upper, max(n_if_grid, 128))[1:],
+    ))
+    for stage in final_seg.stages:
+        if stage.s_params is not None:
+            knots = stage.s_params.freqs_hz
+            f_grid = np.concatenate((f_grid, knots[(knots >= f_grid_lo) & (knots <= f_upper)]))
+    if n_mix:
+        half_rtbw = 0.5 * chain.rtbw_hz
+        if_lo = float(np.min(res.freqs_if_hz)) - half_rtbw
+        if_hi = float(np.max(res.freqs_if_hz)) + half_rtbw
+        # Evaluate both sides of each discontinuity. A coarse grid can miss the entire IF window.
+        breaks = np.array([np.nextafter(if_lo, -np.inf), if_lo, if_hi, np.nextafter(if_hi, np.inf)])
+        f_grid = np.concatenate((f_grid, breaks[(breaks >= f_grid_lo) & (breaks <= f_upper)]))
+    f_grid = np.unique(np.concatenate((f_grid, res.freqs_if_hz[
+        (res.freqs_if_hz >= f_grid_lo) & (res.freqs_if_hz <= f_upper)
+    ])))
     h_bw_grid = _adc_analog_bw_mag_sq(adc, f_grid)
     gamma_l_grid = adc_load_reflection_coeff(adc, f_grid, z_ref_load=z_load_final)
 
-    wideband_warnings: list[AuditWarning] = []
-    if adc.s1p_params is not None:
-        s1p_f = adc.s1p_params.freqs_hz
-        if np.any(f_grid < s1p_f[0]) or np.any(f_grid > s1p_f[-1]):
-            wideband_warnings.append(
-                AuditWarning(
-                    code="OOB_SPARAM_EXTRAPOLATED",
-                    severity=WarningSeverity.WARNING,
-                    stage_id=adc.id,
-                    message=(
-                        f"ADC '{adc.id}' InlineS1P [{float(s1p_f[0]):.3e}, {float(s1p_f[-1]):.3e}] Hz "
-                        f"extrapolated on wideband grid [{float(f_grid[0]):.3e}, {float(f_grid[-1]):.3e}] Hz."
-                    ),
-                    details={"data_f_min_hz": float(s1p_f[0]), "data_f_max_hz": float(s1p_f[-1])},
-                )
-            )
-    elif adc.s1p_path is not None:
-        from corede.engine.sparam import _load_touchstone
-
-        s1p_net = _load_touchstone(adc.s1p_path)
-        s1p_f = np.asarray(s1p_net.f, dtype=float)
-        if np.any(f_grid < s1p_f[0]) or np.any(f_grid > s1p_f[-1]):
-            wideband_warnings.append(
-                AuditWarning(
-                    code="OOB_SPARAM_EXTRAPOLATED",
-                    severity=WarningSeverity.WARNING,
-                    stage_id=adc.id,
-                    message=(
-                        f"ADC '{adc.id}' .s1p [{float(s1p_f[0]):.3e}, {float(s1p_f[-1]):.3e}] Hz "
-                        f"extrapolated on wideband grid [{float(f_grid[0]):.3e}, {float(f_grid[-1]):.3e}] Hz."
-                    ),
-                    details={"data_f_min_hz": float(s1p_f[0]), "data_f_max_hz": float(s1p_f[-1])},
-                )
-            )
+    wideband_warnings = _adc_load_scope_warnings(adc, f_grid)
     if n_mix == 0:
+        grid_source = _resolve_ant_gamma(chain, f_grid, None)
         grid_res = evaluate_linear_segment(
             final_seg.stages,
             f_grid,
-            gamma_s=_resolve_ant_gamma(chain, f_grid, None),
+            gamma_s=grid_source,
             gamma_l=gamma_l_grid,
             temp_c=eff_temp_c,
             conservatism=conservatism,
@@ -3354,11 +3670,10 @@ def evaluate_adc_interface(
         )
         wideband_warnings.extend(grid_res.warnings)
         wideband_warnings.extend(w_grid_noise)
-        t_out_grid, _ = _propagate_segment_noise(t_ant_grid, g_a_grid, t_e_grid)
-        gt_over_ga = np.where(
-            grid_res.g_a_tot > 0.0, grid_res.g_t_tot / np.maximum(grid_res.g_a_tot, 1e-300), 1.0
-        )
-        n0_grid_w_hz = K_BOLTZMANN * t_out_grid * gt_over_ga * h_bw_grid
+        t_out_grid, _ = _propagate_segment_noise(t_ant_grid, g_a_grid, t_e_grid, final_seg.stages, eff_temp_c)
+        n0_grid_w_hz = K_BOLTZMANN * t_out_grid * _available_noise_to_load(
+            grid_res, grid_source, gamma_l_grid,
+        ) * h_bw_grid
     else:
         last_mix = mixers[-1]
         _, s22_last, _ = _mixer_ports_and_gain(last_mix, eff_temp_c)
@@ -3371,17 +3686,11 @@ def evaluate_adc_interface(
             temp_c=eff_temp_c,
             conservatism=conservatism,
         )
-        f_if_sig = res.freqs_if_hz
-        f_if_lo, f_if_hi = float(np.min(f_if_sig)), float(np.max(f_if_sig))
-        half_rtbw = 0.5 * chain.rtbw_hz
-        in_if_band = (f_grid >= f_if_lo - half_rtbw) & (f_grid <= f_if_hi + half_rtbw)
-
-        g_a_if_final_tot = np.maximum(res.segment_results[-1].g_a_tot, 1e-300)
-        t_up_sig_arr = res.t_sys_k * res.g_a_tot / g_a_if_final_tot
+        in_if_band = (f_grid >= if_lo) & (f_grid <= if_hi)
+        t_up_sig_arr = res.final_segment_source_noise_k
         t_up_sig_med = (
             float(np.median(t_up_sig_arr))
-            if (not np.any(res.oscillation_hazard_mask) and np.all(np.isfinite(t_up_sig_arr)))
-            else float("nan")
+            if t_up_sig_arr is not None and np.all(np.isfinite(t_up_sig_arr)) else float("nan")
         )
         t_in_grid = np.where(in_if_band, t_up_sig_med, _resolve_t_phys(last_mix, eff_temp_c))
 
@@ -3396,11 +3705,10 @@ def evaluate_adc_interface(
         )
         wideband_warnings.extend(grid_res.warnings)
         wideband_warnings.extend(w_grid_noise)
-        t_out_grid, _ = _propagate_segment_noise(t_in_grid, g_a_grid, t_e_grid)
-        gt_over_ga = np.where(
-            grid_res.g_a_tot > 0.0, grid_res.g_t_tot / np.maximum(grid_res.g_a_tot, 1e-300), 1.0
-        )
-        n0_grid_w_hz = K_BOLTZMANN * t_out_grid * gt_over_ga * h_bw_grid
+        t_out_grid, _ = _propagate_segment_noise(t_in_grid, g_a_grid, t_e_grid, final_seg.stages, eff_temp_c)
+        n0_grid_w_hz = K_BOLTZMANN * t_out_grid * _available_noise_to_load(
+            grid_res, s22_last, gamma_l_grid,
+        ) * h_bw_grid
 
     warnings.extend(wideband_warnings)
 
@@ -3408,9 +3716,11 @@ def evaluate_adc_interface(
     headroom_available = True
     unavailable_reasons: list[str] = []
 
-    if np.any(res.oscillation_hazard_mask) or np.any(~np.isfinite(res.t_sys_k)):
+    if np.any(res.oscillation_hazard_mask) or (
+        n_mix and (t_up_sig_arr is None or not np.all(np.isfinite(t_up_sig_arr)))
+    ):
         headroom_available = False
-        unavailable_reasons.append("Tuned cascade has oscillation hazard or non-finite noise output.")
+        unavailable_reasons.append("Tuned cascade has oscillation hazard or non-finite source noise at its final segment.")
 
     if np.any(grid_res.oscillation_hazard_mask):
         headroom_available = False
@@ -3428,12 +3738,18 @@ def evaluate_adc_interface(
         headroom_available = False
         unavailable_reasons.append("Wideband ADC noise grid produced non-finite or negative noise PSD.")
 
+    alias_penalty_trace = np.full(res.freqs_if_hz.shape, np.nan)
     if headroom_available:
         p_noise_wideband_w = float(np.trapezoid(n0_grid_w_hz, f_grid))
         aliased_noise_w_hz = p_noise_wideband_w / (0.5 * adc.fs_hz)
         aliased_noise_psd_dbm_hz = float(w_to_dbm(aliased_noise_w_hz))
-        n0_inband_w_hz = K_BOLTZMANN * float(np.nanmedian(res.t_sys_k * res.g_t_tot))
-        aliasing_penalty_db = max(0.0, aliased_noise_psd_dbm_hz - float(w_to_dbm(n0_inband_w_hz)))
+        alias_penalty_trace = _adc_alias_penalty(f_grid, n0_grid_w_hz, res.freqs_if_hz, adc.fs_hz)
+        aliasing_penalty_db = float(np.max(alias_penalty_trace)) if np.all(np.isfinite(alias_penalty_trace)) else float("nan")
+        if not math.isfinite(aliasing_penalty_db):
+            warnings.append(AuditWarning(
+                code="ADC_ALIAS_PENALTY_UNAVAILABLE", severity=WarningSeverity.WARNING, stage_id=adc.id,
+                message="A tuned channel has unavailable reference noise or exceeds the modeled alias extent.",
+            ))
         adc_loading_db = aliased_noise_psd_dbm_hz - adc_nsd_dbm_hz
         v_rms_noise_sq = float(np.trapezoid(k_v2_p * n0_grid_w_hz, f_grid))
         v_rms_noise_v = math.sqrt(v_rms_noise_sq) if (math.isfinite(v_rms_noise_sq) and v_rms_noise_sq >= 0.0) else float("nan")
@@ -3452,7 +3768,18 @@ def evaluate_adc_interface(
         if not headroom_available:
             v_rms_barrage_v = float("nan")
         else:
-            p_bar_w_hz = float(dbm_to_w(barrage_psd_dbm_hz)) * grid_res.g_t_tot * h_bw_grid
+            barrage_gt = grid_res.g_t_tot
+            if n_mix:
+                barrage_gt = np.zeros_like(f_grid)
+                for images, axes in _walk_conversion_paths(f_grid, parked_mixers, lo_at_dwell):
+                    path_gt, _, path_warnings = _conversion_path_transfer(
+                        parked_chain, axes, images, lock_freqs=lock_freqs,
+                        temp_c=eff_temp_c, conservatism=conservatism,
+                    )
+                    barrage_gt += path_gt
+                    wideband_warnings.extend(path_warnings)
+                    warnings.extend(path_warnings)
+            p_bar_w_hz = float(dbm_to_w(barrage_psd_dbm_hz)) * barrage_gt * h_bw_grid
             v_rms_bar_sq = float(np.trapezoid(k_v2_p * p_bar_w_hz, f_grid))
             if not (math.isfinite(v_rms_bar_sq) and v_rms_bar_sq >= 0.0):
                 headroom_available = False
@@ -3474,16 +3801,6 @@ def evaluate_adc_interface(
     f_fold_lo = float(np.min(f_tuned_fold)) - 0.5 * chain.rtbw_hz
     f_fold_hi = float(np.max(f_tuned_fold)) + 0.5 * chain.rtbw_hz
 
-    has_tuned_if = any(m.lo_mode == "tuned_if" for m in mixers)
-    parked_chain_for_cw = chain
-    if n_mix > 0 and has_tuned_if:
-        f_ref_dwell = (
-            float(cw_blockers[0][0])
-            if (cw_blockers and float(np.min(freqs_rf)) <= float(cw_blockers[0][0]) <= float(np.max(freqs_rf)))
-            else float(freqs_rf[freqs_rf.size // 2])
-        )
-        parked_chain_for_cw = _park_tuned_if_mixers(chain, f_ref_dwell)
-
     for f_b, p_b_dbm in cw_blockers:
         if not (math.isfinite(f_b) and f_b > 0.0 and math.isfinite(p_b_dbm)):
             headroom_available = False
@@ -3503,7 +3820,6 @@ def evaluate_adc_interface(
                 conservatism=conservatism,
             )
             stimulus_warnings.extend(seg_b.warnings)
-            f_adc_in = float(f_b)
             if np.any(seg_b.oscillation_hazard_mask) or not np.all(np.isfinite(seg_b.v_port_load)):
                 headroom_available = False
                 unavailable_reasons.append(f"CW stimulus at {f_b/1e6:.2f} MHz encountered oscillation or non-finite port voltage.")
@@ -3515,33 +3831,34 @@ def evaluate_adc_interface(
                 if f_b < float(np.min(freqs_rf)) - 0.5 * chain.rtbw_hz or f_b > float(np.max(freqs_rf)) + 0.5 * chain.rtbw_hz:
                     cochannel_leakage_w += p_del_b_w
         else:
-            try:
-                res_b = evaluate_cascade(
-                    parked_chain_for_cw,
-                    f_b_arr,
-                    p_avail_s_dbm=p_b_dbm,
-                    temp_c=eff_temp_c,
-                    conservatism=conservatism,
-                )
-            except ValueError:
-                # Out-of-band CW blocker maps to non-positive IF at parked LO (rejected)
-                continue
-            stimulus_warnings.extend(res_b.warnings)
-            f_adc_in = float(res_b.freqs_if_hz[0])
-            f_in_arr = np.array([f_adc_in])
-            if np.any(res_b.oscillation_hazard_mask) or not np.all(np.isfinite(res_b.segment_results[-1].v_port_load)):
+            v_die_pk = 0.0
+            tone_paths = _cw_conversion_paths(float(f_b), parked_mixers)
+            if not tone_paths:
+                stimulus_warnings.append(AuditWarning(
+                    code="ADC_CW_CONVERSION_UNAVAILABLE", severity=WarningSeverity.WARNING, stage_id=adc.id,
+                    freq_hz=float(f_b), message="CW stimulus has no modeled positive-frequency conversion path.",
+                ))
                 headroom_available = False
-                unavailable_reasons.append(f"CW stimulus at {f_b/1e6:.2f} MHz encountered oscillation or non-finite port voltage.")
+                unavailable_reasons.append(f"CW stimulus at {f_b/1e6:.2f} MHz has no modeled conversion path.")
                 continue
-            v_die_pk = float(np.abs(res_b.segment_results[-1].v_port_load[0])) * math.sqrt(
-                float(_adc_analog_bw_mag_sq(adc, f_in_arr)[0])
-            )
+            for images, axes in tone_paths:
+                _, voltage, path_warnings = _conversion_path_transfer(
+                    parked_chain, axes, images, lock_freqs=lock_freqs,
+                    temp_c=eff_temp_c, conservatism=conservatism,
+                )
+                stimulus_warnings.extend(path_warnings)
+                peak = float(voltage[0]) * math.sqrt(p_b_w * float(_adc_analog_bw_mag_sq(adc, axes[-1])[0]))
+                if not math.isfinite(peak):
+                    headroom_available = False
+                    unavailable_reasons.append(f"CW stimulus at {f_b/1e6:.2f} MHz encountered invalid conversion.")
+                else:
+                    cw_v_pk_list.append(peak)
+            continue
         if not math.isfinite(v_die_pk):
             headroom_available = False
             unavailable_reasons.append(f"Non-finite CW stimulus die-pin voltage at {f_b/1e6:.2f} MHz.")
             continue
-        if f_adc_in <= adc.f_adc_bw_hz * 1.5:
-            cw_v_pk_list.append(v_die_pk)
+        cw_v_pk_list.append(v_die_pk)
 
     warnings.extend(stimulus_warnings)
 
@@ -3639,7 +3956,8 @@ def evaluate_adc_interface(
         k_nyq += 1
 
     # 4. SFDR envelope, quadrature jitter SNR & inert optional plugins
-    p_sig_dbfs = float(np.nanmedian(res.p_del_load_dbm)) - p_fs_dbm
+    finite_power = res.p_del_load_dbm[np.isfinite(res.p_del_load_dbm)]
+    p_sig_dbfs = float(np.median(finite_power)) - p_fs_dbm if finite_power.size else float("-inf")
     sfdr_adc_db = _resolve_adc_sfdr_envelope(adc, res.freqs_if_hz, p_sig_dbfs)
     sigma_t_tot = math.hypot(clock_jitter_s, adc.sigma_t_int_s)
     if sigma_t_tot > 0.0:
@@ -3716,6 +4034,7 @@ def evaluate_adc_interface(
         clipping_margin_stat_db=margin_stat_db,
         aliased_noise_psd_dbm_hz=aliased_noise_psd_dbm_hz,
         aliasing_penalty_db=aliasing_penalty_db,
+        in_channel_aliasing_penalty_db=alias_penalty_trace,
         adc_loading_db=adc_loading_db,
         nyquist_cochannel_leakage_dbm=coch_dbm,
         sfdr_adc_db=sfdr_adc_db,

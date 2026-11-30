@@ -28,7 +28,7 @@ from corede.engine.evidence import (
     EvidenceOrigin,
     _binding_field,
 )
-from corede.engine.identity import canonical_digest, get_solver_version, normalize_v1_chain_dump
+from corede.engine.identity import canonical_digest, get_solver_code_revision, normalize_v1_chain_dump
 from corede.engine.models import Chain, RFNode, SwitchedBank
 from corede.engine.suite_models import (
     OperatingConfiguration,
@@ -36,9 +36,6 @@ from corede.engine.suite_models import (
     SystemSuite,
     UnresolvedAssetEntry,
 )
-
-_ENGINE_DIR = Path(__file__).resolve().parent
-
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -78,16 +75,6 @@ def parse_strict_json(raw_text: str) -> Any:
         raise ValueError(f"Malformed JSON: {exc}") from exc
     _assert_all_finite_numbers(parsed)
     return parsed
-
-
-def get_solver_code_revision() -> str:
-    """Compute deterministic revision covering package version and engine source files."""
-    h = hashlib.sha256()
-    h.update(get_solver_version().encode("utf-8"))
-    for py_path in sorted(_ENGINE_DIR.glob("*.py")):
-        h.update(py_path.name.encode("utf-8"))
-        h.update(py_path.read_bytes())
-    return f"{get_solver_version()}+{h.hexdigest()[:12]}"
 
 
 def _verify_workspace_containment(candidate: Path, workspace_root: Path) -> Path:

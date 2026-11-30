@@ -18,6 +18,7 @@ from corede.engine import (
     DesignRequirements,
     EvaluationScenario,
     EvidenceOrigin,
+    Mixer,
     ParameterProvenance,
     RequirementSpec,
     RFNode,
@@ -31,6 +32,7 @@ from corede.ui.evidence_dialog import (
     bench_nf_origin,
     open_adc_s1p_dialog,
     open_bench_nf_dialog,
+    open_mixer_spur_dialog,
     open_relink_artifact_dialog,
     open_s2p_or_replace_dialog,
 )
@@ -801,6 +803,23 @@ def render_stage_evidence_panel(
                 f"Bench NF source condition: {stage.nf_table_source_condition or 'matched_50ohm'}"
                 + (f" ({stage.nf_table_source_z0_ohm:g} Ω)" if stage.nf_table_source_z0_ohm else "")
             ).classes("text-[11px] text-slate-700")
+
+        if isinstance(stage, Mixer):
+            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                ui.button(
+                    "Add Mixer Spur Data", icon="table_chart",
+                    on_click=lambda: open_mixer_spur_dialog(session, slot_id, stage, on_applied=on_changed),
+                ).props("outline dense")
+                if not stage.spur_tables:
+                    description = "Legacy spur levels" if stage.spur_table_dbc else "Estimated spur levels"
+                    ui.label(description).classes("text-xs text-slate-600")
+                for index, table in enumerate(stage.spur_tables or ()):
+                    ui.button(
+                        f"{table.source_ref} · {len(table.rows)} products",
+                        on_click=lambda i=index: open_mixer_spur_dialog(
+                            session, slot_id, stage, table_index=i, on_applied=on_changed,
+                        ),
+                    ).props("flat dense no-caps")
 
         with ui.row().classes("w-full gap-1 mt-1 flex-wrap"):
             if hasattr(stage, "s2p_path"):

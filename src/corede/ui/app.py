@@ -461,7 +461,10 @@ def index() -> None:
         elif kind in ("design", "legacy_sidecar"):
             sl: OpenDesignSlot = res["slot"]
             _activate_slot(sl.slot_id, False)
-            ui.notify(f"Opened '{sl.doc.name}'.", type="positive")
+            if res.get("already_open"):
+                ui.notify(f"Focused the open editor for '{sl.doc.name}'.", type="info")
+            else:
+                ui.notify(f"Opened '{sl.doc.name}'.", type="positive")
         elif kind == "legacy_workspace":
             opened = res["slots"]
             _activate_slot(opened[0].slot_id, False)
@@ -523,6 +526,12 @@ def index() -> None:
             if existing := session.find_open_workspace_suite(relative_path):
                 _activate_suite_slot(existing.slot_id)
                 ui.notify(f"Focused the open editor for '{existing.suite.name}'.", type="info")
+                if on_opened:
+                    on_opened()
+                return
+            if existing_design := session.find_open_workspace_design(relative_path):
+                _activate_slot(existing_design.slot_id, False)
+                ui.notify(f"Focused the open editor for '{existing_design.doc.name}'.", type="info")
                 if on_opened:
                     on_opened()
                 return
@@ -698,6 +707,35 @@ def index() -> None:
                     ui.notify(msg, type="positive")
             else:
                 _download_copy()
+        except FileExistsError as exc:
+            with ui.dialog() as dlg, ui.card().classes("w-96"):
+                ui.label("Receiver file changed").classes("font-semibold")
+                ui.label(str(exc)).classes("text-sm")
+                name = ui.input("New workspace filename").props("outlined dense").classes("w-full")
+
+                def save_copy() -> None:
+                    if not name.value or not name.value.strip().endswith(".corede.json"):
+                        ui.notify("Enter a new filename ending in .corede.json.", type="warning")
+                        return
+                    try:
+                        written, unresolved = session.save_slot_to_workspace(
+                            sl.slot_id, ctx.workspace_io, filename=name.value.strip(),
+                        )
+                    except (ValueError, OSError) as error:
+                        ui.notify(str(error), type="negative")
+                        return
+                    dlg.close()
+                    ctx.refresh_chrome()
+                    _refresh_active_workspace()
+                    ui.notify(
+                        f"Saved {written.name}" + (f" with unresolved assets: {', '.join(unresolved)}" if unresolved else "."),
+                        type="warning" if unresolved else "positive",
+                    )
+
+                with ui.row().classes("w-full justify-end"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                    ui.button("Save As", on_click=save_copy).props("unelevated dense")
+            dlg.open()
         except Exception as exc:
             ui.notify(f"Save error: {exc}", type="negative")
 
