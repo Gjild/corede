@@ -707,7 +707,10 @@ def build_suite_evidence_panel(
             existing: WindowObservation | None = None, *, finding: SuiteComplianceRow | None = None,
             task: WindowEvidenceTask | None = None,
         ) -> None:
-            service = next((svc for svc in suite.brief.services if finding and svc.service_id == finding.service_id), None)
+            target_svc_id = (finding.service_id if finding else None) or s_slot.active_service_id
+            service = next((svc for svc in suite.brief.services if target_svc_id and svc.service_id == target_svc_id), None)
+            if service is None:
+                service = next((svc for svc in suite.brief.services if svc.window_spec is not None), None)
             window = service.window_spec if service else None
             case_id = (finding.case_id if finding else None) or s_slot.active_case_id or next(iter(cases), "")
             record = s_slot.last_record
@@ -876,6 +879,12 @@ def build_suite_evidence_panel(
                         ui.number("f_lo (MHz)", value=w_box["f_lo_mhz"], min=0.001, step=50.0, on_change=lambda e: _edit_frequency("f_lo_mhz", e.value)).props("outlined dense clearable").classes("flex-1")
                         ui.number("f_hi (MHz)", value=w_box["f_hi_mhz"], min=0.001, step=50.0, on_change=lambda e: _edit_frequency("f_hi_mhz", e.value)).props("outlined dense clearable").classes("flex-1")
                         ui.number("Window (MHz)", value=w_box["obs_win_mhz"], min=0.001, step=1.0, on_change=lambda e: _edit_frequency("obs_win_mhz", e.value)).props("outlined dense clearable").classes("w-32")
+                    if window is not None:
+                        ui.label(
+                            f"Service window requirement · {frequency_mhz(window.required_window_hz)} MHz "
+                            f"({frequency_mhz(window.occupied_width_hz)} MHz occupied + 2 × {frequency_mhz(window.edge_guard_hz)} MHz guard). "
+                            "Leaving Window (MHz) blank saves an incomplete draft."
+                        ).classes("text-[11px] text-slate-600")
                     support_preview = ui.label("").classes("text-xs text-slate-700")
                     _update_support_preview()
                     ui.textarea("Additional ranges (MHz, min,max per line)", value=w_box["extra_ivs"],
@@ -1024,16 +1033,17 @@ def build_suite_evidence_panel(
                         else:
                             obs = WindowObservation(**win_update)
                         session.upsert_suite_window_observation(s_slot.slot_id, obs, auto_compute_basis=auto_basis)
-                        dlg.delete()
-                        on_mutated(s_slot.slot_id)
-                        if not is_complete:
-                            ui.notify(
-                                f"Saved '{obs.observation_id}' as incomplete draft (missing: {', '.join(missing)}). It will not govern.",
-                                type="warning",
-                            )
                     except Exception as exc:
                         err_lbl.set_text(f"Invalid window observation: {exc}")
                         err_lbl.classes(remove="hidden")
+                        return
+                    if not is_complete:
+                        ui.notify(
+                            f"Saved '{obs.observation_id}' as incomplete draft (missing: {', '.join(missing)}). It will not govern.",
+                            type="warning",
+                        )
+                    dlg.delete()
+                    on_mutated(s_slot.slot_id)
 
                 with ui.row().classes("w-full justify-end gap-2 mt-2"):
                     ui.button("Cancel", on_click=dlg.delete).props("flat dense")

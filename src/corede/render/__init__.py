@@ -25,6 +25,7 @@ from corede.render.report import generate_pdr_cdr_report, resolve_report_spec_li
 from corede.render.suite_diagram import render_suite_svg
 from corede.render.suite_plots import (
     plot_suite_chassis_power,
+    plot_suite_comparison_metric,
     plot_suite_coverage_layers,
     plot_suite_sampled_metric,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "plot_sfdr_waterfall",
     "plot_spur_map",
     "plot_suite_chassis_power",
+    "plot_suite_comparison_metric",
     "plot_suite_coverage_layers",
     "plot_suite_sampled_metric",
     "plot_sweep_1d",

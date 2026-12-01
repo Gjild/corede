@@ -187,8 +187,17 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         t_sw = ui.tab("sweep", label="1D / 2D Pareto Sweep", icon="tune")
         t_lvl = ui.tab("leveler", label="Gain Leveler & Synthesis", icon="auto_fix_high")
 
+    @ui.refreshable
+    def _embedded_suite_note() -> None:
+        sl = session.active_slot
+        if sl is not None and sl.parent_suite_slot_id:
+            ui.label(
+                "Member-level comparison — use SystemSuite REVIEW → A/B Trade Comparison to compare full suites on a frozen brief."
+            ).classes("text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1 mb-2 w-full")
+
     with ui.tab_panels(opt_tabs, value=t_cmp).props("animated=false").classes("w-full p-0"):
         with ui.tab_panel(t_cmp).classes("p-0"):
+            _embedded_suite_note()
             compare_refresh_fn = build_compare_panel(
                 session,
                 on_open_file_dialog=ctx.on_open_file_dialog,
@@ -345,6 +354,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if ctx.active_workspace != "optimize":
             return
         if subtab_state["value"] == "compare":
+            _embedded_suite_note.refresh()
             compare_refresh_fn()
         elif subtab_state["value"] == "sweep":
             sweep_controls.refresh()

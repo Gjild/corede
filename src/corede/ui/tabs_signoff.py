@@ -130,6 +130,11 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             )
 
         # Unified Governing Targets vs. Diagnostic Audits
+        if sl.parent_suite_slot_id:
+            ui.label(
+                "Embedded Suite Receiver — Governing compliance is controlled by the SystemSuite Brief (see EVALUATE). "
+                "Targets below apply only when exporting or evaluating this receiver as a standalone document."
+            ).classes("text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5 mb-2 w-full")
         if comp is not None:
             st = comp.overall_status
             st_col = (
@@ -200,11 +205,12 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 d_tbl = ui.table(columns=d_cols, rows=d_data, row_key="metric", pagination={"rowsPerPage": 0}).props(
                     "flat bordered dense hide-bottom wrap-cells"
                 ).classes("w-full mb-2")
+                btn_label = "Enable in Standalone Doc" if sl.parent_suite_slot_id else "Promote to Governing Target"
                 d_tbl.add_slot(
                     "body-cell-promote",
-                    """
+                    f"""
                     <q-td :props="props">
-                      <q-btn flat dense no-caps size="sm" color="primary" label="Promote to Governing Target"
+                      <q-btn flat dense no-caps size="sm" color="primary" label="{btn_label}"
                         @click="$parent.$emit('promote', props.row.metric)" />
                     </q-td>
                     """,

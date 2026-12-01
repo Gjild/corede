@@ -41,6 +41,7 @@ def plot_suite_sampled_metric(
     temp_c: float | None = None,
     requirement_id: str | None = None,
     include_unmapped_native: bool = False,
+    include_exploratory: bool = False,
     show_limits: bool = True,
 ) -> go.Figure:
     """Plot native evaluated coordinates for a service metric, breaking at gaps and route changes."""
@@ -61,6 +62,7 @@ def plot_suite_sampled_metric(
 
     colors = ["#2563eb", "#0f766e", "#7c3aed", "#d97706", "#0284c7"]
     total_admissible = 0
+    total_exploratory = 0
     invalid_x: list[float] = []
     invalid_y: list[float] = []
     invalid_hover: list[str] = []
@@ -73,9 +75,15 @@ def plot_suite_sampled_metric(
         x_vals: list[float | None] = []
         y_vals: list[float | None] = []
         hover_txt: list[str] = []
+        exp_x: list[float | None] = []
+        exp_y: list[float | None] = []
+        exp_hover: list[str] = []
         prev_route: tuple[str | None, str | None] | None = None
         prev_freq_hz: float | None = None
         had_break = False
+        prev_exp_route: tuple[str | None, str | None] | None = None
+        prev_exp_freq_hz: float | None = None
+        had_exp_break = False
 
         for pt in tr.points:
             cur_route = (pt.instance_id, pt.interface_id)
@@ -87,6 +95,7 @@ def plot_suite_sampled_metric(
                 )
                 reason_counts["invalid"] = reason_counts.get("invalid", 0) + 1
                 had_break = True
+                had_exp_break = True
                 continue
             if not pt.plane_mapped:
                 reason_counts["unmapped_plane"] = reason_counts.get("unmapped_plane", 0) + 1
@@ -97,6 +106,7 @@ def plot_suite_sampled_metric(
                         f"Native (unmapped): {pt.instance_id}/{pt.interface_id} @ {tr.temp_c:+.0f} C — {pt.reason}"
                     )
                 had_break = True
+                had_exp_break = True
                 continue
 
             usable = pt.value is not None and pt.status == "admissible"
@@ -114,11 +124,32 @@ def plot_suite_sampled_metric(
                 prev_route = cur_route
                 prev_freq_hz = pt.freq_hz
                 had_break = False
+                had_exp_break = True
                 total_admissible += 1
             else:
                 key = pt.status or "open"
                 reason_counts[key] = reason_counts.get(key, 0) + 1
                 had_break = True
+                if include_exploratory and pt.value is not None:
+                    need_eb = had_exp_break or (prev_exp_route is not None and cur_route != prev_exp_route)
+                    if not need_eb and prev_exp_freq_hz is not None:
+                        need_eb = _has_routing_break_between(rt, prev_exp_freq_hz, pt.freq_hz)
+                    if need_eb and exp_x and exp_x[-1] is not None:
+                        exp_x.append(None)
+                        exp_y.append(None)
+                        exp_hover.append("")
+                    exp_x.append(pt.freq_hz / 1e6)
+                    exp_y.append(pt.value)
+                    exp_hover.append(
+                        f"Exploratory (excluded — {key}): {pt.instance_id}/{pt.interface_id} @ {tr.temp_c:+.0f} C"
+                        + (f" — {pt.reason}" if pt.reason else "")
+                    )
+                    prev_exp_route = cur_route
+                    prev_exp_freq_hz = pt.freq_hz
+                    had_exp_break = False
+                    total_exploratory += 1
+                else:
+                    had_exp_break = True
 
         req_prefix = f"{req_labels.get(tr.requirement_id, tr.requirement_id)} · " if multi_req else ""
         if any(x is not None for x in x_vals):
@@ -130,6 +161,21 @@ def plot_suite_sampled_metric(
                     name=f"{req_prefix}{metric} @ {tr.temp_c:+.0f} C",
                     line={"color": colors[t_idx % len(colors)], "width": 2},
                     text=hover_txt,
+                    connectgaps=False,
+                )
+            )
+        if any(x is not None for x in exp_x):
+            fig.add_trace(
+                go.Scatter(
+                    x=exp_x,
+                    y=exp_y,
+                    mode="lines+markers",
+                    name=f"Exploratory (excluded) · {req_prefix}{metric} @ {tr.temp_c:+.0f} C",
+                    line={"color": colors[t_idx % len(colors)], "width": 1.5, "dash": "dash"},
+                    marker={"symbol": "circle-open", "size": 7},
+                    opacity=0.65,
+                    text=exp_hover,
+                    hoverinfo="x+y+text",
                     connectgaps=False,
                 )
             )
@@ -222,9 +268,12 @@ def plot_suite_sampled_metric(
                     annotation_position="top left",
                 )
 
-    if total_admissible == 0 and not invalid_x and not unmapped_x:
+    if total_admissible == 0 and total_exploratory == 0 and not invalid_x and not unmapped_x:
         summary_bits = [f"{k}: {v}" for k, v in sorted(reason_counts.items())]
-        msg = "No admissible mapped samples" + (f" ({', '.join(summary_bits)})" if summary_bits else "")
+        detail_txt = "<br>".join(
+            ", ".join(summary_bits[i : i + 2]) for i in range(0, len(summary_bits), 2)
+        )
+        msg = "No admissible mapped samples" + (f"<br>({detail_txt})" if detail_txt else "")
         fig.add_annotation(
             text=msg,
             xref="paper",
@@ -232,8 +281,14 @@ def plot_suite_sampled_metric(
             x=0.5,
             y=0.5,
             showarrow=False,
-            font={"size": 12, "color": "#64748b"},
+            align="center",
+            font={"size": 11, "color": "#64748b"},
         )
+        if rt is not None and rt.normalized_union_hz:
+            span_lo_mhz = min(lo for lo, _ in rt.normalized_union_hz) / 1e6
+            span_hi_mhz = max(hi for _, hi in rt.normalized_union_hz) / 1e6
+            if span_hi_mhz > span_lo_mhz:
+                fig.update_xaxes(range=[span_lo_mhz, span_hi_mhz])
 
     fig.update_layout(
         title=f"{service_id} — {metric} ({unit})",
@@ -585,6 +640,127 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
         uirevision="constant",
         template="plotly_white",
         margin={"l": 130, "r": 20, "t": 45, "b": 45},
+        height=320,
+    )
+    return fig
+
+
+def plot_suite_comparison_metric(
+    record_a: SuiteEvaluationRecord,
+    record_b: SuiteEvaluationRecord,
+    service_id: str,
+    metric: Literal["MDS", "SFDR3"],
+    *,
+    temp_c: float | None = None,
+    label_a: str | None = None,
+    label_b: str | None = None,
+) -> go.Figure:
+    """Overlay Candidate A and Candidate B sampled traces and crossover seams on one frequency axis."""
+    fig = go.Figure()
+    name_a = label_a or record_a.suite_name or "Candidate A"
+    name_b = label_b or record_b.suite_name or "Candidate B"
+    unit = "dBm" if metric == "MDS" else "dB"
+
+    def _add_candidate(rec: SuiteEvaluationRecord, cand_tag: str, cand_name: str, color: str, dash: str) -> int:
+        rt = rec.routing_by_service.get(service_id)
+        traces = [
+            t
+            for t in rec.sample_traces
+            if t.service_id == service_id and t.metric == metric and (temp_c is None or t.temp_c == temp_c)
+        ]
+        count = 0
+        for tr in traces:
+            xs: list[float | None] = []
+            ys: list[float | None] = []
+            hover: list[str] = []
+            prev_route: tuple[str | None, str | None] | None = None
+            prev_f: float | None = None
+            had_break = False
+            for pt in tr.points:
+                cur_route = (pt.instance_id, pt.interface_id)
+                if pt.plane_mapped and pt.value is not None and pt.status == "admissible":
+                    need_break = had_break or (prev_route is not None and cur_route != prev_route)
+                    if not need_break and prev_f is not None:
+                        need_break = _has_routing_break_between(rt, prev_f, pt.freq_hz)
+                    if need_break and xs and xs[-1] is not None:
+                        xs.append(None)
+                        ys.append(None)
+                        hover.append("")
+                    xs.append(pt.freq_hz / 1e6)
+                    ys.append(pt.value)
+                    hover.append(f"{cand_tag} ({cand_name}) · {pt.instance_id}/{pt.interface_id} @ {tr.temp_c:+.0f} °C")
+                    prev_route = cur_route
+                    prev_f = pt.freq_hz
+                    had_break = False
+                    count += 1
+                else:
+                    had_break = True
+            if any(x is not None for x in xs):
+                fig.add_trace(
+                    go.Scatter(
+                        x=xs,
+                        y=ys,
+                        mode="lines+markers",
+                        name=f"{cand_tag}: {cand_name} @ {tr.temp_c:+.0f} °C",
+                        line={"color": color, "width": 2.2 if cand_tag == "B" else 1.8, "dash": dash},
+                        marker={"size": 6 if cand_tag == "B" else 5, "symbol": "circle" if cand_tag == "B" else "diamond-open"},
+                        text=hover,
+                        hoverinfo="x+y+text",
+                        connectgaps=False,
+                    )
+                )
+        if rt is not None:
+            for seam in rt.seams:
+                sf_mhz = float(seam["seam_freq_hz"]) / 1e6
+                fig.add_vline(
+                    x=sf_mhz,
+                    line_dash="dot",
+                    line_color=color,
+                    opacity=0.7,
+                    annotation_text=f"{cand_tag} seam {sf_mhz:g} MHz",
+                    annotation_position="top" if cand_tag == "A" else "bottom",
+                )
+        return count
+
+    cnt_a = _add_candidate(record_a, "A", name_a, "#64748b", "dash")
+    cnt_b = _add_candidate(record_b, "B", name_b, "#2563eb", "solid")
+
+    # Add frozen brief limit lines (from record_a / record_b governing rows)
+    seen_limits: set[float] = set()
+    for row in (*record_a.governing_rows, *record_b.governing_rows):
+        if row.method == "sampled_target" and row.service_id == service_id and row.limit is not None:
+            is_metric = (metric == "MDS" and row.unit == "dBm") or (metric == "SFDR3" and row.unit == "dB")
+            if is_metric and float(row.limit) not in seen_limits:
+                seen_limits.add(float(row.limit))
+                fig.add_hline(
+                    y=float(row.limit),
+                    line_dash="dot",
+                    line_color="#dc2626",
+                    annotation_text=f"Limit: {row.limit:g} {unit}",
+                    annotation_position="top left",
+                )
+
+    if cnt_a == 0 and cnt_b == 0:
+        fig.add_annotation(
+            text="No admissible mapped samples for A or B at selected scope",
+            xref="paper",
+            yref="paper",
+            x=0.5,
+            y=0.5,
+            showarrow=False,
+            font={"size": 12, "color": "#64748b"},
+        )
+
+    svc_label = service_id
+    if record_a.frozen_brief:
+        svc_label = next((s.label for s in record_a.frozen_brief.services if s.service_id == service_id), service_id)
+    fig.update_layout(
+        title=f"A vs B Overlay · {svc_label} — {metric} ({unit})",
+        xaxis_title="Frequency (MHz)",
+        yaxis_title=f"{metric} ({unit})",
+        uirevision="constant",
+        template="plotly_white",
+        margin={"l": 55, "r": 20, "t": 45, "b": 45},
         height=320,
     )
     return fig

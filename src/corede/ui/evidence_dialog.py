@@ -310,6 +310,37 @@ def open_s2p_or_replace_dialog(
             on_upload=_on_upload,
         ).props('accept=".s2p"').classes("w-full mb-2")
 
+        # Bundled synthetic demo COTS .s2p quick-picker
+        cots_dir = Path(__file__).resolve().parent.parent / "parts" / "cots"
+        cots_s2ps = sorted(cots_dir.glob("*.s2p")) if cots_dir.is_dir() else []
+        if cots_s2ps:
+            cots_opts = {str(p): f"{p.name} (bundled synthetic demo)" for p in cots_s2ps}
+
+            def _load_bundled_s2p(path_str: str | None) -> None:
+                if not path_str:
+                    return
+                try:
+                    p = Path(path_str)
+                    raw = p.read_bytes()
+                    prev = session.preview_stage_s2p(slot_id, stage.id, raw, p.name)
+                    state_box["raw_bytes"] = raw
+                    state_box["filename"] = p.name
+                    state_box["preview"] = prev
+                    state_box["evidence_origin"] = "synthetic"
+                    state_box["note"] = state_box["note"] or f"Bundled demo COTS asset ({p.name})"
+                    state_box["error"] = None
+                    state_box["impact"] = None
+                except Exception as exc:
+                    state_box["error"] = str(exc)
+                body_box.refresh()
+
+            ui.select(
+                options=cots_opts,
+                value=None,
+                label="Or load bundled demo COTS .s2p (synthetic)",
+                on_change=lambda e: _load_bundled_s2p(str(e.value) if e.value else None),
+            ).props("outlined dense clearable").classes("w-full mb-2")
+
         with ui.row().classes("w-full gap-2 items-center flex-wrap mb-2"):
             ui.select(
                 options={

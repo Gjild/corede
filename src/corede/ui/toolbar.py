@@ -67,6 +67,7 @@ class WorkbenchUIContext:
     on_select_suite_finding: Callable[[str], None] = lambda row_id: None
     on_download_report: Callable[[], None] = lambda: None
     on_schedule_suite_eval: Callable[[str], None] = lambda sid: None
+    on_eval_member_slot: Callable[[str], None] = lambda sid: None
     on_drill_into_suite_member: Callable[[str, str], None] = lambda sid, did: None
     on_activate_suite_slot: Callable[[str], None] = lambda sid: None
 
@@ -125,38 +126,18 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             return
         suite = slot.suite
         if ctx.reviewing_suite_artifact:
-            with ui.row().classes("w-full items-center gap-2 text-xs text-slate-200"):
+            with ui.row().classes("w-full items-center gap-2 border-t border-slate-700 pt-1 text-xs text-slate-200"):
                 ui.label("Read-only review")
                 ui.button(
                     f"Return to {suite.name}", icon="arrow_back", on_click=lambda: ctx.on_activate_suite_slot(slot.slot_id),
                 ).props("flat dense size=sm color=white no-caps")
             return
-        brief = suite.brief
-        case = next((case for case in brief.cases if case.case_id == slot.active_case_id), None)
-        service = next((service for service in brief.services if service.service_id == slot.active_service_id), None)
-        plane = next((plane.label for plane in brief.physical_planes if service and plane.plane_id == service.required_plane_id), None)
-        with ui.row().props('role=region aria-label="Active SystemSuite context"').classes(
-            "w-full items-center gap-x-2 gap-y-0 border-t border-slate-600 pt-1 text-xs text-slate-200"
-        ):
-            ui.label(suite.name).classes("font-semibold text-white")
-            if case:
-                ui.label(f"Case · {case.label}")
-            if service:
-                service_role = "Project selection" if ctx.suite_tab == "evaluate" else "Service"
-                ui.label(f"{service_role} · {service.label}")
-            if plane:
-                ui.label(f"Plane · {plane}")
-            if slot.is_evaluating:
-                ui.spinner(size="xs", color="white")
-                ui.label("Evaluating changes")
-            if slot.last_record:
-                badge = f"Run {slot.last_record.suite_run_id[:10]}" + (" · stale" if slot.result_stale else "")
-                ui.badge(badge, color="amber" if slot.result_stale else "indigo-3").props("dense outline")
-            elif not slot.is_evaluating:
-                ui.label("No run yet")
-            finding = ctx.suite_finding_returns.get(slot.slot_id, {})
-            if ctx.suite_tab == finding.get("target"):
-                ui.label(f"Refining · {finding['finding_label']}").classes("font-semibold")
+        finding = ctx.suite_finding_returns.get(slot.slot_id, {})
+        if ctx.suite_tab == finding.get("target"):
+            with ui.row().props('role=region aria-label="Active SystemSuite context"').classes(
+                "w-full items-center gap-x-2 gap-y-0 border-t border-slate-700 pt-1 text-xs text-slate-200"
+            ):
+                ui.label(f"Refining · {finding['finding_label']}").classes("font-semibold text-white")
                 ui.button(
                     "Back to suite finding", icon="arrow_back",
                     on_click=lambda: ctx.on_focus_suite_object("evaluate", ctx.suite_finding_returns[slot.slot_id]),
@@ -177,7 +158,7 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             )
             ui.label("Coherent RF Workbench").classes("text-xs text-slate-300 hidden md:inline")
             if ctx.workspace_io is not None:
-                ui.badge(f"WS: {ctx.workspace_io.root.name}", color="teal").props("dense outline").tooltip(
+                ui.badge(f"WS: {ctx.workspace_io.root.name}", color="teal-3").props("dense outline").tooltip(
                     str(ctx.workspace_io.root)
                 )
 
@@ -319,173 +300,264 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                             on_click=lambda s=sid: ctx.on_confirm_close_slot(s),
                         ).props("flat dense round size=xs").classes("text-white/80" if is_act else "text-slate-500")
 
+    ctx.refresh_hooks.extend([pinned_suite_context.refresh, open_docs_bar.refresh])
+    open_docs_bar()
+
+    def _refresh() -> None:
+        pinned_suite_context.refresh()
+        open_docs_bar.refresh()
+
+    return _refresh
+
+
+def build_suite_context_selectors(ctx: WorkbenchUIContext) -> Callable[[], None]:
+    """Render compact Case/Service selectors and Run badge inline beside the Suite navigation tabs."""
+    session = ctx.session
+
     @ui.refreshable
-    def scenario_bar() -> None:
+    def suite_ctx_row() -> None:
+        if ctx.ui_mode != "suite" or ctx.reviewing_suite_artifact:
+            return
+        s_slot = session.active_suite_slot
+        if s_slot is None:
+            return
+        suite = s_slot.suite
+        case_opts = {c.case_id: f"{c.label} ({c.role}, {c.case_id})" for c in suite.brief.cases}
+        cur_cid = s_slot.active_case_id if s_slot.active_case_id in case_opts else next(iter(case_opts), None)
+        svc_opts = {
+            s.service_id: f"{s.label} ({s.service_id} · plane={s.required_plane_id})"
+            for s in suite.brief.services
+            if cur_cid is None or s.case_id == cur_cid
+        }
+        cur_sid = s_slot.active_service_id if s_slot.active_service_id in svc_opts else next(iter(svc_opts), None)
+        with ui.row().classes("items-center gap-1.5 flex-wrap"):
+            if case_opts:
+                ui.select(
+                    options=case_opts,
+                    value=cur_cid,
+                    label="Case",
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls
+                        else (
+                            session.set_suite_active_context(s_slot.slot_id, case_id=str(e.value)),
+                            ctx.refresh_chrome(),
+                            ctx.on_switch_suite_tab(ctx.suite_tab),
+                        )
+                    ),
+                ).props("outlined dense").classes("min-w-[180px] max-w-[260px]")
+            if svc_opts:
+                ui.select(
+                    options=svc_opts,
+                    value=cur_sid,
+                    label="Service",
+                    on_change=lambda e: (
+                        None
+                        if ctx.syncing_controls
+                        else (
+                            session.set_suite_active_context(s_slot.slot_id, service_id=str(e.value)),
+                            ctx.refresh_chrome(),
+                            ctx.on_switch_suite_tab(ctx.suite_tab),
+                        )
+                    ),
+                ).props("outlined dense").classes("min-w-[200px] max-w-[300px]")
+            if s_slot.is_evaluating:
+                ui.spinner(size="xs", color="primary")
+            if s_slot.last_record is not None:
+                badge = f"Run {s_slot.last_record.suite_run_id[:10]}" + (" · stale" if s_slot.result_stale else "")
+                ui.badge(badge, color="amber-8" if s_slot.result_stale else "indigo").props("dense outline")
+
+    ctx.refresh_hooks.append(suite_ctx_row.refresh)
+    suite_ctx_row()
+    return suite_ctx_row.refresh
+
+
+def build_receiver_context_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]:
+    """Render receiver-scoped Suite Context toggle, probe slider, and saved standalone scenario controls.
+
+    Mounted strictly inside ``receiver_workbench_panel`` so receiver-local controls never appear
+    above suite-level navigation tabs.
+    """
+    session = ctx.session
+    expanded_scenarios: set[str] = set()
+
+    @ui.refreshable
+    def receiver_bar() -> None:
         if ctx.ui_mode == "hub" or ctx.reviewing_suite_artifact:
             return
-
-        if ctx.ui_mode == "suite":
-            s_slot = session.active_suite_slot
-            if s_slot is not None:
-                suite = s_slot.suite
-                case_opts = {c.case_id: f"{c.label} ({c.role}, {c.case_id})" for c in suite.brief.cases}
-                cur_cid = s_slot.active_case_id if s_slot.active_case_id in case_opts else (
-                    next(iter(case_opts), None)
-                )
-                svc_opts = {
-                    s.service_id: f"{s.label} ({s.service_id} · plane={s.required_plane_id})"
-                    for s in suite.brief.services
-                    if cur_cid is None or s.case_id == cur_cid
-                }
-                cur_sid = s_slot.active_service_id if s_slot.active_service_id in svc_opts else (
-                    next(iter(svc_opts), None)
-                )
-                with ui.row().classes(
-                    "w-full items-center gap-2 px-2 py-1 bg-indigo-50/70 border border-indigo-200 rounded shadow-xs flex-wrap"
-                ):
-                    ui.label("Project Context:").classes("text-[11px] font-bold text-indigo-900")
-                    if case_opts:
-                        ui.select(
-                            options=case_opts,
-                            value=cur_cid,
-                            label="Case",
-                            on_change=lambda e: (
-                                None
-                                if ctx.syncing_controls
-                                else (
-                                    session.set_suite_active_context(s_slot.slot_id, case_id=str(e.value)),
-                                    ctx.refresh_chrome(),
-                                    ctx.on_switch_suite_tab(ctx.suite_tab),
-                                )
-                            ),
-                        ).props("outlined dense").classes("w-full sm:w-auto sm:min-w-[220px]")
-                    if svc_opts:
-                        ui.select(
-                            options=svc_opts,
-                            value=cur_sid,
-                            label="Service",
-                            on_change=lambda e: (
-                                None
-                                if ctx.syncing_controls
-                                else (
-                                    session.set_suite_active_context(s_slot.slot_id, service_id=str(e.value)),
-                                    ctx.refresh_chrome(),
-                                    ctx.on_switch_suite_tab(ctx.suite_tab),
-                                )
-                            ),
-                        ).props("outlined dense").classes("w-full sm:w-auto sm:min-w-[240px]")
-                    if ctx.suite_tab == "receivers" and s_slot.drilled_definition_id:
-                        sl_m = session.active_slot
-                        dctx = (sl_m.suite_drill_context if sl_m is not None else None) or {}
-                        affected_ids = dctx.get("affected_instances") or []
-                        affected = [inst.label for inst in suite.instances if inst.instance_id in affected_ids]
-                        req_p = dctx.get("required_plane_label") or "—"
-                        nat_p = dctx.get("native_plane_label") or "—"
-                        p_ok = bool(dctx.get("plane_mapped"))
-                        svcs_info = dctx.get("services") or []
-                        s0 = next((x for x in svcs_info if x.get("service_id") == cur_sid), svcs_info[0] if svcs_info else {})
-                        cond_bits = []
-                        if s0.get("rbw_hz") is not None:
-                            cond_bits.append(f"RBW={s0['rbw_hz']/1e3:.3g}kHz")
-                        if s0.get("rtbw_hz") is not None:
-                            cond_bits.append(f"RTBW={s0['rtbw_hz']/1e6:.3g}MHz")
-                        if s0.get("ref_snr_db") is not None:
-                            cond_bits.append(f"SNR={s0['ref_snr_db']}dB")
-                        if dctx.get("temp_corners_c"):
-                            cond_bits.append(f"T={dctx['temp_corners_c']}°C")
-                        cond_str = f" | {' '.join(cond_bits)}" if cond_bits else ""
-                        member_name = dctx.get("definition_label") or s_slot.drilled_definition_id
-                        ui.badge(
-                            f"Suite Member: {suite.name} › {member_name} "
-                            f"(Instances: {', '.join(affected) or 'none'} | Required: {req_p} | Native: {nat_p}{cond_str})",
-                            color="indigo",
-                        ).props("outline dense").tooltip(
-                            f"{s_slot.drilled_definition_id} · {', '.join(affected_ids)} · "
-                            f"{dctx.get('required_plane_id')} / {dctx.get('native_plane_id')}"
-                        )
-                        ui.badge(
-                            "DIRECT PLANE MATCH" if p_ok else "UNMAPPED PLANE (Non-Governing Upstream)",
-                            color="positive" if p_ok else "negative",
-                        ).props("dense")
-
-                        target = dctx.get("target_freq_hz")
-                        if target is not None:
-                            temp = dctx.get("target_temp_c")
-                            local = dctx.get("sliced_freq_hz")
-                            path = " / ".join(filter(None, (dctx.get("selected_instance_label"), dctx.get("selected_interface_label"))))
-                            ui.label(
-                                f"Suite finding · {path} · {target / 1e6:.12g} MHz"
-                                + (f", {temp:+g} °C" if temp is not None else "")
-                                + (f" · {dctx['condition_label']}" if dctx.get("condition_label") else "")
-                                + (f" · local ladder grid at {local / 1e6:.12g} MHz"
-                                    if local is not None else " · locating on the member grid")
-                            ).classes("text-xs text-indigo-900").tooltip(
-                                " / ".join(filter(None, (dctx.get("selected_instance_id"), dctx.get("selected_interface_id"))))
-                            )
-                            selected_input = next((
-                                inputs for inputs in dctx.get("effective_member_inputs", [])
-                                if inputs.get("service_id") == dctx.get("service_id")
-                                and inputs.get("instance_id") == dctx.get("selected_instance_id")
-                            ), None)
-                            if selected_input:
-                                basis = " · ".join(
-                                    f"{label} {str(selected_input[key]).replace('_', ' ')}"
-                                    for label, key in (("Source", "source_mode"), ("Noise", "noise_mode"), ("RF state", "rf_state_name"))
-                                    if selected_input.get(key) is not None
-                                )
-                                stimulus = selected_input.get("p_avail_s_dbm")
-                                if stimulus is not None:
-                                    basis += f" · {stimulus:g} dBm available stimulus"
-                                if basis:
-                                    ui.label(f"Recorded suite inputs · {basis}").classes("text-xs text-slate-700")
-                        if sl_m is not None and s0:
-                            mismatches = []
-                            scenario = sl_m.doc.scenario
-                            for label, saved, required, scale, unit in (
-                                ("RBW", scenario.rbw_hz, s0.get("rbw_hz"), 1e3, "kHz"),
-                                ("RTBW", scenario.rtbw_hz, s0.get("rtbw_hz"), 1e6, "MHz"),
-                                ("SNR", scenario.snr_min_db, s0.get("ref_snr_db"), 1, "dB"),
-                            ):
-                                if required is not None and saved != required:
-                                    mismatches.append(f"{label} {saved/scale:g} {unit} vs {required/scale:g} {unit} required")
-                            local_linearity = scenario.linearity_mode or scenario.conservatism.linearity_mode
-                            if s0.get("linearity_mode") and s0["linearity_mode"] != local_linearity:
-                                mismatches.append(f"{local_linearity} vs {s0['linearity_mode']} IIP3")
-                            temp = dctx.get("target_temp_c")
-                            if temp is not None and sl_m.last_cascade is not None and not sl_m.result_stale:
-                                if temp in sl_m.last_cascade.evaluated_temp_corners_c:
-                                    ui.label(f"Local ladder plot · {temp:+g} °C. Stage summary uses the saved scenario.").classes("text-xs text-slate-700")
-                                else:
-                                    corners = ", ".join(f"{t:+g} °C" for t in sl_m.last_cascade.evaluated_temp_corners_c)
-                                    mismatches.append(f"local corners {corners}; add {temp:+g} °C to run that corner locally")
-                            if mismatches:
-                                ui.label("Local scenario differs · " + " · ".join(mismatches)).classes("text-xs text-amber-900")
-            if ctx.suite_tab != "receivers":
-                return
-
+        if ctx.ui_mode == "suite" and ctx.suite_tab != "receivers":
+            return
         sl = session.active_slot
         if sl is None:
             return
+
+        is_embedded = bool(sl.parent_suite_slot_id)
+        s_slot = session.suite_slots.get(sl.parent_suite_slot_id or "") if is_embedded else None
+        suite = s_slot.suite if s_slot is not None else None
+        dctx = sl.suite_drill_context or {}
+        _, scen_ov, _, suite_ctx_summary = session.build_suite_member_eval_inputs(sl.slot_id)
+        eff_scen = scen_ov or sl.doc.scenario
+
+        if is_embedded and suite is not None and s_slot is not None:
+            affected_ids = dctx.get("affected_instances") or []
+            affected = [inst.label for inst in suite.instances if inst.instance_id in affected_ids]
+            req_p = dctx.get("required_plane_label") or "—"
+            nat_p = dctx.get("native_plane_label") or "—"
+            p_ok = bool(dctx.get("plane_mapped"))
+            svcs_info = dctx.get("services") or []
+            cur_sid = s_slot.active_service_id
+            s0 = next((x for x in svcs_info if x.get("service_id") == cur_sid), svcs_info[0] if svcs_info else {})
+            cond_bits = []
+            if s0.get("rbw_hz") is not None:
+                cond_bits.append(f"RBW={s0['rbw_hz']/1e3:.3g}kHz")
+            if s0.get("rtbw_hz") is not None:
+                cond_bits.append(f"RTBW={s0['rtbw_hz']/1e6:.3g}MHz")
+            if s0.get("ref_snr_db") is not None:
+                cond_bits.append(f"SNR={s0['ref_snr_db']}dB")
+            if dctx.get("temp_corners_c"):
+                cond_bits.append(f"T={dctx['temp_corners_c']}°C")
+            cond_str = f" | {' '.join(cond_bits)}" if cond_bits else ""
+            member_name = dctx.get("definition_label") or s_slot.drilled_definition_id or sl.doc.name
+
+            with ui.row().classes(
+                "w-full items-center justify-between gap-2 px-2.5 py-1.5 bg-indigo-50/70 border border-indigo-200 rounded flex-wrap"
+            ):
+                with ui.row().classes("items-center gap-2 flex-wrap min-w-0 flex-1"):
+                    ui.label(
+                        f"Suite Member: {suite.name} › {member_name} "
+                        f"(Instances: {', '.join(affected) or 'none'} | Required: {req_p} | Native: {nat_p}{cond_str})"
+                    ).classes(
+                        "text-xs font-medium text-indigo-900 bg-white/80 border border-indigo-300 rounded px-2 py-0.5 whitespace-normal break-words"
+                    ).tooltip(
+                        f"{s_slot.drilled_definition_id} · {', '.join(affected_ids)} · "
+                        f"{dctx.get('required_plane_id')} / {dctx.get('native_plane_id')}"
+                    )
+                    ui.badge(
+                        "DIRECT PLANE MATCH" if p_ok else "UNMAPPED PLANE (Non-Governing Upstream)",
+                        color="positive" if p_ok else "negative",
+                    ).props("dense")
+
+                def _on_ctx_mode(val: str) -> None:
+                    if ctx.syncing_controls:
+                        return
+                    session.set_member_context_mode(sl.slot_id, val == "suite")
+                    ctx.on_eval_member_slot(sl.slot_id)
+                    ctx.refresh_chrome()
+
+                ui.toggle(
+                    {"suite": "Suite Context", "standalone": "Standalone Defaults"},
+                    value="suite" if sl.use_suite_context else "standalone",
+                    on_change=lambda e: _on_ctx_mode(str(e.value)),
+                ).props("dense no-caps toggle-color=indigo color=white text-color=indigo-9").classes("border border-indigo-300 rounded")
+
+            target = dctx.get("target_freq_hz")
+            if target is not None:
+                temp = dctx.get("target_temp_c")
+                local = dctx.get("sliced_freq_hz")
+                path = " / ".join(filter(None, (dctx.get("selected_instance_label"), dctx.get("selected_interface_label"))))
+                with ui.row().classes("w-full items-center gap-2 px-2 flex-wrap"):
+                    ui.label(
+                        f"Suite finding · {path} · {target / 1e6:.12g} MHz"
+                        + (f", {temp:+g} °C" if temp is not None else "")
+                        + (f" · {dctx['condition_label']}" if dctx.get("condition_label") else "")
+                        + (f" · ladder grid at {local / 1e6:.12g} MHz" if local is not None else " · locating on member grid")
+                    ).classes("text-xs text-indigo-900")
+
+            if not sl.use_suite_context and s0:
+                mismatches = []
+                scenario = sl.doc.scenario
+                for label, saved, required, scale, unit in (
+                    ("RBW", scenario.rbw_hz, s0.get("rbw_hz"), 1e3, "kHz"),
+                    ("RTBW", scenario.rtbw_hz, s0.get("rtbw_hz"), 1e6, "MHz"),
+                    ("SNR", scenario.snr_min_db, s0.get("ref_snr_db"), 1, "dB"),
+                ):
+                    if required is not None and saved != required:
+                        mismatches.append(f"{label} {saved/scale:g} {unit} vs {required/scale:g} {unit} required")
+                local_linearity = scenario.linearity_mode or scenario.conservatism.linearity_mode
+                if s0.get("linearity_mode") and s0["linearity_mode"] != local_linearity:
+                    mismatches.append(f"{local_linearity} vs {s0['linearity_mode']} IIP3")
+                # Check span, corners, and antenna source/noise divergence
+                svc_obj = next((sv for sv in suite.brief.services if sv.service_id == cur_sid), None)
+                if svc_obj is not None:
+                    svc_lo = min(iv.f_min_hz for iv in svc_obj.required_intervals_hz)
+                    svc_hi = max(iv.f_max_hz for iv in svc_obj.required_intervals_hz)
+                    loc_lo = float(scenario.freqs_hz[0]) if scenario.freqs_hz else float(scenario.f_min_hz or 0.0)
+                    loc_hi = float(scenario.freqs_hz[-1]) if scenario.freqs_hz else float(scenario.f_max_hz or 0.0)
+                    if loc_hi < svc_lo or loc_lo > svc_hi or abs(loc_lo - svc_lo) > 1e6 or abs(loc_hi - svc_hi) > 1e6:
+                        mismatches.append(f"local span {loc_lo/1e6:g}–{loc_hi/1e6:g} MHz vs suite service {svc_lo/1e6:g}–{svc_hi/1e6:g} MHz")
+                    if sl.doc.chain.antenna is not None and svc_obj.source_noise_basis.noise_mode == "nominal_290k" and sl.doc.chain.antenna.t_ant_mode != "fixed_290k":
+                        mismatches.append(f"local antenna noise ({sl.doc.chain.antenna.t_ant_mode}) vs suite nominal 290 K")
+                    if sl.doc.chain.antenna is not None and svc_obj.source_noise_basis.source_mode == "nominal_50ohm" and sl.doc.chain.antenna.vswr != 1.0:
+                        mismatches.append(f"local antenna VSWR {sl.doc.chain.antenna.vswr:g} vs suite nominal 50 Ω")
+                req_corners = tuple(float(t) for t in (dctx.get("temp_corners_c") or ()))
+                if req_corners and sl.last_cascade is not None and not sl.result_stale:
+                    loc_corners = tuple(float(t) for t in sl.last_cascade.evaluated_temp_corners_c)
+                    if set(req_corners) != set(loc_corners):
+                        mismatches.append(f"local corners {loc_corners} °C vs suite {req_corners} °C")
+                if mismatches:
+                    ui.label("Local standalone scenario differs · " + " · ".join(mismatches)).classes(
+                        "text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1 w-full"
+                    )
+
         scen = sl.doc.scenario
         c_mode = _corner_mode_for_slot(sl)
         t_casc = (
             sl.last_cascade.evaluated_temp_corners_c
             if sl.last_cascade is not None and not sl.result_stale
-            else resolve_eval_temp_corners(scen.temp_c, scen.conservatism, scen.temp_corners_c or None)
+            else resolve_eval_temp_corners(eff_scen.temp_c, eff_scen.conservatism, eff_scen.temp_corners_c or None)
         )
         t_coh = (
             sl.last_coherence.evaluated_temp_corners_c
             if sl.last_coherence is not None and not sl.result_stale
-            else (scen.coherence_temp_corners_c or t_casc)
+            else (eff_scen.coherence_temp_corners_c or t_casc)
         )
         freqs = (
             sl.last_record.evaluated_grid_hz
             if (not sl.result_stale and sl.last_record is not None and sl.last_record.evaluated_grid_hz)
-            else (scen.freqs_hz or [float(scen.f_min_hz or 2.1e9), float(scen.f_max_hz or 2.3e9)])
+            else (eff_scen.freqs_hz or [float(eff_scen.f_min_hz or 2.1e9), float(eff_scen.f_max_hz or 2.3e9)])
         )
         n_f = max(1, len(freqs))
         cur_idx = max(0, min(sl.freq_idx, n_f - 1))
         f_cur_mhz = float(freqs[cur_idx]) / 1e6
+        summary_corners = "/".join(f"{corner:+g}" for corner in t_casc)
+
+        with ui.row().classes("w-full items-center justify-between gap-2 px-2 py-1 flex-wrap bg-white border border-slate-200 rounded"):
+            if is_embedded and sl.use_suite_context and suite_ctx_summary is not None:
+                sn_lbl = f"{suite_ctx_summary['source_mode'].replace('_', ' ')} / {suite_ctx_summary['noise_mode'].replace('_', ' ')}"
+                ui.label(
+                    f"Suite Context · {suite_ctx_summary['f_min_mhz']:g}–{suite_ctx_summary['f_max_mhz']:g} MHz · "
+                    f"RBW {suite_ctx_summary['rbw_khz']:g} kHz · RTBW {suite_ctx_summary['rtbw_mhz']:g} MHz · "
+                    f"SNR {suite_ctx_summary['snr_db']:g} dB · {summary_corners} °C · {suite_ctx_summary['linearity_mode']} IIP3 · {sn_lbl}"
+                ).classes("text-xs text-indigo-900 font-medium")
+            else:
+                ui.label(
+                    f"{'Standalone defaults' if is_embedded else 'Operating scenario'} · "
+                    f"{float(freqs[0])/1e6:g}–{float(freqs[-1])/1e6:g} MHz · "
+                    f"RBW {scen.rbw_hz / 1e3:g} kHz · RTBW {scen.rtbw_hz / 1e6:g} MHz · "
+                    f"SNR {scen.snr_min_db:g} dB · {summary_corners} °C"
+                ).classes("text-xs text-slate-700")
+            with ui.row().classes("items-center gap-2 flex-wrap"):
+                if sl.result_stale:
+                    ui.label("Updating receiver results" if sl.is_evaluating else "Receiver results are stale").classes("text-xs text-amber-800")
+                ui.label(f"Ref: {f_cur_mhz:.2f} MHz").classes("text-xs font-semibold text-slate-700")
+                if n_f > 1:
+                    ui.slider(
+                        min=0,
+                        max=n_f - 1,
+                        step=1,
+                        value=cur_idx,
+                        on_change=lambda e: (
+                            None
+                            if ctx.syncing_controls
+                            else (
+                                session.reslice_display_view(sl.slot_id, freq_idx=int(e.value)),
+                                ctx.on_refresh_display(),
+                            )
+                        ),
+                    ).props("dense").classes("w-28")
+
+        if is_embedded and sl.use_suite_context:
+            return
 
         def _on_corner_mode(new_mode: str) -> None:
             if ctx.syncing_controls:
@@ -574,45 +646,43 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
             )
             ctx.on_slot_mutated(sl.slot_id)
 
-        summary_corners = "/".join(f"{corner:+g}" for corner in t_casc)
-        with ui.row().classes("w-full items-center gap-2 px-2 py-1 flex-wrap bg-white border border-slate-200 rounded"):
-            ui.label(
-                f"{'Local receiver' if sl.parent_suite_slot_id else 'Operating scenario'} · "
-                f"RBW {scen.rbw_hz / 1e3:g} kHz · RTBW {scen.rtbw_hz / 1e6:g} MHz · "
-                f"SNR {scen.snr_min_db:g} dB · {summary_corners} °C"
-            ).classes("text-xs text-slate-700")
-            if sl.result_stale:
-                ui.label("Updating receiver results" if sl.is_evaluating else "Receiver results are stale").classes("text-xs text-amber-800")
-            with ui.row().classes("items-center gap-1.5"):
-                ui.label(f"Ref: {f_cur_mhz:.2f} MHz").classes("text-xs font-semibold text-slate-700")
-                if n_f > 1:
-                    ui.slider(
-                        min=0,
-                        max=n_f - 1,
-                        step=1,
-                        value=cur_idx,
-                        on_change=lambda e: (
-                            None
-                            if ctx.syncing_controls
-                            else (
-                                session.reslice_display_view(sl.slot_id, freq_idx=int(e.value)),
-                                ctx.on_refresh_display(),
-                            )
-                        ),
-                    ).props("dense").classes("w-28")
-
         def _remember_expansion(event: Any) -> None:
             if event.value:
                 expanded_scenarios.add(sl.slot_id)
             else:
                 expanded_scenarios.discard(sl.slot_id)
 
-        title = "Member Saved Standalone Scenario (Local Ladder — Separate from Suite Verdict)" if sl.parent_suite_slot_id else "Operating Scenario & Corners:"
+        title = "Member Saved Standalone Scenario (Separate from Suite Verdict)" if is_embedded else "Operating Scenario & Corners:"
         with ui.expansion(title, icon="tune", value=sl.slot_id in expanded_scenarios, on_value_change=_remember_expansion).classes(
             "w-full bg-white border border-slate-200 rounded"
         ), ui.row().classes(
             "w-full items-center gap-2 px-2 py-1.5 bg-white border border-slate-200 rounded shadow-xs flex-wrap"
         ):
+            grid_lo_mhz = float(scen.freqs_hz[0]) / 1e6 if scen.freqs_hz else float(scen.f_min_hz or 2100e6) / 1e6
+            grid_hi_mhz = float(scen.freqs_hz[-1]) / 1e6 if scen.freqs_hz else float(scen.f_max_hz or 2300e6) / 1e6
+            grid_pts = len(scen.freqs_hz) if scen.freqs_hz else int(scen.n_points or 41)
+            f_lo_in = ui.number("f_min (MHz)", value=round(grid_lo_mhz, 4), min=0.001, step=50.0).props("outlined dense").classes("w-28")
+            f_hi_in = ui.number("f_max (MHz)", value=round(grid_hi_mhz, 4), min=0.002, step=50.0).props("outlined dense").classes("w-28")
+            n_pts_in = ui.number("Grid pts", value=grid_pts, min=2, max=501, step=5).props("outlined dense").classes("w-20")
+
+            def _apply_grid() -> None:
+                if ctx.syncing_controls or f_lo_in.value is None or f_hi_in.value is None or n_pts_in.value is None:
+                    return
+                try:
+                    session.update_scenario_grid(
+                        sl.slot_id,
+                        f_min_hz=float(f_lo_in.value) * 1e6,
+                        f_max_hz=float(f_hi_in.value) * 1e6,
+                        n_points=int(n_pts_in.value),
+                    )
+                    ctx.on_slot_mutated(sl.slot_id)
+                except Exception as exc:
+                    ui.notify(str(exc), type="negative")
+
+            for w_grid in (f_lo_in, f_hi_in, n_pts_in):
+                w_grid.on("blur", lambda _: _apply_grid())
+                w_grid.on("keydown.enter", lambda _: _apply_grid())
+
             ui.select(
                 options={
                     "nominal": "Nominal Corner",
@@ -841,12 +911,6 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
                     color="blue-grey",
                 ).props("outline dense")
 
-    ctx.refresh_hooks.extend([pinned_suite_context.refresh, open_docs_bar.refresh, scenario_bar.refresh])
-    open_docs_bar()
-    scenario_bar()
-
-    def _refresh() -> None:
-        open_docs_bar.refresh()
-        scenario_bar.refresh()
-
-    return _refresh
+    ctx.refresh_hooks.append(receiver_bar.refresh)
+    receiver_bar()
+    return receiver_bar.refresh

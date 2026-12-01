@@ -623,7 +623,7 @@ def apply_part_replacement(
 def apply_scalar_datasheet_update(
     doc: DesignDocument,
     stage_id: str,
-    updates: Mapping[str, float],
+    updates: Mapping[str, float | complex],
     *,
     clear_fields: Sequence[str] = (),
     source: Literal["datasheet", "estimated", "evb_measured", "unknown"] = "datasheet",
@@ -641,6 +641,9 @@ def apply_scalar_datasheet_update(
         "conversion_gain_db": "s_params",
         "gain_delta_db": "s_params",
         "nf_db": "nf",
+        "f_min_db": "nf",
+        "gamma_opt": "nf",
+        "rn_ohm": "nf",
         "iip3_dbm": "iip3",
         "iip2_dbm": "iip2",
         "p1db_dbm": "p1db",
@@ -652,7 +655,12 @@ def apply_scalar_datasheet_update(
     for fn, val in updates.items():
         if not hasattr(stage, fn):
             continue
-        upd_dict[fn] = int(val) if isinstance(val, int) and not isinstance(val, bool) else float(val)
+        if isinstance(val, complex):
+            upd_dict[fn] = complex(val)
+        elif isinstance(val, int) and not isinstance(val, bool):
+            upd_dict[fn] = int(val)
+        else:
+            upd_dict[fn] = float(val)
         grp = field_to_group.get(fn)
         if grp is not None and not (grp == "s_params" and stage.is_sparam_backed):
             prov[grp] = ParameterProvenance(source=source, origin="datasheet_scalar_update", note=note)

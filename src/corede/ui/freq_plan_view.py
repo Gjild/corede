@@ -37,6 +37,7 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         "if1_min_mhz": 500.0,
         "if1_max_mhz": 2500.0,
         "if1_step_mhz": 250.0,
+        "if1_defaults_for": None,
         "lo_side": "both",
         "p_rf_dbm": -30.0,
         "sweep_candidates": [],
@@ -61,8 +62,13 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             ui.label("Open or select a receiver to inspect its Frequency Plan.").classes("text-sm text-slate-500 p-4")
             return
         # A reused member slot can still hold the previous receiver's resolved chain.
-        chain = sl.doc.chain if sl.result_stale else (sl.last_resolved_chain or sl.doc.chain)
-        _, ev_grid = resolve_evaluation_grid(chain, sl.doc.scenario)
+        eval_doc, scen_ov, forced_grid, _ = session.build_suite_member_eval_inputs(sl.slot_id)
+        eff_scen = scen_ov or sl.doc.scenario
+        chain = eval_doc.chain if sl.result_stale else (sl.last_resolved_chain or eval_doc.chain)
+        if forced_grid is not None and forced_grid.size >= 2:
+            ev_grid = forced_grid
+        else:
+            _, ev_grid = resolve_evaluation_grid(chain, eff_scen)
         rf_freqs = np.asarray(ev_grid, dtype=float)
         rf_min_mhz = float(np.min(rf_freqs)) / 1e6
         rf_max_mhz = float(np.max(rf_freqs)) / 1e6
@@ -211,8 +217,30 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         mixers_in_chain = [s for s in chain.stages if isinstance(s, Mixer)]
         if mixers_in_chain and target_hz is None:
             m1 = mixers_in_chain[0]
+            adc_bw_mhz = (float(chain.adc.f_adc_bw_hz) / 1e6) if (chain.adc is not None and chain.adc.f_adc_bw_hz) else None
+            adc_fs_mhz = (float(chain.adc.fs_hz) / 1e6) if (chain.adc is not None and chain.adc.fs_hz) else None
+            default_key = (sl.slot_id, m1.id, adc_bw_mhz, round(rf_min_mhz, 2), round(rf_max_mhz, 2))
+            half_span_mhz = max(0.0, 0.5 * (rf_max_mhz - rf_min_mhz))
+            min_valid_fixed_if_mhz = max(20.0, round(half_span_mhz + 50.0, 1))
+            if local_state["if1_defaults_for"] != default_key:
+                local_state["if1_defaults_for"] = default_key
+                if adc_bw_mhz is not None and adc_bw_mhz > min_valid_fixed_if_mhz + 20.0:
+                    local_state["if1_min_mhz"] = max(min_valid_fixed_if_mhz, round(min(100.0, 0.15 * adc_bw_mhz), 1))
+                    local_state["if1_max_mhz"] = max(local_state["if1_min_mhz"] + 20.0, round(0.9 * adc_bw_mhz, 1))
+                    local_state["if1_step_mhz"] = max(10.0, round((local_state["if1_max_mhz"] - local_state["if1_min_mhz"]) / 8.0, 1))
+                else:
+                    local_state["if1_min_mhz"] = max(500.0, min_valid_fixed_if_mhz)
+                    local_state["if1_max_mhz"] = max(2500.0, local_state["if1_min_mhz"] + 1000.0)
+                    local_state["if1_step_mhz"] = 250.0
             with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
-                ui.label(f"IF-Plan Spur & Image Trade (Mixer '{m1.id}')").classes("text-sm font-bold text-slate-800 mb-1")
+                with ui.row().classes("w-full items-center justify-between flex-wrap gap-2 mb-1"):
+                    ui.label(f"IF-Plan Spur & Image Trade (Mixer '{m1.id}')").classes("text-sm font-bold text-slate-800")
+                    if adc_bw_mhz is not None:
+                        nyq_txt = f" · 1st Nyquist <= {adc_fs_mhz / 2.0:g} MHz" if adc_fs_mhz else ""
+                        ui.badge(
+                            f"ADC Analog BW <= {adc_bw_mhz:g} MHz{nyq_txt}",
+                            color="indigo",
+                        ).props("outline dense")
                 with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
                     ui.number("IF1 Min (MHz)", value=local_state["if1_min_mhz"], min=10.0, step=50.0, on_change=lambda e: local_state.__setitem__("if1_min_mhz", float(e.value or 500.0))).props("outlined dense").classes("w-32")
                     ui.number("IF1 Max (MHz)", value=local_state["if1_max_mhz"], min=20.0, step=50.0, on_change=lambda e: local_state.__setitem__("if1_max_mhz", float(e.value or 2500.0))).props("outlined dense").classes("w-32")
@@ -268,22 +296,59 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.spinner(size="sm")
                 if local_state["sweep_error"]:
                     ui.label(str(local_state["sweep_error"])).classes("text-xs text-red-700")
-                cands = local_state["sweep_candidates"] or []
+                cands = local_state["sweep_candidates"]
+                if cands is not None and len(cands) == 0 and not local_state["sweep_running"] and not local_state["sweep_error"]:
+                    ui.label(
+                        f"No valid fixed-LO IF1 plans in {local_state['if1_min_mhz']:g}–{local_state['if1_max_mhz']:g} MHz "
+                        f"for the {rf_min_mhz:g}–{rf_max_mhz:g} MHz RF span (fixed-LO requires IF1 center > {half_span_mhz:g} MHz "
+                        "to keep IF positive across the full span; raise IF1 Min/Max or use a tuned-IF mixer)."
+                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2")
                 if cands:
-                    for idx, cand in enumerate(cands[:8]):
-                        with ui.row().classes("w-full items-center justify-between border border-slate-200 rounded p-1.5 mb-1 bg-slate-50 flex-wrap gap-2"):
-                            ui.label(
-                                f"#{idx+1}: IF1={cand.if1_center_hz/1e6:.1f} MHz | {cand.lo_side}-side LO1={cand.lo1_freq_hz/1e6:.1f} MHz | "
-                                f"Worst Spur={cand.worst_inband_spur_dbc:.1f} dBc | Img Rej={cand.min_image_rejection_db:.1f} dB | "
-                                f"Half-IF={cand.min_half_if_rejection_db:.1f} dB | Spurs={cand.n_inband_spurs}"
-                            ).classes("text-xs text-slate-800")
+                    ordered_cands = sorted(
+                        cands,
+                        key=lambda c: (
+                            1 if (adc_bw_mhz is not None and (c.if1_center_hz / 1e6) > adc_bw_mhz) else 0,
+                        ),
+                    )
+                    for idx, cand in enumerate(ordered_cands[:8]):
+                        if1_mhz = cand.if1_center_hz / 1e6
+                        exceeds_bw = adc_bw_mhz is not None and if1_mhz > adc_bw_mhz
+                        nyq_zone = (
+                            int(if1_mhz // (adc_fs_mhz / 2.0)) + 1
+                            if (adc_fs_mhz is not None and adc_fs_mhz > 0.0)
+                            else None
+                        )
+                        row_cls = (
+                            "border-red-300 bg-red-50/70"
+                            if exceeds_bw
+                            else "border-slate-200 bg-slate-50"
+                        )
+                        with ui.row().classes(f"w-full items-center justify-between border {row_cls} rounded p-1.5 mb-1 flex-wrap gap-2"):
+                            with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                                ui.label(
+                                    f"#{idx+1}: IF1={if1_mhz:.1f} MHz | {cand.lo_side}-side LO1={cand.lo1_freq_hz/1e6:.1f} MHz | "
+                                    f"Worst Spur={cand.worst_inband_spur_dbc:.1f} dBc | Img Rej={cand.min_image_rejection_db:.1f} dB | "
+                                    f"Half-IF={cand.min_half_if_rejection_db:.1f} dB | Spurs={cand.n_inband_spurs}"
+                                ).classes("text-xs text-slate-800")
+                                if nyq_zone is not None:
+                                    ui.badge(
+                                        f"NZ{nyq_zone}",
+                                        color="positive" if nyq_zone == 1 else "amber-8",
+                                    ).props("outline dense")
+                                if exceeds_bw and adc_bw_mhz is not None:
+                                    ui.badge(
+                                        f"EXCEEDS ADC BW ({adc_bw_mhz:g} MHz)",
+                                        color="negative",
+                                    ).props("dense")
 
                             def _adopt(c_lo: float = cand.lo1_freq_hz, c_side: Literal["high", "low"] = cand.lo_side) -> None:
                                 session.adopt_if_plan_candidate(sl.slot_id, m1.id, lo_freq_hz=c_lo, lo_side=c_side)
                                 ctx.on_slot_mutated(sl.slot_id)
                                 ui.notify(f"Adopted LO1={c_lo/1e6:.1f} MHz ({c_side}-side) onto {m1.id}.", type="positive")
 
-                            ui.button("Adopt Plan", icon="check", on_click=_adopt).props("outline dense size=xs no-caps color=primary")
+                            ui.button("Adopt Plan", icon="check", on_click=_adopt).props(
+                                f"outline dense size=xs no-caps color={'negative' if exceeds_bw else 'primary'}"
+                            )
 
         # 5. AGCState Effects Summary
         if sl.doc.agc_states:

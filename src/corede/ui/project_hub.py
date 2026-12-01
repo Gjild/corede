@@ -53,10 +53,10 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         icon="add_circle",
                         on_click=ctx.on_open_new_design,
                     ).props("outline color=sky-3 no-caps")
-                    ui.button("Try a modeled system", icon="science", on_click=ctx.on_open_modeled_suite).props("outline no-caps")
+                    ui.button("Try a modeled system", icon="science", on_click=ctx.on_open_modeled_suite).props("outline color=amber-3 no-caps")
                     ui.link("Workflow guide ↗", "guide/", new_tab=True).classes(
-                        "self-center px-3 py-2 text-sm font-semibold text-sky-200"
-                    )
+                        "self-center px-3 py-2 text-sm font-semibold text-sky-200 underline-offset-4 hover:underline"
+                    ).style("color: #bae6fd")
 
             with ui.row().classes("w-full gap-3 flex-wrap items-stretch"):
                 # Workspace Files Card

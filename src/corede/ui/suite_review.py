@@ -11,7 +11,12 @@ from typing import Any, Literal
 from nicegui import run, ui
 
 from corede.engine.suite_eval import SuiteEvaluationRecord
-from corede.render import plot_empty_state, plot_suite_chassis_power, plot_suite_sampled_metric
+from corede.render import (
+    plot_empty_state,
+    plot_suite_chassis_power,
+    plot_suite_comparison_metric,
+    plot_suite_sampled_metric,
+)
 from corede.render.suite_presentation import (
     evidence_origin_label, finding_value_label, frequency_mhz, governing_open_count, nominal_power_subtotal_label,
     render_frozen_brief, route_span_label, suite_path_label, suite_seam_label, suite_status_label, window_coverage_by_path,
@@ -35,12 +40,30 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         "replay_error": None,
         "res_service_id": None,
         "res_metric": None,
+        "cmp_plot_service": None,
+        "cmp_plot_metric": None,
+        "cmp_plot_temp": "all",
     }
     decision_drafts: dict[str, dict[str, str]] = {}
 
+    def _download_json(contents: str, filename: str) -> None:
+        ui.download(contents.encode("utf-8"), filename=filename, media_type="application/json; charset=utf-8")
+
+    def _download_html(contents: str, filename: str) -> None:
+        ui.download(contents.encode("utf-8"), filename=filename, media_type="text/html; charset=utf-8")
+
+    def _save_export_to_workspace(contents: str, filename: str) -> None:
+        if ctx.workspace_io is None:
+            return
+        try:
+            ctx.workspace_io.atomic_write_text(filename, contents)
+            ui.notify(f"Saved '{filename}' to workspace.", type="positive")
+        except Exception as exc:
+            ui.notify(f"Workspace save failed: {exc}", type="negative")
+
     def _download_comparison(entry_id: str) -> None:
         contents, filename = session.build_suite_comparison_json(entry_id)
-        ui.download(contents.encode("utf-8"), filename=filename)
+        _download_json(contents, filename)
 
     def _run_status(record: SuiteEvaluationRecord) -> None:
         color = {"PASS": "positive", "FAIL": "negative", "INVALID": "negative"}.get(record.overall_status.value, "warning")
@@ -160,17 +183,22 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     ui.button(
                                         "Export Stale Run JSON" if exp_ctx.is_stale else "Export Reviewed Run JSON (.suite-result.json)",
                                         icon="download",
-                                        on_click=lambda: (
-                                            lambda txt, fn: ui.download(txt.encode("utf-8"), filename=fn)
-                                        )(*session.build_suite_result_json(s_slot.slot_id)),
+                                        on_click=lambda: _download_json(*session.build_suite_result_json(s_slot.slot_id)),
                                     ).props("outline dense no-caps color=primary")
                                     ui.button(
                                         "Export Stale Run HTML" if exp_ctx.is_stale else "Export Offline Review HTML",
                                         icon="description",
-                                        on_click=lambda: (
-                                            lambda h, fn: ui.download(h.encode("utf-8"), filename=fn)
-                                        )(*session.build_suite_report_html(s_slot.slot_id)),
+                                        on_click=lambda: _download_html(*session.build_suite_report_html(s_slot.slot_id)),
                                     ).props("unelevated dense no-caps color=deep-purple")
+                                    if ctx.workspace_io is not None:
+                                        ui.button(
+                                            "Save Run & HTML to Workspace",
+                                            icon="save",
+                                            on_click=lambda: (
+                                                _save_export_to_workspace(*session.build_suite_result_json(s_slot.slot_id)),
+                                                _save_export_to_workspace(*session.build_suite_report_html(s_slot.slot_id)),
+                                            ),
+                                        ).props("outline dense no-caps color=teal")
 
                         _current_run()
                         refresh_run = _current_run.refresh
@@ -313,9 +341,9 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     ui.button(
                                         "Export Strict Replay (.suite-replay.json)",
                                         icon="replay",
-                                        on_click=lambda eid=cmp_entry.entry_id: (
-                                            lambda txt, fn: ui.download(txt.encode("utf-8"), filename=fn)
-                                        )(*session.build_suite_replay_bundle_json(eid)),
+                                        on_click=lambda eid=cmp_entry.entry_id: _download_json(
+                                            *session.build_suite_replay_bundle_json(eid)
+                                        ),
                                     ).props("outline dense size=sm no-caps color=indigo")
                                 ui.button(
                                     "Export B Offline HTML (with Decision)",
@@ -324,12 +352,30 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         "frozen_brief_id": cmp_rec.frozen_brief_id,
                                         "run_id_a": cmp_rec.run_id_a,
                                         "run_id_b": cmp_rec.run_id_b,
-                                    }: (lambda h, fn: ui.download(h.encode("utf-8"), filename=fn))(
+                                    }: _download_html(
                                         *session.build_suite_report_html_from_record(
                                             rec_b, decision_note=dn, comparison_summary=cs
                                         )
                                     ),
                                 ).props("unelevated dense size=sm no-caps color=deep-purple")
+                                if ctx.workspace_io is not None:
+                                    ui.button(
+                                        "Save Trade Artifacts to Workspace",
+                                        icon="save",
+                                        on_click=lambda eid=cmp_entry.entry_id, rec_b=cmp_rec.record_b, dn=cmp_rec.decision_note, cs={
+                                            "frozen_brief_id": cmp_rec.frozen_brief_id,
+                                            "run_id_a": cmp_rec.run_id_a,
+                                            "run_id_b": cmp_rec.run_id_b,
+                                        }, has_rep=(cmp_entry.snapshot_a is not None and cmp_entry.snapshot_b is not None): (
+                                            _save_export_to_workspace(*session.build_suite_comparison_json(eid)),
+                                            _save_export_to_workspace(*session.build_suite_replay_bundle_json(eid)) if has_rep else None,
+                                            _save_export_to_workspace(
+                                                *session.build_suite_report_html_from_record(
+                                                    rec_b, decision_note=dn, comparison_summary=cs
+                                                )
+                                            ),
+                                        ),
+                                    ).props("outline dense size=sm no-caps color=teal")
 
                         ui.label(f"Frozen Brief: {cmp_rec.frozen_brief_id[:12]} (from {cmp_rec.brief_from.upper()})").classes("text-xs font-mono text-slate-700 mb-2")
                         for side, record in (("A", cmp_rec.record_a), ("B", cmp_rec.record_b)):
@@ -468,11 +514,93 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 if subtotal := nominal_power_subtotal_label(scope, record.instance_labels):
                                     ui.label(f"{side} · {scope.case_id} / {scope.condition_id} · {subtotal}").classes("text-xs text-amber-900")
 
-                        # Sampled Comparison Table
+                        # Overlaid A vs B Sampled Metric Plot + Sampled Comparison Table
                         if cmp_rec.sampled_comparisons:
+                            traced_svcs = {
+                                t.service_id: next((s.label for s in cmp_rec.frozen_brief.services if s.service_id == t.service_id), t.service_id)
+                                for t in (*cmp_rec.record_a.sample_traces, *cmp_rec.record_b.sample_traces)
+                            }
+                            if traced_svcs:
+                                if local_state["cmp_plot_service"] not in traced_svcs:
+                                    local_state["cmp_plot_service"] = next(iter(traced_svcs))
+                                sel_c_svc = local_state["cmp_plot_service"]
+                                cmp_metrics = sorted({
+                                    t.metric
+                                    for t in (*cmp_rec.record_a.sample_traces, *cmp_rec.record_b.sample_traces)
+                                    if t.service_id == sel_c_svc
+                                })
+                                if cmp_metrics:
+                                    if local_state["cmp_plot_metric"] not in cmp_metrics:
+                                        local_state["cmp_plot_metric"] = cmp_metrics[0]
+                                    sel_c_m = local_state["cmp_plot_metric"]
+                                    cmp_temps = sorted({
+                                        t.temp_c
+                                        for t in (*cmp_rec.record_a.sample_traces, *cmp_rec.record_b.sample_traces)
+                                        if t.service_id == sel_c_svc and t.metric == sel_c_m
+                                    })
+                                    c_temp_opts = {"all": "All Corners", **{str(t): f"{t:+g} °C" for t in cmp_temps}}
+                                    if local_state["cmp_plot_temp"] not in c_temp_opts:
+                                        local_state["cmp_plot_temp"] = "all"
+                                    with ui.card().classes("w-full p-2.5 mb-2 border border-slate-200 bg-white"):
+                                        with ui.row().classes("w-full items-center gap-2 flex-wrap mb-1"):
+                                            ui.label("A vs B Overlaid Trace").classes("text-xs font-bold text-slate-800")
+                                            ui.select(
+                                                options=traced_svcs,
+                                                value=sel_c_svc,
+                                                label="Service",
+                                                on_change=lambda e: (
+                                                    local_state.__setitem__("cmp_plot_service", str(e.value)),
+                                                    local_state.__setitem__("cmp_plot_temp", "all"),
+                                                    _refresh_panel(),
+                                                ),
+                                            ).props("outlined dense").classes("w-48")
+                                            ui.select(
+                                                options=cmp_metrics,
+                                                value=sel_c_m,
+                                                label="Metric",
+                                                on_change=lambda e: (
+                                                    local_state.__setitem__("cmp_plot_metric", str(e.value)),
+                                                    local_state.__setitem__("cmp_plot_temp", "all"),
+                                                    _refresh_panel(),
+                                                ),
+                                            ).props("outlined dense").classes("w-28")
+                                            ui.select(
+                                                options=c_temp_opts,
+                                                value=local_state["cmp_plot_temp"],
+                                                label="Corner",
+                                                on_change=lambda e: (
+                                                    local_state.__setitem__("cmp_plot_temp", str(e.value)),
+                                                    _refresh_panel(),
+                                                ),
+                                            ).props("outlined dense").classes("w-32")
+                                        t_cmp_val = None if local_state["cmp_plot_temp"] == "all" else float(local_state["cmp_plot_temp"])
+                                        cmp_fig = plot_suite_comparison_metric(
+                                            cmp_rec.record_a,
+                                            cmp_rec.record_b,
+                                            sel_c_svc,
+                                            sel_c_m,  # type: ignore[arg-type]
+                                            temp_c=t_cmp_val,
+                                            label_a=cmp_rec.suite_a_name,
+                                            label_b=cmp_rec.suite_b_name,
+                                        )
+                                        ui.plotly(cmp_fig).classes("w-full h-80")
+
                             ui.label("Sampled Comparison (Independent Extrema & Paired B − A Deltas)").classes(
                                 "text-xs font-bold text-slate-800 mt-1 mb-1"
                             )
+                            _QUAL_LABELS = {
+                                "assumption_qualified": "admitted estimate",
+                                "supported": "supported",
+                                "incomplete": "partial",
+                                "invalid": "invalid",
+                                "provisional": "provisional",
+                            }
+
+                            def _fmt_signed(v: float, fmt: str = "+.4g") -> str:
+                                if abs(v) < 1e-12:
+                                    return "0"
+                                return format(v, fmt)
+
                             sp_cols = [
                                 {"name": "req", "label": "Requirement / Metric", "field": "req", "align": "left"},
                                 {"name": "ext_a", "label": "Extremum A", "field": "ext_a", "align": "right"},
@@ -491,23 +619,27 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     low = min(p.delta_b_minus_a for p in paired)
                                     high = max(p.delta_b_minus_a for p in paired)
                                     largest = max(paired, key=lambda p: abs(p.delta_b_minus_a))
-                                    paired_range = f"{low:+.4g} to {high:+.4g}"
+                                    paired_range = f"{_fmt_signed(low)} to {_fmt_signed(high)}"
                                     if largest.delta_b_minus_a:
                                         paired_range += f" · max |Δ| at {frequency_mhz(largest.freq_hz)} MHz, {largest.temp_c:+g} °C"
+                                qa_lbl = _QUAL_LABELS.get(sc.qual_a, sc.qual_a)
+                                qb_lbl = _QUAL_LABELS.get(sc.qual_b, sc.qual_b)
+                                ta_str = f", {sc.limiting_temp_a_c:+g} °C" if getattr(sc, "limiting_temp_a_c", None) is not None else ""
+                                tb_str = f", {sc.limiting_temp_b_c:+g} °C" if getattr(sc, "limiting_temp_b_c", None) is not None else ""
                                 sp_rows.append({
                                     "req_id": sc.requirement_id,
                                     "req": f"{requirement_labels.get(sc.requirement_id, sc.requirement_id)} ({sc.metric}, {sc.unit})",
                                     "ext_a": (
-                                        f"{sc.extremum_a:.5g} @ {frequency_mhz(sc.limiting_freq_a_hz)} MHz ({sc.qual_a})"
+                                        f"{sc.extremum_a:.5g} @ {frequency_mhz(sc.limiting_freq_a_hz)} MHz{ta_str} ({qa_lbl})"
                                         if sc.extremum_a is not None and sc.limiting_freq_a_hz is not None
                                         else suite_status_label(sc.status_a)
                                     ),
                                     "ext_b": (
-                                        f"{sc.extremum_b:.5g} @ {frequency_mhz(sc.limiting_freq_b_hz)} MHz ({sc.qual_b})"
+                                        f"{sc.extremum_b:.5g} @ {frequency_mhz(sc.limiting_freq_b_hz)} MHz{tb_str} ({qb_lbl})"
                                         if sc.extremum_b is not None and sc.limiting_freq_b_hz is not None
                                         else suite_status_label(sc.status_b)
                                     ),
-                                    "delta": f"{sc.extremum_delta_b_minus_a:+.3g}" if sc.extremum_delta_b_minus_a is not None else "n/a",
+                                    "delta": _fmt_signed(sc.extremum_delta_b_minus_a, "+.3g") if sc.extremum_delta_b_minus_a is not None else "n/a",
                                     "paired_range": paired_range,
                                     "paired": f"{sum(1 for p in sc.paired_points if p.available)}/{len(sc.paired_points)} (extra={len(sc.extra_cross_evaluated_coords_hz)})",
                                     "missing": "; ".join(sc.missing_pair_reasons[:2]) or "none",
@@ -551,7 +683,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         "Decisive Requirement (optional)",
                                         value=draft["requirement"],
                                         on_change=lambda e: draft.__setitem__("requirement", str(e.value or "")),
-                                    ).props("outlined dense").classes("w-56")
+                                    ).props("outlined dense").classes("min-w-[230px] flex-1")
                                     ui.input(
                                         "Coverage Limitations (comma-separated)",
                                         value=draft["limitations"],
@@ -623,9 +755,9 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ui.button(
                                 "Regenerate Offline HTML",
                                 icon="description",
-                                on_click=lambda rec_obj=r_rec: (
-                                    lambda h, fn: ui.download(h.encode("utf-8"), filename=fn)
-                                )(*session.build_suite_report_html_from_record(rec_obj)),
+                                on_click=lambda rec_obj=r_rec: _download_html(
+                                    *session.build_suite_report_html_from_record(rec_obj)
+                                ),
                             ).props('unelevated dense size=sm no-caps color=deep-purple data-suite-anchor="suite-review-result"')
 
                         if r_rec.export_context is not None and r_rec.export_context.is_stale:

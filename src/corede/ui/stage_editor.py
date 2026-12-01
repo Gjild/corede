@@ -18,6 +18,7 @@ from corede.engine import (
     DesignRequirements,
     EvaluationScenario,
     EvidenceOrigin,
+    Filter,
     Mixer,
     ParameterProvenance,
     RequirementSpec,
@@ -847,9 +848,13 @@ def render_stage_evidence_panel(
                     ),
                 ).props("outline dense size=sm no-caps color=teal")
             elif stage.is_passive:
-                ui.label("Passive filter NF follows modeled loss & physical temperature.").classes(
-                    "text-[10px] text-slate-500"
-                )
+                if isinstance(stage, Filter):
+                    passive_msg = "Passive filter NF follows modeled loss & physical temperature."
+                elif isinstance(stage, Mixer):
+                    passive_msg = "Passive mixer NF follows modeled conversion loss & intrinsic noise model."
+                else:
+                    passive_msg = "Passive stage NF follows modeled loss & physical temperature."
+                ui.label(passive_msg).classes("text-[10px] text-slate-500")
             if getattr(stage, "s2p_path", None) is not None:
                 has_embedded = any(
                     b.stage_id == stage.id and b.field_name == "s2p_path" and b.artifact_id in slot.doc.artifacts

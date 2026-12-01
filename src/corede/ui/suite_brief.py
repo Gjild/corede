@@ -734,11 +734,23 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.button("Add Requirement", icon="add", on_click=lambda: _open_req_dialog(None)).props("outline dense size=sm no-caps color=primary")
 
             for req in brief.requirements:
+                limit_str = ""
+                if getattr(req, "method", None) == "sampled_target":
+                    op = "<=" if req.metric == "MDS" else ">="
+                    unit = "dBm" if req.metric == "MDS" else "dB"
+                    limit_str = f" · {req.metric} {op} {req.limit:g} {unit}"
+                elif getattr(req, "method", None) == "static_handoff":
+                    if req.check_kind == "metric_step" and req.max_abs_step is not None:
+                        limit_str = f" · |Δ{req.metric}| <= {req.max_abs_step:g} dB"
+                    elif req.check_kind == "window":
+                        limit_str = " · full window on both paths"
+                elif getattr(req, "method", None) == "chassis_power":
+                    limit_str = f" · <= {req.max_power_w:g} W"
                 with ui.row().props(f"data-suite-anchor={route_control_anchor('requirement', req.requirement_id)}").classes(
                     "w-full items-center justify-between border-b border-slate-100 py-1"
                 ):
                     ui.label(
-                        f"{req.requirement_id}: {req.label} [{req.method}, {req.role}]"
+                        f"{req.requirement_id}: {req.label}{limit_str} [{req.method}, {req.role}]"
                         + (f" · src={req.source_ref}" if req.source_ref else "")
                     ).classes("text-xs text-slate-800")
                     with ui.row().classes("gap-1"):

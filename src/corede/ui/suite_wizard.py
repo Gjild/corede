@@ -33,6 +33,7 @@ from corede.engine import (
     OperatingCase,
     OperatingCondition,
     OperatingConfiguration,
+    ParameterProvenance,
     PhysicalRFPlane,
     ReceiverDefinition,
     ReceiverInstance,
@@ -644,7 +645,7 @@ def open_new_suite_wizard(
                     with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
                         ui.input("Case Label", value=state["case_label"], on_change=lambda e: state.__setitem__("case_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                         ui.select({"separate_dwells": "Separate Dwells", "simultaneous_independent": "Simultaneous Independent"}, value=state["acq_mode"], label="Acquisition Mode", on_change=lambda e: (state.__setitem__("acq_mode", str(e.value)), _wizard_body.refresh())).props("outlined dense").classes("w-52")
-                        ui.input("Corners (°C)", value=state["corners_txt"], on_change=lambda e: state.__setitem__("corners_txt", str(e.value or ""))).props("outlined dense").classes("w-36")
+                        ui.input("Corners (°C)", value=state["corners_txt"], placeholder="e.g. -20, 25, 65", on_change=lambda e: state.__setitem__("corners_txt", str(e.value or ""))).props("outlined dense").classes("w-40")
                     with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
                         ui.input("Service Label", value=state["svc_label"], on_change=lambda e: state.__setitem__("svc_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                         ui.number("f_min (MHz)", value=state["f_min_mhz"], min=0.001, step=100.0, on_change=lambda e: state.__setitem__("f_min_mhz", e.value)).props("outlined dense").classes("w-32")
@@ -662,13 +663,20 @@ def open_new_suite_wizard(
                     with ui.column().classes("w-full gap-2").bind_visibility_from(width_control, "value", lambda value: value is not None and value > 0):
                         with ui.row().classes("w-full gap-2 flex-wrap"):
                             ui.number("Window edge guard (MHz per side)", value=state["window_guard_mhz"], min=0, on_change=lambda e: state.__setitem__("window_guard_mhz", e.value)).props("outlined dense").classes("w-56")
-                            ui.input("Window acceptance criterion", value=state["window_criterion"], on_change=lambda e: state.__setitem__("window_criterion", e.value or "")).props("outlined dense").classes("flex-1 min-w-56")
+                            ui.input(
+                                "Window acceptance criterion *",
+                                value=state["window_criterion"],
+                                placeholder="e.g. <= 2 dB gain flatness, no clipping or aliasing",
+                                on_change=lambda e: state.__setitem__("window_criterion", e.value or ""),
+                            ).props("outlined dense").classes("flex-1 min-w-56")
                         ui.checkbox("Window evidence must be measured", value=state["window_measured"], on_change=lambda e: state.__setitem__("window_measured", e.value))
                     with ui.row().classes("w-full gap-3 items-center flex-wrap"):
-                        ui.checkbox("Sampled MDS", value=state["enable_mds"], on_change=lambda e: state.__setitem__("enable_mds", bool(e.value))).classes("text-xs")
-                        ui.number("MDS Max (dBm)", value=state["mds_limit_dbm"], step=1.0, on_change=lambda e: state.__setitem__("mds_limit_dbm", e.value)).props("outlined dense").classes("w-32")
-                        ui.checkbox("Sampled SFDR3", value=state["enable_sfdr3"], on_change=lambda e: state.__setitem__("enable_sfdr3", bool(e.value))).classes("text-xs")
-                        ui.number("SFDR3 Min (dB)", value=state["sfdr3_limit_db"], step=1.0, on_change=lambda e: state.__setitem__("sfdr3_limit_db", e.value)).props("outlined dense").classes("w-32")
+                        mds_chk = ui.checkbox("Sampled MDS", value=state["enable_mds"], on_change=lambda e: state.__setitem__("enable_mds", bool(e.value))).classes("text-xs")
+                        mds_in = ui.number("MDS Max (dBm)", value=state["mds_limit_dbm"], step=1.0, on_change=lambda e: state.__setitem__("mds_limit_dbm", e.value)).props("outlined dense").classes("w-32")
+                        mds_in.bind_enabled_from(mds_chk, "value")
+                        sfdr_chk = ui.checkbox("Sampled SFDR3", value=state["enable_sfdr3"], on_change=lambda e: state.__setitem__("enable_sfdr3", bool(e.value))).classes("text-xs")
+                        sfdr_in = ui.number("SFDR3 Min (dB)", value=state["sfdr3_limit_db"], step=1.0, on_change=lambda e: state.__setitem__("sfdr3_limit_db", e.value)).props("outlined dense").classes("w-32")
+                        sfdr_in.bind_enabled_from(sfdr_chk, "value")
                     ui.checkbox("Track Open External Phase Continuity Obligation", value=state["add_ext_obligation"], on_change=lambda e: state.__setitem__("add_ext_obligation", bool(e.value))).classes("text-xs mt-1")
                     if state["acq_mode"] == "simultaneous_independent":
                         ui.label("Secondary service uses the same initial acquisition settings and limits. Refine it in Brief after setup.").classes("text-xs text-slate-700")
@@ -676,7 +684,11 @@ def open_new_suite_wizard(
                             ui.input("Secondary Service Label", value=state["second_label"], on_change=lambda e: state.__setitem__("second_label", e.value or "")).props("outlined dense").classes("flex-1 min-w-44")
                             for key, label in (("second_min_mhz", "Secondary min (MHz)"), ("second_max_mhz", "Secondary max (MHz)")):
                                 ui.number(label, value=state[key], min=0.001, on_change=lambda e, k=key: state.__setitem__(k, e.value)).props("outlined dense").classes("w-44")
-                    with ui.expansion("Dwell and source assumptions").classes("w-full"):
+                    with ui.expansion(
+                        "Dwell and source assumptions",
+                        value=bool(state.get("assumptions_open", False)),
+                        on_value_change=lambda e: state.__setitem__("assumptions_open", bool(e.value)),
+                    ).classes("w-full"):
                         ui.number("Dwell temperature (°C)", value=state["dwell_temp"], on_change=lambda e: state.__setitem__("dwell_temp", e.value)).props("outlined dense").classes("min-w-36")
                         with ui.row().classes("w-full flex-wrap gap-2"):
                             ui.select({"member_antenna": "Member antenna", "nominal_50ohm": "Nominal 50 Ω", "unset": "Unresolved"}, value=state["source_mode"], label="Input source", on_change=lambda e: state.__setitem__("source_mode", e.value)).props("outlined dense").classes("min-w-36 flex-1")
@@ -684,11 +696,18 @@ def open_new_suite_wizard(
 
 
                 elif step == 3:
-                    ui.label("Add Embedded Receivers (from Workspace, Upload, Open Slot, Preset, or Starter)").classes("text-xs font-bold text-slate-800 mb-1")
+                    design_files = [f for f in workspace_io.list_workspace_files() if f.kind == "design"] if workspace_io is not None else []
+                    standalone_open = [sl for sl in session.slots.values() if not sl.parent_suite_slot_id]
+                    src_bits = [
+                        *(["Workspace"] if design_files else []),
+                        *(["Open Design"] if standalone_open else []),
+                        "Preset",
+                        "Estimated Starter",
+                        "Upload",
+                    ]
+                    ui.label(f"Add Embedded Receivers ({', '.join(src_bits)})").classes("text-xs font-bold text-slate-800 mb-1")
                     with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
-                        if workspace_io is not None:
-                            design_files = [f for f in workspace_io.list_workspace_files() if f.kind == "design"]
-                            if design_files:
+                        if workspace_io is not None and design_files:
                                 sel_ws = {"path": design_files[0].rel_path}
                                 ui.select(
                                     options={f.rel_path: f.rel_path for f in design_files},
@@ -745,7 +764,7 @@ def open_new_suite_wizard(
                             value=sel_pre["name"],
                             label="Preset",
                             on_change=lambda e: sel_pre.__setitem__("name", str(e.value)),
-                        ).props("outlined dense").classes("w-44")
+                        ).props("outlined dense").classes("w-72")
 
                         def _add_preset() -> None:
                             try:
@@ -791,9 +810,32 @@ def open_new_suite_wizard(
                                 sugs = suggest_architectures(spec)
                                 if not sugs:
                                     raise ValueError("No starter architecture could be synthesized for the specified band.")
+                                starter_chain = sugs[0].chain
+                                # Populate realistic estimated scalar noise parameters on starter LNAs so
+                                # provisional curves evaluate immediately under source mismatch while keeping
+                                # governing status strictly Provisional · estimated.
+                                updated_stages = []
+                                for st in starter_chain.stages:
+                                    if isinstance(st, LNA) and st.f_min_db is None and st.nf_db is not None:
+                                        prov_map = dict(st.param_provenance)
+                                        prov_map["nf"] = ParameterProvenance(
+                                            source="estimated",
+                                            origin="suite_starter_estimate",
+                                            note="Estimated scalar noise parameters for initial sizing; replace with measured data.",
+                                        )
+                                        st = st.model_copy(
+                                            update={
+                                                "f_min_db": round(max(0.4, float(st.nf_db) - 0.15), 2),
+                                                "gamma_opt": complex(0.08, 0.04),
+                                                "rn_ohm": 10.0,
+                                                "param_provenance": prov_map,
+                                            }
+                                        )
+                                    updated_stages.append(st)
+                                starter_chain = starter_chain.model_copy(update={"stages": updated_stages})
                                 doc = DesignDocument(
                                     name=f"Starter ({sugs[0].architecture_kind})",
-                                    chain=sugs[0].chain,
+                                    chain=starter_chain,
                                     scenario=EvaluationScenario(
                                         f_min_hz=spec.f_min_hz,
                                         f_max_hz=spec.f_max_hz,
@@ -810,7 +852,9 @@ def open_new_suite_wizard(
                                 state["error"] = f"Starter generation failed: {exc}"
                                 _wizard_body.refresh()
 
-                        ui.button("Add Estimated Starter", icon="auto_fix_high", on_click=_add_starter).props("outline dense size=sm no-caps")
+                        ui.button("Add Estimated Starter", icon="auto_fix_high", on_click=_add_starter).props(
+                            "outline dense size=sm no-caps"
+                        ).tooltip("Synthesize an estimated starter receiver chain sized to Step 2's frequency band and specs.")
 
                     async def _on_upload_design(e: Any) -> None:
                         try:
@@ -839,7 +883,10 @@ def open_new_suite_wizard(
                             with ui.row().classes("w-full items-center justify-between border border-slate-200 rounded p-1.5 mb-1"):
                                 with ui.row().classes("items-center gap-1.5 flex-wrap"):
                                     ui.input("Receiver label", value=m.label, on_change=lambda e, member=m: setattr(member, "label", (e.value or "").strip() or member.design.name)).props("outlined dense").classes("min-w-60")
-                                    ui.label(m.instance_id).classes("text-xs")
+                                    ui.label(m.instance_id).classes("text-xs text-slate-600")
+                                    n_stg = len(m.design.chain.stages)
+                                    has_adc = "+ ADC" if m.design.chain.adc is not None else "analog"
+                                    ui.badge(f"{n_stg} stages {has_adc}", color="blue-grey").props("outline dense")
                                     if m.estimated_starter:
                                         ui.badge("Estimated starter", color="blue-grey").props("outline")
                                     if m.unresolved_assets:
@@ -911,7 +958,7 @@ def open_new_suite_wizard(
                         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
                             ui.checkbox("Declare static crossover", value=state["create_handoff"], on_change=lambda e: state.__setitem__("create_handoff", bool(e.value))).classes("text-xs")
                             ui.number("Seam (MHz)", value=state["seam_mhz"], min=0.001, step=50.0, on_change=_set_seam).props("outlined dense").classes("w-32")
-                            ui.select(
+                            seam_check_sel = ui.select(
                                 {"none": "Declaration only", "window": "Full window on both paths", "metric_step": "MDS step"},
                                 value=state["seam_check"], label="Governing seam check",
                                 on_change=lambda e: state.__setitem__("seam_check", e.value),
@@ -920,8 +967,9 @@ def open_new_suite_wizard(
                                 {"every_change": "At each physical crossover", "exact_center": "At this exact frequency"},
                                 value=state["seam_scope"], label="Apply handoff check",
                                 on_change=lambda e: state.__setitem__("seam_scope", e.value),
-                            ).props("outlined dense").classes("min-w-48 flex-1")
-                            ui.number("Max MDS step (dB)", value=state["seam_step_db"], min=0, on_change=lambda e: state.__setitem__("seam_step_db", e.value)).props("outlined dense").classes("w-36")
+                            ).props("outlined dense").classes("min-w-52 flex-1")
+                            step_in = ui.number("Max MDS step (dB)", value=state["seam_step_db"], min=0, on_change=lambda e: state.__setitem__("seam_step_db", e.value)).props("outlined dense").classes("w-36")
+                            step_in.bind_enabled_from(seam_check_sel, "value", lambda val: val == "metric_step")
                             ui.label("A declaration records the crossover. Add a governing check to require evidence at that point.").classes("text-xs text-slate-600")
 
                         @ui.refreshable

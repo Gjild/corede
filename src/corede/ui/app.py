@@ -11,6 +11,7 @@ Rules enforced (.agents/rules/ui-nicegui.md & docs/SPEC.md §10):
 from __future__ import annotations
 
 import json
+import secrets
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -34,7 +35,12 @@ from corede.ui.tabs_coherence import build_coherence_workspace
 from corede.ui.tabs_design import EDITABLE_STAGE_FIELDS, build_design_workspace
 from corede.ui.tabs_optimize import build_optimize_workspace
 from corede.ui.tabs_signoff import build_signoff_workspace
-from corede.ui.toolbar import WorkbenchUIContext, build_header_and_scenario_bar
+from corede.ui.toolbar import (
+    WorkbenchUIContext,
+    build_header_and_scenario_bar,
+    build_receiver_context_and_scenario_bar,
+    build_suite_context_selectors,
+)
 from corede.ui.wizard import open_new_design_wizard
 from corede.ui.workspace_io import WorkspaceDirManager, safe_filename
 
@@ -43,6 +49,9 @@ WORKBENCH_WORKSPACES: tuple[str, ...] = ("design", "optimize", "audits", "cohere
 _EDITABLE_STAGE_FIELDS = EDITABLE_STAGE_FIELDS
 _safe_filename = safe_filename
 _ACTIVE_WORKSPACE_DIR: Path | None = None
+_ENABLE_SESSION_RECOVERY: bool = False
+_LIVE_SESSIONS: dict[str, tuple[WorkbenchSession, dict[str, Any]]] = {}
+_MAX_LIVE_SESSIONS = 16
 _GUIDE_DIR = Path(__file__).with_name("guide")
 
 
@@ -194,9 +203,46 @@ def index() -> None:
     if _ACTIVE_WORKSPACE_DIR is not None:
         ws_io = WorkspaceDirManager(_ACTIVE_WORKSPACE_DIR)
 
-    session = WorkbenchSession()
+    session: WorkbenchSession | None = None
+    recovered_nav: dict[str, Any] = {}
+    if _ENABLE_SESSION_RECOVERY:
+        try:
+            browser_sid = str(app.storage.browser.get("corede_session_id") or "")
+            if not browser_sid:
+                browser_sid = secrets.token_hex(12)
+                app.storage.browser["corede_session_id"] = browser_sid
+            cached = _LIVE_SESSIONS.get(browser_sid)
+            if cached is not None:
+                session, recovered_nav = cached
+            else:
+                if len(_LIVE_SESSIONS) >= _MAX_LIVE_SESSIONS:
+                    oldest_key = next(iter(_LIVE_SESSIONS))
+                    _LIVE_SESSIONS.pop(oldest_key, None)
+                session = WorkbenchSession()
+                recovered_nav = {}
+                _LIVE_SESSIONS[browser_sid] = (session, recovered_nav)
+        except Exception:
+            session = None
+            recovered_nav = {}
+    if session is None:
+        session = WorkbenchSession()
     page_client = ui.context.client
-    ctx = WorkbenchUIContext(session=session, workspace_io=ws_io, ui_mode="hub", active_workspace="hub")
+    init_ui_mode = recovered_nav.get("ui_mode", "hub")
+    if init_ui_mode == "suite" and session.active_suite_slot is None:
+        init_ui_mode = "hub"
+    elif init_ui_mode == "standalone" and session.active_slot is None:
+        init_ui_mode = "hub"
+    init_suite_tab = recovered_nav.get("suite_tab", "evaluate")
+    init_receiver_tab = recovered_nav.get("receiver_tab", "design")
+    init_active_ws = recovered_nav.get("active_workspace", "hub") if init_ui_mode != "hub" else "hub"
+    ctx = WorkbenchUIContext(
+        session=session,
+        workspace_io=ws_io,
+        ui_mode=init_ui_mode,
+        suite_tab=init_suite_tab,
+        receiver_tab=init_receiver_tab,
+        active_workspace=init_active_ws,
+    )
     receiver_tabs: dict[str, str] = {}
     receiver_workspaces = {"design", "freq_plan", "optimize", "audits", "coherence", "signoff"}
     drawer_content_ref: dict[str, Any] = {}
@@ -222,14 +268,20 @@ def index() -> None:
         if slot is None:
             return
         ticket = session.begin_evaluation(slot_id)
-        doc_snap = slot.doc
+        eval_doc_snap, scen_ov_snap, forced_grid_snap, _ = session.build_suite_member_eval_inputs(slot_id)
         mode_snap = slot.eval_mode
 
         async def _worker() -> None:
             outcome = None
             err: str | None = None
             try:
-                outcome = await run.io_bound(evaluate_design_with_details, doc_snap, mode=mode_snap)
+                outcome = await run.io_bound(
+                    evaluate_design_with_details,
+                    eval_doc_snap,
+                    scenario_override=scen_ov_snap,
+                    forced_eval_grid_hz=forced_grid_snap,
+                    mode=mode_snap,
+                )
             except Exception as exc:
                 err = str(exc)
             if getattr(page_client, "is_deleted", False):
@@ -901,7 +953,7 @@ def index() -> None:
             return
         try:
             html_doc, fname = session.build_slot_report_html(sl.slot_id, ensure_signoff=True)
-            ui.download(html_doc.encode("utf-8"), filename=fname)
+            ui.download(html_doc.encode("utf-8"), filename=fname, media_type="text/html; charset=utf-8")
             ui.notify(f"Downloaded {fname}", type="positive")
         except Exception as exc:
             ui.notify(f"Report generation error: {exc}", type="negative", timeout=8000)
@@ -930,6 +982,7 @@ def index() -> None:
     ctx.on_select_stage = _select_stage
     ctx.on_download_report = _download_report
     ctx.on_schedule_suite_eval = _schedule_suite_eval
+    ctx.on_eval_member_slot = _schedule_slot_eval
     ctx.on_drill_into_suite_member = _drill_into_suite_member
     ctx.on_activate_suite_slot = _activate_suite_slot
 
@@ -984,14 +1037,18 @@ def index() -> None:
         # Mode 2: SystemSuite 5-Workspace Project Shell (Brief, System, Receivers, Evaluate, Review)
         suite_shell = ui.column().classes("w-full gap-1.5")
         with suite_shell:
-            with ui.tabs(value="evaluate").props(
-                "dense inline-label outside-arrows mobile-arrows align=left"
-            ).classes("corede-suite-nav w-full bg-white rounded shadow-sm") as suite_tabs:
-                st_brief = ui.tab("brief", label="Brief", icon="assignment")
-                st_system = ui.tab("system", label="System", icon="account_tree")
-                st_receivers = ui.tab("receivers", label="Receivers", icon="memory")
-                st_evaluate = ui.tab("evaluate", label="Evaluate", icon="assessment")
-                st_review = ui.tab("review", label="Review", icon="fact_check")
+            with ui.row().classes(
+                "w-full items-center justify-between gap-2 px-2 py-1 bg-white rounded shadow-sm flex-wrap"
+            ):
+                with ui.tabs(value="evaluate").props(
+                    "dense inline-label outside-arrows mobile-arrows align=left"
+                ).classes("corede-suite-nav bg-white") as suite_tabs:
+                    st_brief = ui.tab("brief", label="Brief", icon="assignment")
+                    st_system = ui.tab("system", label="System", icon="account_tree")
+                    st_receivers = ui.tab("receivers", label="Receivers", icon="memory")
+                    st_evaluate = ui.tab("evaluate", label="Evaluate", icon="assessment")
+                    st_review = ui.tab("review", label="Review", icon="fact_check")
+                build_suite_context_selectors(ctx)
 
             with ui.tab_panels(suite_tabs, value=st_evaluate).props("animated=false").classes("w-full bg-white rounded shadow-sm p-2.5"):
                 with ui.tab_panel(st_brief).classes("p-1"):
@@ -1035,15 +1092,16 @@ def index() -> None:
         # Mode 3: Receiver workbench shared by standalone and embedded designs
         receiver_workbench_panel = ui.column().classes("w-full gap-1.5")
         with receiver_workbench_panel:
+            build_receiver_context_and_scenario_bar(ctx)
             with ui.tabs(value="design").props(
                 "dense inline-label outside-arrows mobile-arrows align=left"
-            ).classes("w-full bg-white rounded shadow-sm") as ws_tabs:
-                tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart")
-                tab_freq_plan = ui.tab("freq_plan", label="Frequency Plan", icon="tune")
-                tab_optimize = ui.tab("optimize", label="Optimize & Compare", icon="compare_arrows")
-                tab_audits = ui.tab("audits", label="RF Integrity Audits", icon="shield")
-                tab_coherence = ui.tab("coherence", label="Coherence & Array", icon="radar")
-                tab_signoff = ui.tab("signoff", label="Sign-Off & Export", icon="verified")
+            ).classes("w-full bg-white rounded shadow-sm text-xs") as ws_tabs:
+                tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart").classes("px-1.5")
+                tab_freq_plan = ui.tab("freq_plan", label="Frequency Plan", icon="tune").classes("px-1.5")
+                tab_optimize = ui.tab("optimize", label="Optimize & Compare", icon="compare_arrows").classes("px-1.5")
+                tab_audits = ui.tab("audits", label="RF Integrity Audits", icon="shield").classes("px-1.5")
+                tab_coherence = ui.tab("coherence", label="Coherence & Array", icon="radar").classes("px-1.5")
+                tab_signoff = ui.tab("signoff", label="Sign-Off & Export", icon="verified").classes("px-1.5")
 
             with ui.tab_panels(ws_tabs, value=tab_design).classes("w-full bg-white rounded shadow-sm p-2.5"):
                 with ui.tab_panel(tab_design).classes("p-1"):
@@ -1064,6 +1122,10 @@ def index() -> None:
                     ctx.workspace_refreshers["signoff"] = build_signoff_workspace(ctx)
 
         def _sync_mode_visibility() -> None:
+            recovered_nav["ui_mode"] = ctx.ui_mode
+            recovered_nav["suite_tab"] = ctx.suite_tab
+            recovered_nav["receiver_tab"] = ctx.receiver_tab
+            recovered_nav["active_workspace"] = ctx.active_workspace
             hub_panel.set_visibility(ctx.ui_mode == "hub")
             suite_shell.set_visibility(ctx.ui_mode == "suite")
             receiver_workbench_panel.set_visibility(
@@ -1189,13 +1251,22 @@ def main(
     workspace_dir: Path | str | None = None,
 ) -> None:
     """Launch the NiceGUI RF-as-Code workbench server."""
-    global _ACTIVE_WORKSPACE_DIR
+    global _ACTIVE_WORKSPACE_DIR, _ENABLE_SESSION_RECOVERY
+    _ENABLE_SESSION_RECOVERY = True
     if workspace_dir is not None:
         mgr = WorkspaceDirManager(workspace_dir)
         _ACTIVE_WORKSPACE_DIR = mgr.root
     else:
         _ACTIVE_WORKSPACE_DIR = None
-    ui.run(host=host, port=port, title="corede RF Workbench", show=show, reload=False)
+    ui.run(
+        host=host,
+        port=port,
+        title="corede RF Workbench",
+        show=show,
+        reload=False,
+        reconnect_timeout=30.0,
+        storage_secret=secrets.token_urlsafe(32),
+    )
 
 
 if __name__ == "__main__":

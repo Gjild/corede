@@ -343,6 +343,7 @@ class OpenDesignSlot:
     parent_suite_slot_id: str | None = None
     parent_definition_id: str | None = None
     suite_drill_context: dict[str, Any] | None = None
+    use_suite_context: bool = True
 
     @property
     def is_evaluating(self) -> bool:
@@ -546,7 +547,182 @@ class WorkbenchSession:
         return self.slots.get(self.active_slot_id)
 
     def current_input_key(self, slot: OpenDesignSlot) -> str:
-        return f"{slot.doc.content_revision}|{slot.eval_mode}"
+        base = f"{slot.doc.content_revision}|{slot.eval_mode}"
+        if slot.parent_suite_slot_id and slot.use_suite_context:
+            s_slot = self.suite_slots.get(slot.parent_suite_slot_id)
+            if s_slot is not None:
+                t_f = (slot.suite_drill_context or {}).get("target_freq_hz")
+                return (
+                    f"{base}|suite:{s_slot.active_case_id}:{s_slot.active_service_id}:"
+                    f"{s_slot.active_run_token}:{t_f}"
+                )
+        return base
+
+    def build_suite_member_eval_inputs(
+        self,
+        slot_id: str,
+    ) -> tuple[DesignDocument, EvaluationScenario | None, np.ndarray | None, dict[str, Any] | None]:
+        """Return ``(eval_doc, scenario_override, forced_grid_hz, context_summary)`` for a slot.
+
+        When an embedded suite receiver is in ``Suite Context`` mode, constructs a
+        non-destructive evaluation overlay matching the active suite case & service
+        without mutating ``slot.doc`` or its saved standalone scenario.
+        """
+        slot = self.slots[slot_id]
+        if not slot.parent_suite_slot_id or not slot.use_suite_context:
+            return slot.doc, None, None, None
+        s_slot = self.suite_slots.get(slot.parent_suite_slot_id)
+        if s_slot is None:
+            return slot.doc, None, None, None
+        suite = s_slot.suite
+        brief = suite.brief
+        case = next((c for c in brief.cases if c.case_id == s_slot.active_case_id), None) or (
+            brief.cases[0] if brief.cases else None
+        )
+        svc = next(
+            (s for s in brief.services if s.service_id == s_slot.active_service_id), None
+        ) or next(
+            (s for s in brief.services if case is None or s.case_id == case.case_id), None
+        )
+        if case is None or svc is None:
+            return slot.doc, None, None, None
+
+        # Determine allocated RF span for this receiver definition on this service
+        inst_ids = {
+            inst.instance_id
+            for inst in suite.instances
+            if inst.definition_id == slot.parent_definition_id
+        }
+        span_lo: float | None = None
+        span_hi: float | None = None
+        if s_slot.last_record is not None:
+            rt = s_slot.last_record.routing_by_service.get(svc.service_id)
+            if rt is not None:
+                owned = [sp for sp in rt.selected_spans if sp.get("instance_id") in inst_ids]
+                if owned:
+                    span_lo = min(float(sp["f_lo_hz"]) for sp in owned)
+                    span_hi = max(float(sp["f_hi_hz"]) for sp in owned)
+        if span_lo is None or span_hi is None or span_hi <= span_lo:
+            allocs = [
+                al
+                for al in suite.allocations
+                if al.service_id == svc.service_id and al.instance_id in inst_ids
+            ]
+            if allocs:
+                span_lo = min(iv.f_min_hz for al in allocs for iv in al.eligible_intervals_hz)
+                span_hi = max(iv.f_max_hz for al in allocs for iv in al.eligible_intervals_hz)
+            else:
+                span_lo = min(iv.f_min_hz for iv in svc.required_intervals_hz)
+                span_hi = max(iv.f_max_hz for iv in svc.required_intervals_hz)
+
+        corners = tuple(float(t) for t in case.sampled_temp_corners_c) if case.sampled_temp_corners_c else (25.0,)
+        n_pts = max(11, int(slot.doc.scenario.n_points or 21))
+        eff_rbw = float(svc.rbw_hz) if svc.rbw_hz is not None else float(slot.doc.scenario.rbw_hz)
+        eff_rtbw = float(svc.rtbw_hz) if svc.rtbw_hz is not None else float(slot.doc.scenario.rtbw_hz)
+        eff_snr = float(svc.ref_snr_db) if svc.ref_snr_db is not None else float(slot.doc.scenario.snr_min_db)
+        eff_lin = svc.linearity_mode or slot.doc.scenario.linearity_mode or slot.doc.scenario.conservatism.linearity_mode
+        scen_upd: dict[str, Any] = {
+            "freqs_hz": None,
+            "f_min_hz": float(span_lo),
+            "f_max_hz": float(span_hi),
+            "n_points": n_pts,
+            "rbw_hz": eff_rbw,
+            "rtbw_hz": eff_rtbw,
+            "snr_min_db": eff_snr,
+            "temp_c": float(corners[0]),
+            "temp_corners_c": corners,
+            "linearity_mode": eff_lin,
+            "conservatism": slot.doc.scenario.conservatism.model_copy(
+                update={"linearity_mode": eff_lin}
+            ),
+        }
+        if svc.source_noise_basis.p_avail_s_dbm is not None:
+            scen_upd["p_avail_s_dbm"] = float(svc.source_noise_basis.p_avail_s_dbm)
+        scen_ov = slot.doc.scenario.model_copy(update=scen_upd)
+
+        # Include drilled target_freq_hz explicitly on the evaluated grid when present
+        forced_grid: np.ndarray | None = None
+        target_f = (slot.suite_drill_context or {}).get("target_freq_hz")
+        if target_f is not None:
+            tf = float(target_f)
+            base_grid = np.linspace(float(span_lo), float(span_hi), n_pts)
+            merged = np.unique(np.append(base_grid, tf))
+            forced_grid = merged
+
+        # Non-destructive nominal 50 Ohm / 290 K antenna overlay and service BW/SNR sync
+        eval_doc = slot.doc
+        chain_upd: dict[str, Any] = {
+            "rbw_hz": eff_rbw,
+            "rtbw_hz": eff_rtbw,
+            "snr_min_db": eff_snr,
+        }
+        sn = svc.source_noise_basis
+        if eval_doc.chain.antenna is not None and (
+            sn.source_mode == "nominal_50ohm" or sn.noise_mode == "nominal_290k"
+        ):
+            ant_upd: dict[str, Any] = {}
+            if sn.source_mode == "nominal_50ohm":
+                ant_upd["vswr"] = 1.0
+                ant_upd["s1p_path"] = None
+                ant_upd["s1p_inline"] = None
+            if sn.noise_mode == "nominal_290k":
+                ant_upd["t_ant_mode"] = "ieee_290k"
+            chain_upd["antenna"] = eval_doc.chain.antenna.model_copy(update=ant_upd)
+        eval_doc = eval_doc.model_copy(
+            update={"chain": eval_doc.chain.model_copy(update=chain_upd)}
+        )
+
+        summary = {
+            "case_label": case.label,
+            "service_label": svc.label,
+            "f_min_mhz": float(span_lo) / 1e6,
+            "f_max_mhz": float(span_hi) / 1e6,
+            "rbw_khz": eff_rbw / 1e3,
+            "rtbw_mhz": eff_rtbw / 1e6,
+            "snr_db": eff_snr,
+            "corners_c": corners,
+            "linearity_mode": eff_lin,
+            "source_mode": sn.source_mode,
+            "noise_mode": sn.noise_mode,
+        }
+        return eval_doc, scen_ov, forced_grid, summary
+
+    def set_member_context_mode(self, slot_id: str, use_suite_context: bool) -> OpenDesignSlot:
+        """Toggle an embedded receiver between Suite Context and Standalone Defaults."""
+        slot = self.slots[slot_id]
+        slot.use_suite_context = bool(use_suite_context)
+        self.mark_stale(slot_id)
+        return slot
+
+    def update_scenario_grid(
+        self,
+        slot_id: str,
+        *,
+        f_min_hz: float,
+        f_max_hz: float,
+        n_points: int,
+    ) -> OpenDesignSlot:
+        """Update the saved standalone evaluation frequency span and point count."""
+        lo = float(f_min_hz)
+        hi = float(f_max_hz)
+        pts = max(2, min(501, int(n_points)))
+        if lo <= 0.0 or hi <= lo:
+            raise ValueError("Frequency grid requires 0 < f_min < f_max.")
+        return self.update_doc(
+            slot_id,
+            lambda doc: doc.model_copy(
+                update={
+                    "scenario": doc.scenario.model_copy(
+                        update={
+                            "freqs_hz": None,
+                            "f_min_hz": lo,
+                            "f_max_hz": hi,
+                            "n_points": pts,
+                        }
+                    )
+                }
+            ),
+        )
 
     def duplicate_design_ids(self) -> set[str]:
         counts: dict[str, int] = {}
@@ -607,17 +783,19 @@ class WorkbenchSession:
 
         rec, casc, coh, adc_res, comp = outcome
         slot.last_record = rec
+        eval_doc, scen_ov, _, _ = self.build_suite_member_eval_inputs(ticket.slot_id)
+        eff_scen = scen_ov or slot.doc.scenario
         try:
             resolved_base = ArtifactMaterializer().resolve_chain_artifacts(
-                slot.doc.chain, slot.doc.artifacts, slot.doc.evidence_bindings
+                eval_doc.chain, eval_doc.artifacts, eval_doc.evidence_bindings
             )
         except Exception:
-            resolved_base = slot.doc.chain
+            resolved_base = eval_doc.chain
         slot.last_resolved_chain = resolved_base.model_copy(
             update={
-                "rbw_hz": float(slot.doc.scenario.rbw_hz),
-                "rtbw_hz": float(slot.doc.scenario.rtbw_hz),
-                "snr_min_db": float(slot.doc.scenario.snr_min_db),
+                "rbw_hz": float(eff_scen.rbw_hz),
+                "rtbw_hz": float(eff_scen.rtbw_hz),
+                "snr_min_db": float(eff_scen.snr_min_db),
             }
         )
         slot.last_cascade = casc
@@ -661,7 +839,13 @@ class WorkbenchSession:
         slot.incomplete_edit_errors = []
         ticket = self.begin_evaluation(slot_id)
         try:
-            outcome = evaluate_design_with_details(slot.doc, mode=slot.eval_mode)
+            eval_doc, scen_ov, forced_grid, _ = self.build_suite_member_eval_inputs(slot_id)
+            outcome = evaluate_design_with_details(
+                eval_doc,
+                scenario_override=scen_ov,
+                forced_eval_grid_hz=forced_grid,
+                mode=slot.eval_mode,
+            )
             return self.commit_evaluation(ticket, outcome)
         except Exception as exc:
             self.commit_evaluation(ticket, None, error=str(exc))
@@ -3089,6 +3273,10 @@ class WorkbenchSession:
         sl.suite = next_suite
         self.mark_suite_stale(slot_id)
         self._sync_drilled_member_from_suite(sl)
+        if sl.drilled_member_slot_id and sl.drilled_member_slot_id in self.slots:
+            m_slot = self.slots[sl.drilled_member_slot_id]
+            if m_slot.use_suite_context:
+                self.mark_stale(m_slot.slot_id)
         return sl
 
     def _sync_drilled_member_from_suite(self, sl: OpenSuiteSlot) -> None:
@@ -3458,7 +3646,7 @@ class WorkbenchSession:
                 def_obj.design,
                 saved_revision=def_obj.design.content_revision,
                 source_origin="file",
-                evaluate=evaluate,
+                evaluate=False,
             )
             m_slot.selected_stage_id = valid_stage
             m_slot.parent_suite_slot_id = suite_slot_id
@@ -3466,6 +3654,8 @@ class WorkbenchSession:
             m_slot.suite_drill_context = drill_ctx
             s_slot.drilled_member_slot_id = m_slot.slot_id
         s_slot.drilled_definition_id = definition_id
+        if evaluate:
+            self.evaluate_slot_sync(m_slot.slot_id)
         if evaluate or reuse_grid:
             self._slice_member_to_suite_coordinate(m_slot)
         return m_slot
@@ -3509,6 +3699,10 @@ class WorkbenchSession:
                 sl.active_case_id = service.case_id
                 sl.active_service_id = service_id
         self._sync_drilled_member_from_suite(sl)
+        if sl.drilled_member_slot_id and sl.drilled_member_slot_id in self.slots:
+            m_slot = self.slots[sl.drilled_member_slot_id]
+            if m_slot.use_suite_context:
+                self.mark_stale(m_slot.slot_id)
         return sl
 
     def import_design_into_suite_slot(

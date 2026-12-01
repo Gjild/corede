@@ -46,6 +46,9 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
     total_rows_h = sum(row_heights) if row_heights else 96
     height = 100 + total_rows_h + 44
 
+    status_txt = suite_status_label(record.overall_status)
+    badge_w = max(150, len(status_txt) * 7 + 28)
+    badge_x = width - 24 - badge_w
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
         f'style="width:100%;max-width:{width}px;height:auto;display:block;font-family:system-ui,sans-serif;background:#ffffff;">',
@@ -54,9 +57,9 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
         f'{html.escape(record.suite_name)} ({html.escape(record.suite_id)})</text>',
         f'<text x="28" y="54" fill="#cbd5e1" font-size="11">'
         f'Run ID: {html.escape(record.suite_run_id[:12])} | Checkpoint: {html.escape(record.authoring_checkpoint[:12])}</text>',
-        f'<rect x="{width - 180}" y="22" width="150" height="30" rx="6" fill="{fill_ov}" stroke="{stroke_ov}" stroke-width="1.5"/>',
-        f'<text x="{width - 105}" y="42" text-anchor="middle" fill="#0f172a" font-size="12" font-weight="700">'
-        f'{html.escape(suite_status_label(record.overall_status))}</text>',
+        f'<rect x="{badge_x}" y="22" width="{badge_w}" height="30" rx="6" fill="{fill_ov}" stroke="{stroke_ov}" stroke-width="1.5"/>',
+        f'<text x="{badge_x + badge_w / 2:.1f}" y="42" text-anchor="middle" fill="#0f172a" font-size="12" font-weight="700">'
+        f'{html.escape(status_txt)}</text>',
     ]
 
     cur_y = 82

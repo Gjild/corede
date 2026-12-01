@@ -68,7 +68,13 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
     """Build the Evaluate workspace with incremental refresh islands and return its refresh callable."""
     session = ctx.session
     ui_state_by_slot: dict[str, dict[str, Any]] = {}
-    plot_refs: dict[str, Any] = {"sampled": None, "power": None, "sampled_text": None, "power_text": None}
+    plot_refs: dict[str, Any] = {
+        "sampled": None,
+        "power": None,
+        "sampled_text": None,
+        "power_text": None,
+        "signature": None,
+    }
     shell_context: tuple[str, str | None, str | None] | None = None
     shell_pending = False
     refresh_results: Callable[[], None] | None = None
@@ -86,6 +92,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 "metric": None,
                 "temp_c": "all",
                 "include_unmapped": False,
+                "include_exploratory": False,
             }
             ui_state_by_slot[slot_id] = st
         return st
@@ -98,9 +105,12 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
         shell_context = (s_slot.slot_id, s_slot.active_case_id, s_slot.active_service_id) if s_slot else None
         ctx.suite_status_refreshers.clear()
         refresh_results = None
+        plot_refs["sampled"] = None
+        plot_refs["power"] = None
+        plot_refs["sampled_text"] = None
+        plot_refs["power_text"] = None
+        plot_refs["signature"] = None
         if s_slot is None:
-            plot_refs["sampled"] = None
-            plot_refs["power"] = None
             ui.label("No SystemSuite open. Use New SystemSuite, Open File, or Workspace Files.").classes(
                 "text-sm text-slate-500 p-4"
             )
@@ -148,8 +158,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 color=color_map.get(rec.overall_status.value, "warning"),
                             ).props("dense")
                             counts = {
+                                "invalid": sum(
+                                    1 for r in rec.governing_rows if r.status == ComplianceStatus.INVALID
+                                ),
                                 "fail": sum(
-                                    1 for r in rec.governing_rows if r.status in (ComplianceStatus.FAIL, ComplianceStatus.INVALID)
+                                    1 for r in rec.governing_rows if r.status == ComplianceStatus.FAIL
                                 ),
                                 "open": governing_open_count(rec),
                                 "prov": sum(
@@ -166,7 +179,15 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             }
                             if counts["open"]:
                                 ui.badge(f"Open obligations · {counts['open']}", color="warning").props("dense outline")
-                            ui.label(f"{counts['fail']} failed · {counts['prov']} provisional · {counts['pass']} passed").classes("text-xs text-slate-600")
+                            count_parts = []
+                            if counts["invalid"]:
+                                count_parts.append(f"{counts['invalid']} invalid")
+                            count_parts.extend([
+                                f"{counts['fail']} failed",
+                                f"{counts['prov']} provisional",
+                                f"{counts['pass']} passed",
+                            ])
+                            ui.label(" · ".join(count_parts)).classes("text-xs text-slate-600")
                             ui.label(f"Run: {rec.suite_run_id[:12]}").classes("text-xs font-mono text-slate-600")
 
                             j_lbl = "Export Stale Run JSON" if exp_ctx.is_stale else "Export Reviewed Run JSON"
@@ -176,16 +197,31 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 j_lbl,
                                 icon="download",
                                 on_click=lambda: (
-                                    lambda txt, fn: ui.download(txt.encode("utf-8"), filename=fn)
+                                    lambda txt, fn: ui.download(txt.encode("utf-8"), filename=fn, media_type="application/json; charset=utf-8")
                                 )(*session.build_suite_result_json(cur_slot.slot_id)),
                             ).props(f"outline dense size=sm no-caps color={exp_col}")
                             ui.button(
                                 h_lbl,
                                 icon="description",
                                 on_click=lambda: (
-                                    lambda h, fn: ui.download(h.encode("utf-8"), filename=fn)
+                                    lambda h, fn: ui.download(h.encode("utf-8"), filename=fn, media_type="text/html; charset=utf-8")
                                 )(*session.build_suite_report_html(cur_slot.slot_id)),
                             ).props(f"outline dense size=sm no-caps color={exp_col}")
+                            if ctx.workspace_io is not None:
+                                def _save_run_ws() -> None:
+                                    try:
+                                        j_txt, j_fn = session.build_suite_result_json(cur_slot.slot_id)
+                                        h_txt, h_fn = session.build_suite_report_html(cur_slot.slot_id)
+                                        ctx.workspace_io.atomic_write_text(j_fn, j_txt)
+                                        ctx.workspace_io.atomic_write_text(h_fn, h_txt)
+                                        ui.notify(f"Saved '{j_fn}' and '{h_fn}' to workspace.", type="positive")
+                                    except Exception as exc:
+                                        ui.notify(f"Workspace save failed: {exc}", type="negative")
+                                ui.button(
+                                    "Save Run to Workspace",
+                                    icon="save",
+                                    on_click=_save_run_ws,
+                                ).props("outline dense size=sm no-caps color=teal")
                         ui.button(
                             "Re-evaluate",
                             icon="refresh",
@@ -921,6 +957,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     cur_st["metric"],
                     temp_c=t_val,
                     include_unmapped_native=bool(cur_st["include_unmapped"]),
+                    include_exploratory=bool(cur_st.get("include_exploratory", False)),
                 )
                 plot_refs["sampled"].update_figure(fig)
             elif plot_refs["sampled"] is not None:
@@ -934,18 +971,36 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 if refresh := plot_refs[key]:
                     refresh()
 
+        def _plot_signature(cur_slot: Any) -> tuple[Any, ...] | None:
+            if cur_slot is None or cur_slot.last_record is None:
+                return None
+            rec = cur_slot.last_record
+            cur_st = _get_state(cur_slot.slot_id)
+            svc_ids = _sample_services(cur_slot)
+            sel_svc = cur_st["service_id"] if cur_st["service_id"] in svc_ids else (
+                cur_slot.active_service_id if cur_slot.active_service_id in svc_ids else next(iter(svc_ids), None)
+            )
+            metrics = tuple(sorted({t.metric for t in rec.sample_traces if sel_svc and t.service_id == sel_svc}))
+            sel_metric = cur_st["metric"] if cur_st["metric"] in metrics else (metrics[0] if metrics else None)
+            temps = tuple(sorted({
+                t.temp_c for t in rec.sample_traces if sel_svc and t.service_id == sel_svc and t.metric == sel_metric
+            }))
+            return (tuple(svc_ids.items()), metrics, temps, bool(rec.power_summaries))
+
         @ui.refreshable
         def suite_plot_controls_and_cards() -> None:
             cur_slot = session.active_suite_slot
+            plot_refs["sampled"] = None
+            plot_refs["power"] = None
+            plot_refs["sampled_text"] = None
+            plot_refs["power_text"] = None
+            plot_refs["signature"] = None
             if cur_slot is None or cur_slot.last_record is None:
                 return
             rec = cur_slot.last_record
             cur_st = _get_state(cur_slot.slot_id)
             svc_ids = _sample_services(cur_slot)
-            plot_refs["sampled"] = None
-            plot_refs["power"] = None
-            plot_refs["sampled_text"] = None
-            plot_refs["power_text"] = None
+            plot_refs["signature"] = _plot_signature(cur_slot)
             with ui.row().classes("w-full gap-2 flex-wrap"):
                 if svc_ids:
                     if cur_st["service_id"] not in svc_ids:
@@ -989,6 +1044,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 value=bool(cur_st["include_unmapped"]),
                                 on_change=lambda e: (cur_st.__setitem__("include_unmapped", bool(e.value)), _update_plots()),
                             ).classes("text-xs")
+                            ui.checkbox(
+                                "Show exploratory (excluded)",
+                                value=bool(cur_st.get("include_exploratory", False)),
+                                on_change=lambda e: (cur_st.__setitem__("include_exploratory", bool(e.value)), _update_plots()),
+                            ).classes("text-xs").tooltip("Overlay excluded/provisional samples as dashed curves (never affects governing verdicts).")
                         t_val = None if cur_st["temp_c"] == "all" else float(cur_st["temp_c"])
                         fig = plot_suite_sampled_metric(
                             rec,
@@ -996,6 +1056,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             cur_st["metric"],
                             temp_c=t_val,
                             include_unmapped_native=bool(cur_st["include_unmapped"]),
+                            include_exploratory=bool(cur_st.get("include_exploratory", False)),
                         )
                         plot_refs["sampled"] = ui.plotly(fig).classes("w-full h-80")
                         with ui.expansion("Sampled values and scope").classes("w-full") as sampled_details:
@@ -1134,9 +1195,29 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         f"• {cl.clause_id}: {cl.raw_text}" + (f" (src={cl.source_ref})" if cl.source_ref else "")
                     ).classes("text-[11px] text-amber-900 ml-2")
 
+        @ui.refreshable
+        def suite_advisories_panel() -> None:
+            cur_slot = session.active_suite_slot
+            if cur_slot is None or cur_slot.last_record is None:
+                return
+            rec = cur_slot.last_record
+            if not rec.warnings:
+                return
+            with ui.expansion(
+                f"Member & Evaluation Advisories ({len(rec.warnings)} — Non-Governing)",
+                icon="warning_amber",
+                value=len(rec.warnings) <= 4,
+            ).classes("w-full bg-amber-50/70 border border-amber-300 rounded"):
+                with ui.column().classes("w-full p-2 gap-1"):
+                    for warn_txt in rec.warnings[:25]:
+                        ui.label(f"• {warn_txt}").classes("text-xs text-amber-950")
+                    if len(rec.warnings) > 25:
+                        ui.label(f"… and {len(rec.warnings) - 25} more advisory warning(s).").classes("text-[11px] text-amber-900")
+
         suite_status_bar()
         suite_incomplete_brief_banner()
         suite_findings_panel()
+        suite_advisories_panel()
         suite_diagram_panel()
         suite_plot_controls_and_cards()
         suite_members_panel()
@@ -1160,8 +1241,15 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             suite_status_bar.refresh()
             suite_incomplete_brief_banner.refresh()
             suite_findings_panel.refresh()
+            suite_advisories_panel.refresh()
             suite_diagram_panel.refresh()
-            if plot_refs["sampled"] is not None or plot_refs["power"] is not None:
+            cur_slot = session.active_suite_slot
+            cur_sig = _plot_signature(cur_slot)
+            if (
+                (plot_refs["sampled"] is not None or plot_refs["power"] is not None)
+                and cur_sig is not None
+                and cur_sig == plot_refs["signature"]
+            ):
                 _update_plots()
             else:
                 suite_plot_controls_and_cards.refresh()

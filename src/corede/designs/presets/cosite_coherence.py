@@ -324,7 +324,7 @@ def single_superhet_with_lo_chain() -> object:
         vco_pn_1mhz_dbc_hz=-128.0,
     )
     new_stages = [
-        st.model_copy(update={"lo_source": lo1}) if st.id == "mix1" else st
+        st.model_copy(update={"lo_source": lo1, "lo_mode": "fixed_lo", "lo_freq_hz": 3.1e9}) if st.id == "mix1" else st
         for st in ch.stages
     ]
     return ch.model_copy(update={"stages": new_stages})

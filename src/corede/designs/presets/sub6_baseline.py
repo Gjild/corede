@@ -158,7 +158,7 @@ def direct_rf_masthead_chain() -> Chain:
 
 
 def single_superhet_chain() -> Chain:
-    """Sub-6 GHz Single-Superheterodyne chain with high-side LO (3.1 GHz)."""
+    """Sub-6 GHz Single-Superheterodyne chain with high-side tuned LO (150 MHz IF)."""
     ant = Antenna(
         id="ant1",
         name="Mast Discone",
@@ -210,7 +210,9 @@ def single_superhet_chain() -> Chain:
         GenericMixer(
             "mix1",
             name="RF->IF Mixer",
-            lo_freq_hz=3.1e9,
+            lo_freq_hz=1.9e9,
+            lo_mode="tuned_if",
+            if_freq_hz=150e6,
             lo_side="high",
             conversion_gain_db=-7.0,
             nf_db=7.5,
@@ -223,8 +225,8 @@ def single_superhet_chain() -> Chain:
         ButterworthFilter(
             "if_bpf",
             name="IF Filter",
-            f_low_hz=200e6,
-            f_high_hz=2.3e9,
+            f_low_hz=120e6,
+            f_high_hz=180e6,
             order=4,
             insertion_loss_db=1.2,
         ),
@@ -242,7 +244,7 @@ def single_superhet_chain() -> Chain:
         GenericBalun("bal1", name="1:2 ADC Balun", impedance_ratio_nz=2.0, insertion_loss_db=0.8, vswr=1.2),
     ]
     return Chain(
-        name="Single-Superhet (3.1 GHz LO)",
+        name="Single-Superhet (Tuned 150 MHz IF)",
         stages=stages,
         antenna=ant,
         adc=adc,

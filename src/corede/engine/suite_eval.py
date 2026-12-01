@@ -458,6 +458,12 @@ def _compute_window_support_for_path(
                 condition_ids=obs.condition_ids,
                 case_id=obs.case_id,
             )
+        if not (obs.basis_revision or "").strip():
+            reasons.append(
+                f"Observation '{obs.observation_id}' is an incomplete draft "
+                "(missing required fields such as observed window width) and cannot govern."
+            )
+            continue
         if obs.basis_revision != expected_rev_cache[rev_key]:
             reasons.append(f"Observation '{obs.observation_id}' is stale against current hardware/config basis.")
             continue
@@ -1476,6 +1482,24 @@ def evaluate_suite(
         effective_member_inputs[f"{svc.service_id}:{instance_id}"] = eff_entry
         if bundle.member_eval_ids:
             all_member_eval_ids.setdefault(instance_id, []).extend(bundle.member_eval_ids.values())
+        _ADVISORY_CODES = frozenset(
+            {
+                "OSCILLATION_HAZARD",
+                "CONDITIONAL_INSTABILITY_OOB",
+                "ADC_BW_EXCEEDED",
+                "MIXER_NF_SPEC_INCONSISTENT",
+                "P1DB_EXCEEDED",
+                "HIGH_VSWR_LINEARITY_UNCERTAINTY",
+                "REACTIVE_MIXER_TERMINATION",
+                "PASSIVE_SPARAM_PASSIVITY_CLAMPED",
+            }
+        )
+        for cw in bundle.cascade_warnings:
+            if cw.code in _ADVISORY_CODES or cw.severity == "critical":
+                stage_part = f" · stage '{cw.stage_id}'" if cw.stage_id else ""
+                warnings.append(
+                    f"[{cw.code}] {inst.label} ({instance_id}){stage_part}: {cw.message}"
+                )
         return bundle
 
     def _plane_maps_to_service(instance_id: str, interface_id: str, svc: Service) -> bool:

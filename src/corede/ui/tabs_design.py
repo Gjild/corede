@@ -5,6 +5,8 @@ Zero RF physics math: delegates all physics & table/plot generation to ``corede.
 
 from __future__ import annotations
 
+import cmath
+import math
 from collections.abc import Callable
 from typing import Any, Literal, cast
 
@@ -12,6 +14,7 @@ import numpy as np
 from nicegui import ui
 
 from corede.engine import (
+    LNA,
     ComplianceStatus,
     FilterBranch,
     Mixer,
@@ -169,7 +172,7 @@ def build_design_workspace(
                     label = f"Previous run: {suite_status_label(st_val)}" if sl.result_stale else f"Governing: {suite_status_label(st_val)}"
                     ui.badge(label, color=col).props("dense").tooltip(st_val.value)
                     ui.badge(f"Eval {sl.last_record.full_short_id}", color="blue-grey").props("outline dense")
-                ui.badge(f"Rev {sl.doc.content_revision[:8]}", color="slate").props("outline dense")
+                ui.badge(f"Rev {sl.doc.content_revision[:8]}", color="blue-grey").props("outline dense")
                 if sl.suite_drill_context and sl.suite_drill_context.get("target_freq_hz") is not None:
                     tf_mhz = float(sl.suite_drill_context["target_freq_hz"]) / 1e6
                     sf_mhz = (
@@ -251,10 +254,15 @@ def build_design_workspace(
                 if t_lim is not None:
                     lim_parts.append(f"{t_lim:+.0f}°C")
                 lim_s = f" @ {', '.join(lim_parts)}" if lim_parts else ""
-                with ui.card().classes("flex-1 min-w-[155px] px-2.5 py-1.5 bg-white border border-slate-200 shadow-none gap-0"):
+                sub_line = (
+                    "Steady active chain draw"
+                    if title == "DC Power"
+                    else f"@ {f_ref_mhz:.1f} MHz | Worst: {data['worst']}{lim_s}"
+                )
+                with ui.card().classes("flex-1 min-w-[135px] px-2.5 py-1.5 bg-white border border-slate-200 shadow-none gap-0"):
                     ui.label(title).classes("text-[10px] font-bold uppercase tracking-wider text-slate-500")
                     ui.label(f"{data['spot']}").classes("text-sm font-bold text-slate-900 leading-tight")
-                    ui.label(f"@ {f_ref_mhz:.1f} MHz | Worst: {data['worst']}{lim_s}").classes(
+                    ui.label(sub_line).classes(
                         "text-[10px] text-slate-600 leading-tight"
                     )
 
@@ -542,9 +550,10 @@ def build_design_workspace(
                 on_changed=lambda: ctx.on_slot_mutated(sl.slot_id),
             )
             adc_draft: dict[str, float] = {}
+            _ADC_MHZ_FIELDS = frozenset({"fs_hz", "f_adc_bw_hz"})
             for fname, lbl, lo, hi, step in (
-                ("fs_hz", "Sample Rate fs (Hz)", 1e6, 20e9, 1e8),
-                ("f_adc_bw_hz", "Analog BW (Hz)", 1e6, 40e9, 1e8),
+                ("fs_hz", "Sample Rate fs (MHz)", 1.0, 20000.0, 50.0),
+                ("f_adc_bw_hz", "Analog BW (MHz)", 1.0, 40000.0, 50.0),
                 ("p_fs_dbm", "Full-Scale P_FS (dBm)", -10.0, 25.0, 0.5),
                 ("nsd_dbfs_hz", "NSD (dBFS/Hz)", -175.0, -110.0, 1.0),
                 ("enob", "ENOB (bits)", 4.0, 20.0, 0.5),
@@ -554,13 +563,15 @@ def build_design_workspace(
                 ("dc_power_w", "DC Power (W)", 0.0, 30.0, 0.1),
             ):
                 cur_v = getattr(adc, fname, None)
+                scale = 1e6 if fname in _ADC_MHZ_FIELDS else 1.0
+                disp_v = (float(cur_v) / scale) if cur_v is not None else None
                 num = ui.number(
                     lbl,
-                    value=float(cur_v) if cur_v is not None else None,
+                    value=round(disp_v, 6) if disp_v is not None else None,
                     min=lo,
                     max=hi,
                     step=step,
-                    on_change=lambda e, f=fname: adc_draft.__setitem__(f, float(e.value)) if e.value is not None else adc_draft.pop(f, None),
+                    on_change=lambda e, f=fname, sc=scale: adc_draft.__setitem__(f, float(e.value) * sc) if e.value is not None else adc_draft.pop(f, None),
                 ).props("outlined dense").classes("w-full mb-1.5")
                 if cur_v is None:
                     num.props('placeholder="Unknown"')
@@ -609,8 +620,8 @@ def build_design_workspace(
         # Dedicated SwitchedBank Editor
         if isinstance(stage, SwitchedBank):
             f_ref = (
-                float(sl.last_cascade.freqs_hz[sl.freq_idx])
-                if sl.last_cascade is not None and sl.last_cascade.freqs_hz.size > sl.freq_idx
+                float(sl.last_cascade.freqs_rf_hz[sl.freq_idx])
+                if sl.last_cascade is not None and sl.last_cascade.freqs_rf_hz.size > sl.freq_idx
                 else 2.2e9
             )
             active_br = stage.select_branch_for_freq(f_ref)
@@ -824,6 +835,17 @@ def build_design_workspace(
         draft_scalars: dict[str, Any] = {}
         draft_clear: set[str] = set()
         draft_meta: dict[str, Any] = {"source": None, "note": ""}
+        draft_noise_params: dict[str, Any] = {
+            "f_min_db": float(stage.f_min_db) if isinstance(stage, LNA) and stage.f_min_db is not None else None,
+            "gamma_mag": abs(stage.gamma_opt) if isinstance(stage, LNA) and stage.gamma_opt is not None else None,
+            "gamma_deg": (
+                math.degrees(cmath.phase(stage.gamma_opt))
+                if isinstance(stage, LNA) and stage.gamma_opt is not None
+                else None
+            ),
+            "rn_ohm": float(stage.rn_ohm) if isinstance(stage, LNA) and stage.rn_ohm is not None else None,
+            "dirty": False,
+        }
         mixer_controls: dict[str, str] = {}
         mixer_frequencies = {"lo_freq_hz": "fixed_lo", "if_freq_hz": "tuned_if"}
 
@@ -837,6 +859,9 @@ def build_design_workspace(
             "conversion_gain_db": "s_params",
             "gain_delta_db": "s_params",
             "nf_db": "nf",
+            "f_min_db": "nf",
+            "gamma_opt": "nf",
+            "rn_ohm": "nf",
             "iip3_dbm": "iip3",
             "iip2_dbm": "iip2",
             "p1db_dbm": "p1db",
@@ -926,11 +951,16 @@ def build_design_workspace(
                             on_change=lambda e: mixer_controls.__setitem__("mixing_mode", str(e.value)),
                         ).props("outlined dense").classes("w-full")
 
+                    _STAGE_MHZ_FIELDS = frozenset({"lo_freq_hz", "if_freq_hz", "f_low_hz", "f_high_hz"})
                     for fn in visible_fields:
                         if fn == "z0_ohm":
                             lbl, lo, hi, step = ("Port Z0 (Ω)", 1.0, 1000.0, 5.0)
                         else:
                             _, lbl, lo, hi, step = _FIELD_MAP[fn]
+                        is_mhz = fn in _STAGE_MHZ_FIELDS
+                        if is_mhz:
+                            lbl = lbl.replace("(Hz)", "(MHz)")
+                            lo, hi, step = lo / 1e6, hi / 1e6, max(0.1, step / 1e6)
                         cur_v = getattr(stage, fn, None)
                         if cur_v is None and fn == "gain_delta_db" and stage.is_sparam_backed:
                             cur_v = 0.0
@@ -951,13 +981,15 @@ def build_design_workspace(
                                     ),
                                 ).props("flat dense size=xs no-caps color=amber-9")
 
+                        disp_val = (round(float(cur_v) / 1e6, 6) if is_mhz else float(cur_v)) if cur_v is not None else None
+                        scale = 1e6 if is_mhz else 1.0
                         num = ui.number(
-                            value=float(cur_v) if cur_v is not None else None,
+                            value=disp_val,
                             min=lo,
                             max=hi,
                             step=step,
-                            on_change=lambda e, f=fn: (
-                                draft_scalars.__setitem__(f, int(round(float(e.value))) if f == "order" else float(e.value)),
+                            on_change=lambda e, f=fn, sc=scale: (
+                                draft_scalars.__setitem__(f, int(round(float(e.value))) if f == "order" else float(e.value) * sc),
                                 draft_clear.discard(f),
                             ) if e.value is not None else (
                                 draft_scalars.__setitem__(f, None) if f in mixer_frequencies else draft_scalars.pop(f, None)
@@ -970,6 +1002,73 @@ def build_design_workspace(
                             num.props["aria-label"] = lbl
                         if cur_v is None:
                             num.props('placeholder="Unknown — enter value to set"')
+
+                    if sec_title == "Noise & Linearity" and isinstance(stage, LNA):
+                        has_np = stage.f_min_db is not None and stage.gamma_opt is not None and stage.rn_ohm is not None
+                        with ui.expansion(
+                            "Source-Mismatch Noise Params (F_min, Γ_opt, R_n)" + (" · Active" if has_np else ""),
+                            icon="settings_input_antenna",
+                            value=has_np,
+                        ).classes("w-full bg-slate-50 border border-slate-200 rounded mt-1"):
+                            with ui.column().classes("w-full p-2 gap-1.5"):
+                                ui.label(
+                                    "Optional 2-port scalar noise parameters override 50 Ω scalar NF under source mismatch (|Γ_S| > 0.05). Enter all values together."
+                                ).classes("text-[11px] text-slate-600")
+                                with ui.row().classes("w-full gap-1.5"):
+                                    ui.number(
+                                        "F_min (dB)",
+                                        value=draft_noise_params["f_min_db"],
+                                        min=0.0,
+                                        max=30.0,
+                                        step=0.1,
+                                        on_change=lambda e: (
+                                            draft_noise_params.__setitem__("f_min_db", float(e.value) if e.value is not None else None),
+                                            draft_noise_params.__setitem__("dirty", True),
+                                        ),
+                                    ).props("outlined dense clearable").classes("flex-1")
+                                    ui.number(
+                                        "R_n (Ω)",
+                                        value=draft_noise_params["rn_ohm"],
+                                        min=0.0,
+                                        max=1000.0,
+                                        step=1.0,
+                                        on_change=lambda e: (
+                                            draft_noise_params.__setitem__("rn_ohm", float(e.value) if e.value is not None else None),
+                                            draft_noise_params.__setitem__("dirty", True),
+                                        ),
+                                    ).props("outlined dense clearable").classes("flex-1")
+                                with ui.row().classes("w-full gap-1.5"):
+                                    ui.number(
+                                        "|Γ_opt|",
+                                        value=round(draft_noise_params["gamma_mag"], 4) if draft_noise_params["gamma_mag"] is not None else None,
+                                        min=0.0,
+                                        max=0.99,
+                                        step=0.02,
+                                        on_change=lambda e: (
+                                            draft_noise_params.__setitem__("gamma_mag", float(e.value) if e.value is not None else None),
+                                            draft_noise_params.__setitem__("dirty", True),
+                                        ),
+                                    ).props("outlined dense clearable").classes("flex-1")
+                                    ui.number(
+                                        "∠Γ_opt (deg)",
+                                        value=round(draft_noise_params["gamma_deg"], 2) if draft_noise_params["gamma_deg"] is not None else None,
+                                        min=-180.0,
+                                        max=180.0,
+                                        step=5.0,
+                                        on_change=lambda e: (
+                                            draft_noise_params.__setitem__("gamma_deg", float(e.value) if e.value is not None else None),
+                                            draft_noise_params.__setitem__("dirty", True),
+                                        ),
+                                    ).props("outlined dense clearable").classes("flex-1")
+                                if has_np:
+                                    ui.button(
+                                        "Clear Noise Params",
+                                        on_click=lambda: (
+                                            draft_clear.update(("f_min_db", "gamma_opt", "rn_ohm")),
+                                            draft_noise_params.update({"f_min_db": None, "gamma_mag": None, "gamma_deg": None, "rn_ohm": None, "dirty": False}),
+                                            ui.notify("Noise parameters staged to clear — click Apply Changes.", type="info"),
+                                        ),
+                                    ).props("flat dense size=xs no-caps color=amber-9")
 
         # Provenance & Staged Apply Footer
         with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-1 gap-1.5"):
@@ -990,11 +1089,31 @@ def build_design_workspace(
 
             def _apply_staged_stage_edits() -> None:
                 try:
-                    scalar_changes = {
+                    scalar_changes: dict[str, Any] = {
                         field: value for field, value in draft_scalars.items()
                         if not field.startswith("__") and field not in ("z0_ohm", *mixer_frequencies)
                         and value != getattr(stage, field)
                     }
+                    if isinstance(stage, LNA) and draft_noise_params["dirty"]:
+                        np_fmin = draft_noise_params["f_min_db"]
+                        np_rn = draft_noise_params["rn_ohm"]
+                        np_gmag = draft_noise_params["gamma_mag"]
+                        np_gdeg = draft_noise_params["gamma_deg"]
+                        if all(v is None for v in (np_fmin, np_rn, np_gmag, np_gdeg)):
+                            draft_clear.update(("f_min_db", "gamma_opt", "rn_ohm"))
+                        else:
+                            if np_fmin is None or np_rn is None or np_gmag is None:
+                                ui.notify("Enter F_min (dB), |Γ_opt|, and R_n (Ω) together (∠Γ_opt defaults to 0°).", type="warning")
+                                return
+                            if not (0.0 <= float(np_gmag) < 1.0):
+                                ui.notify("|Γ_opt| must be in [0, 1).", type="warning")
+                                return
+                            ang_rad = math.radians(float(np_gdeg or 0.0))
+                            gopt_c = complex(float(np_gmag) * math.cos(ang_rad), float(np_gmag) * math.sin(ang_rad))
+                            scalar_changes["f_min_db"] = float(np_fmin)
+                            scalar_changes["gamma_opt"] = gopt_c
+                            scalar_changes["rn_ohm"] = float(np_rn)
+                            draft_clear.difference_update(("f_min_db", "gamma_opt", "rn_ohm"))
                     requires_provenance = any(
                         (group := _FIELD_TO_PROV_GROUP.get(field)) is not None
                         and (group != "s_params" or not stage.is_sparam_backed)
