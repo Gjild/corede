@@ -1450,6 +1450,8 @@ def test_brief_edit_preserves_requirement_scope_and_embedded_coherence_renders(
                         assert edited == original.model_copy(update={"label": "Updated " + original.label})
 
                     user.find(kind=ui.tab, content="Receivers").click()
+                    await user.should_see("Open in Member Workbench", retries=20)
+                    _click_btn(user, "Open in Member Workbench")
                     await user.should_see("Coherence & Array", retries=20)
                     user.find(kind=ui.tab, content="Coherence & Array").click()
                     await user.should_see("Cross-Receiver / Handoff & External Obligations", retries=20)

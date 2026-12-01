@@ -177,7 +177,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 ui.number("Antennas", value=coh.n_antennas, min=2, max=max(64, int(coh.n_antennas)), step=1, on_change=lambda e: _upd_coh(n_antennas=max(coh.n_channels, int(e.value or 2))) if e.value is not None else None).props("outlined dense").classes("w-24")
                 ui.label(f"Channels: {coh.n_channels}").classes("text-xs font-semibold text-slate-700 px-2 pb-2")
                 ui.number("Baseline (m)", value=float(coh.baseline_m), min=0.05, step=0.05, on_change=lambda e: _upd_coh(baseline_m=float(e.value or 0.5)) if e.value is not None else None).props("outlined dense").classes("w-24")
-                ui.select({"ula": "ULA", "uca": "UCA"}, value=coh.array_geometry, label="Geometry", on_change=lambda e: _upd_coh(array_geometry=str(e.value))).props("outlined dense").classes("w-24")
+                ui.select({"ula": "ULA", "uca": "UCA"}, value=coh.array_geometry, label="Geometry", on_change=lambda e: _upd_coh(array_geometry=str(e.value))).props("outlined dense").classes("w-32")
                 ui.select({"ganged": "Ganged AGC", "independent": "Independent AGC"}, value=coh.agc_mode, label="AGC Mode", on_change=lambda e: _upd_coh(agc_mode=str(e.value))).props("outlined dense").classes("w-36")
                 ui.number("Skew Tempco (ps/°C)", value=float(coh.clock_skew_tempco_ps_per_c), min=-20.0, max=20.0, step=0.1, on_change=lambda e: _upd_coh(clock_skew_tempco_ps_per_c=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-32")
                 ui.number("TDOA Sync (ns)", value=float(coh.tdoa_clock_sync_ns), min=0.0, step=1.0, on_change=lambda e: _upd_coh(tdoa_clock_sync_ns=float(e.value or 0.0)) if e.value is not None else None).props("outlined dense").classes("w-28")
@@ -299,11 +299,12 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ui.label(f"{driver} → {targets}{port} · {interface.label}").classes("text-xs")
                     ui.label("Declared suite connections. This member's model uses its authored distribution trees.").classes("text-xs text-slate-600")
                     ui.button("View system connections", on_click=lambda: ctx.on_switch_suite_tab("system")).props("flat dense size=sm no-caps")
+            next_scope = 3
             sim_cases = [c for c in suite.brief.cases if c.acquisition_mode == "simultaneous_independent"]
             if sim_cases:
                 with ui.card().classes("w-full p-3 mb-2 border border-indigo-200 bg-indigo-50/40"):
                     with ui.row().classes("w-full items-center justify-between flex-wrap gap-2"):
-                        ui.label("Scope 3 — Simultaneous Independent Acquisition (Suite-Scoped)").classes(
+                        ui.label(f"Scope {next_scope} — Simultaneous Independent Acquisition (Suite-Scoped)").classes(
                             "text-sm font-bold text-indigo-900"
                         )
                         with ui.row().classes("gap-1"):
@@ -313,6 +314,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         f"CoherenceSetup.n_channels={coh.n_channels} models coherent channels inside this assembly. "
                         f"Suite defines {len(sim_cases)} simultaneous-independent case(s) and {len(suite.verification_inputs.joint_acquisition_declarations)} joint acquisition declaration(s)."
                     ).classes("text-xs text-slate-700")
+                next_scope += 1
 
             ext_reqs = [
                 r
@@ -322,14 +324,14 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             if ext_reqs:
                 with ui.card().classes("w-full p-3 mb-2 border border-amber-200 bg-amber-50/40"):
                     with ui.row().classes("w-full items-center justify-between"):
-                        ui.label("Scope 4 — Cross-Receiver / Handoff & External Obligations (Suite-Scoped)").classes(
+                        ui.label(f"Scope {next_scope} — Cross-Receiver / Handoff & External Obligations (Suite-Scoped)").classes(
                             "text-sm font-bold text-amber-900"
                         )
                         ui.button("Inspect in Evaluate", on_click=lambda: ctx.on_switch_suite_tab("evaluate")).props(
                             "flat dense size=sm no-caps color=primary"
                         )
                     for req in ext_reqs:
-                        ui.label(f"• {req.label} [{req.requirement_id}] ({req.method}, {req.role})").classes("text-xs text-slate-800")
+                        ui.label(f"• {req.label} ({req.method.replace('_', ' ')}, {req.role})").tooltip(req.requirement_id).classes("text-xs text-slate-800")
 
     @ui.refreshable
     def coherence_kpis_and_svg() -> None:
@@ -377,13 +379,20 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             distribution_controls.refresh()
         suite_coherence_context.refresh()
         coherence_kpis_and_svg.refresh()
-        if sl.last_coherence is not None and mech_plot is not None:
+        if sl.last_coherence is None or sl.result_stale:
+            wait_msg = f"Evaluating {sl.doc.name}..." if sl.is_evaluating else "Run evaluation to inspect coherence."
+            if mech_plot is not None:
+                mech_plot.update_figure(plot_empty_state(f"Phase Mechanisms — {sl.doc.name}", wait_msg))
+            if aoa_plot is not None:
+                aoa_plot.update_figure(plot_empty_state(f"AOA / TDOA Breakdown — {sl.doc.name}", wait_msg))
+            return
+        if mech_plot is not None:
             mech_plot.update_figure(
                 plot_coherence_phase_mechanisms(sl.last_coherence, rtbw_hz=float(sl.doc.scenario.rtbw_hz))
             )
         extras_ready = session.is_domain_fresh(sl.slot_id, "coherence_extras")
         caches = sl.domain_caches if extras_ready else None
-        if aoa_plot is not None and sl.last_coherence is not None:
+        if aoa_plot is not None:
             aoa_plot.update_figure(
                 plot_aoa_tdoa_breakdown(
                     sl.last_coherence,

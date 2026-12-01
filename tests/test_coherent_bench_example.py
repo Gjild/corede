@@ -61,9 +61,15 @@ def test_example_frequency_plan_opens_with_named_gain_states(monkeypatch: pytest
                         user.find(kind=ui.button, content="Open").click()
                     await user.should_see("SystemSuite Routing & Architecture", retries=20)
                     user.find(kind=ui.tab, content="Receivers").click()
-                    member = "Microwave dual conversion (def_high)"
-                    await user.should_see(kind=ui.button, content=member, retries=20)
-                    user.find(kind=ui.button, content=member).click()
+                    await user.should_see("Installed & Embedded Receivers", retries=20)
+                    await user.should_see("Microwave dual conversion", retries=20)
+                    open_high = next(
+                        b for b in user.find(kind=ui.button).elements
+                        if b.props.get("aria-label") == "Open Microwave dual conversion in Member Workbench"
+                    )
+                    click_ev = next(e for e in open_high._event_listeners.values() if e.type == "click")
+                    with open_high:
+                        click_ev.handler(None)
                     await user.should_see("Suite Member: Wideband coherent bench A", retries=15)
                     user.find(kind=ui.tab, content="Frequency Plan").click()
                     await user.should_see("ADC Input = 800.00 MHz")

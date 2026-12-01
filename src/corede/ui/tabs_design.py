@@ -457,7 +457,9 @@ def build_design_workspace(
     @ui.refreshable
     def drawer_content() -> None:
         sl = session.active_slot
-        if sl is None:
+        if sl is None or ctx.active_workspace != "design" or ctx.ui_mode not in ("standalone", "member_drill", "suite"):
+            return
+        if ctx.ui_mode == "suite" and ctx.suite_tab != "receivers":
             return
         sid = _editable_stage_id(sl.selected_stage_id)
         if sid is None:
@@ -469,7 +471,11 @@ def build_design_workspace(
             ui.button(icon="close", on_click=lambda: ctx.on_select_stage(None, False)).props("flat dense round size=sm")
 
         finding = ctx.suite_finding_returns.get(sl.parent_suite_slot_id or "", {})
-        suite_slot = session.active_suite_slot if ctx.ui_mode == "suite" and ctx.suite_tab == "receivers" else None
+        suite_slot = (
+            session.active_suite_slot
+            if ctx.ui_mode == "member_drill" or (ctx.ui_mode == "suite" and ctx.suite_tab == "receivers")
+            else None
+        )
         if (suite_slot is not None and suite_slot.slot_id == sl.parent_suite_slot_id
                 and finding.get("target") == "receivers" and finding.get("definition_id") == sl.parent_definition_id
                 and finding.get("stage_id") == sid and finding.get("service_id") == suite_slot.active_service_id):
@@ -995,11 +1001,11 @@ def build_design_workspace(
                                 draft_scalars.__setitem__(f, None) if f in mixer_frequencies else draft_scalars.pop(f, None)
                             ),
                         ).props("outlined dense").classes("w-full")
+                        num.props["aria-label"] = lbl
                         if isinstance(stage, Mixer) and fn in mixer_frequencies:
                             mode = mixer_frequencies[fn]
                             field_header.bind_visibility_from(lo_mode_select, "value", lambda value, m=mode: value == m)
                             num.bind_visibility_from(lo_mode_select, "value", lambda value, m=mode: value == m)
-                            num.props["aria-label"] = lbl
                         if cur_v is None:
                             num.props('placeholder="Unknown — enter value to set"')
 
@@ -1394,7 +1400,15 @@ def build_design_workspace(
         diagnosis_strip.refresh()
         kpi_strip.refresh()
         _build_or_update_stage_strip()
-        if sl is None or sl.last_cascade is None:
+        if sl is None or sl.last_cascade is None or sl.result_stale:
+            if ctx.active_workspace == "design":
+                msg = f"Evaluating {sl.doc.name}..." if (sl is not None and sl.is_evaluating) else "Run evaluation to inspect cascade."
+                if ladder_plot is not None:
+                    ladder_plot.update_figure(plot_empty_state("RF Level Ladder", msg))
+                if freq_plot is not None:
+                    freq_plot.update_figure(plot_empty_state("Frequency Response", msg))
+                if sfdr_plot is not None:
+                    sfdr_plot.update_figure(plot_empty_state("Dynamic Range / SFDR Waterfall", msg))
             return
         chain = sl.last_resolved_chain or sl.doc.chain
         if ctx.active_workspace != "design":

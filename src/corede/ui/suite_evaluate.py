@@ -190,22 +190,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             ui.label(" · ".join(count_parts)).classes("text-xs text-slate-600")
                             ui.label(f"Run: {rec.suite_run_id[:12]}").classes("text-xs font-mono text-slate-600")
 
-                            j_lbl = "Export Stale Run JSON" if exp_ctx.is_stale else "Export Reviewed Run JSON"
-                            h_lbl = "Export Stale Run HTML" if exp_ctx.is_stale else "Export Offline Review HTML"
                             exp_col = "orange" if exp_ctx.is_stale else "primary"
                             ui.button(
-                                j_lbl,
-                                icon="download",
-                                on_click=lambda: (
-                                    lambda txt, fn: ui.download(txt.encode("utf-8"), filename=fn, media_type="application/json; charset=utf-8")
-                                )(*session.build_suite_result_json(cur_slot.slot_id)),
-                            ).props(f"outline dense size=sm no-caps color={exp_col}")
-                            ui.button(
-                                h_lbl,
-                                icon="description",
-                                on_click=lambda: (
-                                    lambda h, fn: ui.download(h.encode("utf-8"), filename=fn, media_type="text/html; charset=utf-8")
-                                )(*session.build_suite_report_html(cur_slot.slot_id)),
+                                "Open Review & Exports",
+                                icon="fact_check",
+                                on_click=lambda: ctx.on_switch_suite_tab("review"),
                             ).props(f"outline dense size=sm no-caps color={exp_col}")
                             if ctx.workspace_io is not None:
                                 def _save_run_ws() -> None:
@@ -368,8 +357,14 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     {"name": "details", "label": "", "field": "row_id", "align": "right"},
                 ]
                 for col in cols:
+                    extra_cls = ""
+                    if col["name"] in ("status", "value", "limit", "margin"):
+                        extra_cls = "whitespace-nowrap"
                     if col["name"] not in ("scope_label", "status", "details"):
-                        col.update(classes="suite-findings-extra", headerClasses="suite-findings-extra")
+                        cls_val = f"suite-findings-extra {extra_cls}".strip()
+                        col.update(classes=cls_val, headerClasses=cls_val)
+                    elif extra_cls:
+                        col.update(classes=extra_cls, headerClasses=extra_cls)
                     if col["name"] == "reason":
                         col.update(classes="suite-findings-extra suite-finding-note", headerClasses="suite-findings-extra suite-finding-note")
                 rows_data = []
@@ -510,11 +505,15 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                     label, anchor = action
                                     ui.button(
                                         label, icon="fact_check",
-                                        on_click=lambda section=anchor: ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(section)})"),
+                                        on_click=lambda section=anchor: ctx.on_focus_suite_object("system", {
+                                            "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                            "anchor": section, "finding_id": sel_row.row_id,
+                                            "finding_label": sel_row.scope_label, "baseline_record": rec,
+                                        }),
                                     ).props("outline dense size=sm no-caps")
                                     ui.button(
                                         "Add evidence for this finding", icon="add",
-                                        on_click=lambda row=sel_row: open_evidence(row),
+                                        on_click=lambda row=sel_row: ctx.on_open_suite_evidence(row),
                                     ).props("outline dense size=sm no-caps color=primary")
                                 if sel_row.method == "external_obligation":
                                     ui.button(
@@ -641,7 +640,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                                             path = suite_path_label(rec, iid, ifid)
                                                             ui.button(
                                                                 f"{side} · {condition} · {path}", icon="add",
-                                                                on_click=lambda task=task: open_evidence(sel_row, task),
+                                                                on_click=lambda task=task: ctx.on_open_suite_evidence(sel_row, task),
                                                             ).props("flat dense no-caps size=sm").props.update({
                                                                 "aria-label": f"Add window evidence at {frequency_mhz(seam.seam_freq_hz)} MHz · {side} · {condition} · {path}",
                                                             })
@@ -691,7 +690,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                     anchor = route_control_anchor("evidence", reference)
                                     ui.button(
                                         f"Inspect evidence {reference}",
-                                        on_click=lambda target=anchor: ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(target)})"),
+                                        on_click=lambda target=anchor: ctx.on_focus_suite_object("system", {
+                                            "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                            "anchor": target, "finding_id": sel_row.row_id,
+                                            "finding_label": sel_row.scope_label, "baseline_record": rec,
+                                        }),
                                     ).props("flat dense no-caps size=sm")
                         case = next((item for item in brief.cases if item.case_id == sel_row.case_id), None)
                         condition_names = {condition.condition_id: condition.label for condition in case.conditions} if case else {}
@@ -723,19 +726,41 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         if sel_row.details.get("required_scope_summary"):
                             ui.label(f"Required Scope: {sel_row.details['required_scope_summary']}").classes("text-[11px] text-slate-700")
                         if sel_row.limiting_freq_hz is not None:
+                            lim_path = suite_path_label(rec, sel_row.instance_id, sel_row.interface_id or "") if sel_row.instance_id else ""
                             ui.label(
                                 f"Limiting Coordinate: {sel_row.limiting_freq_hz / 1e6:.6f} MHz"
                                 + (f" @ {sel_row.limiting_temp_c:+g} °C" if sel_row.limiting_temp_c is not None else "")
-                                + (f" ({sel_row.instance_id}/{sel_row.interface_id})" if sel_row.instance_id else "")
+                                + (f" ({lim_path})" if lim_path else "")
                             ).classes("text-[11px] font-semibold text-slate-800")
+                        if (
+                            sel_row.method == "sampled_target"
+                            and sel_row.status == ComplianceStatus.FAIL
+                            and any("EXTERNAL_NOISE_EXCEEDS_MDS" in w or "external noise" in w.lower() for w in rec.warnings)
+                        ):
+                            with ui.row().classes("w-full items-center justify-between gap-2 bg-amber-50 border border-amber-300 rounded px-2 py-1.5 mt-1 flex-wrap"):
+                                ui.label(
+                                    "External antenna noise (T_ant) dominates system sensitivity here. "
+                                    "For a conducted 50 Ω / 290 K reference test, switch Antenna noise in Brief → Service."
+                                ).classes("text-xs text-amber-950 flex-1")
+                                ui.button(
+                                    "Edit Brief source/noise",
+                                    icon="tune",
+                                    on_click=lambda: ctx.on_focus_suite_object("brief", {
+                                        "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                        "finding_id": sel_row.row_id, "finding_label": sel_row.scope_label,
+                                        "baseline_record": rec,
+                                    }),
+                                ).props("outline dense size=sm color=amber-9 no-caps")
                         if sel_row.method == "chassis_power":
                             aggregate = next((row for row in rec.governing_rows if row.row_id == sel_row.row_id), None)
                             if selected_case and aggregate is not None:
                                 ui.label(f"Across required cases · {aggregate.status.value} · {aggregate.reason}").classes("text-xs text-slate-600")
                             scopes = scopes_by_requirement.get(sel_row.parent_requirement_id, ())
                             for scope in scopes:
+                                cond_lbl = condition_names.get((scope.case_id, scope.condition_id), scope.condition_id)
                                 ui.label(
-                                    f"{case_names.get(scope.case_id, scope.case_id)} · {scope.condition_id} · {scope.status.value} · {scope.reason}"
+                                    f"{case_names.get(scope.case_id, scope.case_id)} · {cond_lbl} · "
+                                    f"{suite_status_label(scope.status)} · {scope.reason}"
                                 ).classes("text-xs text-slate-800")
                                 if scope.missing_upper_owners and scope.upper_bound_w is None:
                                     names = ", ".join(route_labels.get(owner, owner) for owner in scope.missing_upper_owners)
@@ -799,8 +824,18 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                             ui.label(f"Declared driver · {route_labels.get(driver, driver)}").tooltip(driver).classes("text-xs")
                                         ui.label(
                                             "Inspect native receiver evidence here. To establish performance upstream, "
-                                            "model the intervening RF path and its source/noise effects, or verify the upstream claim externally."
+                                            "confirm direct plane correspondence in System (if no intervening feeder/switch exists), "
+                                            "or model the intervening RF path."
                                         ).classes("text-xs text-indigo-900")
+                                        ui.button(
+                                            "Confirm plane mapping in System",
+                                            icon="settings_input_component",
+                                            on_click=lambda: ctx.on_focus_suite_object("system", {
+                                                "case_id": sel_row.case_id, "service_id": sel_row.service_id,
+                                                "finding_id": sel_row.row_id, "finding_label": sel_row.scope_label,
+                                                "baseline_record": rec,
+                                            }),
+                                        ).props("flat dense size=sm color=indigo no-caps")
                                         frequencies = {pair["freq_hz"] for pair in pairs}
                                         points = [point for point in native_points[iid, ifid] if point.freq_hz in frequencies]
                                         display_pairs = [
@@ -1019,14 +1054,14 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     if cur_st["temp_c"] not in temp_opts:
                         cur_st["temp_c"] = "all"
 
-                    with ui.card().classes("flex-1 min-w-0 basis-80 p-2"):
+                    with ui.card().classes("flex-[2] min-w-[520px] p-2"):
                         with ui.row().classes("w-full items-center gap-2 flex-wrap mb-1"):
                             ui.select(
                                 options=svc_ids,
                                 value=cur_st["service_id"],
                                 label="Plot service",
                                 on_change=lambda e: (cur_st.__setitem__("service_id", str(e.value)), cur_st.__setitem__("temp_c", "all"), suite_plot_controls_and_cards.refresh()),
-                            ).props("outlined dense").classes("w-36")
+                            ).props("outlined dense").classes("min-w-48")
                             ui.select(
                                 options=metrics,
                                 value=cur_st["metric"],
@@ -1222,14 +1257,20 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
         suite_plot_controls_and_cards()
         suite_members_panel()
 
-        ui.button(
-            "Back to finding", icon="arrow_upward",
-            on_click=lambda: ui.run_javascript("window.__coredeFocusSuite('suite-finding-inspector')"),
-        ).props("flat dense size=sm no-caps")
-        refresh_evidence_fn, open_evidence = build_suite_evidence_panel(
-            ctx,
-            on_mutated=lambda sid: ctx.on_schedule_suite_eval(sid),
-        )
+        with ui.row().classes("w-full items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded px-3 py-2 flex-wrap"):
+            ui.label(
+                "Chassis Power Entries, Window Observations, and Joint Acquisition Declarations are authored in System."
+            ).classes("text-xs text-slate-700")
+            with ui.row().classes("items-center gap-2"):
+                ui.button(
+                    "Manage Power & Evidence in System",
+                    icon="fact_check",
+                    on_click=lambda: ctx.on_focus_suite_object("system", {"anchor": "suite-power-evidence"}),
+                ).props("outline dense size=sm color=primary no-caps")
+                ui.button(
+                    "Back to finding", icon="arrow_upward",
+                    on_click=lambda: ui.run_javascript("window.__coredeFocusSuite('suite-finding-inspector')"),
+                ).props("flat dense size=sm no-caps")
 
         def _refresh_status() -> None:
             if not shell_pending:
@@ -1254,7 +1295,6 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             else:
                 suite_plot_controls_and_cards.refresh()
             suite_members_panel.refresh()
-            refresh_evidence_fn()
 
         refresh_results = _refresh_results_in_place
 

@@ -37,6 +37,11 @@ from corede.ui.evidence_dialog import (
     open_relink_artifact_dialog,
     open_s2p_or_replace_dialog,
 )
+from corede.ui.arch_picker import (
+    apply_starter_estimated_lna_noise_params,
+    preset_option_labels,
+    render_architecture_suggestion_cards,
+)
 from corede.ui.session import WorkbenchSession
 
 STAGE_KIND_OPTIONS: dict[str, str] = {
@@ -100,7 +105,7 @@ def open_add_stage_dialog(
         "custom_dc": None,
         "custom_s2p_bytes": None,
         "custom_s2p_name": None,
-        "custom_origin": "measured",
+        "custom_origin": "engineering_judgment",
         "placeholder_name": "Unmodeled Assembly",
         "placeholder_loss_db": 1.0,
         "placeholder_note": "",
@@ -115,7 +120,7 @@ def open_add_stage_dialog(
 
     cots_parts = list_packaged_cots_parts()
 
-    with ui.dialog() as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
         with ui.row().classes("w-full items-center justify-between mb-2"):
             ui.label("Add Stage / Component").classes("text-base font-bold text-slate-900")
             ui.button(icon="close", on_click=dlg.close).props("flat dense round size=sm")
@@ -235,6 +240,8 @@ def open_add_stage_dialog(
                     on_change=lambda e: (state_box.__setitem__("cots_search", str(e.value or "")), _cots_list.refresh()),
                 ).props("outlined dense clearable").classes("w-full mb-2")
                 _cots_list()
+                with ui.row().classes("w-full justify-end gap-2 mt-2"):
+                    ui.button("Cancel", on_click=dlg.close).props("flat dense")
 
             # 3. Custom Part
             with ui.tab_panel(t_cust).classes("p-1"):
@@ -306,15 +313,24 @@ def open_add_stage_dialog(
                             "part_number": str(state_box["custom_part_number"] or "").strip() or None,
                         }
                         prov: dict[str, ParameterProvenance] = dict(base.param_provenance)
+                        sel_origin = str(state_box["custom_origin"] or "engineering_judgment")
+                        scalar_source_map = {
+                            "measured": "measured",
+                            "modeled": "estimated",
+                            "synthetic": "estimated",
+                            "engineering_judgment": "estimated",
+                            "unknown": "unknown",
+                        }
+                        scalar_src = scalar_source_map.get(sel_origin, "estimated")
                         if state_box["custom_gain"] is not None:
                             for gf in ("gain_db", "insertion_loss_db", "conversion_gain_db"):
                                 if hasattr(base, gf):
                                     upd[gf] = float(state_box["custom_gain"])
-                                    prov["s_params"] = ParameterProvenance(source="datasheet", origin="custom_part")
+                                    prov["s_params"] = ParameterProvenance(source=scalar_src, origin=f"custom_part:{sel_origin}")
                                     break
                         if state_box["custom_nf"] is not None and hasattr(base, "nf_db"):
                             upd["nf_db"] = float(state_box["custom_nf"])
-                            prov["nf"] = ParameterProvenance(source="datasheet", origin="custom_part")
+                            prov["nf"] = ParameterProvenance(source=scalar_src, origin=f"custom_part:{sel_origin}")
                         for fld, grp in (
                             ("custom_iip3", ("iip3_dbm", "iip3")),
                             ("custom_p1db", ("p1db_dbm", "p1db")),
@@ -324,13 +340,13 @@ def open_add_stage_dialog(
                             if hasattr(base, attr):
                                 if state_box[fld] is not None:
                                     upd[attr] = float(state_box[fld])
-                                    prov[pgrp] = ParameterProvenance(source="datasheet", origin="custom_part")
+                                    prov[pgrp] = ParameterProvenance(source=scalar_src, origin=f"custom_part:{sel_origin}")
                                 else:
                                     upd[attr] = None
                                     prov[pgrp] = ParameterProvenance(source="unknown", note="Not provided in custom part.")
                         if state_box["custom_dc"] is not None:
                             upd["dc_power_w"] = float(state_box["custom_dc"])
-                            prov["dc_power"] = ParameterProvenance(source="datasheet", origin="custom_part")
+                            prov["dc_power"] = ParameterProvenance(source=scalar_src, origin=f"custom_part:{sel_origin}")
                         upd["param_provenance"] = prov
                         node = base.model_copy(update=upd)
                         _, inserted = session.add_custom_stage(slot_id, node, before_id=_before_id_from_pos())
@@ -425,7 +441,7 @@ def open_replace_stage_dialog(
         "filter_topology": "butterworth",
     }
 
-    with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-md p-4"):
         ui.label(f"Replace Stage '{stage.id}' (Preserves ID)").classes("text-base font-bold text-slate-900 mb-2")
         ui.select(
             options=STAGE_KIND_OPTIONS,
@@ -509,7 +525,7 @@ def open_new_receiver_in_suite_dialog(
         "copy_slot_id": standalone_slots[0].slot_id if standalone_slots else None,
     }
 
-    with ui.dialog() as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
         with ui.row().classes("w-full items-center justify-between mb-2"):
             ui.label(f"New Receiver in Suite — {suite.name}").classes("text-base font-bold text-slate-900")
             ui.button(icon="close", on_click=dlg.close).props("flat dense round size=sm")
@@ -598,19 +614,24 @@ def open_new_receiver_in_suite_dialog(
                             f"Top-Down Budget: Max NF={max_nf_s} · Min IIP3={min_iip3_s}"
                         ).classes("text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded p-1.5 mb-2")
                     sugs = box.get("suggestions") or []
-                    for idx, sug in enumerate(sugs):
-                        is_sel = box["selected_arch_idx"] == idx
-                        cls = "border-2 border-primary bg-blue-50/40" if is_sel else "border border-slate-200 bg-slate-50"
-                        with ui.card().classes(f"w-full p-2 mb-1.5 cursor-pointer shadow-none {cls}").on(
-                            "click", lambda i=idx: (box.__setitem__("selected_arch_idx", i), starter_box.refresh())
-                        ):
-                            ui.label(f"{sug.title} ({len(sug.chain.stages)} stages)").classes("text-xs font-bold text-slate-900")
-                            if sug.conversion_path:
-                                ui.label(sug.conversion_path).classes("text-[11px] text-slate-700")
-                            if sug.rationale:
-                                ui.label(sug.rationale).classes("text-[11px] text-slate-600")
-                            for note in sug.applicability_notes[:2]:
-                                ui.label(note).classes("text-[11px] text-amber-800")
+                    if sugs:
+                        idx = min(int(box.get("selected_arch_idx", 0)), len(sugs) - 1)
+                        sel_kind = sugs[idx].architecture_kind
+
+                        def _pick_arch(kind_key: str) -> None:
+                            for i, s in enumerate(sugs):
+                                if s.architecture_kind == kind_key:
+                                    box["selected_arch_idx"] = i
+                                    break
+                            starter_box.refresh()
+
+                        render_architecture_suggestion_cards(
+                            sugs,
+                            sel_kind,
+                            on_select=_pick_arch,
+                            allow_manual=False,
+                            compact=True,
+                        )
 
                 starter_box()
 
@@ -624,7 +645,7 @@ def open_new_receiver_in_suite_dialog(
 
             with ui.tab_panel(t_preset).classes("p-1"):
                 ui.select(
-                    options=list(all_presets.keys()),
+                    options=preset_option_labels(all_presets),
                     value=box["preset_name"],
                     label="Bundled Preset",
                     on_change=lambda e: box.__setitem__("preset_name", str(e.value)),
@@ -659,7 +680,7 @@ def open_new_receiver_in_suite_dialog(
                     spec: RequirementSpec = box["spec"]
                     starter_doc = DesignDocument(
                         name=str(box["label"] or sug.title),
-                        chain=sug.chain,
+                        chain=apply_starter_estimated_lna_noise_params(sug.chain),
                         scenario=EvaluationScenario(
                             f_min_hz=spec.f_min_hz,
                             f_max_hz=spec.f_max_hz,

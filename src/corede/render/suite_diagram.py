@@ -54,7 +54,8 @@ def render_suite_svg(record: SuiteEvaluationRecord) -> str:
         f'style="width:100%;max-width:{width}px;height:auto;display:block;font-family:system-ui,sans-serif;background:#ffffff;">',
         f'<rect x="12" y="12" width="{width - 24}" height="52" rx="8" fill="#0f172a"/>',
         f'<text x="28" y="36" fill="#f8fafc" font-size="15" font-weight="700">'
-        f'{html.escape(record.suite_name)} ({html.escape(record.suite_id)})</text>',
+        f'<title>Suite ID: {html.escape(record.suite_id)}</title>'
+        f'{html.escape(record.suite_name)}</text>',
         f'<text x="28" y="54" fill="#cbd5e1" font-size="11">'
         f'Run ID: {html.escape(record.suite_run_id[:12])} | Checkpoint: {html.escape(record.authoring_checkpoint[:12])}</text>',
         f'<rect x="{badge_x}" y="22" width="{badge_w}" height="30" rx="6" fill="{fill_ov}" stroke="{stroke_ov}" stroke-width="1.5"/>',

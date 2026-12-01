@@ -174,7 +174,11 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             else:
                                 with ui.row().classes("items-center gap-2 mb-2"):
                                     _run_status(rec)
-                                ui.label(f"Run ID: {rec.suite_run_id} · Authoring Snapshot: {rec.authoring_checkpoint}").classes("text-xs font-mono text-slate-700 mb-2")
+                                ui.label(
+                                    f"Run ID: {rec.suite_run_id[:12]} · Authoring Snapshot: {rec.authoring_checkpoint[:12]}"
+                                ).classes("text-xs font-mono text-slate-700 mb-2").tooltip(
+                                    f"Full Run ID: {rec.suite_run_id}\nAuthoring Snapshot: {rec.authoring_checkpoint}"
+                                )
                                 if exp_ctx.is_stale:
                                     ui.label(f"Stale Notice: {exp_ctx.stale_reason}").classes(
                                         "text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded p-2 mb-2"
@@ -233,19 +237,19 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 value=local_state["slot_a_id"],
                                 label="Candidate A",
                                 on_change=lambda e: (local_state.__setitem__("slot_a_id", str(e.value)), _refresh_panel()),
-                            ).props("outlined dense").classes("w-60")
+                            ).props("outlined dense").classes("min-w-[260px] flex-1")
                             ui.select(
                                 options=b_opts,
                                 value=local_state["slot_b_id"],
                                 label="Candidate B",
                                 on_change=lambda e: (local_state.__setitem__("slot_b_id", str(e.value)), _refresh_panel()),
-                            ).props("outlined dense").classes("w-60")
+                            ).props("outlined dense").classes("min-w-[260px] flex-1")
                             ui.select(
                                 options={"a": "Frozen Brief from A", "b": "Frozen Brief from B"},
                                 value=local_state["brief_from"],
                                 label="Frozen Brief Source",
                                 on_change=lambda e: local_state.__setitem__("brief_from", str(e.value)),
-                            ).props("outlined dense").classes("w-44")
+                            ).props("outlined dense").classes("w-52")
 
                             async def _run_cmp() -> None:
                                 if not b_id or local_state["comparing"]:
@@ -345,6 +349,19 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                             *session.build_suite_replay_bundle_json(eid)
                                         ),
                                     ).props("outline dense size=sm no-caps color=indigo")
+                                ui.button(
+                                    "Export A Offline HTML (with Decision)",
+                                    icon="description",
+                                    on_click=lambda rec_a=cmp_rec.record_a, dn=cmp_rec.decision_note, cs={
+                                        "frozen_brief_id": cmp_rec.frozen_brief_id,
+                                        "run_id_a": cmp_rec.run_id_a,
+                                        "run_id_b": cmp_rec.run_id_b,
+                                    }: _download_html(
+                                        *session.build_suite_report_html_from_record(
+                                            rec_a, decision_note=dn, comparison_summary=cs
+                                        )
+                                    ),
+                                ).props("outline dense size=sm no-caps color=deep-purple")
                                 ui.button(
                                     "Export B Offline HTML (with Decision)",
                                     icon="description",
@@ -626,6 +643,18 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 qb_lbl = _QUAL_LABELS.get(sc.qual_b, sc.qual_b)
                                 ta_str = f", {sc.limiting_temp_a_c:+g} °C" if getattr(sc, "limiting_temp_a_c", None) is not None else ""
                                 tb_str = f", {sc.limiting_temp_b_c:+g} °C" if getattr(sc, "limiting_temp_b_c", None) is not None else ""
+                                n_avail = sum(1 for p in sc.paired_points if p.available)
+                                n_tot = len(sc.paired_points)
+                                n_unpaired = n_tot - n_avail
+                                raw_reasons = list(sc.missing_pair_reasons)
+                                if raw_reasons and all("Exact sample unavailable on candidate" in r for r in raw_reasons):
+                                    missing_txt = (
+                                        f"{n_unpaired} candidate-specific breakpoint/seam sample(s) not shared by both grids"
+                                        if n_unpaired
+                                        else "none"
+                                    )
+                                else:
+                                    missing_txt = "; ".join(raw_reasons[:2]) or "none"
                                 sp_rows.append({
                                     "req_id": sc.requirement_id,
                                     "req": f"{requirement_labels.get(sc.requirement_id, sc.requirement_id)} ({sc.metric}, {sc.unit})",
@@ -641,8 +670,8 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     ),
                                     "delta": _fmt_signed(sc.extremum_delta_b_minus_a, "+.3g") if sc.extremum_delta_b_minus_a is not None else "n/a",
                                     "paired_range": paired_range,
-                                    "paired": f"{sum(1 for p in sc.paired_points if p.available)}/{len(sc.paired_points)} (extra={len(sc.extra_cross_evaluated_coords_hz)})",
-                                    "missing": "; ".join(sc.missing_pair_reasons[:2]) or "none",
+                                    "paired": f"{n_avail}/{n_tot} (extra={len(sc.extra_cross_evaluated_coords_hz)})",
+                                    "missing": missing_txt,
                                 })
                             sampled_table = ui.table(columns=sp_cols, rows=sp_rows, row_key="req_id", pagination={"rowsPerPage": 0}).props(
                                 "dense flat bordered hide-bottom wrap-cells"

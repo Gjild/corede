@@ -43,6 +43,7 @@ from corede.ui.form_parsing import (
     validate_freq_interval_mhz,
 )
 from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
+from corede.ui.suite_evidence import build_suite_evidence_panel
 from corede.ui.suite_route_ui import crossover_control_anchor, describe_route_preview, frequency_mhz, route_control_anchor, route_span_label
 from corede.ui.toolbar import WorkbenchUIContext
 
@@ -102,45 +103,46 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         # 1. Top-Down System Budget Card
         if active_svc is not None:
             with ui.expansion("Top-Down Service Budget & Starter Feasibility", icon="calculate", value=False).classes("w-full bg-white border rounded mb-2"):
-                service_targets = [
-                    requirement for requirement in suite.brief.requirements
-                    if isinstance(requirement, SampledTargetRequirement)
-                    and requirement.service_id == active_svc.service_id and requirement.role == "governing"
-                ]
-                if not service_targets:
-                    ui.label("Add a governing MDS or SFDR3 requirement to derive a budget for this service.").classes("text-xs text-slate-600")
-                for requirement in service_targets:
-                    mds = requirement.metric == "MDS"
-                    unit = "dBm max" if mds else "dB min"
-                    ui.label(f"{requirement.label} [{requirement.requirement_id}] · {requirement.limit:g} {unit}").classes("text-xs font-semibold")
-                    if active_svc.rbw_hz is None or active_svc.rtbw_hz is None or active_svc.ref_snr_db is None:
-                        ui.label("Set service RBW, RTBW and reference SNR to derive the budget.").classes("text-xs text-amber-800")
-                        continue
-                    ui.label(
-                        "Sizing preview with the budget model's default antenna and noise profile."
-                        + (" SFDR3 sizing also assumes the model's reference noise floor." if not mds else "")
-                    ).classes("text-xs text-slate-600")
-                    for interval in requirement.scope_intervals_hz or active_svc.required_intervals_hz:
-                        try:
-                            b_spec = RequirementSpec(
-                                name=requirement.label, f_min_hz=interval.f_min_hz, f_max_hz=interval.f_max_hz,
-                                rtbw_hz=active_svc.rtbw_hz, rbw_hz=active_svc.rbw_hz,
-                                ref_snr_db=active_svc.ref_snr_db,
-                                **({"target_mds_dbm": requirement.limit} if mds else {"sfdr3_db": requirement.limit}),
-                            )
-                            b_res = compute_budget(b_spec)
-                            bb = next(iter(b_res.bands.values()))
-                            values = bb.max_nf_db if mds else bb.min_iip3_dbm
-                            result = "Infeasible"
-                            if np.all(np.isfinite(values)):
-                                result = f"Max NF {float(np.min(values)):.2f} dB" if mds else f"Min IIP3 {float(np.max(values)):.2f} dBm"
-                            ui.label(
-                                f"{interval.f_min_hz / 1e6:g}–{interval.f_max_hz / 1e6:g} MHz · {result}"
-                            ).classes("text-xs text-slate-800")
-                            for warning in b_res.warnings:
-                                ui.label(warning.message).classes("text-xs text-amber-800")
-                        except ValueError as exc:
-                            ui.label(f"Budget preview unavailable: {exc}").classes("text-xs text-amber-800")
+                with ui.column().classes("w-full gap-1 px-2 pb-2"):
+                    service_targets = [
+                        requirement for requirement in suite.brief.requirements
+                        if isinstance(requirement, SampledTargetRequirement)
+                        and requirement.service_id == active_svc.service_id and requirement.role == "governing"
+                    ]
+                    if not service_targets:
+                        ui.label("Add a governing MDS or SFDR3 requirement to derive a budget for this service.").classes("text-xs text-slate-600")
+                    for requirement in service_targets:
+                        mds = requirement.metric == "MDS"
+                        unit = "dBm max" if mds else "dB min"
+                        ui.label(f"{requirement.label} · {requirement.limit:g} {unit}").tooltip(requirement.requirement_id).classes("text-xs font-semibold")
+                        if active_svc.rbw_hz is None or active_svc.rtbw_hz is None or active_svc.ref_snr_db is None:
+                            ui.label("Set service RBW, RTBW and reference SNR to derive the budget.").classes("text-xs text-amber-800")
+                            continue
+                        ui.label(
+                            "Sizing preview with the budget model's default antenna and noise profile."
+                            + (" SFDR3 sizing also assumes the model's reference noise floor." if not mds else "")
+                        ).classes("text-xs text-slate-600")
+                        for interval in requirement.scope_intervals_hz or active_svc.required_intervals_hz:
+                            try:
+                                b_spec = RequirementSpec(
+                                    name=requirement.label, f_min_hz=interval.f_min_hz, f_max_hz=interval.f_max_hz,
+                                    rtbw_hz=active_svc.rtbw_hz, rbw_hz=active_svc.rbw_hz,
+                                    ref_snr_db=active_svc.ref_snr_db,
+                                    **({"target_mds_dbm": requirement.limit} if mds else {"sfdr3_db": requirement.limit}),
+                                )
+                                b_res = compute_budget(b_spec)
+                                bb = next(iter(b_res.bands.values()))
+                                values = bb.max_nf_db if mds else bb.min_iip3_dbm
+                                result = "Infeasible"
+                                if np.all(np.isfinite(values)):
+                                    result = f"Max NF {float(np.min(values)):.2f} dB" if mds else f"Min IIP3 {float(np.max(values)):.2f} dBm"
+                                ui.label(
+                                    f"{interval.f_min_hz / 1e6:g}–{interval.f_max_hz / 1e6:g} MHz · {result}"
+                                ).classes("text-xs text-slate-800")
+                                for warning in b_res.warnings:
+                                    ui.label(warning.message).classes("text-xs text-amber-800 whitespace-normal break-words")
+                            except ValueError as exc:
+                                ui.label(f"Budget preview unavailable: {exc}").classes("text-xs text-amber-800")
 
         # 2. Installed Inventory, Shared Resources, Planes & Chassis Owner Ledger
         with ui.card().classes("w-full p-3 mb-2"):
@@ -1130,6 +1132,13 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         _coverage_panel()
         rendered["refresh_coverage"] = _coverage_panel.refresh
 
+        refresh_ev_fn, open_ev_fn = build_suite_evidence_panel(
+            ctx,
+            on_mutated=lambda sid: ctx.on_schedule_suite_eval(sid),
+        )
+        ctx.on_open_suite_evidence = open_ev_fn
+        rendered["refresh_evidence"] = refresh_ev_fn
+
     def refresh_system() -> None:
         if rendered["pending"]:
             return
@@ -1137,6 +1146,8 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         context = (slot.slot_id, slot.active_case_id, slot.active_service_id) if slot else None
         if slot and context == rendered["context"] and slot.suite is rendered["suite"]:
             rendered["refresh_coverage"]()
+            if "refresh_evidence" in rendered:
+                rendered["refresh_evidence"]()
         else:
             rendered["pending"] = True
             _panel.refresh()

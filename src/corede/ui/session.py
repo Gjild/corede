@@ -470,6 +470,7 @@ class OpenSuiteSlot:
     active_service_id: str | None = None
     drilled_definition_id: str | None = None
     drilled_member_slot_id: str | None = None
+    baseline_member_chains: dict[str, Chain] = field(default_factory=dict)
 
     @property
     def is_evaluating(self) -> bool:
@@ -668,8 +669,85 @@ class WorkbenchSession:
             if sn.noise_mode == "nominal_290k":
                 ant_upd["t_ant_mode"] = "ieee_290k"
             chain_upd["antenna"] = eval_doc.chain.antenna.model_copy(update=ant_upd)
+
+        # Project applicable governing Suite sampled targets (MDS, SFDR3) onto the
+        # resolved member evaluation document so Member Sign-Off and 1D/2D Sweeps
+        # enforce the active SystemSuite brief instead of vacuously passing.
+        proj_enabled: list[str] = list(eval_doc.requirements.enabled_targets)
+        spec_upd: dict[str, Any] = {
+            "f_min_hz": float(span_lo),
+            "f_max_hz": float(span_hi),
+            "rbw_hz": eff_rbw,
+            "rtbw_hz": eff_rtbw,
+            "ref_snr_db": eff_snr,
+        }
+        proj_mds_limits: list[float] = []
+        proj_sfdr3_limits: list[float] = []
+        for req in brief.requirements:
+            if getattr(req, "role", "governing") != "governing":
+                continue
+            if getattr(req, "method", None) != "sampled_target":
+                continue
+            if getattr(req, "service_id", None) != svc.service_id:
+                continue
+            r_ivs = getattr(req, "scope_intervals_hz", None) or svc.required_intervals_hz
+            overlaps = any(
+                float(iv.f_min_hz) <= float(span_hi) and float(iv.f_max_hz) >= float(span_lo)
+                for iv in r_ivs
+            )
+            if not overlaps:
+                continue
+            lim_v = getattr(req, "limit", None)
+            if getattr(req, "metric", None) == "MDS" and lim_v is not None:
+                proj_mds_limits.append(float(lim_v))
+            elif getattr(req, "metric", None) == "SFDR3" and lim_v is not None:
+                proj_sfdr3_limits.append(float(lim_v))
+        projected_targets: list[str] = []
+        if proj_mds_limits:
+            # Stricter upper bound (lowest dBm) governs the member span
+            spec_upd["target_mds_dbm"] = min(proj_mds_limits)
+            if "MDS" not in proj_enabled:
+                proj_enabled.append("MDS")
+            projected_targets.append("MDS")
+        if proj_sfdr3_limits:
+            # Stricter lower bound (highest dB) governs the member span
+            spec_upd["sfdr3_db"] = max(proj_sfdr3_limits)
+            if "SFDR3" not in proj_enabled:
+                proj_enabled.append("SFDR3")
+            projected_targets.append("SFDR3")
+
+        req_plane_id = svc.required_plane_id
+        req_plane_obj = next((p for p in brief.physical_planes if p.plane_id == req_plane_id), None)
+        req_plane_label = req_plane_obj.label if req_plane_obj is not None else req_plane_id
+        inst_by_id = {inst.instance_id: inst for inst in suite.instances if inst.instance_id in inst_ids}
+        member_alloc_if_ids = {
+            al.interface_id
+            for al in suite.allocations
+            if al.service_id == svc.service_id and al.instance_id in inst_ids
+        }
+        member_ifaces = [
+            ifc
+            for ifc in suite.interfaces
+            if (ifc.interface_id in member_alloc_if_ids)
+            or (not member_alloc_if_ids and ifc.target_instance_id in inst_ids)
+        ]
+        plane_mapped = any(
+            (inst := inst_by_id.get(ifc.target_instance_id or "")) is not None
+            and ifc.direct_plane_correspondence.get(inst.native_plane_id) == req_plane_id
+            for ifc in member_ifaces
+        )
+
+        proj_reqs = eval_doc.requirements.model_copy(
+            update={
+                "spec": eval_doc.requirements.spec.model_copy(update=spec_upd),
+                "enabled_targets": proj_enabled,
+            }
+        )
         eval_doc = eval_doc.model_copy(
-            update={"chain": eval_doc.chain.model_copy(update=chain_upd)}
+            update={
+                "chain": eval_doc.chain.model_copy(update=chain_upd),
+                "requirements": proj_reqs,
+            }
         )
 
         summary = {
@@ -684,6 +762,10 @@ class WorkbenchSession:
             "linearity_mode": eff_lin,
             "source_mode": sn.source_mode,
             "noise_mode": sn.noise_mode,
+            "projected_targets": projected_targets,
+            "plane_mapped": plane_mapped,
+            "required_plane_id": req_plane_id,
+            "required_plane_label": req_plane_label,
         }
         return eval_doc, scen_ov, forced_grid, summary
 
@@ -2287,10 +2369,11 @@ class WorkbenchSession:
         if slot.last_record is None or slot.result_stale:
             raise ValueError(slot.last_error or "Design evaluation is required before running a guided sweep.")
 
-        scen = slot.doc.scenario
-        reqs = slot.doc.requirements
+        eval_doc, scen_ov, _forced_grid, _suite_ctx = self.build_suite_member_eval_inputs(slot_id)
+        scen = scen_ov or eval_doc.scenario
+        reqs = eval_doc.requirements
         mat_chain = ArtifactMaterializer().resolve_chain_artifacts(
-            slot.doc.chain, slot.doc.artifacts, slot.doc.evidence_bindings
+            eval_doc.chain, eval_doc.artifacts, eval_doc.evidence_bindings
         )
         eval_chain = mat_chain.model_copy(
             update={
@@ -2372,13 +2455,15 @@ class WorkbenchSession:
         updated_stage = stage.model_copy(update={field_name: new_val})
         cand_chain = replace_stage_preserving_id(slot.doc.chain, stage_id, updated_stage)
 
-        reqs = slot.doc.requirements
+        eval_doc, scen_ov, _forced_grid, suite_ctx = self.build_suite_member_eval_inputs(slot_id)
+        reqs = eval_doc.requirements
+        enabled = set(reqs.enabled_targets)
         findings = sweep_point_findings(
             sw,
             (point_idx,),
             spec=reqs.spec,
             budget=None,
-            enabled_targets=set(reqs.enabled_targets),
+            enabled_targets=enabled,
             target_freq_span_hz=(float(reqs.spec.f_min_hz), float(reqs.spec.f_max_hz)),
         )
 
@@ -2386,18 +2471,32 @@ class WorkbenchSession:
         ref_findings = [f for f in findings if math.isclose(f.freq_hz, ref_hz, rel_tol=1e-9, abs_tol=1.0)]
         ref_ok = all(f.passed for f in ref_findings)
         band_failed = [f for f in findings if not f.passed]
-        desc = (
-            f"{stage_id}.{field_name} = {new_val:g} | "
-            f"Ref ({ref_hz / 1e6:g} MHz): {'PASS' if ref_ok else 'FAIL'} | "
-            f"Evaluated band: {'PASS' if not band_failed else f'FAIL ({len(band_failed)} check(s) failed)'}"
-        )
+        if not enabled:
+            status_summary = (
+                f"Operating margins only (no governing targets enabled) | "
+                f"Ref ({ref_hz / 1e6:g} MHz): {'OK' if ref_ok else 'MARGIN FAIL'} | "
+                f"Band: {'OK' if not band_failed else f'{len(band_failed)} margin check(s) failed'}"
+            )
+        else:
+            proxy_note = (
+                " · Native-plane proxy (unmapped)"
+                if (suite_ctx is not None and not suite_ctx.get("plane_mapped", True))
+                else ""
+            )
+            status_summary = (
+                f"Ref ({ref_hz / 1e6:g} MHz): {'PASS' if ref_ok else 'FAIL'} | "
+                f"Evaluated band: {'PASS' if not band_failed else f'FAIL ({len(band_failed)} check(s) failed)'}"
+                f"{proxy_note}"
+            )
+        desc = f"{stage_id}.{field_name} = {new_val:g} | {status_summary}"
         preview = self.create_preview(slot_id, f"Sweep {stage_id}.{field_name}={new_val:g}", cand_chain, desc)
-        cand_doc = slot.doc.model_copy(update={"chain": cand_chain, "name": f"{slot.doc.name} (Sweep)"})
+        cand_eval_chain = replace_stage_preserving_id(eval_doc.chain, stage_id, updated_stage)
+        cand_doc = eval_doc.model_copy(update={"chain": cand_eval_chain, "name": f"{slot.doc.name} (Sweep)"})
         cmp_rec, *_ = compare_common_scenario_with_details(
-            slot.doc,
+            eval_doc,
             cand_doc,
-            common_scenario=slot.doc.scenario,
-            governing_targets=slot.doc.requirements,
+            common_scenario=scen_ov or eval_doc.scenario,
+            governing_targets=reqs,
             embed_snapshots=False,
         )
         return preview, findings, cmp_rec
@@ -2556,13 +2655,15 @@ class WorkbenchSession:
 
         caches = slot.domain_caches
         doc = slot.doc
+        eval_doc, _, _, _ = self.build_suite_member_eval_inputs(slot_id)
         record = slot.last_record
         chain = slot.last_resolved_chain
         casc = slot.last_cascade
         coherence = slot.last_coherence
         adc_res = slot.last_adc_res
         rev = doc.content_revision
-        if record is None or casc is None or chain is None or slot.result_stale or record.content_revision != rev:
+        expected_rev = eval_doc.content_revision
+        if record is None or casc is None or chain is None or slot.result_stale or record.content_revision != expected_rev:
             raise ValueError(slot.last_error or "A current design evaluation is required.")
         freqs = np.asarray(record.evaluated_grid_hz, dtype=float)
         freq_idx = max(0, min(doc.reference_view.freq_idx, len(freqs) - 1))
@@ -2586,7 +2687,7 @@ class WorkbenchSession:
                     n_points=int(freqs.size),
                 )
                 caches.budget = compute_budget(
-                    doc.requirements.spec,
+                    eval_doc.requirements.spec,
                     bands=[band],
                     antenna=chain.antenna,
                     adc=chain.adc,
@@ -2842,10 +2943,12 @@ class WorkbenchSession:
                 key = self._domain_key(slot, "signoff", {"trials": audit.mc_trials, "metric": audit.reva_target_metric})
                 if not force and caches.is_fresh("signoff", key) and caches.signoff_compliance is not None:
                     return caches
+                eval_doc_so, _, _, _ = self.build_suite_member_eval_inputs(slot_id)
+                eff_reqs_so = eval_doc_so.requirements
                 caches.signoff_compliance = evaluate_compliance(
                     chain,
                     freqs,
-                    spec=doc.requirements.spec,
+                    spec=eff_reqs_so.spec,
                     cascade_result=casc,
                     mc_result=caches.mc,
                     rail_rollup=caches.rail_rollup,
@@ -2854,13 +2957,13 @@ class WorkbenchSession:
                     conservatism=cfg_eval,
                     temp_c=eff_temp,
                     max_blocker_dbm=max_blk,
-                    enabled_targets=set(doc.requirements.enabled_targets),
-                    target_temp_scopes_c=doc.requirements.target_temp_scopes_c or None,
+                    enabled_targets=set(eff_reqs_so.enabled_targets),
+                    target_temp_scopes_c=eff_reqs_so.target_temp_scopes_c or None,
                     coherence_result=coherence,
-                    rf_delay_phase_limit_deg=doc.requirements.max_rf_delay_phase_deg,
-                    rf_delay_rtbw_hz=doc.requirements.rf_delay_rtbw_hz,
+                    rf_delay_phase_limit_deg=eff_reqs_so.max_rf_delay_phase_deg,
+                    rf_delay_rtbw_hz=eff_reqs_so.rf_delay_rtbw_hz,
                     adc_interface=adc_res,
-                    min_adc_headroom_db=doc.requirements.min_adc_headroom_db,
+                    min_adc_headroom_db=eff_reqs_so.min_adc_headroom_db,
                     require_evidenced_for_unqualified_pass=(slot.eval_mode == "guided"),
                     include_diagnostics=True,
                 )
@@ -2875,10 +2978,11 @@ class WorkbenchSession:
     def aggregated_warnings(self, slot_id: str) -> list[tuple[str, AuditWarning]]:
         """Return deduplicated warnings strictly from the current slot revision (zero stale leak)."""
         slot = self.slots[slot_id]
-        rev = slot.doc.content_revision
+        eval_doc, _, _, _ = self.build_suite_member_eval_inputs(slot_id)
+        expected_rev = eval_doc.content_revision
         caches = slot.domain_caches
         tagged: list[tuple[str, AuditWarning]] = []
-        if slot.last_record is not None and not slot.result_stale and slot.last_record.content_revision == rev:
+        if slot.last_record is not None and not slot.result_stale and slot.last_record.content_revision == expected_rev:
             for w in slot.last_record.warnings:
                 tagged.append(("Core", w))
         for dom_label, dom_key, obj in (
@@ -3097,8 +3201,9 @@ class WorkbenchSession:
         slot = self.slots[slot_id]
         self.ensure_domain(slot_id, "budget")
         assert slot.last_record is not None and slot.last_resolved_chain is not None
-        scen = slot.doc.scenario
-        reqs = slot.doc.requirements
+        eval_doc, scen_ov, _forced_grid, _suite_ctx = self.build_suite_member_eval_inputs(slot_id)
+        scen = scen_ov or eval_doc.scenario
+        reqs = eval_doc.requirements
         eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
         cfg_eval = scen.conservatism.model_copy(update={"linearity_mode": eff_lin})
         t_single = (
@@ -3119,6 +3224,7 @@ class WorkbenchSession:
             spec=reqs.spec,
             budget=slot.domain_caches.budget,
             conservatism=cfg_eval,
+            enabled_targets=set(reqs.enabled_targets),
         )
         slot.domain_caches.sweep_2d = sw2
         slot.domain_caches.sweep_2d_request_key = request_key
@@ -3180,6 +3286,9 @@ class WorkbenchSession:
             last_record=precomputed_record,
             last_error=last_error,
             result_stale=(precomputed_record is None),
+            baseline_member_chains={
+                d.definition_id: d.design.chain.model_copy(deep=True) for d in suite.designs
+            },
         )
         self.suite_slots[slot_id] = slot
         self.active_suite_slot_id = slot_id
@@ -3625,6 +3734,10 @@ class WorkbenchSession:
             if stage_id in all_ids:
                 valid_stage = stage_id
 
+        if definition_id not in s_slot.baseline_member_chains:
+            s_slot.baseline_member_chains[definition_id] = def_obj.design.chain.model_copy(deep=True)
+        member_baseline = s_slot.baseline_member_chains[definition_id]
+
         reuse_grid = False
         if s_slot.drilled_member_slot_id and s_slot.drilled_member_slot_id in self.slots:
             m_slot = self.slots[s_slot.drilled_member_slot_id]
@@ -3639,6 +3752,9 @@ class WorkbenchSession:
             m_slot.parent_definition_id = definition_id
             m_slot.parent_suite_slot_id = suite_slot_id
             m_slot.suite_drill_context = drill_ctx
+            m_slot.source_preset_chain = None
+            m_slot.source_preset_name = None
+            m_slot.pinned_baseline_chain = member_baseline
             self.mark_stale(m_slot.slot_id)
             self.active_slot_id = m_slot.slot_id
         else:
@@ -3652,6 +3768,7 @@ class WorkbenchSession:
             m_slot.parent_suite_slot_id = suite_slot_id
             m_slot.parent_definition_id = definition_id
             m_slot.suite_drill_context = drill_ctx
+            m_slot.pinned_baseline_chain = member_baseline
             s_slot.drilled_member_slot_id = m_slot.slot_id
         s_slot.drilled_definition_id = definition_id
         if evaluate:
@@ -4254,6 +4371,11 @@ class WorkbenchSession:
     ) -> None:
         sl = self.suite_slots[slot_id]
         sl.saved_checkpoint = prepared_checkpoint
+        sl.baseline_member_chains = {
+            d.definition_id: d.design.chain.model_copy(deep=True) for d in sl.suite.designs
+        }
+        if sl.drilled_member_slot_id and sl.drilled_member_slot_id in self.slots and sl.drilled_definition_id in sl.baseline_member_chains:
+            self.slots[sl.drilled_member_slot_id].pinned_baseline_chain = sl.baseline_member_chains[sl.drilled_definition_id]
         if filename is not None:
             sl.source_filename = filename
         if workspace_rel_path is not None:

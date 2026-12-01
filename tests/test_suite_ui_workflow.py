@@ -187,16 +187,29 @@ def test_nicegui_suite_async_open_drilldown_and_superseded_run(
                     assert first is not None
                     user.find(kind=ui.button, content="Workspace Files").click()
                     await user.should_see("second.corede-suite.json (suite)")
-                    open_btn = next(b for b in user.find(kind=ui.button).elements if b.props.get("aria-label") == "Open second.corede-suite.json")
+                    open_btn = max(
+                        (
+                            b for b in user.find(kind=ui.button).elements
+                            if b.props.get("aria-label") == "Open second.corede-suite.json"
+                        ),
+                        key=lambda b: b.id,
+                    )
                     with open_btn:
                         result = next(e for e in open_btn._event_listeners.values() if e.type == "click").handler(None)
                         if asyncio.iscoroutine(result):
                             await result
-                    await user.should_see("Suite Member: Second Suite", retries=15)
+                    await user.should_see("Second Suite", retries=15)
                     second = session.active_suite_slot
                     assert second is not None and second is not first
+                    user.find(kind=ui.button, content="Open in Member Workbench").click()
+                    await user.should_see("Suite Member: Second Suite", retries=15)
                     assert session.active_slot_id == second.drilled_member_slot_id
+                    user.find(kind=ui.button, content="Back to Second Suite").click()
+                    await user.should_see(kind=ui.button, content="UI Smoke Suite", retries=20)
                     user.find(kind=ui.button, content="UI Smoke Suite").click()
+                    await user.should_see(kind=ui.label, content="UI Smoke Suite", retries=15)
+                    await asyncio.sleep(0.05)
+                    user.find(kind=ui.button, content="Open in Member Workbench").click()
                     await user.should_see("Suite Member: UI Smoke Suite", retries=15)
                     assert session.active_slot_id == first.drilled_member_slot_id
                     assert session.authoritative_suite_for_context("design") is first

@@ -300,12 +300,16 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         sl = session.active_slot
         if sl is None or sl.last_cascade is None:
             return
-        chain = sl.last_resolved_chain or sl.doc.chain
+        chain = sl.doc.chain if sl.parent_suite_slot_id else (sl.last_resolved_chain or sl.doc.chain)
         base_chain = sl.source_preset_chain or sl.pinned_baseline_chain or sl.doc.chain
+        base_label = (
+            sl.source_preset_name
+            or (f"Saved {sl.doc.name} baseline" if sl.pinned_baseline_chain is not None else sl.doc.name)
+        )
         snippet = generate_override_snippet(
             base_chain,
             chain,
-            source_label=f"Source: {sl.source_preset_name or sl.doc.name}",
+            source_label=f"Source: {base_label}",
         )
 
         def _export_eval(fmt: str) -> None:
@@ -367,11 +371,26 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         signoff_controls_and_tables.refresh()
         exports_and_svg_panel.refresh()
         if not session.is_domain_fresh(sl.slot_id, "signoff"):
+            wait_msg = (
+                f"Evaluating {sl.doc.name}..."
+                if (sl.is_evaluating or sl.result_stale)
+                else f"Computing Sign-Off statistics for {sl.doc.name}..."
+            )
+            if tornado_plot is not None:
+                tornado_plot.update_figure(plot_empty_state(f"OAT Tornado Risk Register — {sl.doc.name}", wait_msg))
+            if mc_plot is not None:
+                mc_plot.update_figure(plot_empty_state(f"Monte Carlo Yield Distributions — {sl.doc.name}", wait_msg))
             return
         caches = sl.domain_caches
-        if tornado_plot is not None and caches.tornado is not None:
-            tornado_plot.update_figure(plot_tornado_risk(caches.tornado))
-        if mc_plot is not None and caches.mc is not None:
-            mc_plot.update_figure(plot_monte_carlo_distributions(caches.mc))
+        if tornado_plot is not None:
+            if caches.tornado is not None:
+                tornado_plot.update_figure(plot_tornado_risk(caches.tornado))
+            else:
+                tornado_plot.update_figure(plot_empty_state(f"OAT Tornado Risk Register — {sl.doc.name}", "No OAT Tornado result available."))
+        if mc_plot is not None:
+            if caches.mc is not None:
+                mc_plot.update_figure(plot_monte_carlo_distributions(caches.mc))
+            else:
+                mc_plot.update_figure(plot_empty_state(f"Monte Carlo Yield Distributions — {sl.doc.name}", "No Monte Carlo result available."))
 
     return refresh

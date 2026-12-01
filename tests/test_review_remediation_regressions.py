@@ -317,8 +317,10 @@ def test_browser_switched_bank_drawer_and_modeled_suite_plot_switch(
                             await res
                     await user.should_see("Remediation Test Suite", retries=20)
 
-                    # P0-1: Open SwitchedBank stage drawer inside Receivers -> zero AttributeError!
+                    # P0-1: Open SwitchedBank stage drawer via Receivers inventory drill-down -> zero AttributeError!
                     user.find(kind=ui.tab, content="Receivers").click()
+                    await user.should_see("Open in Member Workbench", retries=20)
+                    user.find(kind=ui.button, content="Open in Member Workbench").click()
                     await user.should_see("presel_bank", retries=20)
                     await asyncio.sleep(0.3)
                     m_slot = sess.active_slot

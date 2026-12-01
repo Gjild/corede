@@ -978,6 +978,15 @@ def _evaluate_chassis_power_req(
                         stale_nom.add(e.owner_id)
                     continue
 
+                if not is_bound_admissible and is_nom_admissible and nom_v is None:
+                    own_lbl = owner_labels.get(e.owner_id or "", e.owner_id or "whole boundary")
+                    notes.append(
+                        f"Power entry '{e.entry_id}' ({own_lbl}) uses Modeled origin with '{e.bound_kind}' bound; "
+                        "Modeled entries cannot establish hard upper bounds and require a Nominal value for a "
+                        "provisional nominal estimate."
+                    )
+                    continue
+
                 refs.append(e.entry_id)
 
                 if e.scope_kind == "whole_boundary":
@@ -1092,7 +1101,17 @@ def _evaluate_chassis_power_req(
                     "but lower bound does not prove violation."
                 )
             else:
-                detail_miss = f"Missing upper bounds for: {', '.join(missing_owners)}." if missing_owners else ""
+                missing_labels = [owner_labels.get(o, o) for o in missing_owners]
+                if missing_owners and own_nom:
+                    missing_nom_labels = [owner_labels.get(o, o) for o in missing_nominal]
+                    detail_miss = (
+                        f"Missing hard upper bounds for: {', '.join(missing_labels)} "
+                        f"(for a provisional nominal estimate, supply a Nominal value for: {', '.join(missing_nom_labels)})."
+                        if missing_nom_labels
+                        else f"Missing hard upper bounds for: {', '.join(missing_labels)}."
+                    )
+                else:
+                    detail_miss = f"Missing upper bounds for: {', '.join(missing_labels)}." if missing_labels else ""
                 rsn = "; ".join(x for x in [*sorted(set(notes)), detail_miss] if x) or "Incomplete chassis power bounds."
                 st = ComplianceStatus.UNEVALUATED
                 v_kind = "lower_subtotal_incomplete" if eff_lo is not None else "unavailable"

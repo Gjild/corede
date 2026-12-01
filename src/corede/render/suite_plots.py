@@ -290,13 +290,28 @@ def plot_suite_sampled_metric(
             if span_hi_mhz > span_lo_mhz:
                 fig.update_xaxes(range=[span_lo_mhz, span_hi_mhz])
 
+    svc_label = service_id
+    if record.frozen_brief is not None:
+        svc_label = next(
+            (s.label for s in record.frozen_brief.services if s.service_id == service_id),
+            service_id,
+        )
+
     fig.update_layout(
-        title=f"{service_id} — {metric} ({unit})",
+        title={"text": f"{svc_label} — {metric} ({unit})", "x": 0.01, "xanchor": "left"},
         xaxis_title="Frequency (MHz)",
         yaxis_title=f"{metric} ({unit})",
         uirevision="constant",
         template="plotly_white",
-        margin={"l": 50, "r": 20, "t": 45, "b": 45},
+        legend={
+            "orientation": "h",
+            "yanchor": "top",
+            "y": -0.22,
+            "xanchor": "left",
+            "x": 0.0,
+            "font": {"size": 11},
+        },
+        margin={"l": 55, "r": 24, "t": 50, "b": 95},
     )
     return fig
 
@@ -305,20 +320,40 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
     """Plot chassis power lower/upper bounds, nominal estimates, and limits per condition."""
     fig = go.Figure()
     if record.power_summaries:
+        case_labels: dict[str, str] = {}
+        cond_labels: dict[tuple[str, str], str] = {}
+        req_labels: dict[str, str] = {}
+        if record.frozen_brief is not None:
+            for c in record.frozen_brief.cases:
+                case_labels[c.case_id] = c.label
+                for cond in c.conditions:
+                    cond_labels[(c.case_id, cond.condition_id)] = cond.label
+            for rq in record.frozen_brief.requirements:
+                req_labels[rq.requirement_id] = rq.description or rq.requirement_id
+
         key_counts: dict[tuple[str, str], int] = {}
         for p in record.power_summaries:
             key_counts[(p.case_id, p.condition_id)] = key_counts.get((p.case_id, p.condition_id), 0) + 1
         multi_req = len({p.requirement_id for p in record.power_summaries}) > 1 or any(
             c > 1 for c in key_counts.values()
         )
-        labels = [
-            f"{p.requirement_id} · {p.case_id}:{p.condition_id}" if multi_req else f"{p.case_id}:{p.condition_id}"
-            for p in record.power_summaries
-        ]
+        labels = []
+        for p in record.power_summaries:
+            c_lbl = case_labels.get(p.case_id, p.case_id)
+            cd_lbl = cond_labels.get((p.case_id, p.condition_id), p.condition_id)
+            base_lbl = f"{c_lbl} · {cd_lbl}"
+            if multi_req:
+                r_lbl = req_labels.get(p.requirement_id, p.requirement_id)
+                labels.append(f"{r_lbl} · {base_lbl}")
+            else:
+                labels.append(base_lbl)
+
+        def _human_vkind(vk: str) -> str:
+            return vk.replace("_", " ")
 
         lo_hover = [
             (
-                f"{p.lower_bound_w:.3f} W ({p.value_kind})"
+                f"{p.lower_bound_w:.3f} W ({_human_vkind(p.value_kind)})"
                 if p.lower_bound_w is not None
                 else "Lower bound unavailable"
             )
@@ -326,13 +361,13 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
         ]
         hi_hover = [
             (
-                f"{p.upper_bound_w:.3f} W ({'declared zero draw' if p.zero_draw_declared else p.value_kind})"
+                f"{p.upper_bound_w:.3f} W ({'declared zero draw' if p.zero_draw_declared else _human_vkind(p.value_kind)})"
                 if p.upper_bound_w is not None
                 else (
                     "Upper bound CONFLICT"
                     if p.has_conflict
                     else (
-                        f"Upper bound UNKNOWN (missing: {', '.join(p.missing_upper_owners)})"
+                        f"Upper bound UNKNOWN (missing: {', '.join(record.instance_labels.get(o, o) for o in p.missing_upper_owners)})"
                         if p.missing_upper_owners
                         else "Upper bound UNKNOWN"
                     )
@@ -355,8 +390,9 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                 x=labels,
                 y=[p.lower_bound_w for p in record.power_summaries],
                 marker_color="#3b82f6",
-                text=lo_hover,
+                hovertext=lo_hover,
                 hoverinfo="x+y+text",
+                textposition="none",
             )
         )
         fig.add_trace(
@@ -365,8 +401,9 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                 x=labels,
                 y=[p.upper_bound_w for p in record.power_summaries],
                 marker_color="#f59e0b",
-                text=hi_hover,
+                hovertext=hi_hover,
                 hoverinfo="x+y+text",
+                textposition="none",
             )
         )
         if any(p.nominal_estimate_w is not None for p in record.power_summaries):
@@ -377,7 +414,7 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                     y=[p.nominal_estimate_w for p in record.power_summaries],
                     mode="markers",
                     marker={"symbol": "diamond", "size": 10, "color": "#7c3aed"},
-                    text=nom_hover,
+                    hovertext=nom_hover,
                     hoverinfo="x+y+text",
                 )
             )
@@ -388,7 +425,7 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                 y=[p.nominal_subtotal_w for p in record.power_summaries],
                 mode="markers",
                 marker={"symbol": "diamond-open", "size": 11, "color": "#7c3aed"},
-                text=[nominal_power_subtotal_label(p, record.instance_labels) for p in record.power_summaries],
+                hovertext=[nominal_power_subtotal_label(p, record.instance_labels) for p in record.power_summaries],
                 hoverinfo="x+text",
             ))
         fig.add_trace(
@@ -418,13 +455,21 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                 )
 
     fig.update_layout(
-        title="Chassis Steady-State Power Bounds vs. Limit",
-        xaxis_title="Requirement · Case : Condition" if (record.power_summaries and len({p.requirement_id for p in record.power_summaries}) > 1) else "Case : Condition",
+        title={"text": "Chassis Power Bounds vs. Limit", "x": 0.01, "xanchor": "left", "font": {"size": 14}},
+        xaxis_title="Requirement · Case · Condition" if (record.power_summaries and len({p.requirement_id for p in record.power_summaries}) > 1) else "Case · Condition",
         yaxis_title="Power (W)",
         barmode="group",
         uirevision="constant",
         template="plotly_white",
-        margin={"l": 50, "r": 20, "t": 45, "b": 45},
+        legend={
+            "orientation": "h",
+            "yanchor": "top",
+            "y": -0.22,
+            "xanchor": "left",
+            "x": 0.0,
+            "font": {"size": 11},
+        },
+        margin={"l": 50, "r": 24, "t": 52, "b": 85},
     )
     return fig
 
@@ -716,9 +761,11 @@ def plot_suite_comparison_metric(
                     x=sf_mhz,
                     line_dash="dot",
                     line_color=color,
-                    opacity=0.7,
+                    opacity=0.75,
                     annotation_text=f"{cand_tag} seam {sf_mhz:g} MHz",
-                    annotation_position="top" if cand_tag == "A" else "bottom",
+                    annotation_position="top left" if cand_tag == "A" else "top right",
+                    annotation_yshift=14 if cand_tag == "A" else 0,
+                    annotation_font={"size": 10, "color": color},
                 )
         return count
 
@@ -755,12 +802,20 @@ def plot_suite_comparison_metric(
     if record_a.frozen_brief:
         svc_label = next((s.label for s in record_a.frozen_brief.services if s.service_id == service_id), service_id)
     fig.update_layout(
-        title=f"A vs B Overlay · {svc_label} — {metric} ({unit})",
+        title={"text": f"A vs B Overlay · {svc_label} — {metric} ({unit})", "x": 0.01, "xanchor": "left"},
         xaxis_title="Frequency (MHz)",
         yaxis_title=f"{metric} ({unit})",
         uirevision="constant",
         template="plotly_white",
-        margin={"l": 55, "r": 20, "t": 45, "b": 45},
-        height=320,
+        legend={
+            "orientation": "h",
+            "yanchor": "top",
+            "y": -0.22,
+            "xanchor": "left",
+            "x": 0.0,
+            "font": {"size": 11},
+        },
+        margin={"l": 55, "r": 24, "t": 62, "b": 95},
+        height=380,
     )
     return fig

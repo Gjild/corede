@@ -414,9 +414,12 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None or ctx.active_workspace != "audits":
             return
         sub = subtab_state["value"]
+        wait_msg = f"Evaluating {sl.doc.name}..." if (sl.is_evaluating or sl.result_stale) else f"Computing audit for {sl.doc.name}..."
         if sub == "spurs":
             spurs_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "spurs"):
+                if spur_plot is not None:
+                    spur_plot.update_figure(plot_empty_state(f"Amplitude-Aware Spur Map — {sl.doc.name}", wait_msg))
                 return
             caches = sl.domain_caches
             if spur_plot is not None and caches.spurs is not None:
@@ -424,6 +427,8 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         elif sub == "agc":
             agc_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "agc"):
+                if agc_plot is not None:
+                    agc_plot.update_figure(plot_empty_state(f"AGC Gain-State Sweep — {sl.doc.name}", wait_msg))
                 return
             caches = sl.domain_caches
             if agc_plot is not None and caches.agc_tracking is not None and caches.agc_frozen is not None:
@@ -431,6 +436,8 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         elif sub == "lpi":
             lpi_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "lpi"):
+                if lpi_plot is not None:
+                    lpi_plot.update_figure(plot_empty_state(f"LPI / EMSEC Leakage — {sl.doc.name}", wait_msg))
                 return
             caches = sl.domain_caches
             if lpi_plot is not None and caches.lpi is not None:
@@ -438,6 +445,10 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         elif sub == "cosite":
             cosite_controls.refresh()
             if not session.is_domain_fresh(sl.slot_id, "cosite"):
+                if cosite_plot is not None:
+                    cosite_plot.update_figure(plot_empty_state(f"Co-Site Interference Desense — {sl.doc.name}", wait_msg))
+                if pll_plot is not None:
+                    pll_plot.update_figure(plot_empty_state(f"PLL Phase Noise & Scan Trade — {sl.doc.name}", wait_msg))
                 return
             caches = sl.domain_caches
             if cosite_plot is not None and caches.cosite is not None:

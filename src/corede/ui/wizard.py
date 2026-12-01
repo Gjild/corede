@@ -24,6 +24,7 @@ from corede.engine import (
     create_generic_adc,
     suggest_architectures,
 )
+from corede.ui.arch_picker import render_architecture_suggestion_cards
 from corede.ui.session import OpenDesignSlot, WorkbenchSession
 
 
@@ -39,7 +40,7 @@ class _WizardDraft:
     max_blocker_dbm: float = -30.0
     grid_mode: Literal["adaptive", "fixed"] = "adaptive"
     n_points: int = 41
-    linearity_mode: Literal["incoherent", "coherent"] = "incoherent"
+    linearity_mode: Literal["incoherent", "coherent"] = "coherent"
     conservatism: Literal["nominal", "pdr_rss", "worst_case_revA"] = "nominal"
     t_ant_mode: Literal[
         "auto",
@@ -235,7 +236,7 @@ def open_new_design_wizard(
                                 setattr(draft, "t_ant_mode", str(e.value)),
                                 tant_notice_box.refresh(),
                             ),
-                        ).props("outlined dense").classes("w-72")
+                        ).props("outlined dense").classes("min-w-[320px] max-w-md flex-1")
                         if draft.t_ant_mode == "custom":
                             ui.number(
                                 "T_ant (K)",
@@ -289,9 +290,9 @@ def open_new_design_wizard(
                         ui.number("Grid Pts", value=draft.n_points, min=2, max=201, step=2, on_change=lambda e: setattr(draft, "n_points", int(e.value or 41))).props(
                             "outlined dense"
                         ).classes("w-24")
-                        ui.select({"incoherent": "Incoherent IIP3", "coherent": "Coherent IIP3"}, value=draft.linearity_mode, label="Linearity", on_change=lambda e: setattr(draft, "linearity_mode", e.value)).props(
+                        ui.select({"coherent": "Coherent IIP3", "incoherent": "Incoherent IIP3"}, value=draft.linearity_mode, label="Linearity", on_change=lambda e: setattr(draft, "linearity_mode", e.value)).props(
                             "outlined dense"
-                        ).classes("w-36")
+                        ).classes("w-44")
 
                 with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mt-2"):
                     elint_row = ui.row().classes("w-full gap-2 flex-wrap mt-1")
@@ -414,6 +415,7 @@ def open_new_design_wizard(
                     stepper.next()
 
                 with ui.stepper_navigation():
+                    ui.button("Cancel", on_click=dialog.close).props("flat")
                     ui.button("Next: Architecture", on_click=_next_from_step1).props("unelevated color=primary")
 
             # ----------------------------------------------------------
@@ -450,47 +452,17 @@ def open_new_design_wizard(
                             ui.number("NSD (dBFS/Hz)", value=draft.pinned_adc_nsd, min=-175.0, max=-110.0, step=1.0, on_change=lambda e: (setattr(draft, "pinned_adc_nsd", float(e.value or -153.0)), arch_cards.refresh())).props("outlined dense").classes("w-32")
                             ui.number("P_FS (dBm)", value=draft.pinned_adc_pfs_dbm, min=-10.0, max=25.0, step=1.0, on_change=lambda e: (setattr(draft, "pinned_adc_pfs_dbm", float(e.value or 10.0)), arch_cards.refresh())).props("outlined dense").classes("w-28")
 
-                    for sug in draft.suggestions:
-                        selected = draft.selected_arch_key == sug.architecture_kind
-                        border = "border-2 border-blue-600 bg-blue-50/40" if selected else "border border-slate-200 bg-white"
-                        with ui.card().classes(f"w-full p-3 mb-2 cursor-pointer {border}").on(
-                            "click", lambda k=sug.architecture_kind: (setattr(draft, "selected_arch_key", k), arch_cards.refresh())
-                        ):
-                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                                ui.label(sug.title).classes("text-sm font-bold text-slate-900")
-                                if sug.nyquist_collisions_hz:
-                                    ui.badge(
-                                        f"Nyquist collision(s): {len(sug.nyquist_collisions_hz)}",
-                                        color="warning",
-                                    ).props("dense")
-                                else:
-                                    ui.badge("Nyquist clean across band", color="positive").props("dense")
-                            ui.label(f"Path: {sug.conversion_path or sug.architecture_kind}").classes("text-xs text-slate-700")
-                            ui.label(f"ADC: {sug.adc_assumption_summary}").classes("text-[11px] text-slate-600")
-                            ui.label(f"Clock: {sug.clock_assumption_summary}").classes("text-[11px] text-slate-600")
-                            for note in sug.applicability_notes:
-                                ui.label(note).classes(
-                                    "text-[11px] font-medium "
-                                    + ("text-amber-800" if sug.nyquist_collisions_hz else "text-emerald-700")
-                                )
-                            if sug.applicable_checks:
-                                with ui.row().classes("gap-1 flex-wrap mt-1"):
-                                    for chk in sug.applicable_checks:
-                                        ui.badge(chk, color="blue-grey").props("outline dense")
-
-                    # Manual / Blank option
-                    m_sel = draft.selected_arch_key == "manual"
-                    m_border = "border-2 border-blue-600 bg-blue-50/40" if m_sel else "border border-slate-200 bg-white"
-                    with ui.card().classes(f"w-full p-3 cursor-pointer {m_border}").on(
-                        "click", lambda: (setattr(draft, "selected_arch_key", "manual"), arch_cards.refresh())
-                    ):
-                        ui.label("Manual / Blank Chain (Assemble Stages Manually)").classes("text-sm font-bold text-slate-900")
-                        ui.label("Starts with Antenna -> Generic LNA -> ADC; add or replace stages in the workbench.").classes(
-                            "text-xs text-slate-600"
-                        )
+                    render_architecture_suggestion_cards(
+                        draft.suggestions,
+                        draft.selected_arch_key,
+                        on_select=lambda k: (setattr(draft, "selected_arch_key", k), arch_cards.refresh()),
+                        allow_manual=True,
+                        compact=False,
+                    )
 
                 arch_cards()
                 with ui.stepper_navigation():
+                    ui.button("Cancel", on_click=dialog.close).props("flat")
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Next: Coherence", on_click=lambda: (review_panel.refresh(), stepper.next())).props(
                         "unelevated color=primary"
@@ -548,6 +520,7 @@ def open_new_design_wizard(
                     "channel gain mismatch and calibration residuals remain explicit assumptions."
                 ).classes("text-[11px] text-slate-500 mt-2")
                 with ui.stepper_navigation():
+                    ui.button("Cancel", on_click=dialog.close).props("flat")
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Next: First Evaluation", on_click=lambda: (review_panel.refresh(), stepper.next())).props(
                         "unelevated color=primary"
@@ -657,6 +630,7 @@ def open_new_design_wizard(
                         ui.notify(f"Could not create design: {exc}", type="negative")
 
                 with ui.stepper_navigation():
+                    ui.button("Cancel", on_click=dialog.close).props("flat")
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Create & Evaluate", icon="play_arrow", on_click=_create_and_evaluate).props(
                         "unelevated color=positive"

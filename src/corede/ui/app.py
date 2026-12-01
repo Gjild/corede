@@ -27,6 +27,7 @@ from corede.ui.session import OpenDesignSlot, OpenSuiteSlot, WorkbenchSession
 from corede.ui.stage_editor import open_new_receiver_in_suite_dialog
 from corede.ui.suite_brief import build_suite_brief_workspace
 from corede.ui.suite_evaluate import build_suite_evaluate_workspace
+from corede.ui.suite_receivers import build_suite_receivers_workspace
 from corede.ui.suite_review import build_suite_review_workspace
 from corede.ui.suite_system import build_suite_system_workspace
 from corede.ui.suite_wizard import open_new_suite_wizard
@@ -65,6 +66,23 @@ app.add_static_files("/guide", _GUIDE_DIR)
 
 _HEAD_CSS_AND_JS = """
 <style>
+  .q-menu {
+    background-color: #ffffff !important;
+    color: #0f172a;
+    border: 1px solid #cbd5e1;
+    box-shadow: 0 10px 25px rgba(15, 23, 42, 0.14) !important;
+  }
+  .corede-save-action:disabled, .corede-save-action.disabled {
+    opacity: 0.4 !important;
+    filter: grayscale(0.8);
+  }
+  .q-notifications__list--bottom {
+    bottom: 12px;
+    right: 16px;
+    left: auto !important;
+    transform: none !important;
+    align-items: flex-end !important;
+  }
   .corede-stage-table :is(th, td):first-child {
     position: sticky; left: 0; z-index: 1; background: #fff; box-shadow: 1px 0 #e2e8f0;
   }
@@ -246,7 +264,9 @@ def index() -> None:
     receiver_tabs: dict[str, str] = {}
     receiver_workspaces = {"design", "freq_plan", "optimize", "audits", "coherence", "signoff"}
     drawer_content_ref: dict[str, Any] = {}
-    drawer = ui.right_drawer(value=False, bordered=True).props("width=380").classes("bg-white p-3")
+    drawer = ui.right_drawer(value=False, bordered=True).props("overlay width=380 no-swipe-open").classes("bg-white p-3")
+    drawer.set_visibility(False)
+    stale_retry_counts: dict[str, int] = {}
 
     def _refresh_active_workspace() -> None:
         fn = ctx.workspace_refreshers.get(ctx.active_workspace)
@@ -289,7 +309,19 @@ def index() -> None:
             with page_client:
                 committed = session.commit_evaluation(ticket, outcome, error=err)
                 if not committed:
+                    cur_slot = session.slots.get(slot_id)
+                    if cur_slot is not None and cur_slot.result_stale and not cur_slot.is_evaluating:
+                        retries = stale_retry_counts.get(slot_id, 0)
+                        if retries < 2:
+                            stale_retry_counts[slot_id] = retries + 1
+                            _schedule_slot_eval(slot_id)
+                            return
+                    if session.active_slot_id == slot_id:
+                        _refresh_all(rebuild_drawer=False)
+                    else:
+                        ctx.refresh_chrome()
                     return
+                stale_retry_counts.pop(slot_id, None)
                 if session.active_slot_id == slot_id:
                     _refresh_all(rebuild_drawer=True)
                 else:
@@ -386,9 +418,9 @@ def index() -> None:
                 if not committed:
                     return
                 ctx.refresh_chrome()
-                if ctx.ui_mode == "suite" and session.active_suite_slot_id == suite_slot_id:
+                if ctx.ui_mode in ("suite", "member_drill") and session.active_suite_slot_id == suite_slot_id:
                     _refresh_active_workspace()
-                    if ctx.suite_tab != "review":
+                    if ctx.ui_mode == "suite" and ctx.suite_tab != "review":
                         ctx.workspace_refreshers["suite_review"]()
 
         background_tasks.create(_worker(), name=f"suite-eval-{suite_slot_id}")
@@ -400,7 +432,7 @@ def index() -> None:
         ctx.ui_mode = "suite"
         if was_reviewing:
             ctx.suite_tab = "evaluate"
-        for workspace in ("system", "review"):
+        for workspace in ("system", "receivers", "review"):
             if workspace != ctx.suite_tab:
                 ctx.workspace_refreshers[f"suite_{workspace}"]()
         ctx.on_switch_suite_tab(ctx.suite_tab)
@@ -435,22 +467,40 @@ def index() -> None:
             evaluate=False,
         )
         drawer.value = False
+        drawer.hide()
         _schedule_slot_eval(m_slot.slot_id)
-        ctx.ui_mode = "suite"
-        ctx.suite_tab = "receivers"
+        ctx.ui_mode = "member_drill"
+        tab_key = f"{suite_slot_id}:{definition_id}"
         if sub_tab in receiver_workspaces:
-            receiver_tabs[suite_slot_id] = sub_tab
-        ctx.on_switch_suite_tab("receivers")
+            receiver_tabs[tab_key] = sub_tab
+        target_tab = receiver_tabs.get(tab_key, "design")
+        ctx.receiver_tab = target_tab  # type: ignore[assignment]
+        ctx.active_workspace = target_tab
+        ws_tabs.set_value(target_tab)
+        _sync_mode_visibility()
+        _refresh_all(rebuild_drawer=True)
         if stage_id is not None and m_slot.selected_stage_id == stage_id:
             _select_stage(stage_id)
+
+    def _exit_member_drill() -> None:
+        s_slot = session.active_suite_slot
+        drawer.value = False
+        drawer.hide()
+        drawer.set_visibility(False)
+        if s_slot is None:
+            _go_hub()
+            return
+        ctx.ui_mode = "suite"
+        target_suite_tab = ctx.suite_tab if ctx.suite_tab in ("brief", "system", "receivers", "evaluate", "review") else "evaluate"
+        ctx.on_switch_suite_tab(target_suite_tab)
 
     def _on_slot_mutated(slot_id: str) -> None:
         sl = session.slots.get(slot_id)
         if sl is None:
             return
-        _schedule_slot_eval(slot_id)
         if sl.parent_suite_slot_id and sl.parent_suite_slot_id in session.suite_slots:
             _schedule_suite_eval(sl.parent_suite_slot_id)
+        _schedule_slot_eval(slot_id)
         if session.active_slot_id == slot_id:
             _refresh_all(rebuild_drawer=True)
         else:
@@ -463,7 +513,13 @@ def index() -> None:
         sl.selected_stage_id = stage_id
         if stage_id is not None:
             sl.last_selected_stage_id = stage_id
-        drawer.value = bool(reveal and stage_id is not None)
+        should_show = bool(reveal and stage_id is not None and ctx.active_workspace == "design")
+        drawer.set_visibility(ctx.active_workspace == "design" and ctx.ui_mode in ("standalone", "member_drill"))
+        drawer.value = should_show
+        if should_show:
+            drawer.show()
+        else:
+            drawer.hide()
         if "refresh" in drawer_content_ref:
             drawer_content_ref["refresh"]()
         _refresh_active_workspace()
@@ -492,6 +548,8 @@ def index() -> None:
         ctx.ui_mode = "hub"
         ctx.active_workspace = "hub"
         drawer.value = False
+        drawer.hide()
+        drawer.set_visibility(False)
         _refresh_all(rebuild_drawer=False)
 
     def _apply_prepared_open(prepared: dict[str, Any], *, ws_rel_path: str | None = None) -> None:
@@ -861,10 +919,11 @@ def index() -> None:
         if ssl is None:
             return
         def _close_suite() -> None:
-            was_active = ctx.ui_mode == "suite" and session.active_suite_slot_id == suite_slot_id
+            was_active = ctx.ui_mode in ("suite", "member_drill") and session.active_suite_slot_id == suite_slot_id
             session.close_suite_slot(suite_slot_id)
             ctx.suite_finding_returns.pop(suite_slot_id, None)
-            receiver_tabs.pop(suite_slot_id, None)
+            for k in [key for key in receiver_tabs if key == suite_slot_id or key.startswith(f"{suite_slot_id}:")]:
+                receiver_tabs.pop(k, None)
             if was_active and not ctx.reviewing_suite_artifact:
                 if session.active_suite_slot_id:
                     _activate_suite_slot(session.active_suite_slot_id)
@@ -984,6 +1043,7 @@ def index() -> None:
     ctx.on_schedule_suite_eval = _schedule_suite_eval
     ctx.on_eval_member_slot = _schedule_slot_eval
     ctx.on_drill_into_suite_member = _drill_into_suite_member
+    ctx.on_exit_member_drill = _exit_member_drill
     ctx.on_activate_suite_slot = _activate_suite_slot
 
     build_header_and_scenario_bar(ctx)
@@ -1056,32 +1116,7 @@ def index() -> None:
                 with ui.tab_panel(st_system).classes("p-1"):
                     ctx.workspace_refreshers["suite_system"] = build_suite_system_workspace(ctx)
                 with ui.tab_panel(st_receivers).classes("p-1"):
-                    @ui.refreshable
-                    def _suite_receivers_selector() -> None:
-                        s_slot = session.active_suite_slot
-                        if s_slot is None:
-                            return
-                        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2"):
-                            with ui.row().classes("items-center gap-2 flex-wrap"):
-                                ui.label("Embedded Receivers:").classes("text-xs font-bold text-slate-700")
-                                if not s_slot.suite.designs:
-                                    ui.label("No receiver definitions in this suite yet.").classes("text-xs text-slate-500")
-                                for d_obj in s_slot.suite.designs:
-                                    is_cur = s_slot.drilled_definition_id == d_obj.definition_id
-                                    ui.button(
-                                        f"{d_obj.label} ({d_obj.definition_id})",
-                                        on_click=lambda did=d_obj.definition_id: _drill_into_suite_member(s_slot.slot_id, did),
-                                    ).props(
-                                        f"{'unelevated color=indigo' if is_cur else 'outline color=primary'} dense size=sm no-caps"
-                                    )
-                            ui.button(
-                                "New Receiver",
-                                icon="add",
-                                on_click=lambda: open_new_receiver_in_suite_dialog(ctx, s_slot.slot_id),
-                            ).props("unelevated color=primary dense size=sm no-caps")
-
-                    _suite_receivers_selector()
-                    ctx.workspace_refreshers["suite_receivers"] = _suite_receivers_selector.refresh
+                    ctx.workspace_refreshers["suite_receivers"] = build_suite_receivers_workspace(ctx)
                 with ui.tab_panel(st_evaluate).classes("p-1"):
                     eval_ref = build_suite_evaluate_workspace(ctx)
                     ctx.workspace_refreshers["suite_evaluate"] = eval_ref
@@ -1094,7 +1129,7 @@ def index() -> None:
         with receiver_workbench_panel:
             build_receiver_context_and_scenario_bar(ctx)
             with ui.tabs(value="design").props(
-                "dense inline-label outside-arrows mobile-arrows align=left"
+                "dense inline-label outside-arrows mobile-arrows align=left no-caps"
             ).classes("w-full bg-white rounded shadow-sm text-xs") as ws_tabs:
                 tab_design = ui.tab("design", label="Design & Ladder", icon="stacked_line_chart").classes("px-1.5")
                 tab_freq_plan = ui.tab("freq_plan", label="Frequency Plan", icon="tune").classes("px-1.5")
@@ -1128,11 +1163,15 @@ def index() -> None:
             recovered_nav["active_workspace"] = ctx.active_workspace
             hub_panel.set_visibility(ctx.ui_mode == "hub")
             suite_shell.set_visibility(ctx.ui_mode == "suite")
-            receiver_workbench_panel.set_visibility(
-                ctx.ui_mode == "standalone" or (
-                    ctx.ui_mode == "suite" and ctx.suite_tab == "receivers" and session.active_slot is not None
-                )
+            member_visible = (
+                ctx.ui_mode in ("standalone", "member_drill") and session.active_slot is not None
             )
+            receiver_workbench_panel.set_visibility(member_visible)
+            design_drawer_allowed = member_visible and ctx.active_workspace == "design"
+            drawer.set_visibility(design_drawer_allowed)
+            if not design_drawer_allowed:
+                drawer.value = False
+                drawer.hide()
 
         def _switch_ws(ws_name: str) -> None:
             if ws_name == "suite":
@@ -1141,11 +1180,18 @@ def index() -> None:
                 return
             if ws_name not in receiver_workspaces:
                 return
-            owner_id = session.active_suite_slot_id if ctx.ui_mode == "suite" and ctx.suite_tab == "receivers" else session.active_slot_id
-            if owner_id and ctx.ui_mode != "hub":
-                receiver_tabs[owner_id] = ws_name
+            if ctx.ui_mode == "member_drill":
+                s_slot = session.active_suite_slot
+                if s_slot is not None and s_slot.drilled_definition_id:
+                    receiver_tabs[f"{s_slot.slot_id}:{s_slot.drilled_definition_id}"] = ws_name
+            elif session.active_slot_id and ctx.ui_mode != "hub":
+                receiver_tabs[session.active_slot_id] = ws_name
             ctx.receiver_tab = ws_name  # type: ignore[assignment]
             ctx.active_workspace = ws_name
+            if ws_name != "design":
+                drawer.value = False
+                drawer.hide()
+                drawer.set_visibility(False)
             if ws_tabs.value != ws_name:
                 ws_tabs.set_value(ws_name)
             _sync_mode_visibility()
@@ -1161,30 +1207,10 @@ def index() -> None:
             ctx.suite_tab = tab_name  # type: ignore[assignment]
             if suite_tabs.value != tab_name:
                 suite_tabs.set_value(tab_name)
-            if tab_name == "receivers":
-                s_slot = session.active_suite_slot
-                prior_member_id = session.active_slot_id
-                member = session.slots.get(s_slot.drilled_member_slot_id or "") if s_slot else None
-                if s_slot and s_slot.suite.designs:
-                    if member and any(item.definition_id == member.parent_definition_id for item in s_slot.suite.designs):
-                        session.switch_slot(member.slot_id)
-                    else:
-                        member = session.drill_into_suite_member(s_slot.slot_id, s_slot.suite.designs[0].definition_id)
-                    if not member.is_evaluating and (member.last_record is None or member.result_stale):
-                        _schedule_slot_eval(member.slot_id)
-                    target_tab = receiver_tabs.get(s_slot.slot_id, "design")
-                    ctx.receiver_tab = target_tab  # type: ignore[assignment]
-                    ctx.active_workspace = target_tab
-                    ws_tabs.set_value(target_tab)
-                else:
-                    session.active_slot_id = None
-                    ctx.active_workspace = "suite_receivers"
-                if session.active_slot_id != prior_member_id or member is None:
-                    drawer.value = False
-                ctx.workspace_refreshers["suite_receivers"]()
-            else:
-                drawer.value = False
-                ctx.active_workspace = f"suite_{tab_name}"
+            drawer.value = False
+            drawer.hide()
+            drawer.set_visibility(False)
+            ctx.active_workspace = f"suite_{tab_name}"
             _sync_mode_visibility()
             ctx.refresh_chrome()
             if refresh_workspace:

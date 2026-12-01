@@ -59,9 +59,16 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             return
         if sweep_cfg["mode"] == "1d" and session.is_guided_sweep_current(sl.slot_id) and sl.last_sweep_result is not None:
             sweep_plot.update_figure(plot_sweep_1d(sl.last_sweep_result, ref_freq_idx=sl.freq_idx))
-        elif sweep_cfg["mode"] == "2d" and sl.domain_caches.sweep_2d is not None:
+        elif sweep_cfg["mode"] == "2d" and sl.domain_caches.sweep_2d is not None and not sl.result_stale:
             sweep_plot.update_figure(
                 plot_sweep_2d(sl.domain_caches.sweep_2d, ref_freq_idx=sl.freq_idx, metric=sweep_cfg["metric_2d"])
+            )
+        else:
+            sweep_plot.update_figure(
+                plot_empty_state(
+                    f"1D / 2D Sweep — {sl.doc.name}",
+                    "Click Run Sweep to explore parameter trade-offs for the current receiver.",
+                )
             )
 
     def _run_sweep() -> None:
@@ -230,6 +237,27 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 fy_opts = {f[0]: f[1] for f in eligible_sweep_fields(sy)}
                 if sweep_cfg["field_y"] not in fy_opts:
                     sweep_cfg["field_y"] = next(iter(fy_opts))
+
+                eval_doc_sw, _scen_ov_sw, _fg_sw, suite_ctx_sw = session.build_suite_member_eval_inputs(sl.slot_id)
+                eff_enabled_sw = list(eval_doc_sw.requirements.enabled_targets)
+                if not eff_enabled_sw:
+                    ui.label(
+                        "Operating margins only — no governing targets are enabled on this receiver. "
+                        "Feasibility reflects model validity and stage P1dB headroom only."
+                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-2.5 py-1 mb-2 w-full")
+                elif suite_ctx_sw is not None:
+                    t_list = ", ".join(eff_enabled_sw)
+                    if not suite_ctx_sw.get("plane_mapped", True):
+                        ui.label(
+                            f"Native-plane proxy only ({t_list}) — physical plane not mapped to "
+                            f"{suite_ctx_sw.get('required_plane_label', 'required plane')}."
+                        ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-2.5 py-1 mb-2 w-full")
+                    else:
+                        ui.label(
+                            f"Enforcing active Suite governing targets: {t_list} "
+                            f"({suite_ctx_sw['f_min_mhz']:g}–{suite_ctx_sw['f_max_mhz']:g} MHz, "
+                            f"RBW {suite_ctx_sw['rbw_khz']:g} kHz)."
+                        ).classes("text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1 mb-2 w-full")
 
                 with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
                     ui.select(

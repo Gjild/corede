@@ -208,7 +208,7 @@ def build_suite_evidence_panel(
             subject_summary: str,
         ) -> None:
             r_box = {"note": ""}
-            with ui.dialog() as dlg, ui.card().classes("w-full max-w-md p-4"):
+            with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-md p-4"):
                 ui.label(f"Revalidate {kind_label}: {entry_id}").classes("text-sm font-bold text-slate-900 mb-1")
                 ui.label(f"Scope: {scope_summary}").classes("text-xs text-slate-700 mb-1")
                 ui.label(f"Current subject · {subject_summary}").classes("text-xs text-slate-700")
@@ -391,7 +391,7 @@ def build_suite_evidence_panel(
                 "source_ref": existing.source_ref if existing else "",
                 "resubmit_new": False,
             }
-            with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
+            with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-lg p-4"):
                 ui.label("Chassis Power Entry" if existing is None else f"Edit Power Entry: {existing.entry_id}").classes(
                     "text-sm font-bold mb-1"
                 )
@@ -427,7 +427,7 @@ def build_suite_evidence_panel(
                               on_change=lambda e: p_box.__setitem__("config_id", e.value)).props("outlined dense").classes("w-full")
                 _evidence_conditions(p_box, "Conditions (required for governing use)", editing=existing is not None)
                 with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
-                    ui.select(
+                    bound_kind_sel = ui.select(
                         options={
                             "unasserted": "Unasserted (draft)", "upper": "Upper", "lower": "Lower",
                             "interval": "Interval", "nominal": "Nominal", "exact": "Exact",
@@ -436,8 +436,12 @@ def build_suite_evidence_panel(
                         label="Bound Kind",
                         on_change=lambda e: (p_box.__setitem__("bound_kind", str(e.value)), _bound_fields.refresh(), _refresh_power_preview()),
                     ).props("outlined dense").classes("w-40")
-                    ui.select(options=_ORIGIN_OPTIONS, value=p_box["origin"], label="Origin",
-                              on_change=lambda e: p_box.__setitem__("origin", str(e.value))).props("outlined dense").classes("min-w-44 flex-1")
+                    origin_sel = ui.select(
+                        options=_ORIGIN_OPTIONS,
+                        value=p_box["origin"],
+                        label="Origin",
+                        on_change=lambda e: (p_box.__setitem__("origin", str(e.value)), _refresh_power_preview()),
+                    ).props("outlined dense").classes("min-w-44 flex-1")
 
                 with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
                     @ui.refreshable
@@ -469,17 +473,59 @@ def build_suite_evidence_panel(
                                         ).classes("text-xs")
 
                     _bound_fields()
-                ui.input("Source Citation / Ref", value=p_box["source_ref"], on_change=lambda e: p_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
+                source_ref_in = ui.input("Source Citation / Ref", value=p_box["source_ref"], on_change=lambda e: p_box.__setitem__("source_ref", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                 with ui.row().classes("w-full gap-2 flex-wrap"):
                     ui.checkbox("Zero-draw declaration", value=p_box["zero_draw"], on_change=lambda e: p_box.__setitem__("zero_draw", bool(e.value))).classes("text-xs")
                     ui.checkbox("Applies to envelope", value=p_box["applies_env"], on_change=lambda e: p_box.__setitem__("applies_env", bool(e.value))).classes("text-xs")
                 power_preview = ui.label("").classes("text-xs text-slate-700")
+                modeled_hint = ui.label("").classes(
+                    "text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-2 py-1 hidden"
+                )
+
+                # Helper: pre-fill modeled DC power directly from embedded receiver chain rollup
+                def _fill_member_dc_power() -> None:
+                    oid = p_box.get("owner_id")
+                    inst = next((i for i in suite.instances if i.instance_id == oid), None)
+                    if inst is None:
+                        ui.notify("Select a receiver instance owner to copy modeled DC power.", type="warning")
+                        return
+                    d_obj = next((d for d in suite.designs if d.definition_id == inst.definition_id), None)
+                    if d_obj is None:
+                        return
+                    ch = d_obj.design.chain
+                    dc_single = sum(
+                        float(getattr(st, "dc_power_w", 0.0) or 0.0)
+                        for st in ch.stages
+                        if not getattr(st, "bypassed", False)
+                    ) + (float(getattr(ch.adc, "dc_power_w", 0.0) or 0.0) if ch.adc is not None else 0.0)
+                    n_ch = max(1, int(getattr(d_obj.design.coherence, "n_channels", 1) or 1))
+                    dc_tot = round(dc_single * n_ch, 3)
+                    p_box["bound_kind"] = "nominal"
+                    p_box["power_w"] = dc_tot
+                    p_box["origin"] = "modeled"
+                    bound_kind_sel.set_value("nominal")
+                    origin_sel.set_value("modeled")
+                    if not str(p_box.get("source_ref") or "").strip():
+                        p_box["source_ref"] = f"Receiver model rollup ({d_obj.label}, {n_ch} ch)"
+                        source_ref_in.set_value(p_box["source_ref"])
+                    _bound_fields.refresh()
+                    _refresh_power_preview()
+                    ui.notify(f"Filled modeled DC power: {dc_tot:g} W (Nominal, Origin=Modeled).", type="info")
+
+                if any(i.instance_id in boundary_owners for i in suite.instances):
+                    ui.button(
+                        "Fill from receiver modeled DC power (Modeled · Nominal)",
+                        icon="bolt",
+                        on_click=_fill_member_dc_power,
+                    ).props("flat dense size=sm color=indigo no-caps").classes("mb-1")
 
                 def _refresh_power_preview() -> None:
                     selected = set(p_box["covered_owner_ids"]) if p_box["scope_kind"] == "whole_boundary" else {p_box["owner_id"]}
                     remaining = ", ".join(owner_labels[oid] for oid in sorted(boundary_owners - selected))
                     kind = p_box["bound_kind"]
+                    origin_val = str(p_box.get("origin") or "unknown")
                     description = "No bound asserted"
+                    lo = hi = nominal = None
                     if kind != "unasserted":
                         try:
                             entry = ChassisPowerEntry(
@@ -500,6 +546,15 @@ def build_suite_evidence_panel(
                                     ("Lower", lo), ("Upper", hi), ("Nominal", nominal)
                                 ) if value is not None
                             )
+                    if origin_val == "modeled" and kind != "unasserted" and nominal is None:
+                        modeled_hint.set_text(
+                            "Modeled entries cannot establish hard upper/lower bounds. "
+                            "Select 'Nominal' bound to contribute to a Provisional Nominal Estimate, "
+                            "or supply Measured / Engineering Judgment evidence for a hard bound."
+                        )
+                        modeled_hint.classes(remove="hidden")
+                    else:
+                        modeled_hint.classes(add="hidden")
                     power_preview.set_text(f"{description} · Owners outside this entry: {remaining or 'none'}.")
 
                 _refresh_power_preview()
@@ -786,7 +841,7 @@ def build_suite_evidence_panel(
                 "covers_full_path": bool(existing.covers_full_path) if existing is not None else False,
                 "resubmit_new": False,
             }
-            with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
+            with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-lg p-4"):
                 ui.label("Window Observation" if existing is None else f"Edit Window Observation: {existing.observation_id}").classes(
                     "text-sm font-bold mb-1"
                 )
@@ -1190,7 +1245,7 @@ def build_suite_evidence_panel(
                 "source_ref": existing.source_ref if existing else "",
                 "resubmit_new": False,
             }
-            with ui.dialog() as dlg, ui.card().classes("w-full max-w-lg p-4"):
+            with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-lg p-4"):
                 ui.label(
                     "Joint Acquisition Declaration"
                     if existing is None

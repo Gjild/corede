@@ -92,24 +92,19 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         local_rtbw = float(sl.doc.scenario.rtbw_hz)
         plan_rtbw = svc.rtbw_hz if svc is not None and svc.rtbw_hz is not None else local_rtbw
         if svc is not None:
-            window_label = "No centered window specified"
-            if window is not None:
-                window_label = f"{window.occupied_width_hz/1e6:g} MHz occupied · {window.required_window_hz/1e6:g} MHz with guards"
+            window_label = (
+                f"{window.occupied_width_hz/1e6:g} MHz occupied ({window.required_window_hz/1e6:g} MHz w/ guards)"
+                if window is not None
+                else "No centered window"
+            )
             scope = (
                 f"Exact suite spot {target_hz/1e6:.12g} MHz"
                 if target_hz is not None else f"Saved member grid {rf_min_mhz:g}–{rf_max_mhz:g} MHz"
             )
             ui.label(
-                f"Suite Service Context · {svc.label} · {window_label} · {scope} · "
-                f"Check RTBW {plan_rtbw/1e6:g} MHz"
-            ).tooltip(svc.service_id).classes(
-                "text-xs font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5 mb-2"
-            )
-            ui.label(
-                "Frequency-plan diagnostic on the saved member hardware and local state. "
-                "Direct RF and fixed LO checks use the displayed RF grid. "
-                "Full-path acquisition requires applicable evidence."
-            ).classes("text-xs text-slate-600 mb-2")
+                f"Frequency Plan ({svc.label}) · {window_label} · {scope} · Check RTBW {plan_rtbw/1e6:g} MHz — "
+                "diagnostic on saved hardware; full-path acquisition requires applicable evidence."
+            ).tooltip(svc.service_id).classes("text-xs text-slate-600 mb-2")
         summary = compute_frequency_plan_summary(
             chain,
             [target_hz] if target_hz is not None else rf_freqs,

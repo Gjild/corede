@@ -15,6 +15,11 @@ from nicegui import ui
 
 from corede.designs.presets.elint_dual_superhet import get_elint_presets
 from corede.designs.presets.sub6_baseline import get_presets
+from corede.ui.arch_picker import (
+    apply_starter_estimated_lna_noise_params,
+    preset_option_labels,
+    render_architecture_suggestion_cards,
+)
 from corede.engine import (
     ADC,
     Allocation,
@@ -600,8 +605,10 @@ def open_new_suite_wizard(
         _sync_route_defaults()
         state["step"] = 4
 
-    with ui.dialog() as dlg, ui.card().classes("w-full max-w-3xl p-4"):
-        ui.label("New SystemSuite — Project Setup Wizard").classes("text-base font-bold text-slate-900 mb-2")
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-3xl p-4"):
+        with ui.row().classes("w-full items-center justify-between mb-2"):
+            ui.label("New SystemSuite — Project Setup Wizard").classes("text-base font-bold text-slate-900")
+            ui.button(icon="close", on_click=dlg.close).props('flat dense round size=sm aria-label="Close wizard"')
 
         @ui.refreshable
         def _wizard_body() -> None:
@@ -624,17 +631,20 @@ def open_new_suite_wizard(
 
                 if step == 1:
                     ui.input("Suite Name", value=state["suite_name"], on_change=lambda e: state.__setitem__("suite_name", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
-                    ui.input("Engineering Question", value=state["question"], on_change=lambda e: state.__setitem__("question", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
+                    ui.textarea("Engineering Question", value=state["question"], on_change=lambda e: state.__setitem__("question", str(e.value or ""))).props("outlined dense autogrow rows=2").classes("w-full mb-2")
                     with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
                         ui.input("Source Revision", value=state["source_revision"], on_change=lambda e: state.__setitem__("source_revision", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
-                        ui.input("Required Plane ID", value=state["plane_id"], on_change=lambda e: state.__setitem__("plane_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
-                        ui.input("Required Plane Label", value=state["plane_label"], on_change=lambda e: state.__setitem__("plane_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                        ui.input("Required Plane Label", value=state["plane_label"], on_change=lambda e: state.__setitem__("plane_label", str(e.value or ""))).props("outlined dense").classes("min-w-44 flex-1")
                     ui.checkbox("Include Chassis Power Boundary", value=state["use_chassis"], on_change=lambda e: (state.__setitem__("use_chassis", bool(e.value)), _wizard_body.refresh())).classes("text-xs")
                     if state["use_chassis"]:
                         with ui.row().classes("w-full gap-2 mt-1 flex-wrap"):
-                            ui.input("Boundary ID", value=state["boundary_id"], on_change=lambda e: state.__setitem__("boundary_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
-                            ui.input("Boundary Label", value=state["boundary_label"], on_change=lambda e: state.__setitem__("boundary_label", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                            ui.input("Boundary Label", value=state["boundary_label"], on_change=lambda e: state.__setitem__("boundary_label", str(e.value or ""))).props("outlined dense").classes("min-w-44 flex-1")
                             ui.number("Max Power (W)", value=state["max_power_w"], min=0.0, step=1.0, on_change=lambda e: state.__setitem__("max_power_w", e.value)).props("outlined dense").classes("w-36")
+                    with ui.expansion("Advanced Identifiers (Plane / Boundary IDs)", value=False).classes("w-full mt-1 mb-2 text-xs"):
+                        with ui.row().classes("w-full gap-2 flex-wrap"):
+                            ui.input("Required Plane ID", value=state["plane_id"], on_change=lambda e: state.__setitem__("plane_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                            if state["use_chassis"]:
+                                ui.input("Boundary ID", value=state["boundary_id"], on_change=lambda e: state.__setitem__("boundary_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                     if not state["members"]:
                         ui.button(
                             "Load modeled MDS example", icon="science",
@@ -684,15 +694,30 @@ def open_new_suite_wizard(
                             ui.input("Secondary Service Label", value=state["second_label"], on_change=lambda e: state.__setitem__("second_label", e.value or "")).props("outlined dense").classes("flex-1 min-w-44")
                             for key, label in (("second_min_mhz", "Secondary min (MHz)"), ("second_max_mhz", "Secondary max (MHz)")):
                                 ui.number(label, value=state[key], min=0.001, on_change=lambda e, k=key: state.__setitem__(k, e.value)).props("outlined dense").classes("w-44")
-                    with ui.expansion(
-                        "Dwell and source assumptions",
-                        value=bool(state.get("assumptions_open", False)),
-                        on_value_change=lambda e: state.__setitem__("assumptions_open", bool(e.value)),
-                    ).classes("w-full"):
-                        ui.number("Dwell temperature (°C)", value=state["dwell_temp"], on_change=lambda e: state.__setitem__("dwell_temp", e.value)).props("outlined dense").classes("min-w-36")
-                        with ui.row().classes("w-full flex-wrap gap-2"):
-                            ui.select({"member_antenna": "Member antenna", "nominal_50ohm": "Nominal 50 Ω", "unset": "Unresolved"}, value=state["source_mode"], label="Input source", on_change=lambda e: state.__setitem__("source_mode", e.value)).props("outlined dense").classes("min-w-36 flex-1")
-                            ui.select({"member_antenna": "Member antenna", "nominal_290k": "Nominal 290 K", "unset": "Unresolved"}, value=state["noise_mode"], label="Antenna noise", on_change=lambda e: state.__setitem__("noise_mode", e.value)).props("outlined dense").classes("min-w-36 flex-1")
+                    with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-2 gap-1.5"):
+                        ui.label("Source, Antenna Noise & Dwell Conditions").classes("text-xs font-bold text-slate-800")
+                        ui.label(
+                            "Use Nominal 50 Ω / Nominal 290 K for conducted bench sensitivity specs, or Member antenna to include "
+                            "each receiver's antenna VSWR and ITU sky/environmental noise (which can dominate below 300 MHz)."
+                        ).classes("text-[11px] text-slate-600")
+                        with ui.row().classes("w-full flex-wrap gap-2 items-center"):
+                            ui.select(
+                                {"member_antenna": "Member antenna", "nominal_50ohm": "Nominal 50 Ω (conducted)", "unset": "Unresolved"},
+                                value=state["source_mode"],
+                                label="Input source",
+                                on_change=lambda e: state.__setitem__("source_mode", e.value),
+                            ).props("outlined dense").classes("min-w-44 flex-1")
+                            ui.select(
+                                {"member_antenna": "Member antenna", "nominal_290k": "Nominal 290 K (IEEE thermal)", "unset": "Unresolved"},
+                                value=state["noise_mode"],
+                                label="Antenna noise",
+                                on_change=lambda e: state.__setitem__("noise_mode", e.value),
+                            ).props("outlined dense").classes("min-w-44 flex-1")
+                            ui.number(
+                                "Dwell temperature (°C)",
+                                value=state["dwell_temp"],
+                                on_change=lambda e: state.__setitem__("dwell_temp", e.value),
+                            ).props("outlined dense").classes("w-40")
 
 
                 elif step == 3:
@@ -760,11 +785,11 @@ def open_new_suite_wizard(
 
                         sel_pre = {"name": next(iter(presets))}
                         ui.select(
-                            options=list(presets.keys()),
+                            options=preset_option_labels(presets),
                             value=sel_pre["name"],
                             label="Preset",
                             on_change=lambda e: sel_pre.__setitem__("name", str(e.value)),
-                        ).props("outlined dense").classes("w-72")
+                        ).props("outlined dense").classes("min-w-72 flex-1")
 
                         def _add_preset() -> None:
                             try:
@@ -778,72 +803,84 @@ def open_new_suite_wizard(
 
                         ui.button("Add Preset", icon="library_books", on_click=_add_preset).props("outline dense size=sm no-caps")
 
+                    # Architecture-Aware Estimated Starter Builder (sub-band + Nyquist badges)
+                    starter_state = state.setdefault(
+                        "starter_picker",
+                        {
+                            "f_min_mhz": None,
+                            "f_max_mhz": None,
+                            "selected_arch": None,
+                        },
+                    )
+                    if starter_state.get("f_min_mhz") is None:
+                        starter_state["f_min_mhz"] = state["f_min_mhz"]
+                    if starter_state.get("f_max_mhz") is None:
+                        starter_state["f_max_mhz"] = state["f_max_mhz"]
+
+                    def _compute_step3_starters() -> tuple[RequirementSpec | None, list[Any], str | None]:
+                        try:
+                            iv_pair, err_iv = validate_freq_interval_mhz(
+                                starter_state["f_min_mhz"], starter_state["f_max_mhz"], "Starter Band"
+                            )
+                            if err_iv or iv_pair is None:
+                                return None, [], err_iv or "Invalid band."
+                            rbw_v, err_rbw = parse_required_float(state["rbw_khz"], "RBW (kHz)", gt=0.0)
+                            rtbw_v, err_rtbw = parse_required_float(state["rtbw_mhz"], "RTBW (MHz)", gt=0.0)
+                            snr_v, err_snr = parse_required_float(state["snr_db"], "Ref SNR (dB)")
+                            if err_rbw or err_rtbw or err_snr or rbw_v is None or rtbw_v is None or snr_v is None:
+                                return None, [], err_rbw or err_rtbw or err_snr or "Invalid starter parameters."
+                            sizing_targets = {}
+                            for enabled, key, label, spec_field in (
+                                ("enable_mds", "mds_limit_dbm", "MDS maximum", "target_mds_dbm"),
+                                ("enable_sfdr3", "sfdr3_limit_db", "SFDR3 minimum", "sfdr3_db"),
+                            ):
+                                if state[enabled]:
+                                    limit, error = parse_required_float(state[key], label)
+                                    if error:
+                                        return None, [], error
+                                    sizing_targets[spec_field] = limit
+                            spec = RequirementSpec(
+                                name="Suite Starter",
+                                f_min_hz=iv_pair[0] * 1e6,
+                                f_max_hz=iv_pair[1] * 1e6,
+                                rtbw_hz=rtbw_v * 1e6,
+                                rbw_hz=rbw_v * 1e3,
+                                ref_snr_db=snr_v,
+                                **sizing_targets,
+                            )
+                            return spec, suggest_architectures(spec), None
+                        except Exception as exc:
+                            return None, [], str(exc)
+
+                    @ui.refreshable
+                    def _step3_starter_panel() -> None:
+                        spec_s, sugs_s, err_s = _compute_step3_starters()
+                        valid_keys = [s.architecture_kind for s in sugs_s]
+                        if valid_keys and starter_state.get("selected_arch") not in valid_keys:
+                            starter_state["selected_arch"] = valid_keys[0]
+
                         def _add_starter() -> None:
                             try:
-                                iv_pair, err_iv = validate_freq_interval_mhz(state["f_min_mhz"], state["f_max_mhz"], "Service Band")
-                                if err_iv or iv_pair is None:
-                                    raise ValueError(err_iv or "Invalid band.")
-                                rbw_v, err_rbw = parse_required_float(state["rbw_khz"], "RBW (kHz)", gt=0.0)
-                                rtbw_v, err_rtbw = parse_required_float(state["rtbw_mhz"], "RTBW (MHz)", gt=0.0)
-                                snr_v, err_snr = parse_required_float(state["snr_db"], "Ref SNR (dB)")
-                                if err_rbw or err_rtbw or err_snr or rbw_v is None or rtbw_v is None or snr_v is None:
-                                    raise ValueError(err_rbw or err_rtbw or err_snr or "Invalid starter parameters.")
-                                sizing_targets = {}
-                                for enabled, key, label, spec_field in (
-                                    ("enable_mds", "mds_limit_dbm", "MDS maximum", "target_mds_dbm"),
-                                    ("enable_sfdr3", "sfdr3_limit_db", "SFDR3 minimum", "sfdr3_db"),
-                                ):
-                                    if state[enabled]:
-                                        limit, error = parse_required_float(state[key], label)
-                                        if error:
-                                            raise ValueError(error)
-                                        sizing_targets[spec_field] = limit
-                                spec = RequirementSpec(
-                                    name="Suite Starter",
-                                    f_min_hz=iv_pair[0] * 1e6,
-                                    f_max_hz=iv_pair[1] * 1e6,
-                                    rtbw_hz=rtbw_v * 1e6,
-                                    rbw_hz=rbw_v * 1e3,
-                                    ref_snr_db=snr_v,
-                                    **sizing_targets,
-                                )
-                                sugs = suggest_architectures(spec)
-                                if not sugs:
+                                if err_s or spec_s is None:
+                                    raise ValueError(err_s or "Invalid starter parameters.")
+                                if not sugs_s:
                                     raise ValueError("No starter architecture could be synthesized for the specified band.")
-                                starter_chain = sugs[0].chain
-                                # Populate realistic estimated scalar noise parameters on starter LNAs so
-                                # provisional curves evaluate immediately under source mismatch while keeping
-                                # governing status strictly Provisional · estimated.
-                                updated_stages = []
-                                for st in starter_chain.stages:
-                                    if isinstance(st, LNA) and st.f_min_db is None and st.nf_db is not None:
-                                        prov_map = dict(st.param_provenance)
-                                        prov_map["nf"] = ParameterProvenance(
-                                            source="estimated",
-                                            origin="suite_starter_estimate",
-                                            note="Estimated scalar noise parameters for initial sizing; replace with measured data.",
-                                        )
-                                        st = st.model_copy(
-                                            update={
-                                                "f_min_db": round(max(0.4, float(st.nf_db) - 0.15), 2),
-                                                "gamma_opt": complex(0.08, 0.04),
-                                                "rn_ohm": 10.0,
-                                                "param_provenance": prov_map,
-                                            }
-                                        )
-                                    updated_stages.append(st)
-                                starter_chain = starter_chain.model_copy(update={"stages": updated_stages})
+                                chosen = next(
+                                    (s for s in sugs_s if s.architecture_kind == starter_state.get("selected_arch")),
+                                    sugs_s[0],
+                                )
+                                starter_chain = apply_starter_estimated_lna_noise_params(chosen.chain)
                                 doc = DesignDocument(
-                                    name=f"Starter ({sugs[0].architecture_kind})",
+                                    name=f"Starter ({chosen.architecture_kind})",
                                     chain=starter_chain,
                                     scenario=EvaluationScenario(
-                                        f_min_hz=spec.f_min_hz,
-                                        f_max_hz=spec.f_max_hz,
-                                        rtbw_hz=spec.rtbw_hz,
-                                        rbw_hz=spec.rbw_hz,
-                                        snr_min_db=spec.ref_snr_db,
+                                        f_min_hz=spec_s.f_min_hz,
+                                        f_max_hz=spec_s.f_max_hz,
+                                        rtbw_hz=spec_s.rtbw_hz,
+                                        rbw_hz=spec_s.rbw_hz,
+                                        snr_min_db=spec_s.ref_snr_db,
                                     ),
-                                    requirements=DesignRequirements(spec=spec),
+                                    requirements=DesignRequirements(spec=spec_s),
                                 )
                                 state["error"] = None
                                 _add_member_doc(doc, estimated_starter=True)
@@ -852,9 +889,44 @@ def open_new_suite_wizard(
                                 state["error"] = f"Starter generation failed: {exc}"
                                 _wizard_body.refresh()
 
-                        ui.button("Add Estimated Starter", icon="auto_fix_high", on_click=_add_starter).props(
-                            "outline dense size=sm no-caps"
-                        ).tooltip("Synthesize an estimated starter receiver chain sized to Step 2's frequency band and specs.")
+                        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mb-2 gap-1.5"):
+                            with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                                ui.label("Synthesize Estimated Starter (choose sub-band & architecture)").classes(
+                                    "text-xs font-bold text-slate-800"
+                                )
+                                ui.button("Add Estimated Starter", icon="auto_fix_high", on_click=_add_starter).props(
+                                    "unelevated color=primary dense size=sm no-caps"
+                                ).tooltip("Synthesize the selected estimated starter receiver sized to the sub-band below.")
+                            with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                                ui.number(
+                                    "Starter f_min (MHz)",
+                                    value=starter_state["f_min_mhz"],
+                                    min=0.001,
+                                    step=50.0,
+                                    on_change=lambda e: (starter_state.__setitem__("f_min_mhz", e.value), _step3_starter_panel.refresh()),
+                                ).props("outlined dense").classes("w-36 bg-white")
+                                ui.number(
+                                    "Starter f_max (MHz)",
+                                    value=starter_state["f_max_mhz"],
+                                    min=0.001,
+                                    step=50.0,
+                                    on_change=lambda e: (starter_state.__setitem__("f_max_mhz", e.value), _step3_starter_panel.refresh()),
+                                ).props("outlined dense").classes("w-36 bg-white")
+                                ui.label(
+                                    "Estimated starters include provenance-tagged noise parameters so they evaluate provisionally under mismatch."
+                                ).classes("text-[11px] text-slate-600 flex-1 min-w-44")
+                            if err_s:
+                                ui.label(err_s).classes("text-xs text-red-700")
+                            elif sugs_s:
+                                render_architecture_suggestion_cards(
+                                    sugs_s,
+                                    str(starter_state.get("selected_arch") or valid_keys[0]),
+                                    on_select=lambda k: (starter_state.__setitem__("selected_arch", k), _step3_starter_panel.refresh()),
+                                    allow_manual=False,
+                                    compact=True,
+                                )
+
+                    _step3_starter_panel()
 
                     async def _on_upload_design(e: Any) -> None:
                         try:
@@ -901,7 +973,18 @@ def open_new_suite_wizard(
                     ui.label("Confirm Physical Plane Correspondence & Initial Route Intervals").classes("text-xs font-bold text-slate-800 mb-2")
                     if not state["members"]:
                         ui.label("No installed receivers added; suite will start as an editable brief draft.").classes("text-xs text-slate-500")
-                    ui.label(f"Required plane · {state['plane_label']} ({state['plane_id']}). Only confirm a direct match when both IDs denote the same physical location.").classes("text-xs text-slate-600")
+                    ui.label(
+                        f"Required plane · {state['plane_label']} ({state['plane_id']}). "
+                        "Confirm a direct match only when the receiver's native input is at that same physical location; "
+                        "leaving it unchecked keeps governing MDS/SFDR3 obligations Open until mapped."
+                    ).classes("text-xs text-slate-600 mb-1")
+
+                    preview_ref: dict[str, Callable[[], None]] = {}
+
+                    def _trigger_preview() -> None:
+                        fn = preview_ref.get("run")
+                        if fn is not None:
+                            fn()
 
                     if state["acq_mode"] == "simultaneous_independent":
                         receiver_choices = {member.instance_id: member.label for member in state["members"]}
@@ -911,7 +994,7 @@ def open_new_suite_wizard(
                             ):
                                 ui.select(
                                     receiver_choices, value=state[key], label=f"Primary receiver · {service_label}",
-                                    clearable=True, on_change=lambda e, k=key: state.__setitem__(k, e.value),
+                                    clearable=True, on_change=lambda e, k=key: (state.__setitem__(k, e.value), _trigger_preview()),
                                 ).props("outlined dense").classes("min-w-52 flex-1")
 
                     @ui.refreshable
@@ -923,11 +1006,12 @@ def open_new_suite_wizard(
                                     def _set_direct(member: _WizardMemberEntry, checked: bool) -> None:
                                         member.direct_map = checked
                                         _route_fields.refresh()
+                                        _trigger_preview()
 
                                     if m.direct_map:
                                         ui.label(f"Native plane · {state['plane_label'] or state['plane_id']}").tooltip(state["plane_id"]).classes("text-xs")
                                     else:
-                                        ui.input("Native Plane", value=m.native_plane_id, on_change=lambda e, x=m: setattr(x, "native_plane_id", str(e.value or ""))).props("outlined dense").classes("w-40")
+                                        ui.input("Native Plane", value=m.native_plane_id, on_change=lambda e, x=m: (setattr(x, "native_plane_id", str(e.value or "")), _trigger_preview())).props("outlined dense").classes("w-40")
                                     ui.checkbox("Direct same-plane match to required plane", value=m.direct_map, on_change=lambda e, x=m: _set_direct(x, bool(e.value))).classes("text-xs")
                                 if state["acq_mode"] == "simultaneous_independent":
                                     continue
@@ -935,16 +1019,17 @@ def open_new_suite_wizard(
                                     for key, label in (("f_lo_mhz", "f_lo (MHz)"), ("f_hi_mhz", "f_hi (MHz)")):
                                         ui.number(
                                             label, value=getattr(m, key), min=0.001, step=50.0,
-                                            on_change=lambda e, x=m, k=key: (setattr(x, k, e.value), setattr(x, "custom_route", True)),
+                                            on_change=lambda e, x=m, k=key: (setattr(x, k, e.value), setattr(x, "custom_route", True), _trigger_preview()),
                                         ).props("outlined dense").classes("w-28")
-                                    ui.number("Priority", value=m.priority, step=1, on_change=lambda e, x=m: setattr(x, "priority", e.value)).props("outlined dense").classes("w-24")
-                                    ui.select({"primary": "Primary", "diagnostic": "Diagnostic only"}, value=m.role, label="Route role", on_change=lambda e, x=m: (setattr(x, "role", e.value), setattr(x, "custom_role", True))).props("outlined dense").classes("w-36")
+                                    ui.number("Priority", value=m.priority, step=1, on_change=lambda e, x=m: (setattr(x, "priority", e.value), _trigger_preview())).props("outlined dense").classes("w-24")
+                                    ui.select({"primary": "Primary", "diagnostic": "Diagnostic only"}, value=m.role, label="Route role", on_change=lambda e, x=m: (setattr(x, "role", e.value), setattr(x, "custom_role", True), _trigger_preview())).props("outlined dense").classes("w-40")
 
                     if _handoff_pair() is not None:
                         def _set_seam(event: Any) -> None:
                             state.update(seam_mhz=event.value, seam_moved=True)
                             _sync_route_defaults()
                             _route_fields.refresh()
+                            _trigger_preview()
 
                         def _select_seam_side(key: str, instance: str) -> None:
                             other = "to_instance" if key == "from_instance" else "from_instance"
@@ -954,21 +1039,22 @@ def open_new_suite_wizard(
                             _sync_route_defaults()
                             _route_fields.refresh()
                             _seam_paths.refresh()
+                            _trigger_preview()
 
                         with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                            ui.checkbox("Declare static crossover", value=state["create_handoff"], on_change=lambda e: state.__setitem__("create_handoff", bool(e.value))).classes("text-xs")
+                            ui.checkbox("Declare static crossover", value=state["create_handoff"], on_change=lambda e: (state.__setitem__("create_handoff", bool(e.value)), _trigger_preview())).classes("text-xs")
                             ui.number("Seam (MHz)", value=state["seam_mhz"], min=0.001, step=50.0, on_change=_set_seam).props("outlined dense").classes("w-32")
                             seam_check_sel = ui.select(
                                 {"none": "Declaration only", "window": "Full window on both paths", "metric_step": "MDS step"},
                                 value=state["seam_check"], label="Governing seam check",
-                                on_change=lambda e: state.__setitem__("seam_check", e.value),
-                            ).props("outlined dense").classes("min-w-40 flex-1")
+                                on_change=lambda e: (state.__setitem__("seam_check", e.value), _trigger_preview()),
+                            ).props("outlined dense").classes("min-w-44 flex-1")
                             ui.select(
                                 {"every_change": "At each physical crossover", "exact_center": "At this exact frequency"},
                                 value=state["seam_scope"], label="Apply handoff check",
-                                on_change=lambda e: state.__setitem__("seam_scope", e.value),
-                            ).props("outlined dense").classes("min-w-52 flex-1")
-                            step_in = ui.number("Max MDS step (dB)", value=state["seam_step_db"], min=0, on_change=lambda e: state.__setitem__("seam_step_db", e.value)).props("outlined dense").classes("w-36")
+                                on_change=lambda e: (state.__setitem__("seam_scope", e.value), _trigger_preview()),
+                            ).props("outlined dense").classes("min-w-60 flex-1")
+                            step_in = ui.number("Max MDS step (dB)", value=state["seam_step_db"], min=0, on_change=lambda e: (state.__setitem__("seam_step_db", e.value), _trigger_preview())).props("outlined dense").classes("w-36")
                             step_in.bind_enabled_from(seam_check_sel, "value", lambda val: val == "metric_step")
                             ui.label("A declaration records the crossover. Add a governing check to require evidence at that point.").classes("text-xs text-slate-600")
 
@@ -994,6 +1080,7 @@ def open_new_suite_wizard(
                         except ValueError as exc:
                             preview_msg.set_text(str(exc))
 
+                    preview_ref["run"] = _preview
                     ui.button("Preview Routing", icon="preview", on_click=_preview).props("outline dense no-caps")
 
                     with ui.card().classes("w-full p-2 bg-slate-50 border border-slate-200 mt-2"):
