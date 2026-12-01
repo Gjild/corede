@@ -49,6 +49,8 @@ def _power_decision_value(scope: SuitePowerScopeSummary) -> float | None:
     if scope.status == ComplianceStatus.PASS:
         return scope.upper_bound_w
     if scope.status == ComplianceStatus.PROVISIONAL_ESTIMATED:
+        if scope.value_kind == "declared_upper_bound" and scope.upper_bound_w is not None:
+            return scope.upper_bound_w
         return scope.nominal_estimate_w
     return None
 
@@ -93,6 +95,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 "temp_c": "all",
                 "include_unmapped": False,
                 "include_exploratory": False,
+                "log_freq": False,
             }
             ui_state_by_slot[slot_id] = st
         return st
@@ -221,6 +224,42 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     ui.label(f"Evaluation Error (Draft Repair Mode): {cur_slot.last_error}").classes(
                         "text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2 mt-2 w-full"
                     )
+                if rec is not None and rec.member_diagnostics:
+                    crit_m = [d for d in rec.member_diagnostics if d.severity == "critical"]
+                    warn_m = [d for d in rec.member_diagnostics if d.severity == "warning"]
+                    if crit_m or warn_m:
+                        n_all = len(crit_m) + len(warn_m)
+                        hdr_cls = (
+                            "bg-red-50 border-red-300 text-red-900"
+                            if crit_m
+                            else "bg-amber-50 border-amber-300 text-amber-950"
+                        )
+                        hdr_title = (
+                            f"Member RF Health Alerts ({len(crit_m)} critical, {len(warn_m)} warning)"
+                            if crit_m
+                            else f"Member RF Health Warnings ({n_all} advisory diagnostic{'s' if n_all != 1 else ''})"
+                        )
+                        with ui.expansion(hdr_title, icon="warning", value=bool(crit_m)).classes(
+                            f"w-full mt-2 border rounded text-xs {hdr_cls}"
+                        ).props('data-suite-anchor="suite-member-health"'):
+                            for diag in (crit_m + warn_m)[:12]:
+                                d_col = "negative" if diag.severity == "critical" else "amber-9"
+                                with ui.row().classes("w-full items-center justify-between gap-2 py-0.5 border-b border-black/5 flex-wrap"):
+                                    with ui.row().classes("items-center gap-1.5 flex-wrap flex-1 min-w-0"):
+                                        ui.badge(diag.code, color=d_col).props("dense")
+                                        ui.label(
+                                            f"{diag.instance_label}"
+                                            + (f" · {diag.stage_id}" if diag.stage_id else "")
+                                            + f": {diag.message}"
+                                        ).classes("text-xs text-slate-800")
+                                    sub_t = "freq_plan" if diag.source == "frequency_plan" else "design"
+                                    ui.button(
+                                        "Inspect Receiver",
+                                        icon="open_in_new",
+                                        on_click=lambda d_id=diag.definition_id, st_t=sub_t: ctx.on_drill_into_suite_member(
+                                            cur_slot.slot_id, d_id, sub_tab=st_t
+                                        ),
+                                    ).props("flat dense size=xs no-caps color=indigo")
 
         @ui.refreshable
         def suite_findings_panel() -> None:
@@ -346,9 +385,15 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                              if r.row_id == selected_id), None)
                     if retained_row is None:
                         ui.label("The original finding is absent from this run.").classes("text-xs text-amber-800")
+                single_case_svc = selected_case and len({r.service_id for r in sorted_rows if r.service_id}) <= 1
                 cols = [
                     {"name": "scope_label", "label": "Requirement", "field": "scope_label", "align": "left"},
-                    {"name": "case_svc", "label": "Case / Service / Plane", "field": "case_svc", "align": "left"},
+                    {
+                        "name": "case_svc",
+                        "label": "Plane / Scope" if single_case_svc else "Case / Service / Plane",
+                        "field": "case_svc",
+                        "align": "left",
+                    },
                     {"name": "status", "label": "Status", "field": "status", "align": "left"},
                     {"name": "value", "label": "Value", "field": "value", "align": "right"},
                     {"name": "limit", "label": "Limit", "field": "limit", "align": "right"},
@@ -379,14 +424,31 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             if (subtotal := nominal_power_subtotal_label(scope, owner_labels))
                             and scope.nominal_subtotal_w > scope.limit_w
                         )
+                    if single_case_svc:
+                        scope_txt = (
+                            plane_names.get(r.plane_id, r.plane_id)
+                            if r.plane_id
+                            else ("Chassis" if r.method == "chassis_power" else "Selected service")
+                        )
+                    else:
+                        scope_txt = " / ".join(x for x in (
+                            case_names.get(r.case_id, r.case_id), service_names.get(r.service_id, r.service_id), plane_names.get(r.plane_id, r.plane_id)
+                        ) if x) or ("Whole suite" if r.method in ("external_obligation", "chassis_power") else "Scope unavailable")
+                    status_color = {
+                        ComplianceStatus.PASS: "positive",
+                        ComplianceStatus.FAIL: "negative",
+                        ComplianceStatus.INVALID: "negative",
+                        ComplianceStatus.PROVISIONAL_ESTIMATED: "amber-9",
+                        ComplianceStatus.PROVISIONAL_EXTRAPOLATED: "amber-9",
+                        ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE: "amber-9",
+                    }.get(r.status, "blue-grey-7")
                     rows_data.append(
                         {
                             "row_id": r.row_id,
                             "scope_label": r.scope_label,
-                            "case_svc": " / ".join(x for x in (
-                                case_names.get(r.case_id, r.case_id), service_names.get(r.service_id, r.service_id), plane_names.get(r.plane_id, r.plane_id)
-                            ) if x) or ("Whole suite" if r.method in ("external_obligation", "chassis_power") else "Scope unavailable"),
+                            "case_svc": scope_txt,
                             "status": suite_status_label(r.status),
+                            "status_color": status_color,
                             "value": finding_value_label(rec, r),
                             "limit": f"{r.limit:.4g} {r.unit or ''}".strip() if r.limit is not None else "n/a",
                             "margin": f"{r.signed_margin:+.4g} {'W' if r.unit == 'W' else 'dB'}" if r.signed_margin is not None else "n/a",
@@ -397,6 +459,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     columns=cols, rows=rows_data[:len(sorted_rows)], row_key="row_id",
                     pagination={"rowsPerPage": 0},
                 ).props("dense flat bordered wrap-cells hide-bottom data-suite-anchor=suite-findings-matrix").classes("w-full min-w-0 suite-findings-table")
+                tbl.add_slot("body-cell-status", """
+                    <q-td :props="props">
+                        <q-badge :color="props.row.status_color" :label="props.row.status" dense class="px-1.5 py-0.5 text-[11px]" />
+                    </q-td>
+                """)
                 tbl.add_slot("body-cell-details", """
                     <q-td :props="props">
                         <q-btn flat dense no-caps color="primary" label="Details"
@@ -982,7 +1049,8 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     cur_st["service_id"] = (
                         cur_slot.active_service_id if cur_slot.active_service_id in svc_ids else next(iter(svc_ids))
                     )
-                metrics = sorted({t.metric for t in rec.sample_traces if t.service_id == cur_st["service_id"]})
+                all_plot_traces = [*rec.sample_traces, *rec.diagnostic_traces]
+                metrics = sorted({t.metric for t in all_plot_traces if t.service_id == cur_st["service_id"]})
                 if cur_st["metric"] not in metrics:
                     cur_st["metric"] = metrics[0]
                 t_val = None if cur_st["temp_c"] == "all" else float(cur_st["temp_c"])
@@ -993,6 +1061,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     temp_c=t_val,
                     include_unmapped_native=bool(cur_st["include_unmapped"]),
                     include_exploratory=bool(cur_st.get("include_exploratory", False)),
+                    log_freq=bool(cur_st.get("log_freq", False)),
                 )
                 plot_refs["sampled"].update_figure(fig)
             elif plot_refs["sampled"] is not None:
@@ -1015,10 +1084,11 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             sel_svc = cur_st["service_id"] if cur_st["service_id"] in svc_ids else (
                 cur_slot.active_service_id if cur_slot.active_service_id in svc_ids else next(iter(svc_ids), None)
             )
-            metrics = tuple(sorted({t.metric for t in rec.sample_traces if sel_svc and t.service_id == sel_svc}))
+            all_plot_traces = [*rec.sample_traces, *rec.diagnostic_traces]
+            metrics = tuple(sorted({t.metric for t in all_plot_traces if sel_svc and t.service_id == sel_svc}))
             sel_metric = cur_st["metric"] if cur_st["metric"] in metrics else (metrics[0] if metrics else None)
             temps = tuple(sorted({
-                t.temp_c for t in rec.sample_traces if sel_svc and t.service_id == sel_svc and t.metric == sel_metric
+                t.temp_c for t in all_plot_traces if sel_svc and t.service_id == sel_svc and t.metric == sel_metric
             }))
             return (tuple(svc_ids.items()), metrics, temps, bool(rec.power_summaries))
 
@@ -1042,11 +1112,19 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         cur_st["service_id"] = (
                             cur_slot.active_service_id if cur_slot.active_service_id in svc_ids else next(iter(svc_ids))
                         )
-                    metrics = sorted({t.metric for t in rec.sample_traces if t.service_id == cur_st["service_id"]})
+                    all_plot_traces = [*rec.sample_traces, *rec.diagnostic_traces]
+                    metrics = sorted({t.metric for t in all_plot_traces if t.service_id == cur_st["service_id"]})
                     if cur_st["metric"] not in metrics:
-                        cur_st["metric"] = metrics[0]
+                        cur_st["metric"] = "MDS" if "MDS" in metrics else metrics[0]
+                    metric_labels = {
+                        "MDS": "MDS",
+                        "SFDR3": "SFDR3",
+                        "NF_IEEE": "NF (IEEE)",
+                        "G_T": "Gain (G_T)",
+                    }
+                    metric_opts = {m: metric_labels.get(m, m) for m in metrics}
                     temps = sorted(
-                        {t.temp_c for t in rec.sample_traces if t.service_id == cur_st["service_id"] and t.metric == cur_st["metric"]}
+                        {t.temp_c for t in all_plot_traces if t.service_id == cur_st["service_id"] and t.metric == cur_st["metric"]}
                     )
                     temp_opts: dict[str, str] = {"all": "All Corners"}
                     for t in temps:
@@ -1063,17 +1141,22 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 on_change=lambda e: (cur_st.__setitem__("service_id", str(e.value)), cur_st.__setitem__("temp_c", "all"), suite_plot_controls_and_cards.refresh()),
                             ).props("outlined dense").classes("min-w-48")
                             ui.select(
-                                options=metrics,
+                                options=metric_opts,
                                 value=cur_st["metric"],
                                 label="Metric",
                                 on_change=lambda e: (cur_st.__setitem__("metric", str(e.value)), cur_st.__setitem__("temp_c", "all"), suite_plot_controls_and_cards.refresh()),
-                            ).props("outlined dense").classes("w-28")
+                            ).props("outlined dense").classes("w-36")
                             ui.select(
                                 options=temp_opts,
                                 value=cur_st["temp_c"],
                                 label="Corner",
                                 on_change=lambda e: (cur_st.__setitem__("temp_c", str(e.value)), _update_plots()),
                             ).props("outlined dense").classes("w-32")
+                            ui.checkbox(
+                                "Log Freq",
+                                value=bool(cur_st.get("log_freq", False)),
+                                on_change=lambda e: (cur_st.__setitem__("log_freq", bool(e.value)), _update_plots()),
+                            ).classes("text-xs")
                             ui.checkbox(
                                 "Show unmapped native",
                                 value=bool(cur_st["include_unmapped"]),
@@ -1092,6 +1175,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             temp_c=t_val,
                             include_unmapped_native=bool(cur_st["include_unmapped"]),
                             include_exploratory=bool(cur_st.get("include_exploratory", False)),
+                            log_freq=bool(cur_st.get("log_freq", False)),
                         )
                         plot_refs["sampled"] = ui.plotly(fig).classes("w-full h-80")
                         with ui.expansion("Sampled values and scope").classes("w-full") as sampled_details:
@@ -1100,7 +1184,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 record = cur_slot.last_record
                                 if not sampled_details.value or record is None:
                                     return
-                                traces = [trace for trace in record.sample_traces if (
+                                traces = [trace for trace in (*record.sample_traces, *record.diagnostic_traces) if (
                                     trace.service_id == cur_st["service_id"] and trace.metric == cur_st["metric"]
                                     and (cur_st["temp_c"] == "all" or trace.temp_c == float(cur_st["temp_c"]))
                                 )]
@@ -1194,12 +1278,19 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                      "status": suite_status_label(scope.status)}
                                     for idx, scope in enumerate(record.power_summaries)
                                 ]
+                                has_subtotal = any(scope.nominal_subtotal_w is not None for scope in record.power_summaries)
+                                p_cols_spec = [
+                                    ("scope", "Condition"),
+                                    ("lower", "Lower (W)"),
+                                    ("upper", "Upper (W)"),
+                                    ("nominal", "Nominal (W)"),
+                                    *([("subtotal", "Incomplete Subtotal (W)")] if has_subtotal else []),
+                                    ("limit", "Limit (W)"),
+                                    ("status", "Status"),
+                                ]
                                 ui.table(
                                     columns=[{"name": name, "field": name, "label": label, "align": "left"}
-                                             for name, label in (("scope", "Condition"), ("lower", "Lower (W)"),
-                                                                 ("upper", "Upper (W)"), ("nominal", "Nominal (W)"),
-                                                                 ("subtotal", "Incomplete nominal subtotal (W)"),
-                                                                 ("limit", "Limit (W)"), ("status", "Status"))],
+                                             for name, label in p_cols_spec],
                                     rows=rows, row_key="id", pagination=10,
                                 ).props("dense flat wrap-cells").classes("w-full")
 

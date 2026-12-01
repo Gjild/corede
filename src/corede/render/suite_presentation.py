@@ -105,6 +105,7 @@ def finding_value_label(record: SuiteEvaluationRecord, row: SuiteComplianceRow) 
             references = matching.evidence_refs
     kind = {
         "complete_upper_bound": "upper bound",
+        "declared_upper_bound": "declared upper bound",
         "lower_bound_violation": "lower bound",
         "lower_subtotal_incomplete": "lower subtotal",
         "nominal_estimate": "nominal estimate",

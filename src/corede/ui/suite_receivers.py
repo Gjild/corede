@@ -149,6 +149,13 @@ def build_suite_receivers_workspace(ctx: WorkbenchUIContext) -> Callable[[], Non
                 if sfdr_vals:
                     sfdr_summary = f"{min(sfdr_vals):.2f} dB"
 
+            member_diags = [
+                d for d in (rec.member_diagnostics if rec is not None else [])
+                if d.definition_id == did or d.instance_id in inst_ids
+            ]
+            crit_diags = [d for d in member_diags if d.severity == "critical"]
+            warn_diags = [d for d in member_diags if d.severity == "warning"]
+
             with ui.card().classes("w-full p-3 bg-white border border-slate-200 rounded mb-2"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.row().classes("items-center gap-2 flex-wrap"):
@@ -164,6 +171,16 @@ def build_suite_receivers_workspace(ctx: WorkbenchUIContext) -> Callable[[], Non
                         ).props("dense")
                         if excluded_cnt > 0:
                             ui.badge(f"{excluded_cnt} excluded sample(s)", color="amber-9").props("outline dense")
+                        if crit_diags or warn_diags:
+                            n_tot = len(crit_diags) + len(warn_diags)
+                            diag_col = "negative" if crit_diags else "amber-9"
+                            diag_lbl = (
+                                f"{len(crit_diags)} critical · {n_tot} RF alert(s)"
+                                if crit_diags
+                                else f"{n_tot} RF warning{'s' if n_tot != 1 else ''}"
+                            )
+                            diag_tip = "\n".join(f"[{d.code}] {d.message}" for d in (crit_diags + warn_diags)[:4])
+                            ui.badge(diag_lbl, color=diag_col).props("dense").tooltip(diag_tip)
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         ui.button(
                             "Open in Member Workbench",

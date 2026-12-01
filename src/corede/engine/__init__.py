@@ -126,6 +126,7 @@ from corede.engine.suite_compare import (
 from corede.engine.suite_eval import (
     SuiteComplianceRow,
     SuiteEvaluationRecord,
+    SuiteMemberDiagnostic,
     SuiteExportContext,
     SuitePowerScopeSummary,
     SuiteRoutingSummary,
@@ -753,6 +754,7 @@ __all__ = [
     "SuiteComplianceRow",
     "SuiteDecisionNote",
     "SuiteEvaluationRecord",
+    "SuiteMemberDiagnostic",
     "SuiteExportContext",
     "SuitePairedPointDelta",
     "SuitePowerScopeSummary",

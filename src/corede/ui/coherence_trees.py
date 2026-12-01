@@ -89,11 +89,12 @@ def render_coherence_tree_editors(
             "Configure shared LO1, LO2, ADC-clock distribution branches and internal DF calibration injection."
         ).classes("text-xs text-slate-600 mb-2")
 
-        for field_name, lo_id, label in (
-            ("lo1_tree", "lo1", "LO1 Distribution Tree"),
-            ("lo2_tree", "lo2", "LO2 Distribution Tree"),
+        tree_specs = [
+            *([("lo1_tree", "lo1", "LO1 Distribution Tree")] if len(mixers) >= 1 or getattr(coh, "lo1_tree", None) is not None else []),
+            *([("lo2_tree", "lo2", "LO2 Distribution Tree")] if len(mixers) >= 2 or getattr(coh, "lo2_tree", None) is not None else []),
             ("adc_clk_tree", "adc_clk", "ADC Clock Distribution Tree"),
-        ):
+        ]
+        for field_name, lo_id, label in tree_specs:
             tree: LOTree | None = getattr(coh, field_name, None)
             index = 0 if lo_id == "lo1" else 1
             target = mixers[index] if lo_id != "adc_clk" and index < len(mixers) else None

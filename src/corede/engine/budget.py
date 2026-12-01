@@ -383,6 +383,7 @@ def compute_budget(
     ref_nf_db: float = 6.0,
     feed_stages: Sequence[RFNode] | None = None,
     nyquist_guard_frac: float = 0.05,
+    check_rf_nyquist: bool = True,
 ) -> SystemBudget:
     """Compute top-down band-indexed RF design envelope from RequirementSpec.
 
@@ -543,28 +544,29 @@ def compute_budget(
                     )
                 )
 
-            # Direct-RF Nyquist zone boundary guard: k * f_s / 2
-            guard_hz = nyquist_guard_frac * 0.5 * adc.fs_hz
-            k_nyq = 1
-            while True:
-                f_nyq = 0.5 * k_nyq * adc.fs_hz
-                if f_nyq - guard_hz > band.f_high_hz:
-                    break
-                if (band.f_low_hz - guard_hz) <= f_nyq <= (band.f_high_hz + guard_hz):
-                    nyquist_collisions.append(float(f_nyq))
-                    b_warns.append(
-                        AuditWarning(
-                            code="NYQUIST_DEAD_ZONE_COLLISION",
-                            severity=WarningSeverity.WARNING,
-                            stage_id=adc.id,
-                            freq_hz=float(f_nyq),
-                            message=(
-                                f"Band '{band.band_id}' overlaps ADC Nyquist boundary "
-                                f"k*fs/2 = {f_nyq / 1e6:.2f} MHz (+/- {guard_hz / 1e6:.2f} MHz)."
-                            ),
+            # Direct-RF Nyquist zone boundary guard: k * f_s / 2 (only applies when ADC samples RF directly)
+            if check_rf_nyquist:
+                guard_hz = nyquist_guard_frac * 0.5 * adc.fs_hz
+                k_nyq = 1
+                while True:
+                    f_nyq = 0.5 * k_nyq * adc.fs_hz
+                    if f_nyq - guard_hz > band.f_high_hz:
+                        break
+                    if (band.f_low_hz - guard_hz) <= f_nyq <= (band.f_high_hz + guard_hz):
+                        nyquist_collisions.append(float(f_nyq))
+                        b_warns.append(
+                            AuditWarning(
+                                code="NYQUIST_DEAD_ZONE_COLLISION",
+                                severity=WarningSeverity.WARNING,
+                                stage_id=adc.id,
+                                freq_hz=float(f_nyq),
+                                message=(
+                                    f"Band '{band.band_id}' overlaps ADC Nyquist boundary "
+                                    f"k*fs/2 = {f_nyq / 1e6:.2f} MHz (+/- {guard_hz / 1e6:.2f} MHz)."
+                                ),
+                            )
                         )
-                    )
-                k_nyq += 1
+                    k_nyq += 1
 
         masthead_res: MastheadFeasibility | None = None
         if feed_stages is not None:
@@ -959,12 +961,57 @@ def _build_suboctave_bank(
     return bank, breaks
 
 
+def _select_clean_starter_if_hz(
+    f_min_hz: float,
+    f_max_hz: float,
+    rtbw_hz: float,
+    fs_hz: float,
+    *,
+    is_wideband: bool,
+) -> float:
+    """Pick a starter IF center well inside an ADC Nyquist zone and outside the RF band when possible."""
+    nyq = 0.5 * fs_hz
+    half_bw = 0.5 * rtbw_hz if is_wideband else 0.5 * max(rtbw_hz, f_max_hz - f_min_hz)
+    # Candidate centers near mid-zone of Zones 1, 2, 3 (avoiding DC and k * fs / 2)
+    preferred_raw = [
+        450e6,
+        0.5 * nyq,
+        0.6 * nyq,
+        1.5 * nyq,
+        2.5 * nyq,
+        max(150e6, min(0.5 * nyq, 0.25 * f_max_hz + 150e6)),
+    ]
+    candidates: list[float] = []
+    for cand in preferred_raw:
+        if cand <= half_bw + 20e6:
+            continue
+        if cand >= 2.3e9:
+            continue
+        if not any(abs(cand - c) < 1e6 for c in candidates):
+            candidates.append(round(cand / 5e6) * 5e6)
+
+    def _score(if_hz: float) -> tuple[int, int, float]:
+        if_lo = max(1e6, if_hz - half_bw)
+        if_hi = if_hz + half_bw
+        nyq_hits = _check_starter_nyquist_collisions(if_lo, if_hi, fs_hz)
+        in_rf_band = 1 if (f_min_hz <= if_hi and if_lo <= f_max_hz) else 0
+        # Distance from nearest k*fs/2 boundary (larger is better -> negate)
+        k_near = max(1, round(if_hz / nyq))
+        margin = abs(if_hz - k_near * nyq)
+        return (len(nyq_hits), in_rf_band, -margin)
+
+    if not candidates:
+        return max(100e6, 0.5 * nyq)
+    return min(candidates, key=_score)
+
+
 def suggest_architectures(
     spec: RequirementSpec,
     *,
     antenna: Antenna | None = None,
     adc: ADC | None = None,
     max_blocker_dbm: float = -30.0,
+    include_dual_sub6: bool = False,
 ) -> list[SuggestedArchitecture]:
     """Synthesize 2-3 clean, editable starter ReceiverArchitectures from RequirementSpec.
 
@@ -1067,12 +1114,19 @@ def suggest_architectures(
         )
 
     # 2. Single-Superheterodyne
-    if_center_sh = max(500e6, min(1.5e9, 0.25 * spec.f_max_hz + 350e6))
+    fs_sh_target = float(adc.fs_hz) if adc is not None else 1.5e9
+    if_center_sh = _select_clean_starter_if_hz(
+        spec.f_min_hz,
+        spec.f_max_hz,
+        spec.rtbw_hz,
+        fs_sh_target,
+        is_wideband=is_wideband,
+    )
     lo1_sh = (0.5 * (spec.f_min_hz + spec.f_max_hz) + if_center_sh) if is_wideband else (spec.f_max_hz + if_center_sh)
     adc_sh = adc or ADC(
         id="adc1",
         name="1.5 GSPS IF ADC",
-        fs_hz=1.5e9 if if_center_sh > 300e6 else 500e6,
+        fs_hz=fs_sh_target,
         p_fs_dbm=10.0,
         z_in_diff_ohm=100.0,
         nsd_dbfs_hz=-155.0,
@@ -1173,9 +1227,9 @@ def suggest_architectures(
         )
     )
 
-    if spec.f_max_hz > 6.0e9:
+    if spec.f_max_hz > 6.0e9 or (include_dual_sub6 and (spec.f_max_hz / max(spec.f_min_hz, 1.0) >= 2.5)):
         # 3. Dual-Superheterodyne (up/high IF1 -> clean IF2)
-        if1_nom = 6.0e9
+        if1_nom = 6.0e9 if spec.f_max_hz > 6.0e9 else max(spec.f_max_hz + 0.5e9, 2.5e9)
         if2_nom = 350e6
         lo1_dual = (0.5 * (spec.f_min_hz + spec.f_max_hz) + if1_nom) if is_wideband else (spec.f_max_hz + if1_nom)
         lo2_dual = if1_nom - if2_nom

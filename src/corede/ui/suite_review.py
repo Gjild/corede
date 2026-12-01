@@ -708,9 +708,19 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         label="Decision",
                                         on_change=lambda e: draft.__setitem__("choice", str(e.value)),
                                     ).props("outlined dense").classes("w-44")
-                                    ui.input(
-                                        "Decisive Requirement (optional)",
-                                        value=draft["requirement"],
+                                    req_opts: dict[str, str] = {}
+                                    if cmp_rec.frozen_brief is not None:
+                                        for rq in cmp_rec.frozen_brief.requirements:
+                                            req_opts[rq.requirement_id] = f"{rq.label} ({rq.requirement_id})"
+                                    if draft["requirement"] and draft["requirement"] not in req_opts:
+                                        req_opts[draft["requirement"]] = draft["requirement"]
+                                    ui.select(
+                                        options=req_opts,
+                                        value=draft["requirement"] or None,
+                                        label="Decisive Requirement (optional)",
+                                        with_input=True,
+                                        clearable=True,
+                                        new_value_mode="add-unique",
                                         on_change=lambda e: draft.__setitem__("requirement", str(e.value or "")),
                                     ).props("outlined dense").classes("min-w-[230px] flex-1")
                                     ui.input(

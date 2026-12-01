@@ -324,7 +324,13 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     f"revalidation needed for {len(imp['power_entry_ids'])} power, "
                                     f"{len(imp['window_observation_ids'])} window, {len(imp['joint_declaration_ids'])} joint obs."
                                 ).classes("text-[11px] text-amber-900")
-                            ui.button("Adopt Preview", icon="check", on_click=_adopt_preview).props("unelevated color=positive dense size=sm no-caps")
+                            with ui.row().classes("items-center gap-2"):
+                                ui.button("Adopt Preview", icon="check", on_click=_adopt_preview).props("unelevated color=positive dense size=sm no-caps")
+                                ui.button(
+                                    "Clear Preview",
+                                    icon="close",
+                                    on_click=lambda: (sweep_state.__setitem__("preview", None), sweep_controls.refresh()),
+                                ).props("flat dense size=sm no-caps color=slate")
 
             sweep_controls_ref["refresh"] = sweep_controls.refresh
             sweep_controls()

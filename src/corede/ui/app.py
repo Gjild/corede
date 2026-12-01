@@ -264,7 +264,7 @@ def index() -> None:
     receiver_tabs: dict[str, str] = {}
     receiver_workspaces = {"design", "freq_plan", "optimize", "audits", "coherence", "signoff"}
     drawer_content_ref: dict[str, Any] = {}
-    drawer = ui.right_drawer(value=False, bordered=True).props("overlay width=380 no-swipe-open").classes("bg-white p-3")
+    drawer = ui.right_drawer(value=False, bordered=True).props("width=380 breakpoint=1024 no-swipe-open").classes("bg-white p-3")
     drawer.set_visibility(False)
     stale_retry_counts: dict[str, int] = {}
 

@@ -44,6 +44,17 @@ def apply_starter_estimated_lna_noise_params(chain: Chain) -> Chain:
     return chain.model_copy(update={"stages": updated_stages}) if changed else chain
 
 
+_CHECK_LABELS: dict[str, str] = {
+    "nyquist_digital_folding": "Nyquist Folding",
+    "adc_clipping_headroom": "ADC Headroom",
+    "adc_clock_skew_phase": "Clock-Skew Phase",
+    "rf_delay_phase": "RF Delay Phase",
+    "mixer_image_rejection": "Image Rejection",
+    "lo_if_folding": "LO/IF Folding",
+    "dual_if_folding": "Dual-IF Folding",
+}
+
+
 def render_architecture_suggestion_cards(
     suggestions: Sequence[SuggestedArchitecture],
     selected_key: str,
@@ -85,7 +96,7 @@ def render_architecture_suggestion_cards(
             if sug.applicable_checks:
                 with ui.row().classes("gap-1 flex-wrap mt-1"):
                     for chk in sug.applicable_checks:
-                        ui.badge(chk, color="blue-grey").props("outline dense")
+                        ui.badge(_CHECK_LABELS.get(chk, chk.replace("_", " ").title()), color="blue-grey").props("outline dense")
 
     if allow_manual:
         m_sel = selected_key == "manual"

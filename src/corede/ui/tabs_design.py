@@ -132,6 +132,7 @@ def build_design_workspace(
     active_table_groups: dict[str, bool] = {k: True for k in STAGE_TABLE_GROUPS}
     stage_cards_row: Any = None
     stage_count_label: Any = None
+    restore_adc_btn: Any = None
     ladder_plot: ui.plotly | None = None
     stage_table_el: ui.table | None = None
     freq_plot: ui.plotly | None = None
@@ -189,6 +190,30 @@ def build_design_workspace(
                     ui.badge(slice_lbl, color="indigo").props("outline dense")
                 if sl.is_dirty:
                     ui.badge("Unsaved", color="amber-8").props("outline dense")
+                active_warns = [
+                    (src, w) for src, w in session.aggregated_warnings(sl.slot_id)
+                    if (w.severity.value if hasattr(w.severity, "value") else str(w.severity)).lower() in ("warning", "critical")
+                ]
+                if active_warns:
+                    n_crit = sum(
+                        1 for _, w in active_warns
+                        if (w.severity.value if hasattr(w.severity, "value") else str(w.severity)).lower() == "critical"
+                    )
+                    w_col = "negative" if n_crit else "amber-9"
+                    w_lbl = f"{len(active_warns)} RF warning{'s' if len(active_warns) != 1 else ''}"
+                    if n_crit:
+                        w_lbl = f"{n_crit} critical · {w_lbl}"
+                    w_codes = ", ".join(dict.fromkeys(w.code for _, w in active_warns[:4]))
+                    ui.button(
+                        w_lbl,
+                        icon="warning",
+                        on_click=lambda: ui.run_javascript(
+                            "(() => { const el = document.getElementById('corede-warnings-section');"
+                            " if (!el) return; el.scrollIntoView({behavior:'smooth', block:'center'});"
+                            " const hdr = el.querySelector('.q-expansion-item__container > .q-item');"
+                            " if (hdr && el.getAttribute('aria-expanded') !== 'true') hdr.click(); })()"
+                        ),
+                    ).props(f"unelevated dense size=xs no-caps color={w_col}").tooltip(f"Active RF warnings: {w_codes}")
                 if sl.last_error:
                     ui.badge(sl.last_error, color="negative").props("dense")
             with ui.row().classes("items-center gap-1.5"):
@@ -244,7 +269,7 @@ def build_design_workspace(
         ]
         if "ELINT_MDS" in kpi:
             cards.append(("Pulsed ELINT MDS", kpi["ELINT_MDS"]))
-        with ui.row().classes("w-full gap-1.5 flex-wrap"):
+        with ui.element("div").classes("w-full grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-1.5"):
             for title, data in cards:
                 f_lim = data.get("f_lim_mhz")
                 t_lim = data.get("t_lim_c")
@@ -259,7 +284,7 @@ def build_design_workspace(
                     if title == "DC Power"
                     else f"@ {f_ref_mhz:.1f} MHz | Worst: {data['worst']}{lim_s}"
                 )
-                with ui.card().classes("flex-1 min-w-[135px] px-2.5 py-1.5 bg-white border border-slate-200 shadow-none gap-0"):
+                with ui.card().classes("min-w-0 px-2.5 py-1.5 bg-white border border-slate-200 shadow-none gap-0"):
                     ui.label(title).classes("text-[10px] font-bold uppercase tracking-wider text-slate-500")
                     ui.label(f"{data['spot']}").classes("text-sm font-bold text-slate-900 leading-tight")
                     ui.label(sub_line).classes(
@@ -359,6 +384,8 @@ def build_design_workspace(
             stage_count_label.set_text(
                 f"{len(chain.stages)} stage(s)" + (" + ADC" if chain.adc is not None else " (no ADC)")
             )
+        if restore_adc_btn is not None:
+            restore_adc_btn.set_visibility(chain.adc is None)
 
         groups = _active_stage_groups(sl)
         stage_to_group: dict[str, StageGroupMeta] = {}
@@ -405,47 +432,96 @@ def build_design_workspace(
                     ui.label(ant.name or ant.id).classes("text-xs font-bold text-slate-900 truncate")
                     ui.label(f"VSWR {ant.vswr:.2f} | {ant.t_ant_mode}").classes("text-[10px] text-slate-600")
 
+            stage_warns_by_id: dict[str, list[Any]] = {}
+            for _src, _w in session.aggregated_warnings(sl.slot_id):
+                _sev = (_w.severity.value if hasattr(_w.severity, "value") else str(_w.severity)).lower()
+                if _sev in ("warning", "critical") and _w.stage_id:
+                    stage_warns_by_id.setdefault(_w.stage_id, []).append(_w)
+
             for st in chain.stages:
                 grp = stage_to_group.get(st.id)
                 if grp is not None and grp.group_id in collapsed_groups:
                     continue
                 r = row_map.get(st.id)
                 k_min = _stage_rollett_k(casc, st.id)
-                border_cls = _stage_border_classes(st, r, k_min)
+                st_warns = stage_warns_by_id.get(st.id, [])
+                has_crit_w = any((w.severity.value if hasattr(w.severity, "value") else str(w.severity)).lower() == "critical" for w in st_warns)
+                border_cls = (
+                    "border-2 border-red-600 bg-red-50/40"
+                    if has_crit_w
+                    else ("border-2 border-amber-500 bg-amber-50/30" if st_warns else _stage_border_classes(st, r, k_min))
+                )
                 sel_ring = "ring-2 ring-blue-600" if sl.selected_stage_id == st.id else ""
-                g_txt = f"G_A {r.g_a_db:+.1f} dB" if (r and r.g_a_db is not None) else ("BYP" if st.bypassed else "OSC")
+                if r and r.is_reflective_stopband and r.delta_gt_db is not None:
+                    g_txt = f"|S21| {r.delta_gt_db:+.1f} dB"
+                    g_tip = (
+                        f"Reflective stopband attenuation: |S21|={r.delta_gt_db:+.1f} dB "
+                        f"(available gain G_A={r.g_a_db:+.1f} dB reflects power back to source)."
+                    )
+                else:
+                    g_txt = f"G_A {r.g_a_db:+.1f} dB" if (r and r.g_a_db is not None) else ("BYP" if st.bypassed else "OSC")
+                    g_tip = (
+                        f"G_A={r.g_a_db:+.1f} dB" + (f" | ΔG_T={r.delta_gt_db:+.1f} dB" if r.delta_gt_db is not None else "")
+                        if (r and r.g_a_db is not None)
+                        else ""
+                    )
                 nf_txt = f"NF% {r.nf_contrib_pct:.0f}%" if (r and r.nf_contrib_pct is not None) else ""
                 with (
                     ui.card()
-                    .classes(f"min-w-[126px] max-w-[162px] p-1.5 cursor-pointer gap-0 shadow-none {border_cls} {sel_ring}")
+                    .classes(f"min-w-[132px] max-w-[170px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {border_cls} {sel_ring}")
                     .props(f'data-stage-id="{st.id}" tabindex="0" role="button"')
                     .on("click", lambda sid=st.id: ctx.on_select_stage(sid, True))
                     .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
                 ) as card:
                     card.props["aria-label"] = f"Edit stage {st.name or st.id}"
-                    with ui.row().classes("w-full items-center justify-between gap-1"):
-                        ui.label(st.id).classes("text-[10px] font-bold text-slate-600 truncate")
-                        ui.badge(st.kind, color="blue-grey").props("outline dense")
-                    ui.label(st.name or st.id).classes("text-xs font-bold text-slate-900 truncate")
-                    ui.label(f"{g_txt} {nf_txt}".strip()).classes("text-[10px] text-slate-700")
+                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+                        ui.label(st.id).classes("text-[10px] font-bold text-slate-800 truncate")
+                        with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap"):
+                            if st_warns:
+                                ui.icon("warning", size="14px").classes(
+                                    "text-red-600" if has_crit_w else "text-amber-600"
+                                ).tooltip("; ".join(f"[{w.code}] {w.message}" for w in st_warns[:3]))
+                            ui.badge(st.kind, color="blue-grey").props("outline dense")
+                    disp_name = st.name or st.id
+                    if disp_name != st.id:
+                        ui.label(disp_name).classes("text-xs font-bold text-slate-900 truncate")
+                    g_lbl = ui.label(f"{g_txt} {nf_txt}".strip()).classes(
+                        "text-[10px] font-semibold text-amber-900"
+                        if (r and r.is_reflective_stopband)
+                        else "text-[10px] text-slate-700"
+                    )
+                    if g_tip:
+                        g_lbl.tooltip(g_tip)
                     if r and r.p1db_margin_db is not None:
                         m_cls = "text-red-700 font-bold" if r.p1db_margin_db < 0 else "text-slate-600"
                         ui.label(f"P1dB mgn {r.p1db_margin_db:+.1f} dB").classes(f"text-[10px] {m_cls}")
 
             if chain.adc is not None:
                 adc = chain.adc
+                adc_warns = stage_warns_by_id.get(adc.id, [])
+                adc_crit = any((w.severity.value if hasattr(w.severity, "value") else str(w.severity)).lower() == "critical" for w in adc_warns)
+                adc_border = (
+                    "border-2 border-red-600 bg-red-50/40"
+                    if adc_crit
+                    else ("border-2 border-amber-500 bg-amber-50/40" if adc_warns else "border-2 border-purple-500 bg-purple-50/40")
+                )
                 sel_ring = "ring-2 ring-purple-600" if sl.selected_stage_id == "__adc__" else ""
                 with (
                     ui.card()
                     .classes(
-                        f"min-w-[128px] max-w-[165px] p-1.5 cursor-pointer gap-0 shadow-none border-2 border-purple-500 bg-purple-50/40 {sel_ring}"
+                        f"min-w-[136px] max-w-[175px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {adc_border} {sel_ring}"
                     )
                     .props('data-stage-id="__adc__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__adc__", True))
                     .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
                 ) as card:
                     card.props["aria-label"] = f"Edit ADC {adc.name or adc.id}"
-                    ui.label("ADC ENDPOINT").classes("text-[9px] font-bold text-purple-800")
+                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
+                        ui.label("ADC ENDPOINT").classes("text-[9px] font-bold text-purple-800")
+                        if adc_warns:
+                            ui.icon("warning", size="14px").classes(
+                                "text-red-600" if adc_crit else "text-amber-600"
+                            ).tooltip("; ".join(f"[{w.code}] {w.message}" for w in adc_warns[:3]))
                     ui.label(adc.name or adc.id).classes("text-xs font-bold text-slate-900 truncate")
                     ui.label(f"fs={adc.fs_hz/1e9:.2g}G | NSD={adc.nsd_dbfs_hz:.0f}").classes("text-[10px] text-slate-700")
 
@@ -1077,7 +1153,7 @@ def build_design_workspace(
                                     ).props("flat dense size=xs no-caps color=amber-9")
 
         # Provenance & Staged Apply Footer
-        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-1 gap-1.5"):
+        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-1 gap-1.5 sticky bottom-0 z-10 shadow-sm"):
             ui.label("Commit Parameter Edits with Provenance").classes("text-[11px] font-bold text-slate-700")
             with ui.row().classes("w-full gap-1.5"):
                 ui.select(
@@ -1294,7 +1370,7 @@ def build_design_workspace(
                         else None
                     ),
                 ).props("flat dense size=sm no-caps color=primary")
-                ui.button(
+                restore_adc_btn = ui.button(
                     "+ Restore / Add ADC",
                     icon="memory",
                     on_click=lambda: (
@@ -1316,13 +1392,13 @@ def build_design_workspace(
         with (
             ui.element("div")
             .props('id="corede-stage-wrap"')
-            .classes("relative w-full bg-slate-50/70 border border-slate-200/80 rounded")
+            .classes("relative w-full overflow-x-auto bg-slate-50/70 border border-slate-200/80 rounded")
         ):
             ui.html(
                 '<svg id="corede-stage-threads" class="corede-stage-threads" aria-hidden="true"></svg>',
                 sanitize=False,
             ).classes("corede-stage-threads-host")
-            stage_cards_row = ui.row().props('id="corede-stage-cards"').classes("w-full items-stretch")
+            stage_cards_row = ui.row().props('id="corede-stage-cards"').classes("w-max min-w-full flex-nowrap items-stretch gap-3 p-2")
 
     def _on_subtab_change(val: str) -> None:
         design_subtab["value"] = val

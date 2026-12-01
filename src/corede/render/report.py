@@ -618,7 +618,14 @@ def generate_pdr_cdr_report(
         )
 
     if budget_result is None and spec is not None:
-        budget_result = compute_budget(spec, antenna=chain.antenna, adc=chain.adc, max_blocker_dbm=max_blocker_dbm)
+        has_active_mixer = any(getattr(st, "kind", None) == "mixer" and not getattr(st, "bypassed", False) for st in chain.stages)
+        budget_result = compute_budget(
+            spec,
+            antenna=chain.antenna,
+            adc=chain.adc,
+            max_blocker_dbm=max_blocker_dbm,
+            check_rf_nyquist=not has_active_mixer,
+        )
 
     n_channels = (
         shared_record.array_summary.n_channels if shared_record is not None

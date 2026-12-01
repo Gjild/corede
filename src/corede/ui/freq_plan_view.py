@@ -11,6 +11,7 @@ import logging
 from typing import Any, Literal
 
 import numpy as np
+import plotly.graph_objects as go
 from nicegui import run, ui
 
 from corede.engine import (
@@ -180,10 +181,64 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 ctx.on_switch_workspace("design"),
                                 ctx.on_select_stage(s_id, True),
                             ),
-                        ).props("flat dense size=xs no-caps color=primary")
+                        ).props("flat dense size=sm no-caps color=primary")
+
+        # 2b. Visual RF / LO / IF / Image & ADC Nyquist Map
+        mixers_list = summary.get("mixers") or []
+        adc_info = summary.get("adc")
+        if mixers_list or adc_info is not None:
+            with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
+                ui.label("Spectrum & Nyquist Zone Map").classes("text-sm font-bold text-slate-800 mb-1")
+                fp_fig = go.Figure()
+                bars: list[tuple[str, float, float, str]] = [
+                    ("RF Band", rf_min_mhz, rf_max_mhz, "#2563eb"),
+                ]
+                for idx_m, m in enumerate(mixers_list, start=1):
+                    bars.append((f"LO{idx_m} ({m['stage_id']})", m["lo_span_hz"][0] / 1e6, m["lo_span_hz"][1] / 1e6, "#7c3aed"))
+                    bars.append((f"IF{idx_m} ({m['stage_id']})", m["if_span_hz"][0] / 1e6, m["if_span_hz"][1] / 1e6, "#059669"))
+                    if m.get("image_span_hz"):
+                        bars.append((f"Image{idx_m} ({m['stage_id']})", m["image_span_hz"][0] / 1e6, m["image_span_hz"][1] / 1e6, "#d97706"))
+                max_f_plot = max([b[2] for b in bars] + [100.0])
+                for b_lbl, b_lo, b_hi, b_col in reversed(bars):
+                    width = max(b_hi - b_lo, max(10.0, 0.015 * max_f_plot))
+                    fp_fig.add_trace(
+                        go.Bar(
+                            y=[b_lbl],
+                            x=[width],
+                            base=[b_lo],
+                            orientation="h",
+                            marker_color=b_col,
+                            opacity=0.82,
+                            name=b_lbl,
+                            showlegend=False,
+                            hovertemplate=f"{b_lbl}: {b_lo:.1f}–{b_hi:.1f} MHz<extra></extra>",
+                        )
+                    )
+                if chain.adc is not None and chain.adc.fs_hz > 0:
+                    nyq_mhz = 0.5 * float(chain.adc.fs_hz) / 1e6
+                    k_nyq = 1
+                    while k_nyq * nyq_mhz <= max_f_plot * 1.05 and k_nyq <= 8:
+                        f_k = k_nyq * nyq_mhz
+                        fp_fig.add_vline(
+                            x=f_k,
+                            line_dash="dot",
+                            line_color="#dc2626",
+                            opacity=0.65,
+                            annotation_text=f"k={k_nyq} ({f_k:g} MHz)" if k_nyq <= 4 else "",
+                            annotation_position="top",
+                            annotation_font={"size": 9, "color": "#b91c1c"},
+                        )
+                        k_nyq += 1
+                fp_fig.update_layout(
+                    height=max(170, 34 * len(bars) + 65),
+                    margin={"l": 120, "r": 20, "t": 28, "b": 38},
+                    xaxis_title="Frequency (MHz)",
+                    template="plotly_white",
+                    uirevision="constant",
+                )
+                ui.plotly(fp_fig).classes("w-full")
 
         # 3. Mixers & ADC Table
-        mixers_list = summary.get("mixers") or []
         if mixers_list:
             with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
                 ui.label("Mixer Translation Stages").classes("text-sm font-bold text-slate-800 mb-1")
@@ -212,14 +267,20 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         mixers_in_chain = [s for s in chain.stages if isinstance(s, Mixer)]
         if mixers_in_chain and target_hz is None:
             m1 = mixers_in_chain[0]
+            is_tuned_if = m1.lo_mode == "tuned_if"
             adc_bw_mhz = (float(chain.adc.f_adc_bw_hz) / 1e6) if (chain.adc is not None and chain.adc.f_adc_bw_hz) else None
             adc_fs_mhz = (float(chain.adc.fs_hz) / 1e6) if (chain.adc is not None and chain.adc.fs_hz) else None
-            default_key = (sl.slot_id, m1.id, adc_bw_mhz, round(rf_min_mhz, 2), round(rf_max_mhz, 2))
+            default_key = (sl.slot_id, m1.id, m1.lo_mode, adc_bw_mhz, adc_fs_mhz, round(rf_min_mhz, 2), round(rf_max_mhz, 2))
             half_span_mhz = max(0.0, 0.5 * (rf_max_mhz - rf_min_mhz))
             min_valid_fixed_if_mhz = max(20.0, round(half_span_mhz + 50.0, 1))
             if local_state["if1_defaults_for"] != default_key:
                 local_state["if1_defaults_for"] = default_key
-                if adc_bw_mhz is not None and adc_bw_mhz > min_valid_fixed_if_mhz + 20.0:
+                if is_tuned_if:
+                    nyq1_mhz = (0.5 * adc_fs_mhz) if adc_fs_mhz else 750.0
+                    local_state["if1_min_mhz"] = round(max(100.0, 0.2 * nyq1_mhz), 1)
+                    local_state["if1_max_mhz"] = round(min(max(local_state["if1_min_mhz"] + 100.0, 0.85 * nyq1_mhz), adc_bw_mhz or 2000.0), 1)
+                    local_state["if1_step_mhz"] = max(25.0, round((local_state["if1_max_mhz"] - local_state["if1_min_mhz"]) / 8.0, 1))
+                elif adc_bw_mhz is not None and adc_bw_mhz > min_valid_fixed_if_mhz + 20.0:
                     local_state["if1_min_mhz"] = max(min_valid_fixed_if_mhz, round(min(100.0, 0.15 * adc_bw_mhz), 1))
                     local_state["if1_max_mhz"] = max(local_state["if1_min_mhz"] + 20.0, round(0.9 * adc_bw_mhz, 1))
                     local_state["if1_step_mhz"] = max(10.0, round((local_state["if1_max_mhz"] - local_state["if1_min_mhz"]) / 8.0, 1))
@@ -293,11 +354,19 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.label(str(local_state["sweep_error"])).classes("text-xs text-red-700")
                 cands = local_state["sweep_candidates"]
                 if cands is not None and len(cands) == 0 and not local_state["sweep_running"] and not local_state["sweep_error"]:
-                    ui.label(
-                        f"No valid fixed-LO IF1 plans in {local_state['if1_min_mhz']:g}–{local_state['if1_max_mhz']:g} MHz "
-                        f"for the {rf_min_mhz:g}–{rf_max_mhz:g} MHz RF span (fixed-LO requires IF1 center > {half_span_mhz:g} MHz "
-                        "to keep IF positive across the full span; raise IF1 Min/Max or use a tuned-IF mixer)."
-                    ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2")
+                    if is_tuned_if:
+                        empty_msg = (
+                            f"Click 'Run IF-Plan Sweep' to evaluate tuned-IF candidates in "
+                            f"{local_state['if1_min_mhz']:g}–{local_state['if1_max_mhz']:g} MHz "
+                            f"for {rf_min_mhz:g}–{rf_max_mhz:g} MHz RF (LO tracks RF ± IF1)."
+                        )
+                    else:
+                        empty_msg = (
+                            f"No valid fixed-LO IF1 plans in {local_state['if1_min_mhz']:g}–{local_state['if1_max_mhz']:g} MHz "
+                            f"for the {rf_min_mhz:g}–{rf_max_mhz:g} MHz RF span (fixed-LO requires IF1 center > {half_span_mhz:g} MHz "
+                            "to keep IF positive across the full span; raise IF1 Min/Max or use a tuned-IF mixer)."
+                        )
+                    ui.label(empty_msg).classes("text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2")
                 if cands:
                     ordered_cands = sorted(
                         cands,

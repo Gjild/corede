@@ -1022,15 +1022,42 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                                 "text-xs text-emerald-800" if eligibility == "eligible" else "text-xs text-amber-900"
                                             )
 
+            # Visual Frequency Partition Bar for the active service
+            rec_bar = s_slot.last_record
+            rt_bar = rec_bar.routing_by_service.get(active_svc.service_id) if (active_svc and rec_bar and not s_slot.result_stale) else None
+            if rt_bar is not None and rt_bar.selected_spans:
+                span_min_hz = min(float(sp["f_lo_hz"]) for sp in rt_bar.selected_spans)
+                span_max_hz = max(float(sp["f_hi_hz"]) for sp in rt_bar.selected_spans)
+                total_w_hz = max(span_max_hz - span_min_hz, 1.0)
+                bar_colors = ("bg-blue-600", "bg-teal-600", "bg-purple-600", "bg-amber-600")
+                inst_color_map: dict[str, str] = {}
+                with ui.column().classes("w-full gap-1 mb-2"):
+                    ui.label(f"Frequency Partition · {active_svc.label}").classes("text-[11px] font-semibold text-slate-700")
+                    with ui.row().classes("w-full h-7 rounded overflow-hidden border border-slate-300 gap-0 flex-nowrap"):
+                        for sp in rt_bar.selected_spans:
+                            iid_sp = sp["instance_id"]
+                            if iid_sp not in inst_color_map:
+                                inst_color_map[iid_sp] = bar_colors[len(inst_color_map) % len(bar_colors)]
+                            pct = max(12.0, 100.0 * (float(sp["f_hi_hz"]) - float(sp["f_lo_hz"])) / total_w_hz)
+                            lbl_sp = instance_labels.get(iid_sp, iid_sp)
+                            f_txt = f"{float(sp['f_lo_hz'])/1e6:g}–{float(sp['f_hi_hz'])/1e6:g} MHz"
+                            with ui.element("div").classes(
+                                f"{inst_color_map[iid_sp]} text-white text-[11px] font-semibold flex items-center justify-center px-2 truncate border-r border-white/40"
+                            ).style(f"flex: {pct:.2f} 1 0%").tooltip(f"{lbl_sp}: {f_txt}"):
+                                ui.label(f"{lbl_sp} ({f_txt})").classes("truncate")
+
             # Allocation Table with Edit / Delete
             for al in suite.allocations:
                 ivs_s = ", ".join(f"{iv.f_min_hz/1e6:g}–{iv.f_max_hz/1e6:g} MHz" for iv in al.eligible_intervals_hz)
                 with ui.row().classes("w-full items-center justify-between border-b border-slate-100 py-0.5"):
-                    ui.label(
-                        f"{services_by_id[al.service_id].label} → {instance_labels[al.instance_id]} / "
-                        f"{interface_labels[al.interface_id]} · {ivs_s} · {al.role} · priority {al.priority} "
-                        f"· Allocation {al.allocation_id}"
-                    ).classes("text-xs text-slate-700").tooltip(f"Allocation {al.allocation_id}")
+                    with ui.row().classes("items-center gap-1.5 flex-wrap"):
+                        ui.label(
+                            f"{services_by_id[al.service_id].label} → {instance_labels[al.instance_id]} "
+                            f"· {ivs_s} · {al.role} · priority {al.priority}"
+                        ).classes("text-xs text-slate-700").tooltip(
+                            f"Interface {interface_labels[al.interface_id]} — higher priority number wins at shared crossover endpoints."
+                        )
+                        ui.label(f"Allocation {al.allocation_id}").classes("text-[10px] font-mono text-slate-400")
                     with ui.row().classes("gap-1"):
                         ui.button("Edit", on_click=lambda a_obj=al: _open_alloc_dialog(a_obj)).props(
                             "flat dense size=sm no-caps"

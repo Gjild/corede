@@ -139,7 +139,15 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ctx.on_slot_mutated(sl.slot_id),
                         ),
                     ).props("flat dense size=sm no-caps")
-            ui.badge("Dispersion: f_ADC_in (clock skew) vs RTBW/2 (IF group delay)", color="indigo").props("outline dense")
+            n_active_mixers = sum(
+                1 for st in sl.doc.chain.stages if getattr(st, "kind", None) == "mixer" and not getattr(st, "bypassed", False)
+            )
+            disp_lbl = (
+                "Dispersion: f_RF (ADC clock skew) vs RTBW/2 (RF group delay)"
+                if n_active_mixers == 0
+                else "Dispersion: f_ADC_in (clock skew) vs RTBW/2 (IF group delay)"
+            )
+            ui.badge(disp_lbl, color="indigo").props("outline dense")
 
         # Scope 1: Common-Path Channel Coherence (within this assembly)
         with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
@@ -168,10 +176,10 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         add_channel.disable()
                         ui.label("Increase Antennas to add another channel.").classes("text-xs text-slate-600")
                     ui.button(
-                        "Remove Channel...",
+                        "Remove Channel",
                         icon="remove",
                         on_click=_open_remove_channel_modal,
-                    ).props("outline dense size=sm no-caps color=amber-9")
+                    ).props("outline dense size=sm no-caps color=amber-9").classes("whitespace-nowrap shrink-0")
 
             with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
                 ui.number("Antennas", value=coh.n_antennas, min=2, max=max(64, int(coh.n_antennas)), step=1, on_change=lambda e: _upd_coh(n_antennas=max(coh.n_channels, int(e.value or 2))) if e.value is not None else None).props("outlined dense").classes("w-24")
@@ -227,16 +235,17 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.label(
                         "Per-Channel Delays, Clock Skew & DSA Step Delta (signed values supported; existing rows preserved on channel add/remove)"
                     ).classes("text-[11px] font-semibold text-slate-700")
+                    channel_cols = [
+                        ("rf_ns", "RF Delay (ns)", 0.1),
+                        *([("if1_ns", "IF1 Delay (ns)", 0.1)] if n_active_mixers >= 1 else []),
+                        *([("if2_ns", "IF2 Delay (ns)", 0.1)] if n_active_mixers >= 2 else []),
+                        ("clk_ps", "Clock Skew (ps)", 1.0),
+                        ("dsa_db", "DSA Delta (dB)", 0.05),
+                    ]
                     for idx in range(n_ch):
                         with ui.row().classes("w-full items-center gap-1.5 flex-wrap border-b border-slate-200 pb-1"):
                             ui.label(f"CH{idx + 1}" + (" (Ref)" if idx == 0 else "")).classes("text-xs font-bold w-20 text-slate-800")
-                            for key, lbl, step in (
-                                ("rf_ns", "RF Delay (ns)", 0.1),
-                                ("if1_ns", "IF1 Delay (ns)", 0.1),
-                                ("if2_ns", "IF2 Delay (ns)", 0.1),
-                                ("clk_ps", "Clock Skew (ps)", 1.0),
-                                ("dsa_db", "DSA Delta (dB)", 0.05),
-                            ):
+                            for key, lbl, step in channel_cols:
                                 ui.number(
                                     lbl,
                                     value=float(f"{table_draft[key][idx]:.15g}"),

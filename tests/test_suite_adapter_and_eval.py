@@ -649,9 +649,14 @@ def test_power_case_scope_disambiguates_reused_condition_ids() -> None:
     for entry in (qualified, legacy.model_copy(update={"condition_match": {"temp_c": 25.0}})):
         record = checked(entry)
         by_case = {scope.case_id: scope for scope in record.power_summaries}
-        assert by_case["nom"].status == rf.ComplianceStatus.PASS
+        assert by_case["nom"].status == rf.ComplianceStatus.PROVISIONAL_ESTIMATED
+        assert by_case["nom"].value_kind == "declared_upper_bound"
         assert by_case["nom"].upper_bound_w == 21.0
         assert by_case["hot"].status == rf.ComplianceStatus.UNEVALUATED
         assert by_case["hot"].evidence_refs == []
+        # Measured upper bound satisfies PASS
+        meas_rec = checked(entry.model_copy(update={"origin": "measured"}))
+        meas_by_case = {scope.case_id: scope for scope in meas_rec.power_summaries}
+        assert meas_by_case["nom"].status == rf.ComplianceStatus.PASS
     assert checked(qualified).observation_ledger[0]["case_id"] == "nom"
     assert "case_id" not in legacy.model_dump()

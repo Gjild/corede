@@ -21,7 +21,8 @@ from pydantic import BaseModel, Field
 from corede.engine.budget import SupplyRailRollup
 from corede.engine.cascade import CascadeResult, dbm_to_w, lin_to_db, w_to_dbm
 from corede.engine.compare import ChainDiffResult, StageDiff
-from corede.engine.models import Chain
+from corede.engine.models import Chain, Mixer
+from corede.engine.sparam import stage_to_sparams
 
 
 # ---------------------------------------------------------------------------
@@ -37,6 +38,8 @@ class StageTableRow(BaseModel):
     fidelity: str
     diff_status: str | None = None
     g_a_db: float | None = None
+    delta_gt_db: float | None = None
+    is_reflective_stopband: bool = False
     oscillation_hazard: bool = False
     p_in_mds_dbm: float | None = None
     p_in_blocker_dbm: float | None = None
@@ -401,6 +404,31 @@ def build_stage_table(
         total_dc_w += dc_w
 
         cum_gt_val = gt_out_db if math.isfinite(gt_out_db) else None
+        delta_gt_val = (
+            float(gt_out_db - gt_in_db)
+            if (math.isfinite(gt_out_db) and math.isfinite(gt_in_db))
+            else (
+                float(p_out_blk - p_in_blk)
+                if (p_out_blk is not None and p_in_blk is not None)
+                else None
+            )
+        )
+        is_reflective_stopband = False
+        if not st.bypassed and st.is_passive and not isinstance(st, Mixer):
+            f_local_hz = (
+                float(result.stage_freqs_hz[k][freq_idx])
+                if (k < len(result.stage_freqs_hz) and freq_idx < result.stage_freqs_hz[k].size)
+                else float(result.freqs_rf_hz[freq_idx])
+            )
+            try:
+                s_mat, _, _ = stage_to_sparams(st, np.array([f_local_hz], dtype=float))
+                s21_mag = abs(complex(s_mat[0, 1, 0]))
+                s21_db = 20.0 * math.log10(max(s21_mag, 1e-12))
+                if s21_db < -6.0 and ga_db_val is not None and abs(s21_db - ga_db_val) > 6.0:
+                    delta_gt_val = float(s21_db)
+                    is_reflective_stopband = True
+            except Exception:
+                pass
         cum_nf_val = float(result.cum_nf_db[k, freq_idx]) if np.isfinite(result.cum_nf_db[k, freq_idx]) else None
         cum_iip3_val = float(result.cum_iip3_dbm[k, freq_idx]) if np.isfinite(result.cum_iip3_dbm[k, freq_idx]) else None
 
@@ -435,6 +463,8 @@ def build_stage_table(
             fidelity=st.fidelity.value,
             diff_status=diff_status,
             g_a_db=ga_db_val,
+            delta_gt_db=delta_gt_val,
+            is_reflective_stopband=is_reflective_stopband,
             oscillation_hazard=osc_here,
             p_in_mds_dbm=p_in_mds,
             p_in_blocker_dbm=p_in_blk,

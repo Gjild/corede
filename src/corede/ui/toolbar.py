@@ -382,7 +382,7 @@ def build_suite_context_selectors(ctx: WorkbenchUIContext) -> Callable[[], None]
             if s_slot.is_evaluating:
                 ui.spinner(size="xs", color="primary")
             if s_slot.last_record is not None:
-                badge = f"Run {s_slot.last_record.suite_run_id[:10]}" + (" · stale" if s_slot.result_stale else "")
+                badge = f"Run {s_slot.last_record.suite_run_id[:12]}" + (" · stale" if s_slot.result_stale else "")
                 ui.badge(badge, color="amber-8" if s_slot.result_stale else "indigo").props("dense outline")
 
     ctx.refresh_hooks.append(suite_ctx_row.refresh)

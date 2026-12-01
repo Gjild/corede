@@ -70,10 +70,19 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     return
                 min_fix = float(np.nanmin(sr.fixed_spur_sfdr_db)) if sr.fixed_spur_sfdr_db.size else float("nan")
                 min_eff = float(np.nanmin(sr.effective_sfdr_db)) if sr.effective_sfdr_db.size else float("nan")
+                in_band_mix = [s for s in sr.in_band_spurs if s.category in ("mixer_mn", "mixer_re_mix")]
+                worst_mix_dbc = min((s.rejection_dbc for s in in_band_mix), default=None)
                 with ui.row().classes("gap-2 flex-wrap mb-1"):
                     ui.badge(f"In-RTBW Spurs: {len(sr.in_band_spurs)} / {len(sr.spurs)}", color="blue-grey").props("outline dense")
-                    ui.badge(f"Worst Fixed-Spur SFDR: {min_fix:.1f} dB", color="primary").props("outline dense")
-                    ui.badge(f"Thermal / fixed-spur SFDR: {min_eff:.1f} dB", color="deep-purple").props("outline dense")
+                    ui.badge(f"ADC Fixed-Spur SFDR: {min_fix:.1f} dB", color="primary").props("outline dense").tooltip(
+                        "ADC interleaving / fixed-spur floor (independent of mixer intermodulation rows below)."
+                    )
+                    if worst_mix_dbc is not None:
+                        ui.badge(
+                            f"Worst In-Channel Mixer Spur: {worst_mix_dbc:.1f} dBc",
+                            color="amber-9" if worst_mix_dbc < 60.0 else "teal",
+                        ).props("outline dense")
+                    ui.badge(f"Thermal / ADC fixed-spur SFDR: {min_eff:.1f} dB", color="deep-purple").props("outline dense")
                 from corede.ui.evidence_dialog import open_mixer_spur_dialog
 
                 blocker = sl.doc.effective_audit_settings.mixer_spur_blocker

@@ -36,19 +36,25 @@ def _has_routing_break_between(rt: SuiteRoutingSummary | None, f_lo: float, f_hi
 def plot_suite_sampled_metric(
     record: SuiteEvaluationRecord,
     service_id: str,
-    metric: Literal["MDS", "SFDR3"],
+    metric: Literal["MDS", "SFDR3", "NF_IEEE", "G_T"],
     *,
     temp_c: float | None = None,
     requirement_id: str | None = None,
     include_unmapped_native: bool = False,
     include_exploratory: bool = False,
     show_limits: bool = True,
+    log_freq: bool = False,
 ) -> go.Figure:
     """Plot native evaluated coordinates for a service metric, breaking at gaps and route changes."""
     fig = go.Figure()
+    source_traces = (
+        record.diagnostic_traces
+        if metric in ("NF_IEEE", "G_T")
+        else record.sample_traces
+    )
     traces = [
         t
-        for t in record.sample_traces
+        for t in source_traces
         if t.service_id == service_id
         and t.metric == metric
         and (temp_c is None or t.temp_c == temp_c)
@@ -297,10 +303,17 @@ def plot_suite_sampled_metric(
             service_id,
         )
 
+    metric_display = {
+        "MDS": "MDS",
+        "SFDR3": "SFDR3",
+        "NF_IEEE": "NF (IEEE)",
+        "G_T": "Transducer Gain (G_T)",
+    }.get(metric, metric)
     fig.update_layout(
-        title={"text": f"{svc_label} — {metric} ({unit})", "x": 0.01, "xanchor": "left"},
-        xaxis_title="Frequency (MHz)",
-        yaxis_title=f"{metric} ({unit})",
+        title={"text": f"{svc_label} — {metric_display} ({unit})", "x": 0.01, "xanchor": "left"},
+        xaxis_title="Frequency (MHz)" + (" [log]" if log_freq else ""),
+        xaxis_type="log" if log_freq else "linear",
+        yaxis_title=f"{metric_display} ({unit})",
         uirevision="constant",
         template="plotly_white",
         legend={
@@ -428,15 +441,37 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                 hovertext=[nominal_power_subtotal_label(p, record.instance_labels) for p in record.power_summaries],
                 hoverinfo="x+text",
             ))
-        fig.add_trace(
-            go.Scatter(
-                name="Limit (W)",
-                x=labels,
-                y=[p.limit_w for p in record.power_summaries],
-                mode="lines+markers",
-                line={"color": "#dc2626", "dash": "dash", "width": 2},
+        distinct_limits = sorted({float(p.limit_w) for p in record.power_summaries})
+        if len(distinct_limits) == 1:
+            fig.add_hline(
+                y=distinct_limits[0],
+                line_dash="dash",
+                line_color="#dc2626",
+                line_width=2,
+                annotation_text=f"Limit: {distinct_limits[0]:g} W",
+                annotation_position="top left",
+                annotation_font={"size": 10, "color": "#dc2626"},
             )
-        )
+            fig.add_trace(
+                go.Scatter(
+                    name="Limit (W)",
+                    x=labels,
+                    y=[p.limit_w for p in record.power_summaries],
+                    mode="lines+markers",
+                    line={"color": "#dc2626", "dash": "dash", "width": 2},
+                    marker={"size": 6, "color": "#dc2626"},
+                )
+            )
+        else:
+            fig.add_trace(
+                go.Scatter(
+                    name="Limit (W)",
+                    x=labels,
+                    y=[p.limit_w for p in record.power_summaries],
+                    mode="lines+markers",
+                    line={"color": "#dc2626", "dash": "dash", "width": 2},
+                )
+            )
 
         for idx, p in enumerate(record.power_summaries):
             if p.upper_bound_w is None:
@@ -706,7 +741,14 @@ def plot_suite_comparison_metric(
     name_b = label_b or record_b.suite_name or "Candidate B"
     unit = "dBm" if metric == "MDS" else "dB"
 
-    def _add_candidate(rec: SuiteEvaluationRecord, cand_tag: str, cand_name: str, color: str, dash: str) -> int:
+    def _add_candidate(
+        rec: SuiteEvaluationRecord,
+        cand_tag: str,
+        cand_name: str,
+        palette: tuple[str, ...],
+        seam_color: str,
+        dash: str,
+    ) -> int:
         rt = rec.routing_by_service.get(service_id)
         traces = [
             t
@@ -714,7 +756,8 @@ def plot_suite_comparison_metric(
             if t.service_id == service_id and t.metric == metric and (temp_c is None or t.temp_c == temp_c)
         ]
         count = 0
-        for tr in traces:
+        for t_idx, tr in enumerate(traces):
+            tr_color = palette[t_idx % len(palette)]
             xs: list[float | None] = []
             ys: list[float | None] = []
             hover: list[str] = []
@@ -747,7 +790,7 @@ def plot_suite_comparison_metric(
                         y=ys,
                         mode="lines+markers",
                         name=f"{cand_tag}: {cand_name} @ {tr.temp_c:+.0f} °C",
-                        line={"color": color, "width": 2.2 if cand_tag == "B" else 1.8, "dash": dash},
+                        line={"color": tr_color, "width": 2.2 if cand_tag == "B" else 1.8, "dash": dash},
                         marker={"size": 6 if cand_tag == "B" else 5, "symbol": "circle" if cand_tag == "B" else "diamond-open"},
                         text=hover,
                         hoverinfo="x+y+text",
@@ -760,17 +803,17 @@ def plot_suite_comparison_metric(
                 fig.add_vline(
                     x=sf_mhz,
                     line_dash="dot",
-                    line_color=color,
+                    line_color=seam_color,
                     opacity=0.75,
                     annotation_text=f"{cand_tag} seam {sf_mhz:g} MHz",
                     annotation_position="top left" if cand_tag == "A" else "top right",
-                    annotation_yshift=14 if cand_tag == "A" else 0,
-                    annotation_font={"size": 10, "color": color},
+                    annotation_yshift=18 if cand_tag == "A" else 4,
+                    annotation_font={"size": 10, "color": seam_color},
                 )
         return count
 
-    cnt_a = _add_candidate(record_a, "A", name_a, "#64748b", "dash")
-    cnt_b = _add_candidate(record_b, "B", name_b, "#2563eb", "solid")
+    cnt_a = _add_candidate(record_a, "A", name_a, ("#94a3b8", "#64748b", "#334155"), "#64748b", "dash")
+    cnt_b = _add_candidate(record_b, "B", name_b, ("#0284c7", "#2563eb", "#7c3aed"), "#2563eb", "solid")
 
     # Add frozen brief limit lines (from record_a / record_b governing rows)
     seen_limits: set[float] = set()

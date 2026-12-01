@@ -680,6 +680,8 @@ class WorkbenchSession:
             "rbw_hz": eff_rbw,
             "rtbw_hz": eff_rtbw,
             "ref_snr_db": eff_snr,
+            "temp_min_c": float(min(corners)),
+            "temp_max_c": float(max(corners)),
         }
         proj_mds_limits: list[float] = []
         proj_sfdr3_limits: list[float] = []
@@ -737,10 +739,16 @@ class WorkbenchSession:
             for ifc in member_ifaces
         )
 
+        suite_temp_scope = (float(min(corners)), float(max(corners)))
+        proj_temp_scopes = {
+            k: suite_temp_scope
+            for k in set(eval_doc.requirements.target_temp_scopes_c.keys()) | set(proj_enabled)
+        }
         proj_reqs = eval_doc.requirements.model_copy(
             update={
                 "spec": eval_doc.requirements.spec.model_copy(update=spec_upd),
                 "enabled_targets": proj_enabled,
+                "target_temp_scopes_c": proj_temp_scopes,
             }
         )
         eval_doc = eval_doc.model_copy(
@@ -2686,12 +2694,17 @@ class WorkbenchSession:
                     max_blocker_dbm=max_blk,
                     n_points=int(freqs.size),
                 )
+                has_active_mixer = any(
+                    getattr(st, "kind", None) == "mixer" and not getattr(st, "bypassed", False)
+                    for st in chain.stages
+                )
                 caches.budget = compute_budget(
                     eval_doc.requirements.spec,
                     bands=[band],
                     antenna=chain.antenna,
                     adc=chain.adc,
                     max_blocker_dbm=max_blk,
+                    check_rf_nyquist=not has_active_mixer,
                 )
                 caches.keys["budget"] = key
                 caches.revisions["budget"] = rev
@@ -2985,6 +2998,29 @@ class WorkbenchSession:
         if slot.last_record is not None and not slot.result_stale and slot.last_record.content_revision == expected_rev:
             for w in slot.last_record.warnings:
                 tagged.append(("Core", w))
+            # Check filter passband vs local RF/IF domain alignment
+            if slot.last_cascade is not None and slot.last_cascade.freqs_rf_hz.size > 0:
+                try:
+                    fp_sum = compute_frequency_plan_summary(
+                        eval_doc.chain,
+                        slot.last_cascade.freqs_rf_hz,
+                        rtbw_hz=float(eval_doc.chain.rtbw_hz),
+                    )
+                    for issue in fp_sum.get("issues", []):
+                        if isinstance(issue, dict) and issue.get("code") == "FILTER_PASSBAND_DOMAIN_MISMATCH":
+                            tagged.append(
+                                (
+                                    "Frequency Plan",
+                                    AuditWarning(
+                                        code="FILTER_PASSBAND_DOMAIN_MISMATCH",
+                                        severity=WarningSeverity.WARNING,
+                                        stage_id=issue.get("stage_id"),
+                                        message=str(issue.get("message") or ""),
+                                    ),
+                                )
+                            )
+                except Exception:
+                    pass
         for dom_label, dom_key, obj in (
             ("Budget", "budget", caches.budget),
             ("Spurs", "spurs", caches.spurs),

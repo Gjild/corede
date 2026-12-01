@@ -83,6 +83,8 @@ class MemberEvalBundle:
     samples: dict[tuple[float, float, Literal["MDS", "SFDR3"]], SamplePointEval]
     cascade_warnings: list[AuditWarning] = field(default_factory=list)
     noise_source_diagnostics: list[dict[str, Any]] = field(default_factory=list)
+    diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T"]], float | None] = field(default_factory=dict)
+    frequency_plan_issues: list[dict[str, Any]] = field(default_factory=list)
     effective_chain_digest: str | None = None
     open_reason: str | None = None
 
@@ -519,6 +521,50 @@ def evaluate_member_exact_samples(
             break
     omitted_bank_iip3_mask = detect_omitted_bank_nonlinearity(chain, freqs_arr)
     noise_source_diagnostics: list[dict[str, Any]] = []
+    diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T"]], float | None] = {}
+    frequency_plan_issues: list[dict[str, Any]] = []
+    if freqs_arr.size > 0:
+        from corede.engine.spurs import analyze_spurs, compute_frequency_plan_summary
+
+        try:
+            fp_summary = compute_frequency_plan_summary(
+                chain,
+                freqs_arr,
+                rtbw_hz=float(rtbw_hz) if rtbw_hz is not None else float(chain.rtbw_hz),
+            )
+            for issue in fp_summary.get("issues", []):
+                if isinstance(issue, dict):
+                    frequency_plan_issues.append(dict(issue))
+        except Exception:
+            pass
+        if any(isinstance(st, Mixer) and not st.bypassed for st in chain.stages):
+            try:
+                probe_idx = np.unique(np.linspace(0, freqs_arr.size - 1, min(11, freqs_arr.size), dtype=int))
+                probe_freqs = freqs_arr[probe_idx]
+                sp_res = analyze_spurs(chain, probe_freqs, p_rf_dbm=p_avail)
+                finite_im = sp_res.image_rejection_db[np.isfinite(sp_res.image_rejection_db)]
+                if finite_im.size > 0:
+                    min_im = float(np.min(finite_im))
+                    if min_im < 40.0:
+                        min_idx = int(np.nanargmin(sp_res.image_rejection_db))
+                        f_worst_hz = float(probe_freqs[min_idx])
+                        frequency_plan_issues.append(
+                            {
+                                "severity": "warning",
+                                "code": "LOW_IMAGE_REJECTION",
+                                "stage_id": next(
+                                    (st.id for st in chain.stages if isinstance(st, Mixer) and not st.bypassed),
+                                    None,
+                                ),
+                                "freq_hz": f_worst_hz,
+                                "message": (
+                                    f"Low image rejection ({min_im:.1f} dB at {f_worst_hz / 1e6:.1f} MHz); "
+                                    "image falls inside preselector passband or exceeds mixer IRM."
+                                ),
+                            }
+                        )
+            except Exception:
+                pass
     active_stages = [stage for stage in chain.stages if not stage.bypassed]
     preceding_stage = {stage.id: prev.name or prev.id for prev, stage in zip(active_stages, active_stages[1:])}
     stage_labels = {stage.id: stage.name or stage.id for stage in active_stages}
@@ -583,6 +629,10 @@ def evaluate_member_exact_samples(
         for i, f_val in enumerate(freqs_arr):
             f_f = float(f_val)
             osc_bad = bool(res.oscillation_hazard_mask[i])
+            raw_nf = float(res.nf_ieee_db[i]) if i < res.nf_ieee_db.size else float("nan")
+            raw_gt = float(res.g_t_tot_db[i]) if i < res.g_t_tot_db.size else float("nan")
+            diagnostic_samples[(f_f, tc_f, "NF_IEEE")] = raw_nf if (not osc_bad and math.isfinite(raw_nf)) else None
+            diagnostic_samples[(f_f, tc_f, "G_T")] = raw_gt if (not osc_bad and math.isfinite(raw_gt)) else None
             for metric, arr in (("MDS", res.mds_rbw_dbm), ("SFDR3", res.sfdr3_thermal_db)):
                 raw_val = float(arr[i])
                 val_finite = math.isfinite(raw_val)
@@ -674,4 +724,6 @@ def evaluate_member_exact_samples(
         samples=samples,
         cascade_warnings=all_warnings,
         noise_source_diagnostics=noise_source_diagnostics,
+        diagnostic_samples=diagnostic_samples,
+        frequency_plan_issues=frequency_plan_issues,
     )

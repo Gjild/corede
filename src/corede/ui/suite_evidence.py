@@ -18,6 +18,7 @@ from corede.engine import (
     ChassisPowerEntry,
     FreqIntervalHz,
     JointAcquisitionDeclaration,
+    SharedResource,
     WindowObservation,
     SuiteComplianceRow,
     compute_joint_acquisition_basis_revision,
@@ -503,6 +504,7 @@ def build_suite_evidence_panel(
                     p_box["bound_kind"] = "nominal"
                     p_box["power_w"] = dc_tot
                     p_box["origin"] = "modeled"
+                    p_box["unc_admissible"] = False
                     bound_kind_sel.set_value("nominal")
                     origin_sel.set_value("modeled")
                     if not str(p_box.get("source_ref") or "").strip():
@@ -510,7 +512,10 @@ def build_suite_evidence_panel(
                         source_ref_in.set_value(p_box["source_ref"])
                     _bound_fields.refresh()
                     _refresh_power_preview()
-                    ui.notify(f"Filled modeled DC power: {dc_tot:g} W (Nominal, Origin=Modeled).", type="info")
+                    ui.notify(
+                        f"Filled modeled DC power: {dc_tot:g} W (Modeled · Nominal — contributes to Provisional Nominal Estimate).",
+                        type="info",
+                    )
 
                 if any(i.instance_id in boundary_owners for i in suite.instances):
                     ui.button(
@@ -670,9 +675,229 @@ def build_suite_evidence_panel(
         editors["chassis_power"] = lambda row: _open_power_dialog(finding=row)
 
         with ui.card().props("data-suite-anchor=suite-power-evidence").classes("w-full p-3 mb-2 scroll-mt-16"):
-            with ui.row().classes("w-full items-center justify-between mb-1"):
+            with ui.row().classes("w-full items-center justify-between mb-1 flex-wrap gap-2"):
                 ui.label("Chassis Power Entries & Owner Bounds").classes("text-sm font-bold text-slate-800")
                 ui.button("Add Power Entry", icon="add", on_click=lambda: _open_power_dialog(None)).props("outline dense size=sm no-caps color=primary")
+
+            # Inline Quick Chassis Power Budget Worktable for the active case/config/condition
+            act_case = next((c for c in suite.brief.cases if c.case_id == s_slot.active_case_id), suite.brief.cases[0] if suite.brief.cases else None)
+            act_ca = next((ca for ca in suite.case_assignments if act_case and ca.case_id == act_case.case_id), None)
+            act_cfg_id = act_ca.config_id if act_ca else (suite.configurations[0].config_id if suite.configurations else None)
+            act_cond_id = act_case.conditions[0].condition_id if (act_case and act_case.conditions) else None
+            if suite.brief.chassis_boundary is not None and act_case is not None and act_cfg_id and act_cond_id:
+                b_id_q = suite.brief.chassis_boundary.boundary_id
+                designs_by_id_q = {d.definition_id: d for d in suite.designs}
+                inst_modeled_dc: dict[str, float] = {}
+                for inst_q in suite.instances:
+                    d_q = designs_by_id_q.get(inst_q.definition_id)
+                    if d_q is None:
+                        continue
+                    ch_q = d_q.design.chain
+                    dc_1 = sum(
+                        float(getattr(st, "dc_power_w", 0.0) or 0.0)
+                        for st in ch_q.stages
+                        if not getattr(st, "bypassed", False)
+                    ) + (float(getattr(ch_q.adc, "dc_power_w", 0.0) or 0.0) if ch_q.adc is not None else 0.0)
+                    n_ch_q = max(1, int(getattr(d_q.design.coherence, "n_channels", 1) or 1))
+                    inst_modeled_dc[inst_q.instance_id] = round(dc_1 * n_ch_q, 2)
+
+                included_owners_q: list[tuple[str, str, float | None]] = [
+                    (i.instance_id, i.label, inst_modeled_dc.get(i.instance_id))
+                    for i in suite.instances
+                    if i.chassis_membership == "included"
+                ] + [
+                    (r.resource_id, r.label, None)
+                    for r in suite.resources
+                    if r.chassis_membership == "included"
+                ]
+                with ui.column().classes("w-full bg-slate-50 border border-slate-200 rounded p-2 mb-2 gap-1.5").props("data-suite-anchor=suite-power-inline-table"):
+                    ui.label(
+                        f"Quick Power Budget ({act_case.label} · {act_case.conditions[0].label}) — edit owner bounds inline or use Advanced Scope"
+                    ).classes("text-[11px] font-semibold text-slate-700")
+                    for oid_q, olbl_q, mod_dc_q in included_owners_q:
+                        existing_pe = next(
+                            (
+                                pe for pe in suite.verification_inputs.chassis_power_entries
+                                if pe.scope_kind == "owner"
+                                and pe.owner_id == oid_q
+                                and pe.boundary_id == b_id_q
+                                and pe.config_id == act_cfg_id
+                                and (pe.case_id is None or pe.case_id == act_case.case_id)
+                                and act_cond_id in pe.condition_ids
+                            ),
+                            None,
+                        )
+                        init_lo, init_hi, init_nom = power_entry_bounds(existing_pe) if existing_pe else (None, None, None)
+                        q_row = {
+                            "nom": init_nom if init_nom is not None else mod_dc_q,
+                            "upper": init_hi,
+                            "origin": existing_pe.origin if existing_pe else ("engineering_judgment" if mod_dc_q is None else "modeled"),
+                            "ref": existing_pe.source_ref if existing_pe else (f"Receiver model rollup ({olbl_q})" if mod_dc_q is not None else "Chassis subsystem allocation"),
+                        }
+
+                        def _save_inline_row(
+                            _oid: str = oid_q,
+                            _olbl: str = olbl_q,
+                            _ex: ChassisPowerEntry | None = existing_pe,
+                            _qr: dict[str, Any] = q_row,
+                        ) -> None:
+                            nom_v, err_n = parse_optional_float(_qr["nom"], "Nominal (W)")
+                            up_v, err_u = parse_optional_float(_qr["upper"], "Upper (W)")
+                            if err_n or err_u:
+                                ui.notify(err_n or err_u or "Invalid power value.", type="warning")
+                                return
+                            if nom_v is None and up_v is None:
+                                ui.notify(f"Enter Nominal or Upper Bound (W) for {_olbl}.", type="warning")
+                                return
+                            if (nom_v is not None and nom_v < 0) or (up_v is not None and up_v < 0):
+                                ui.notify("Power values must be >= 0 W.", type="warning")
+                                return
+                            if nom_v is not None and up_v is not None and up_v < nom_v:
+                                ui.notify("Upper Bound (W) must be >= Nominal (W).", type="warning")
+                                return
+                            orig_v = str(_qr["origin"] or "engineering_judgment")
+                            if nom_v is not None and up_v is not None:
+                                bk_q = "nominal"
+                                pwr_q = nom_v
+                                unc_q = round(up_v - nom_v, 6)
+                                unc_adm = orig_v in ("measured", "engineering_judgment") and unc_q >= 0.0
+                            elif up_v is not None:
+                                bk_q = "upper"
+                                pwr_q = up_v
+                                unc_q = None
+                                unc_adm = False
+                            else:
+                                bk_q = "nominal"
+                                pwr_q = nom_v
+                                unc_q = None
+                                unc_adm = False
+                            src_q = str(_qr["ref"] or "").strip() or f"Inline power budget ({_olbl})"
+                            eid_q = _ex.entry_id if _ex is not None else f"pe_{uuid.uuid4().hex[:6]}"
+                            entry_q = ChassisPowerEntry(
+                                entry_id=eid_q,
+                                boundary_id=b_id_q,
+                                scope_kind="owner",
+                                owner_id=_oid,
+                                config_id=act_cfg_id,
+                                case_id=act_case.case_id,
+                                condition_ids=[act_cond_id],
+                                bound_kind=bk_q,
+                                power_w=pwr_q,
+                                uncertainty_plus_minus_w=unc_q if (unc_q is not None and unc_q > 0.0) else None,
+                                uncertainty_admissible_as_bound=unc_adm,
+                                origin=orig_v,
+                                source_ref=src_q,
+                            )
+                            session.upsert_suite_power_entry(s_slot.slot_id, entry_q, auto_compute_basis=True)
+                            on_mutated(s_slot.slot_id)
+                            ui.notify(f"Saved power entry for {_olbl}.", type="positive")
+
+                        with ui.row().classes("w-full items-center gap-1.5 flex-wrap bg-white border border-slate-200 rounded px-2 py-1"):
+                            with ui.column().classes("w-44 min-w-[140px] gap-0"):
+                                ui.label(olbl_q).classes("text-xs font-semibold text-slate-900 truncate")
+                                if mod_dc_q is not None:
+                                    ui.label(f"Modeled DC: {mod_dc_q:g} W").classes("text-[10px] text-indigo-700")
+                                else:
+                                    ui.label("Shared subsystem").classes("text-[10px] text-slate-500")
+                            ui.number(
+                                "Nom (W)",
+                                value=q_row["nom"],
+                                min=0.0,
+                                step=0.5,
+                                on_change=lambda e, qr=q_row: qr.__setitem__("nom", e.value),
+                            ).props("outlined dense").classes("w-24")
+                            ui.number(
+                                "Upper (W)",
+                                value=q_row["upper"],
+                                min=0.0,
+                                step=0.5,
+                                on_change=lambda e, qr=q_row: qr.__setitem__("upper", e.value),
+                            ).props("outlined dense").classes("w-24")
+                            ui.select(
+                                options={
+                                    "measured": "Measured",
+                                    "engineering_judgment": "Eng. Judgment",
+                                    "modeled": "Modeled",
+                                },
+                                value=q_row["origin"] if q_row["origin"] in ("measured", "engineering_judgment", "modeled") else "engineering_judgment",
+                                label="Origin",
+                                on_change=lambda e, qr=q_row: qr.__setitem__("origin", str(e.value)),
+                            ).props("outlined dense").classes("w-36")
+                            ui.input(
+                                "Citation",
+                                value=q_row["ref"],
+                                on_change=lambda e, qr=q_row: qr.__setitem__("ref", str(e.value or "")),
+                            ).props("outlined dense").classes("flex-1 min-w-[140px]")
+                            ui.button("Save", icon="check", on_click=_save_inline_row).props("unelevated color=primary dense size=sm no-caps")
+                            if existing_pe is not None:
+                                ui.button("Advanced", on_click=lambda e_obj=existing_pe: _open_power_dialog(e_obj)).props("flat dense size=xs no-caps")
+
+                    # Quick + Add Subsystem row (creates SharedResource + ChassisPowerEntry in one step)
+                    sub_draft: dict[str, Any] = {"label": "", "kind": "clk_dist", "nom": None, "upper": None}
+
+                    def _quick_add_subsystem() -> None:
+                        lbl = str(sub_draft["label"] or "").strip()
+                        if not lbl:
+                            ui.notify("Enter a subsystem name (e.g. Clock & Backplane).", type="warning")
+                            return
+                        nom_v, err_n = parse_optional_float(sub_draft["nom"], "Nominal (W)")
+                        up_v, err_u = parse_optional_float(sub_draft["upper"], "Upper (W)")
+                        if err_n or err_u:
+                            ui.notify(err_n or err_u or "Invalid power value.", type="warning")
+                            return
+                        rid = f"res_{uuid.uuid4().hex[:6]}"
+                        res_obj = SharedResource(
+                            resource_id=rid,
+                            label=lbl,
+                            kind=str(sub_draft["kind"] or "other"),
+                            chassis_membership="included",
+                        )
+                        session.update_suite(
+                            s_slot.slot_id,
+                            lambda s: s.model_copy(update={"resources": [*s.resources, res_obj]}),
+                        )
+                        if nom_v is not None or up_v is not None:
+                            if nom_v is not None and up_v is not None and up_v >= nom_v:
+                                bk_s, pwr_s, unc_s, adm_s = "nominal", nom_v, round(up_v - nom_v, 6), True
+                            elif up_v is not None:
+                                bk_s, pwr_s, unc_s, adm_s = "upper", up_v, None, False
+                            else:
+                                bk_s, pwr_s, unc_s, adm_s = "nominal", nom_v, None, False
+                            pe_s = ChassisPowerEntry(
+                                entry_id=f"pe_{uuid.uuid4().hex[:6]}",
+                                boundary_id=b_id_q,
+                                scope_kind="owner",
+                                owner_id=rid,
+                                config_id=act_cfg_id,
+                                case_id=act_case.case_id,
+                                condition_ids=[act_cond_id],
+                                bound_kind=bk_s,
+                                power_w=pwr_s,
+                                uncertainty_plus_minus_w=unc_s if (unc_s is not None and unc_s > 0.0) else None,
+                                uncertainty_admissible_as_bound=adm_s,
+                                origin="engineering_judgment",
+                                source_ref=f"Subsystem budget allocation ({lbl})",
+                            )
+                            session.upsert_suite_power_entry(s_slot.slot_id, pe_s, auto_compute_basis=True)
+                        on_mutated(s_slot.slot_id)
+                        ui.notify(f"Added subsystem '{lbl}' to chassis budget.", type="positive")
+
+                    with ui.row().classes("w-full items-center gap-1.5 flex-wrap pt-1 border-t border-slate-200"):
+                        ui.input(
+                            "New Subsystem (e.g. Clock & Backplane)",
+                            value="",
+                            on_change=lambda e: sub_draft.__setitem__("label", str(e.value or "")),
+                        ).props("outlined dense").classes("flex-1 min-w-[180px] bg-white")
+                        ui.select(
+                            options={"clk_dist": "Clock / Sync", "lo_dist": "LO Dist", "psu": "PSU / Backplane", "cal_dist": "Cal Dist", "other": "Other"},
+                            value="clk_dist",
+                            label="Kind",
+                            on_change=lambda e: sub_draft.__setitem__("kind", str(e.value)),
+                        ).props("outlined dense").classes("w-36 bg-white")
+                        ui.number("Nom (W)", value=None, min=0.0, step=0.5, on_change=lambda e: sub_draft.__setitem__("nom", e.value)).props("outlined dense").classes("w-24 bg-white")
+                        ui.number("Upper (W)", value=None, min=0.0, step=0.5, on_change=lambda e: sub_draft.__setitem__("upper", e.value)).props("outlined dense").classes("w-24 bg-white")
+                        ui.button("+ Add Subsystem", icon="add", on_click=_quick_add_subsystem).props("outline color=indigo dense size=sm no-caps")
+
             if not suite.verification_inputs.chassis_power_entries:
                 ui.label("No chassis power entries authored.").classes("text-xs text-slate-500")
             for pe in suite.verification_inputs.chassis_power_entries:
@@ -713,8 +938,9 @@ def build_suite_evidence_panel(
                     with ui.row().classes("items-center gap-1.5 flex-wrap"):
                         ui.badge(badge_lbl, color=badge_col).props("dense")
                         ui.label(
-                            f"{pe.entry_id} · {pe.owner_id or pe.scope_kind} · {pe.bound_kind} {val_txt} · {pe.origin}"
+                            f"{owner_labels.get(pe.owner_id, pe.owner_id) if pe.owner_id else 'Whole Chassis'} · {pe.bound_kind} {val_txt} · {pe.origin.replace('_', ' ')}"
                         ).classes("text-xs font-medium text-slate-800")
+                        ui.label(pe.entry_id).classes("text-[10px] font-mono text-slate-400")
                         ui.label(_scope_label(pe.case_id, pe.config_id, pe.condition_ids)).classes("text-[11px] text-slate-600")
                         if pe.source_ref:
                             ui.label(f"({pe.source_ref})").classes("text-[11px] text-slate-500")

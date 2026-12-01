@@ -310,11 +310,31 @@ def open_s2p_or_replace_dialog(
             on_upload=_on_upload,
         ).props('accept=".s2p"').classes("w-full mb-2")
 
-        # Bundled synthetic demo COTS .s2p quick-picker
+        # Bundled synthetic demo COTS .s2p / YAML template quick-picker
         cots_dir = Path(__file__).resolve().parent.parent / "parts" / "cots"
         cots_s2ps = sorted(cots_dir.glob("*.s2p")) if cots_dir.is_dir() else []
         if cots_s2ps:
-            cots_opts = {str(p): f"{p.name} (bundled synthetic demo)" for p in cots_s2ps}
+            import yaml as _yaml
+
+            def _cots_label(p: Path) -> tuple[int, str]:
+                yml = p.with_suffix(".yaml")
+                kind_match = 1
+                desc = f"{p.name} (bundled synthetic demo)"
+                if yml.is_file():
+                    try:
+                        meta = _yaml.safe_load(yml.read_text(encoding="utf-8")) or {}
+                        p_kind = str(meta.get("kind") or "").lower()
+                        p_name = str(meta.get("name") or meta.get("part_number") or p.stem)
+                        if p_kind and p_kind == str(stage.kind).lower():
+                            kind_match = 0
+                        kind_tag = f" · {p_kind.upper()}" if p_kind else ""
+                        desc = f"{p_name}{kind_tag} [{p.name}] (synthetic demo)"
+                    except Exception:
+                        pass
+                return (kind_match, desc)
+
+            ranked = sorted(((p, *_cots_label(p)) for p in cots_s2ps), key=lambda t: (t[1], t[2]))
+            cots_opts = {str(p): lbl for p, _, lbl in ranked}
 
             def _load_bundled_s2p(path_str: str | None) -> None:
                 if not path_str:

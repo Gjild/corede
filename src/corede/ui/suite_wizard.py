@@ -512,10 +512,6 @@ def open_new_suite_wizard(
         if interval is None:
             return
         lo, hi = interval
-        seam, _ = parse_required_float(state["seam_mhz"], "Seam", gt=0.0)
-        if not state["seam_moved"] and (seam is None or not lo < seam < hi):
-            seam = lo + (hi - lo) / 2
-            state["seam_mhz"] = seam
         installed = [member.instance_id for member in state["members"]]
         for index, key in enumerate(("primary_tuner", "secondary_tuner")):
             if state[key] not in installed:
@@ -525,6 +521,32 @@ def open_new_suite_wizard(
             state["from_instance"], state["to_instance"] = (member.instance_id for member in pair)
         else:
             state["from_instance"] = state["to_instance"] = None
+
+        seam, _ = parse_required_float(state["seam_mhz"], "Seam", gt=0.0)
+        if not state["seam_moved"]:
+            inferred_seam: float | None = None
+            if pair is not None:
+                left, right = pair
+                l_lo = getattr(left.design.scenario, "f_min_hz", None)
+                l_hi = getattr(left.design.scenario, "f_max_hz", None)
+                r_lo = getattr(right.design.scenario, "f_min_hz", None)
+                r_hi = getattr(right.design.scenario, "f_max_hz", None)
+                if (
+                    l_lo is not None and l_hi is not None and r_lo is not None and r_hi is not None
+                    and l_hi < r_hi
+                ):
+                    l_hi_m = float(l_hi) / 1e6
+                    r_lo_m = float(r_lo) / 1e6
+                    # Prefer explicit contiguous/overlapping boundary between authored Step 3 sub-bands
+                    cand_seam = l_hi_m if abs(l_hi_m - r_lo_m) <= 1e-6 else (0.5 * (l_hi_m + r_lo_m) if r_lo_m <= l_hi_m else l_hi_m)
+                    if lo < cand_seam < hi and (l_hi_m < hi - 1e-6 or r_lo_m > lo + 1e-6):
+                        inferred_seam = round(cand_seam, 6)
+            if inferred_seam is not None:
+                seam = inferred_seam
+                state["seam_mhz"] = seam
+            elif seam is None or not lo < seam < hi:
+                seam = lo + (hi - lo) / 2
+                state["seam_mhz"] = seam
         for member in state["members"]:
             if not member.custom_role:
                 member.role = "primary" if pair is None or any(member is endpoint for endpoint in pair) else "diagnostic"
@@ -698,7 +720,8 @@ def open_new_suite_wizard(
                         ui.label("Source, Antenna Noise & Dwell Conditions").classes("text-xs font-bold text-slate-800")
                         ui.label(
                             "Use Nominal 50 Ω / Nominal 290 K for conducted bench sensitivity specs, or Member antenna to include "
-                            "each receiver's antenna VSWR and ITU sky/environmental noise (which can dominate below 300 MHz)."
+                            "each receiver's antenna VSWR and ITU sky/environmental noise (which can dominate below 300 MHz). "
+                            "Corners (°C) above govern sampled MDS/SFDR3; Dwell temperature (°C) sets the reference condition for window and chassis power checks."
                         ).classes("text-[11px] text-slate-600")
                         with ui.row().classes("w-full flex-wrap gap-2 items-center"):
                             ui.select(
@@ -848,7 +871,7 @@ def open_new_suite_wizard(
                                 ref_snr_db=snr_v,
                                 **sizing_targets,
                             )
-                            return spec, suggest_architectures(spec), None
+                            return spec, suggest_architectures(spec, include_dual_sub6=True), None
                         except Exception as exc:
                             return None, [], str(exc)
 

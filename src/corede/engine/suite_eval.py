@@ -150,11 +150,28 @@ class SuiteSampleTrace(BaseModel):
 
     service_id: str
     requirement_id: str
-    metric: Literal["MDS", "SFDR3"]
+    metric: Literal["MDS", "SFDR3", "NF_IEEE", "G_T"]
     temp_c: float
     unit: str
     required_plane_id: str
     points: list[SuiteSamplePointRecord] = Field(default_factory=list)
+
+
+class SuiteMemberDiagnostic(BaseModel):
+    """Advisory member-level RF physics or frequency-plan diagnostic surfaced at suite altitude."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    definition_id: str
+    instance_id: str
+    instance_label: str
+    service_id: str | None = None
+    severity: Literal["info", "warning", "critical"] = "warning"
+    code: str
+    stage_id: str | None = None
+    freq_hz: float | None = None
+    message: str
+    source: Literal["cascade", "frequency_plan", "diagnostic_audit"] = "cascade"
 
 
 class SuiteSeamPairIssue(BaseModel):
@@ -220,6 +237,7 @@ class SuitePowerScopeSummary(BaseModel):
     zero_draw_declared: bool = False
     value_kind: Literal[
         "complete_upper_bound",
+        "declared_upper_bound",
         "lower_bound_violation",
         "lower_subtotal_incomplete",
         "nominal_estimate",
@@ -292,6 +310,8 @@ class SuiteEvaluationRecord(BaseModel):
     exploratory_rows: list[SuiteComplianceRow] = Field(default_factory=list)
     routing_by_service: dict[str, SuiteRoutingSummary] = Field(default_factory=dict)
     sample_traces: list[SuiteSampleTrace] = Field(default_factory=list)
+    diagnostic_traces: list[SuiteSampleTrace] = Field(default_factory=list, exclude_if=lambda value: not value)
+    member_diagnostics: list[SuiteMemberDiagnostic] = Field(default_factory=list, exclude_if=lambda value: not value)
     seam_summaries: list[SuiteSeamSummary] = Field(default_factory=list)
     power_summaries: list[SuitePowerScopeSummary] = Field(default_factory=list)
     effective_member_inputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -825,7 +845,7 @@ def power_entry_bounds(e: ChassisPowerEntry) -> tuple[float | None, float | None
     if e.bound_kind == "nominal":
         if e.uncertainty_plus_minus_w is not None and e.uncertainty_admissible_as_bound:
             u = e.uncertainty_plus_minus_w
-            return max(0.0, (e.power_w or 0.0) - u), (e.power_w or 0.0) + u, None
+            return max(0.0, (e.power_w or 0.0) - u), (e.power_w or 0.0) + u, e.power_w
         return None, None, e.power_w
     return None, None, None
 
@@ -902,10 +922,12 @@ def _evaluate_chassis_power_req(
 
             wb_lo: float | None = None
             wb_hi: float | None = None
+            wb_hi_declared = False
             wb_complete = False
             wb_nom: float | None = None
             own_lo: dict[str, float] = {}
             own_hi: dict[str, float] = {}
+            own_hi_declared: dict[str, bool] = {}
             own_nom: dict[str, float] = {}
             stale_nom: set[str] = set()
             refs: list[str] = []
@@ -995,7 +1017,10 @@ def _evaluate_chassis_power_req(
                             wb_lo = lo_v if wb_lo is None else max(wb_lo, lo_v)
                         if hi_v is not None and (cond.kind != "bounded_envelope" or e.applies_to_envelope):
                             if not unresolved_owners and expected_set.issubset(set(e.covered_owner_ids)):
-                                wb_hi = hi_v if wb_hi is None else min(wb_hi, hi_v)
+                                is_decl = e.origin != "measured"
+                                if wb_hi is None or hi_v < wb_hi or (hi_v == wb_hi and wb_hi_declared and not is_decl):
+                                    wb_hi = hi_v
+                                    wb_hi_declared = is_decl
                                 wb_complete = True
                             else:
                                 notes.append(f"Whole-boundary entry '{e.entry_id}' does not cover full expected load set.")
@@ -1017,7 +1042,11 @@ def _evaluate_chassis_power_req(
                             else:
                                 own_lo[oid] = lo_v if oid not in own_lo else max(own_lo[oid], lo_v)
                         if hi_v is not None and (cond.kind != "bounded_envelope" or e.applies_to_envelope):
-                            own_hi[oid] = hi_v if oid not in own_hi else min(own_hi[oid], hi_v)
+                            is_decl = e.origin != "measured"
+                            prev_hi = own_hi.get(oid)
+                            if prev_hi is None or hi_v < prev_hi or (hi_v == prev_hi and own_hi_declared.get(oid, False) and not is_decl):
+                                own_hi[oid] = hi_v
+                                own_hi_declared[oid] = is_decl
                     if is_nom_admissible and nom_v is not None and (cond.kind != "bounded_envelope" or e.applies_to_envelope):
                         own_nom[oid] = nom_v
 
@@ -1045,12 +1074,21 @@ def _evaluate_chassis_power_req(
                 eff_lo = led_lo
 
             eff_hi: float | None = None
+            eff_hi_declared = False
+            led_hi_declared = bool(led_hi is not None and any(own_hi_declared.get(oid, False) for oid in expected_owners))
             if wb_complete and wb_hi is not None and led_hi is not None:
-                eff_hi = min(wb_hi, led_hi)
+                if wb_hi < led_hi or (wb_hi == led_hi and not wb_hi_declared):
+                    eff_hi = wb_hi
+                    eff_hi_declared = wb_hi_declared
+                else:
+                    eff_hi = led_hi
+                    eff_hi_declared = led_hi_declared
             elif wb_complete and wb_hi is not None:
                 eff_hi = wb_hi
+                eff_hi_declared = wb_hi_declared
             elif led_hi is not None:
                 eff_hi = led_hi
+                eff_hi_declared = led_hi_declared
 
             if eff_lo is not None and eff_hi is not None and eff_lo > eff_hi:
                 conflict = True
@@ -1071,6 +1109,7 @@ def _evaluate_chassis_power_req(
                 rsn = "; ".join(sorted(set(notes)))
                 v_kind: Literal[
                     "complete_upper_bound",
+                    "declared_upper_bound",
                     "lower_bound_violation",
                     "lower_subtotal_incomplete",
                     "nominal_estimate",
@@ -1083,16 +1122,17 @@ def _evaluate_chassis_power_req(
                 rsn = f"Chassis lower bound {eff_lo:.3f} W exceeds limit {req.max_power_w:.3f} W."
                 v_kind = "lower_bound_violation"
             elif eff_hi is not None and eff_hi <= req.max_power_w:
-                st = ComplianceStatus.PASS
-                rsn = f"Complete chassis upper bound {eff_hi:.3f} W <= limit {req.max_power_w:.3f} W."
-                v_kind = "complete_upper_bound"
-            elif eff_nom is not None and not unresolved_owners:
-                st = ComplianceStatus.PROVISIONAL_ESTIMATED
-                v_kind = "nominal_estimate"
-                if eff_nom > req.max_power_w:
-                    rsn = f"Complete nominal estimate {eff_nom:.3f} W exceeds limit {req.max_power_w:.3f} W (provisional)."
+                if eff_hi_declared:
+                    st = ComplianceStatus.PROVISIONAL_ESTIMATED
+                    rsn = (
+                        f"Complete declared upper bound {eff_hi:.3f} W <= limit {req.max_power_w:.3f} W "
+                        "(provisional; engineering judgment — measure to verify)."
+                    )
+                    v_kind = "declared_upper_bound"
                 else:
-                    rsn = f"Complete nominal estimate {eff_nom:.3f} W <= limit {req.max_power_w:.3f} W (provisional)."
+                    st = ComplianceStatus.PASS
+                    rsn = f"Complete chassis upper bound {eff_hi:.3f} W <= limit {req.max_power_w:.3f} W."
+                    v_kind = "complete_upper_bound"
             elif eff_hi is not None and eff_hi > req.max_power_w:
                 st = ComplianceStatus.UNEVALUATED
                 v_kind = "interval_open"
@@ -1100,6 +1140,13 @@ def _evaluate_chassis_power_req(
                     f"Chassis upper bound {eff_hi:.3f} W exceeds limit {req.max_power_w:.3f} W, "
                     "but lower bound does not prove violation."
                 )
+            elif eff_nom is not None and not unresolved_owners:
+                st = ComplianceStatus.PROVISIONAL_ESTIMATED
+                v_kind = "nominal_estimate"
+                if eff_nom > req.max_power_w:
+                    rsn = f"Complete nominal estimate {eff_nom:.3f} W exceeds limit {req.max_power_w:.3f} W (provisional)."
+                else:
+                    rsn = f"Complete nominal estimate {eff_nom:.3f} W <= limit {req.max_power_w:.3f} W (provisional)."
             else:
                 missing_labels = [owner_labels.get(o, o) for o in missing_owners]
                 if missing_owners and own_nom:
@@ -1201,7 +1248,13 @@ def _evaluate_chassis_power_req(
     elif overall == ComplianceStatus.PASS:
         reason = f"All required chassis power conditions meet <= {req.max_power_w:.3f} W."
     elif overall == ComplianceStatus.PROVISIONAL_ESTIMATED:
-        reason = "Provisional nominal chassis power estimate across required conditions."
+        if any(s.value_kind == "declared_upper_bound" for s in summaries):
+            reason = (
+                f"Provisional declared chassis upper bound <= {req.max_power_w:.3f} W "
+                "(engineering judgment — measure to verify)."
+            )
+        else:
+            reason = "Provisional nominal chassis power estimate across required conditions."
     else:
         open_s = next((s for s in summaries if s.status == ComplianceStatus.UNEVALUATED), None)
         reason = open_s.reason if open_s else "Chassis power evaluation incomplete."
@@ -1294,6 +1347,10 @@ def evaluate_suite(
     diag_rows: list[SuiteComplianceRow] = []
     exp_rows: list[SuiteComplianceRow] = []
     sample_traces: list[SuiteSampleTrace] = []
+    diagnostic_traces: list[SuiteSampleTrace] = []
+    diag_trace_seen: set[tuple[str, str]] = set()
+    member_diagnostics: list[SuiteMemberDiagnostic] = []
+    member_diag_seen: set[tuple[str, str, str, str | None]] = set()
     seam_summaries: list[SuiteSeamSummary] = []
     power_summaries: list[SuitePowerScopeSummary] = []
     effective_member_inputs: dict[str, Any] = {}
@@ -1510,14 +1567,64 @@ def evaluate_suite(
                 "P1DB_EXCEEDED",
                 "HIGH_VSWR_LINEARITY_UNCERTAINTY",
                 "REACTIVE_MIXER_TERMINATION",
+                "REACTIVE_MIXER_IMAGE_TERMINATION",
+                "NYQUIST_DEAD_ZONE_COLLISION",
                 "PASSIVE_SPARAM_PASSIVITY_CLAMPED",
+                "FILTER_PASSBAND_DOMAIN_MISMATCH",
             }
         )
         for cw in bundle.cascade_warnings:
-            if cw.code in _ADVISORY_CODES or cw.severity == "critical":
+            sev_val = cw.severity.value if hasattr(cw.severity, "value") else str(cw.severity)
+            if cw.code in _ADVISORY_CODES or sev_val == "critical":
                 stage_part = f" · stage '{cw.stage_id}'" if cw.stage_id else ""
                 warnings.append(
                     f"[{cw.code}] {inst.label} ({instance_id}){stage_part}: {cw.message}"
+                )
+            if sev_val in ("warning", "critical"):
+                dk = (def_obj.definition_id, instance_id, cw.code, cw.stage_id)
+                if dk not in member_diag_seen:
+                    member_diag_seen.add(dk)
+                    member_diagnostics.append(
+                        SuiteMemberDiagnostic(
+                            definition_id=def_obj.definition_id,
+                            instance_id=instance_id,
+                            instance_label=inst.label,
+                            service_id=svc.service_id,
+                            severity="critical" if sev_val == "critical" else "warning",
+                            code=cw.code,
+                            stage_id=cw.stage_id,
+                            freq_hz=cw.freq_hz,
+                            message=cw.message,
+                            source="cascade",
+                        )
+                    )
+        for fp_issue in bundle.frequency_plan_issues:
+            f_code = str(fp_issue.get("code") or "FREQUENCY_PLAN_ISSUE")
+            f_msg = str(fp_issue.get("message") or "")
+            f_stage = fp_issue.get("stage_id")
+            f_sev_raw = str(fp_issue.get("severity") or "warning").lower()
+            f_sev: Literal["info", "warning", "critical"] = (
+                "critical" if f_sev_raw in ("error", "critical") else ("info" if f_sev_raw == "info" else "warning")
+            )
+            f_src: Literal["cascade", "frequency_plan", "diagnostic_audit"] = (
+                "diagnostic_audit" if f_code == "LOW_IMAGE_REJECTION" else "frequency_plan"
+            )
+            dk = (def_obj.definition_id, instance_id, f_code, str(f_stage) if f_stage else None)
+            if dk not in member_diag_seen and f_msg:
+                member_diag_seen.add(dk)
+                member_diagnostics.append(
+                    SuiteMemberDiagnostic(
+                        definition_id=def_obj.definition_id,
+                        instance_id=instance_id,
+                        instance_label=inst.label,
+                        service_id=svc.service_id,
+                        severity=f_sev,
+                        code=f_code,
+                        stage_id=str(f_stage) if f_stage else None,
+                        freq_hz=float(fp_issue["freq_hz"]) if fp_issue.get("freq_hz") is not None else None,
+                        message=f_msg,
+                        source=f_src,
+                    )
                 )
         return bundle
 
@@ -1865,6 +1972,50 @@ def evaluate_suite(
                         points=pts,
                     )
                 )
+
+            # Populate stitched NF_IEEE and G_T diagnostic traces once per service (outside replay sample_traces)
+            diag_temps = list(traces_by_temp.keys())
+            for d_metric in ("NF_IEEE", "G_T"):
+                if (svc.service_id, d_metric) in diag_trace_seen:
+                    continue
+                diag_trace_seen.add((svc.service_id, d_metric))
+                d_traces_by_temp: dict[float, list[SuiteSamplePointRecord]] = {tc: [] for tc in diag_temps}
+                for pc in plan.coordinates:
+                    if pc.owner_status != "owned" or pc.owner_instance_id is None or pc.owner_interface_id is None:
+                        continue
+                    bundle = bundles.get(pc.owner_instance_id)
+                    if bundle is None:
+                        continue
+                    mapped = _plane_maps_to_service(pc.owner_instance_id, pc.owner_interface_id, svc)
+                    for tc_f in diag_temps:
+                        val = bundle.diagnostic_samples.get((pc.freq_hz, tc_f, d_metric))
+                        d_traces_by_temp[tc_f].append(
+                            SuiteSamplePointRecord(
+                                freq_hz=pc.freq_hz,
+                                temp_c=tc_f,
+                                value=val,
+                                status="admissible" if val is not None else "open_unavailable",
+                                mandatory=pc.mandatory,
+                                is_estimated=False,
+                                plane_mapped=mapped,
+                                instance_id=pc.owner_instance_id,
+                                interface_id=pc.owner_interface_id,
+                                reason="Diagnostic cascade trace" if val is not None else "Unavailable",
+                            )
+                        )
+                for tc_f, d_pts in d_traces_by_temp.items():
+                    if any(p.value is not None for p in d_pts):
+                        diagnostic_traces.append(
+                            SuiteSampleTrace(
+                                service_id=svc.service_id,
+                                requirement_id=f"diag:{svc.service_id}:{d_metric.lower()}",
+                                metric=d_metric,
+                                temp_c=tc_f,
+                                unit="dB",
+                                required_plane_id=svc.required_plane_id,
+                                points=d_pts,
+                            )
+                        )
 
             if has_invalid:
                 st = ComplianceStatus.INVALID
@@ -2591,6 +2742,8 @@ def evaluate_suite(
         exploratory_rows=exp_rows,
         routing_by_service=routing_summaries,
         sample_traces=sample_traces,
+        diagnostic_traces=diagnostic_traces,
+        member_diagnostics=member_diagnostics,
         seam_summaries=seam_summaries,
         power_summaries=power_summaries,
         effective_member_inputs=effective_member_inputs,

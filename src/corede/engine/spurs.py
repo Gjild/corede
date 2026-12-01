@@ -42,6 +42,7 @@ from corede.engine.models import (
     Balun,
     Chain,
     ConservatismConfig,
+    Filter,
     Mixer,
     MixerSpurRow,
     MixerSpurTable,
@@ -908,17 +909,30 @@ def sweep_if_plan(
     m1 = mixers[0]
 
     candidates: list[IFPlanCandidate] = []
+    is_tuned_if = m1.lo_mode == "tuned_if"
     for if_hz in candidate_if1_hz:
+        if if_hz <= 0.0:
+            continue
         for side in lo_sides:
-            lo1 = f_mid + if_hz if side == "high" else f_mid - if_hz
-            if lo1 <= 0.0:
-                continue
-            # Ensure f_IF > 0 across all freqs_rf
-            if side == "low" and np.any(freqs_rf - lo1 <= 0.0):
-                continue
-            if side == "high" and np.any(lo1 - freqs_rf <= 0.0):
-                continue
-            m1_new = m1.model_copy(update={"lo_freq_hz": float(lo1), "lo_side": side})
+            if is_tuned_if:
+                if side == "low" and np.any(freqs_rf - if_hz <= 0.0):
+                    continue
+                lo1 = f_mid + if_hz if side == "high" else f_mid - if_hz
+                if lo1 <= 0.0:
+                    continue
+                m1_new = m1.model_copy(
+                    update={"if_freq_hz": float(if_hz), "lo_freq_hz": float(lo1), "lo_side": side}
+                )
+            else:
+                lo1 = f_mid + if_hz if side == "high" else f_mid - if_hz
+                if lo1 <= 0.0:
+                    continue
+                # Ensure f_IF > 0 across all freqs_rf
+                if side == "low" and np.any(freqs_rf - lo1 <= 0.0):
+                    continue
+                if side == "high" and np.any(lo1 - freqs_rf <= 0.0):
+                    continue
+                m1_new = m1.model_copy(update={"lo_freq_hz": float(lo1), "lo_side": side})
             ch_cand = replace_stage(chain, m1.id, m1_new)
             try:
                 sp_res = analyze_spurs(ch_cand, freqs_rf, p_rf_dbm=p_rf_dbm)
@@ -1011,11 +1025,43 @@ def compute_frequency_plan_summary(
         )
         freqs_cur = f_if_arr
 
-    # Check SwitchedBank coverage in each segment's local domain
+    # Check SwitchedBank and Filter coverage in each segment's local domain
     seg_freqs = rf_arr.copy()
     for seg_idx, seg in enumerate(segments):
         dom_label = "RF" if seg_idx == 0 else f"IF{seg_idx}"
         for st in seg.stages:
+            if getattr(st, "bypassed", False):
+                continue
+            if isinstance(st, Filter) and seg_freqs.size > 0:
+                f_lo_flt = st.f_low_hz
+                f_hi_flt = st.f_high_hz
+                disjoint = False
+                if f_lo_flt is not None and f_hi_flt is not None:
+                    disjoint = bool(np.all((seg_freqs < f_lo_flt) | (seg_freqs > f_hi_flt)))
+                    flt_span = f"[{f_lo_flt / 1e6:.1f}, {f_hi_flt / 1e6:.1f}] MHz"
+                elif f_hi_flt is not None:
+                    disjoint = bool(np.all(seg_freqs > f_hi_flt))
+                    flt_span = f"<= {f_hi_flt / 1e6:.1f} MHz"
+                elif f_lo_flt is not None:
+                    disjoint = bool(np.all(seg_freqs < f_lo_flt))
+                    flt_span = f">= {f_lo_flt / 1e6:.1f} MHz"
+                else:
+                    flt_span = ""
+                if disjoint:
+                    s_lo = float(np.min(seg_freqs)) / 1e6
+                    s_hi = float(np.max(seg_freqs)) / 1e6
+                    sig_txt = f"{s_lo:.1f} MHz" if abs(s_hi - s_lo) < 1e-6 else f"[{s_lo:.1f}, {s_hi:.1f}] MHz"
+                    issues.append(
+                        {
+                            "severity": "warning",
+                            "code": "FILTER_PASSBAND_DOMAIN_MISMATCH",
+                            "stage_id": st.id,
+                            "message": (
+                                f"Filter '{st.id}' passband ({flt_span}) does not cover "
+                                f"local {dom_label} signal ({sig_txt}); retune filter or mixer IF."
+                            ),
+                        }
+                    )
             if isinstance(st, SwitchedBank):
                 uncovered_sig: list[float] = []
                 active_ids: list[str] = []
