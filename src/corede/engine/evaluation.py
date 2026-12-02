@@ -743,6 +743,11 @@ def evaluate_design_with_details(
                 "affected_stages": list(adc_res.affected_stages),
                 "noise_grid_hz": [float(x) for x in adc_res.noise_grid_hz] if adc_res.noise_grid_hz is not None else [],
                 "tuned_freqs_rf_hz": [float(x) for x in ev_grid],
+                "limiting_temp_c": (
+                    float(adc_res.evaluated_temp_c)
+                    if adc_res.evaluated_temp_c is not None
+                    else (float(adc_corners_used[0]) if adc_corners_used else None)
+                ),
             },
         )
 

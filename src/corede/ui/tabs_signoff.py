@@ -281,7 +281,7 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 def _open_promote_dialog(metric_name: str) -> None:
                     req = sl.doc.requirements
                     spec = req.spec
-                    scen = sl.doc.scenario
+                    scen = session.effective_scenario(sl.slot_id)
                     def_lim_map = {
                         "MDS": spec.target_mds_dbm if spec.target_mds_dbm is not None else -120.0,
                         "SFDR3": spec.sfdr3_db,
@@ -406,8 +406,9 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ),
                 ).props("outline dense no-caps color=primary")
                 sys_svg = render_system_svg(chain, result=sl.last_cascade, freq_idx=sl.freq_idx)
+                eff_scen_svg = session.effective_scenario(sl.slot_id)
                 act_svg = render_chain_svg(
-                    chain, sl.last_cascade, freq_idx=sl.freq_idx, max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm)
+                    chain, sl.last_cascade, freq_idx=sl.freq_idx, max_blocker_dbm=float(eff_scen_svg.max_blocker_dbm)
                 )
                 ui.button(
                     "Download System SVG",

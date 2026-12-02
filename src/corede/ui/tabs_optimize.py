@@ -117,8 +117,11 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         preview_title = (sl.pending_preview or {}).get("title") or (sl.pending_preview or {}).get("description") or "candidate change"
         if session.adopt_preview(sl.slot_id):
             adoption_banner_state["slot_id"] = sl.slot_id
+            adoption_banner_state["design_id"] = sl.doc.design_id
+            adoption_banner_state["definition_id"] = sl.parent_definition_id
             adoption_banner_state["title"] = preview_title
             adoption_banner_state["before"] = before_kpi
+            adoption_banner_state["after"] = None
             ctx.on_slot_mutated(sl.slot_id)
             if "refresh" in sweep_controls_ref:
                 sweep_controls_ref["refresh"]()
@@ -132,7 +135,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             return
         try:
             freqs = np.asarray(sl.last_record.evaluated_grid_hz, dtype=float)
-            scen = sl.doc.scenario
+            scen = session.effective_scenario(sl.slot_id)
             eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
             eff_temp = float(scen.temp_c) if scen.temp_c is not None else None
             res = level_chain_gain(
@@ -173,11 +176,12 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             if not dsa_ids:
                 ui.notify("No active DSA stages for gain-distribution synthesis.", type="warning")
                 return
+            eff_scen = session.effective_scenario(sl.slot_id)
             band = BandSpec(
                 band_id="active",
                 f_low_hz=float(freqs[0]),
                 f_high_hz=float(freqs[-1]),
-                max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
+                max_blocker_dbm=float(eff_scen.max_blocker_dbm),
                 n_points=int(freqs.size),
             )
             res = synthesize_gain_distribution(
@@ -185,7 +189,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 dsa_ids,
                 [band],
                 temp_corners=list(sl.last_cascade.evaluated_temp_corners_c) if sl.last_cascade else [25.0],
-                conservatism=sl.doc.scenario.conservatism,
+                conservatism=eff_scen.conservatism,
             )
             desc = f"Feasible={res.feasible} | Violations={len(res.constraint_violations)}"
             session.create_preview(sl.slot_id, "Gain Synthesis Preview", res.synthesized_chain, desc)
@@ -279,9 +283,22 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         f"Enforcing governing targets: {', '.join(eff_enabled_sw)} (Corners: {corners_lbl})."
                     ).classes("text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded px-2.5 py-1 mb-2 w-full")
 
-                if adoption_banner_state.get("slot_id") == sl.slot_id and adoption_banner_state.get("title"):
+                if (
+                    adoption_banner_state.get("slot_id") == sl.slot_id
+                    and adoption_banner_state.get("design_id") != sl.doc.design_id
+                    and adoption_banner_state.get("title")
+                ):
+                    adoption_banner_state.clear()
+                if (
+                    adoption_banner_state.get("slot_id") == sl.slot_id
+                    and adoption_banner_state.get("design_id") == sl.doc.design_id
+                    and adoption_banner_state.get("definition_id") == sl.parent_definition_id
+                    and adoption_banner_state.get("title")
+                ):
                     before_k = adoption_banner_state.get("before") or {}
-                    after_k = session.compute_slot_kpi_summary(sl) if not (sl.is_evaluating or sl.result_stale) else {}
+                    if adoption_banner_state.get("after") is None and not (sl.is_evaluating or sl.result_stale):
+                        adoption_banner_state["after"] = session.compute_slot_kpi_summary(sl)
+                    after_k = adoption_banner_state.get("after") or {}
                     bits_a: list[str] = [f"Adopted {adoption_banner_state['title']}."]
                     if sl.is_evaluating or sl.result_stale:
                         bits_a.append("Re-evaluating adopted chain...")
@@ -293,7 +310,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ui.label(" · ".join(bits_a)).classes("text-xs font-semibold text-emerald-950")
                         ui.button(
                             icon="close",
-                            on_click=lambda: (adoption_banner_state.__setitem__("title", None), sweep_controls.refresh()),
+                            on_click=lambda: (adoption_banner_state.clear(), sweep_controls.refresh()),
                         ).props("flat dense round size=xs color=emerald")
 
                 with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
@@ -352,13 +369,18 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     sw_rows: list[dict[str, Any]] = []
                     for pt_i, pt_val in enumerate(sw.values):
                         band_ok = bool(np.all(sw.feasible_mask[pt_i])) if sw.feasible_mask is not None else True
-                        st_lbl = "PASS" if band_ok else "FAIL"
-                        val_opts[pt_i] = f"{float(pt_val):g} ({st_lbl})"
                         hr_v = (
                             float(sw.adc_headroom_db[pt_i])
                             if (sw.adc_headroom_db is not None and np.isfinite(sw.adc_headroom_db[pt_i]))
                             else None
                         )
+                        if band_ok:
+                            st_lbl = "PASS"
+                        elif hr_v is not None and hr_v < 0.0:
+                            st_lbl = "FAIL (ADC Clip)"
+                        else:
+                            st_lbl = "FAIL"
+                        val_opts[pt_i] = f"{float(pt_val):g} ({st_lbl})"
                         p1_v = float(np.min(sw.min_p1db_margin_db[pt_i]))
                         sw_rows.append(
                             {

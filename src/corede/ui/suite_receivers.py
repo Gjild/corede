@@ -205,9 +205,9 @@ def build_suite_receivers_workspace(ctx: WorkbenchUIContext) -> Callable[[], Non
                         ui.button("Save", on_click=_save_rename).props("unelevated color=primary dense")
                 rdlg.open()
 
-            with ui.card().classes("w-full p-3 bg-white border border-slate-200 rounded mb-2"):
-                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                    with ui.row().classes("items-center gap-2 flex-wrap"):
+            with ui.card().classes("w-full min-w-0 p-3 bg-white border border-slate-200 rounded mb-2"):
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap min-w-0"):
+                    with ui.row().classes("items-center gap-2 flex-wrap min-w-0"):
                         ui.label(d_obj.label).classes("text-sm font-bold text-slate-900").tooltip(
                             f"Definition ID: {did}"
                         )
@@ -250,6 +250,13 @@ def build_suite_receivers_workspace(ctx: WorkbenchUIContext) -> Callable[[], Non
                             ),
                         ).props("outline color=primary dense size=sm no-caps")
                         ui.button(
+                            "Audits",
+                            icon="shield",
+                            on_click=lambda d_id=did: ctx.on_drill_into_suite_member(
+                                s_slot.slot_id, d_id, sub_tab="audits"
+                            ),
+                        ).props("outline color=primary dense size=sm no-caps")
+                        ui.button(
                             "Coherence",
                             icon="radar",
                             on_click=lambda d_id=did: ctx.on_drill_into_suite_member(
@@ -257,7 +264,7 @@ def build_suite_receivers_workspace(ctx: WorkbenchUIContext) -> Callable[[], Non
                             ),
                         ).props("outline color=primary dense size=sm no-caps")
 
-                with ui.row().classes("w-full items-center gap-4 flex-wrap mt-2 text-xs text-slate-700"):
+                with ui.row().classes("w-full min-w-0 items-center gap-x-4 gap-y-1 flex-wrap mt-2 text-xs text-slate-700"):
                     ui.label(f"Allocated span: {spans_txt}").classes("font-medium")
                     ui.label(f"Instances: {', '.join(i.label for i in insts) or 'None'}")
                     ui.label(f"Worst MDS: {mds_summary}")

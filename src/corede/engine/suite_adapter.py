@@ -16,11 +16,14 @@ from corede.engine.cascade import (
     CascadeResult,
     FrequencyPlanError,
     apply_agc_state,
+    evaluate_adc_headroom_corners,
+    evaluate_adc_interface,
     evaluate_cascade,
     map_single_mixer_freqs,
     split_domain_segments,
     validate_chain_topology,
 )
+from corede.engine.coherence import evaluate_coherence
 from corede.engine.evidence import ArtifactMaterializer
 from corede.engine.models import (
     LNA,
@@ -82,11 +85,19 @@ class MemberEvalBundle:
     member_eval_ids: dict[float, str]
     samples: dict[tuple[float, float, Literal["MDS", "SFDR3"]], SamplePointEval]
     cascade_warnings: list[AuditWarning] = field(default_factory=list)
+    adc_warnings: list[AuditWarning] = field(default_factory=list)
+    coherence_warnings: list[AuditWarning] = field(default_factory=list)
     noise_source_diagnostics: list[dict[str, Any]] = field(default_factory=list)
     diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T", "IMAGE_REJECTION"]], float | None] = field(default_factory=dict)
     frequency_plan_issues: list[dict[str, Any]] = field(default_factory=list)
     effective_chain_digest: str | None = None
     open_reason: str | None = None
+    adc_headroom_hard_db: float | None = None
+    adc_headroom_stat_db: float | None = None
+    adc_headroom_ref_freq_hz: float | None = None
+    adc_headroom_limiting_temp_c: float | None = None
+    adc_headroom_available: bool = False
+    adc_headroom_p_avail_dbm: float | None = None
 
 
 def collect_exact_member_breakpoints_hz(
@@ -722,6 +733,89 @@ def evaluate_member_exact_samples(
                     member_eval_id=eid,
                 )
 
+    adc_warnings: list[AuditWarning] = []
+    coherence_warnings: list[AuditWarning] = []
+    adc_hr_hard_db: float | None = None
+    adc_hr_stat_db: float | None = None
+    adc_hr_ref_hz: float | None = None
+    adc_hr_lim_temp_c: float | None = None
+    adc_hr_avail = False
+    adc_hr_p_avail: float | None = None
+    if freqs_arr.size > 0:
+        aux_chain = chain
+        if aux_chain.antenna is not None and (
+            source_noise_basis.source_mode == "nominal_50ohm"
+            or source_noise_basis.noise_mode == "nominal_290k"
+        ):
+            ant_upd: dict[str, Any] = {}
+            if source_noise_basis.source_mode == "nominal_50ohm":
+                ant_upd["vswr"] = 1.0
+                ant_upd["s1p_path"] = None
+                ant_upd["s1p_inline"] = None
+            if source_noise_basis.noise_mode == "nominal_290k":
+                ant_upd["t_ant_mode"] = "ieee_290k"
+            aux_chain = aux_chain.model_copy(
+                update={"antenna": aux_chain.antenna.model_copy(update=ant_upd)}
+            )
+        if aux_chain.adc is not None:
+            try:
+                headroom_ref_f = float(freqs_arr[freqs_arr.size // 2])
+                best_gt: float | None = None
+                for f_val in freqs_arr:
+                    f_f = float(f_val)
+                    for tc in temp_corners_c:
+                        gt_v = diagnostic_samples.get((f_f, float(tc), "G_T"))
+                        if gt_v is not None and math.isfinite(gt_v) and (best_gt is None or gt_v > best_gt):
+                            best_gt = gt_v
+                            headroom_ref_f = f_f
+                cw_blockers = [(headroom_ref_f, float(p_avail))]
+                if len(temp_corners_c) > 1:
+                    _, adc_res, lim_tc = evaluate_adc_headroom_corners(
+                        aux_chain,
+                        freqs_arr,
+                        temp_corners_c=tuple(float(t) for t in temp_corners_c),
+                        cw_blockers=cw_blockers,
+                    )
+                else:
+                    lim_tc = float(temp_corners_c[0])
+                    adc_res = evaluate_adc_interface(
+                        aux_chain,
+                        freqs_arr,
+                        cw_blockers=cw_blockers,
+                        temp_c=lim_tc,
+                    )
+                adc_hr_ref_hz = headroom_ref_f
+                adc_hr_lim_temp_c = float(lim_tc)
+                adc_hr_p_avail = float(p_avail)
+                adc_hr_avail = bool(adc_res.headroom_available and math.isfinite(adc_res.clipping_margin_hard_db))
+                if adc_hr_avail:
+                    adc_hr_hard_db = float(adc_res.clipping_margin_hard_db)
+                    if math.isfinite(adc_res.clipping_margin_stat_db):
+                        adc_hr_stat_db = float(adc_res.clipping_margin_stat_db)
+                for aw in adc_res.warnings:
+                    if aw.severity in (WarningSeverity.WARNING, WarningSeverity.CRITICAL):
+                        adc_warnings.append(aw)
+            except Exception:
+                pass
+        if def_obj.design.coherence is not None:
+            try:
+                coh_setup = def_obj.design.coherence
+                arr_obj = coh_setup.to_channel_array(aux_chain, array_id=f"{def_obj.design.design_id}_array")
+                for tc in temp_corners_c:
+                    coh_res = evaluate_coherence(
+                        arr_obj,
+                        freqs_arr,
+                        signal_power_dbm=coh_setup.signal_power_dbm,
+                        field_strength_uv_m=coh_setup.field_strength_uv_m,
+                        blocker_power_dbm=coh_setup.blocker_power_dbm,
+                        temp_c=float(tc),
+                    )
+                    for cw_c in coh_res.warnings:
+                        if cw_c.severity in (WarningSeverity.WARNING, WarningSeverity.CRITICAL):
+                            coherence_warnings.append(cw_c)
+            except Exception:
+                pass
+
     return MemberEvalBundle(
         definition_id=def_obj.definition_id,
         rf_state_name=rf_state_name,
@@ -729,7 +823,15 @@ def evaluate_member_exact_samples(
         member_eval_ids=member_eval_ids,
         samples=samples,
         cascade_warnings=all_warnings,
+        adc_warnings=adc_warnings,
+        coherence_warnings=coherence_warnings,
         noise_source_diagnostics=noise_source_diagnostics,
         diagnostic_samples=diagnostic_samples,
         frequency_plan_issues=frequency_plan_issues,
+        adc_headroom_hard_db=adc_hr_hard_db,
+        adc_headroom_stat_db=adc_hr_stat_db,
+        adc_headroom_ref_freq_hz=adc_hr_ref_hz,
+        adc_headroom_limiting_temp_c=adc_hr_lim_temp_c,
+        adc_headroom_available=adc_hr_avail,
+        adc_headroom_p_avail_dbm=adc_hr_p_avail,
     )

@@ -108,18 +108,23 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         inst_ids = [i.instance_id for i in suite.instances]
         res_ids = [r.resource_id for r in suite.resources]
         svc_ids = [s.service_id for s in suite.brief.services]
+        active_case_obj = next((c for c in suite.brief.cases if c.case_id == active_case_id), None)
+        active_case_label = active_case_obj.label if active_case_obj is not None else (active_case_id or "Case")
+        plane_labels_by_id = {p.plane_id: p.label for p in suite.brief.physical_planes}
         services_by_id = {service.service_id: service for service in suite.brief.services}
-        instance_labels = {i.instance_id: f"{i.label} ({i.instance_id})" for i in suite.instances}
-        interface_labels = {i.interface_id: f"{i.label} ({i.interface_id})" for i in suite.interfaces}
+        instance_labels = {i.instance_id: i.label for i in suite.instances}
+        interface_labels = {i.interface_id: i.label for i in suite.interfaces}
         resources_by_id = {resource.resource_id: resource for resource in suite.resources}
         configuration = next((
             config for config in suite.configurations
             if any(a.case_id == active_case_id and a.config_id == config.config_id for a in suite.case_assignments)
         ), None)
 
-        # 1. Top-Down System Budget Card (combined MDS + SFDR3 targets per interval for parity with Member Workbench)
-        if active_svc is not None:
-            with ui.expansion("Top-Down Service Budget & Starter Feasibility", icon="calculate", value=False).classes("w-full bg-white border rounded mb-2"):
+        def _render_budget_expansion() -> None:
+            # Top-Down System Budget Card (combined MDS + SFDR3 targets per interval for parity with Member Workbench)
+            if active_svc is None:
+                return
+            with ui.expansion("Top-Down Service Budget & Starter Feasibility", icon="calculate", value=False).classes("w-full bg-white border border-slate-200 rounded mb-2"):
                 with ui.column().classes("w-full gap-1 px-2 pb-2"):
                     service_targets = [
                         requirement for requirement in suite.brief.requirements
@@ -131,8 +136,6 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     elif active_svc.rbw_hz is None or active_svc.rtbw_hz is None or active_svc.ref_snr_db is None:
                         ui.label("Set service RBW, RTBW and reference SNR to derive the budget.").classes("text-xs text-amber-800")
                     else:
-                        # Group governing MDS and SFDR3 limits by frequency interval so SFDR3 IIP3
-                        # sizing uses the service's actual governing Max NF budget (matching Member Workbench).
                         interval_map: dict[tuple[float, float], dict[str, Any]] = {}
                         for requirement in service_targets:
                             for interval in requirement.scope_intervals_hz or active_svc.required_intervals_hz:
@@ -316,7 +319,11 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             "chassis": "included",
                         }
                         with ui.dialog() as dlg, ui.card().classes("w-96 p-4"):
-                            ui.label("Add Shared Hardware Resource").classes("text-sm font-bold mb-2")
+                            ui.label("Add Shared Hardware Resource (Ledger / Power Only)").classes("text-sm font-bold mb-1")
+                            ui.label(
+                                "Tracks chassis DC power ownership and topology mode/availability only (no cascaded RF/LO physics). "
+                                "Model RF diplexer/switch loss inside each receiver chain; configure LO/Clock trees in Coherence & Array."
+                            ).classes("text-[11px] text-slate-600 mb-2")
                             err_lbl = ui.label("").classes("text-xs text-red-700 hidden mb-1")
                             ui.input("Resource ID", value=rbox["rid"], on_change=lambda e: rbox.__setitem__("rid", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
                             ui.input("Label", value=rbox["lbl"], on_change=lambda e: rbox.__setitem__("lbl", str(e.value or ""))).props("outlined dense").classes("w-full mb-1.5")
@@ -488,8 +495,10 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 for def_obj in suite.designs:
                     insts = [i for i in suite.instances if i.definition_id == def_obj.definition_id]
                     with ui.card().classes("p-2.5 border border-slate-200 bg-slate-50 min-w-[260px]"):
-                        ui.label(f"{def_obj.label} ({def_obj.definition_id})").classes("text-xs font-bold text-slate-900")
-                        ui.label(f"Instances: {', '.join(i.instance_id for i in insts) or 'none'}").classes("text-[11px] text-slate-600")
+                        ui.label(def_obj.label).classes("text-xs font-bold text-slate-900").tooltip(f"Definition ID: {def_obj.definition_id}")
+                        ui.label(f"Installed: {', '.join(i.label for i in insts) or 'none'}").classes("text-[11px] text-slate-600").tooltip(
+                            f"Instance IDs: {', '.join(i.instance_id for i in insts) or 'none'}"
+                        )
                         with ui.row().classes("gap-1 mt-1"):
                             ui.button(
                                 "Open in Member Workbench",
@@ -524,9 +533,15 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             # Chassis Owner Ledger & Interface Plane Correspondence
             if suite.instances or suite.resources or suite.interfaces:
                 ui.label("Chassis Owner Ledger & Interface Plane Mapping").props("data-suite-anchor=suite-plane-mapping tabindex=-1").classes("text-xs font-bold text-slate-700 mt-1")
+                ui.label(
+                    "Shared resources & interfaces here track chassis power ownership and physical RF plane equivalence (no cascaded RF/LO S-parameters). "
+                    "Insert shared front-end switches/diplexers at the input of each receiver chain before checking Direct Plane Match; configure electrical LO/Clock trees in Coherence & Array."
+                ).classes("text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded px-2 py-1 mb-1.5")
                 for inst in suite.instances:
                     with ui.row().classes("w-full items-center gap-2 border-b border-slate-100 py-1 flex-wrap"):
-                        ui.label(f"Instance {inst.instance_id} (def={inst.definition_id}, native={inst.native_plane_id})").classes("text-xs w-72")
+                        ui.label(inst.label).classes("text-xs font-semibold text-slate-800 w-72 truncate").tooltip(
+                            f"Instance {inst.instance_id} (def={inst.definition_id}, native={inst.native_plane_id})"
+                        )
                         ui.select(
                             options=["included", "excluded", "unresolved"],
                             value=inst.chassis_membership,
@@ -545,7 +560,7 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ).props("outlined dense").classes("w-36")
                 for res in suite.resources:
                     with ui.row().classes("w-full items-center gap-2 border-b border-slate-100 py-1 flex-wrap"):
-                        ui.label(f"{res.label} ({res.resource_id}) · {res.kind}").classes("text-xs w-72")
+                        ui.label(f"{res.label} · {res.kind}").classes("text-xs w-72 truncate").tooltip(f"Resource ID: {res.resource_id}")
                         ui.select(
                             options=["included", "excluded", "unresolved"],
                             value=res.chassis_membership,
@@ -585,57 +600,200 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     req_p = active_svc.required_plane_id if active_svc else (plane_ids[0] if plane_ids else "")
                     nat_p = inst_m.native_plane_id if inst_m else ""
                     mapped = bool(nat_p and req_p and ifc.direct_plane_correspondence.get(nat_p) == req_p)
-                    with ui.row().classes("w-full items-center gap-2 border-b border-slate-100 py-1 flex-wrap"):
-                        target = ", ".join(instance_labels[iid] for iid in sorted(ifc.connected_instances)) or "unattached"
-                        if ifc.internal_attachment:
-                            target += f" · {ifc.internal_attachment.stage_id}:{ifc.internal_attachment.port}"
-                        ui.label(f"{ifc.label} ({ifc.interface_id} · {ifc.role} → {target})").classes("text-xs min-w-64")
-                        rf_plane = ifc.role in ("rf_input", "rf_feed", "internal_tap")
-                        if rf_plane:
-                            ui.badge("DIRECT MATCH" if mapped else "UNMAPPED", color="positive" if mapped else "warning").props("dense")
-                        driver = resources_by_id.get(ifc.driver_resource_id)
-                        if driver is not None:
-                            mode = configuration.resource_modes.get(driver.resource_id, "unresolved") if configuration else "unassigned"
-                            ui.label(f"From {driver.label} ({driver.resource_id}) · {mode}").classes("text-xs")
-                        if not rf_plane:
-                            ui.label("Declared connection · see the member tree for modeled distribution.").classes("text-xs text-slate-600")
-                        if rf_plane and nat_p and req_p:
-                            ui.checkbox(
-                                f"Maps {nat_p} -> {req_p}",
-                                value=mapped,
-                                on_change=lambda e, ifid=ifc.interface_id, np=nat_p, rp=req_p: _mutate(
-                                    s_slot.slot_id,
-                                    lambda s: s.model_copy(
-                                        update={
-                                            "interfaces": [
-                                                x.model_copy(
-                                                    update={
-                                                        "direct_plane_correspondence": (
-                                                            {**x.direct_plane_correspondence, np: rp}
-                                                            if e.value
-                                                            else {k: v for k, v in x.direct_plane_correspondence.items() if k != np}
-                                                        )
-                                                    }
-                                                )
-                                                if x.interface_id == ifid
-                                                else x
-                                                for x in s.interfaces
-                                            ]
-                                        }
+                    with ui.row().classes("w-full items-center justify-between gap-2 border-b border-slate-100 py-1 flex-wrap"):
+                        with ui.row().classes("items-center gap-2 flex-wrap flex-1 min-w-0"):
+                            target = ", ".join(instance_labels[iid] for iid in sorted(ifc.connected_instances)) or "unattached"
+                            if ifc.internal_attachment:
+                                target += f" · {ifc.internal_attachment.stage_id}:{ifc.internal_attachment.port}"
+                            ui.label(f"{ifc.label} ({ifc.role} → {target})").classes("text-xs min-w-52").tooltip(
+                                f"Interface ID: {ifc.interface_id}"
+                            )
+                            rf_plane = ifc.role in ("rf_input", "rf_feed", "internal_tap")
+                            if rf_plane:
+                                ui.badge("DIRECT MATCH" if mapped else "UNMAPPED", color="positive" if mapped else "warning").props("dense")
+                            driver = resources_by_id.get(ifc.driver_resource_id)
+                            if driver is not None:
+                                mode = configuration.resource_modes.get(driver.resource_id, "unresolved") if configuration else "unassigned"
+                                ui.label(f"From {driver.label} · {mode}").classes("text-xs").tooltip(driver.resource_id)
+                            if not rf_plane:
+                                ui.label("Declared connection · see Coherence & Array for modeled distribution.").classes("text-xs text-slate-600")
+                        with ui.row().classes("items-center gap-1.5 shrink-0 flex-nowrap"):
+                            if rf_plane and nat_p and req_p:
+                                req_p_lbl = plane_labels_by_id.get(req_p, req_p)
+                                ui.checkbox(
+                                    f"Direct match to {req_p_lbl}",
+                                    value=mapped,
+                                    on_change=lambda e, ifid=ifc.interface_id, np=nat_p, rp=req_p: _mutate(
+                                        s_slot.slot_id,
+                                        lambda s: s.model_copy(
+                                            update={
+                                                "interfaces": [
+                                                    x.model_copy(
+                                                        update={
+                                                            "direct_plane_correspondence": (
+                                                                {**x.direct_plane_correspondence, np: rp}
+                                                                if e.value
+                                                                else {k: v for k, v in x.direct_plane_correspondence.items() if k != np}
+                                                            )
+                                                        }
+                                                    )
+                                                    if x.interface_id == ifid
+                                                    else x
+                                                    for x in s.interfaces
+                                                ]
+                                            }
+                                        ),
                                     ),
-                                ),
-                            ).classes("text-xs").props.update({
-                                "data-suite-anchor": route_control_anchor("plane", ifc.interface_id),
-                                "aria-label": f"Confirm plane mapping for {ifc.label}",
-                            })
-                        ui.button("Edit", on_click=lambda if_obj=ifc: _open_iface_dialog(if_obj)).props(
-                            "flat dense size=sm no-caps"
-                        ).props.update({"aria-label": f"Edit interface {ifc.label}"})
+                                ).classes("text-xs").tooltip(f"Maps {nat_p} -> {req_p}").props.update({
+                                    "data-suite-anchor": route_control_anchor("plane", ifc.interface_id),
+                                    "aria-label": f"Confirm plane mapping for {ifc.label}",
+                                })
+                            ui.button("Edit", on_click=lambda if_obj=ifc: _open_iface_dialog(if_obj)).props(
+                                "flat dense size=sm no-caps"
+                            ).props.update({"aria-label": f"Edit interface {ifc.label}"})
         planes_panel.__exit__(None, None, None)
 
-        # 3. Configurations, Case Assignment, Routes & Joint Crossover Move (Architecture & Routing sub-tab)
+        # 3. Diagram-First System Architecture & Coverage + Configurations/Routes (Architecture & Routing sub-tab)
         routing_panel = ui.tab_panel(t_routing).classes("p-0")
         routing_panel.__enter__()
+        route_actions: dict[str, Any] = {}
+
+        @ui.refreshable
+        def _coverage_panel() -> None:
+            rec = s_slot.last_record
+            with ui.card().classes("w-full p-3 mb-2"):
+                ui.label("System Architecture · All Cases / Coverage · Selected Service").classes("text-sm font-bold text-slate-800 mb-1")
+                if s_slot.is_evaluating:
+                    message = "Evaluating changes. Coverage remains on the previous run." if rec else "Evaluating routes…"
+                    ui.label(message).classes("text-xs text-amber-900")
+                elif s_slot.result_stale and rec is not None:
+                    ui.label("Coverage is from a previous run. Reevaluate to check the current routes.").classes("text-xs text-amber-900")
+                if rec is not None:
+                    ui.html(render_suite_svg(rec), sanitize=False).classes("w-full overflow-x-auto mb-2")
+                    # Interactive Architecture Action Strip (direct click-through for unmapped planes, seams, and receivers)
+                    if active_svc_id and active_svc_id in rec.routing_by_service:
+                        rt_act = rec.routing_by_service[active_svc_id]
+                        req_p_act = active_svc.required_plane_id if active_svc else None
+                        req_p_lbl = plane_labels_by_id.get(req_p_act or "", req_p_act or "RF Reference Plane")
+                        inst_by_id_act = {i.instance_id: i for i in suite.instances}
+                        iface_by_id_act = {ifc.interface_id: ifc for ifc in suite.interfaces}
+                        unmapped_insts: list[tuple[str, str]] = []
+                        seen_unm: set[str] = set()
+                        seen_defs: set[str] = set()
+                        routed_defs: list[tuple[str, str]] = []
+                        for sp in rt_act.selected_spans:
+                            iid_sp = sp["instance_id"]
+                            ifid_sp = sp["interface_id"]
+                            inst_o = inst_by_id_act.get(iid_sp)
+                            ifc_o = iface_by_id_act.get(ifid_sp)
+                            if inst_o is not None:
+                                if inst_o.definition_id not in seen_defs:
+                                    seen_defs.add(inst_o.definition_id)
+                                    routed_defs.append((inst_o.definition_id, inst_o.label))
+                                mapped_sp = bool(
+                                    req_p_act
+                                    and ifc_o is not None
+                                    and ifc_o.direct_plane_correspondence.get(inst_o.native_plane_id) == req_p_act
+                                )
+                                if not mapped_sp and iid_sp not in seen_unm:
+                                    seen_unm.add(iid_sp)
+                                    unmapped_insts.append((iid_sp, inst_o.label))
+                        if unmapped_insts or rt_act.seams or routed_defs:
+                            with ui.row().classes("w-full items-center gap-1.5 flex-wrap mb-2 px-2 py-1 bg-slate-50 border border-slate-200 rounded"):
+                                ui.label("Quick Actions:").classes("text-[11px] font-semibold text-slate-600")
+                                for _iid_u, ilbl_u in unmapped_insts:
+                                    ui.button(
+                                        f"Map {ilbl_u} → {req_p_lbl}",
+                                        icon="cable",
+                                        on_click=lambda: (
+                                            _select_system_subtab("planes"),
+                                            ctx.on_focus_suite_object("system", {"anchor": "suite-plane-mapping"}),
+                                        ),
+                                    ).props("unelevated dense size=xs no-caps color=amber-3 text-color=dark")
+                                for sm_act in rt_act.seams:
+                                    ui.button(
+                                        f"Move {frequency_mhz(sm_act['seam_freq_hz'])} MHz Seam",
+                                        icon="alt_route",
+                                        on_click=lambda sm=sm_act: route_actions.get("open_crossover", lambda *_: None)(sm),
+                                    ).props("outline dense size=xs no-caps color=indigo")
+                                for did_r, dlbl_r in routed_defs:
+                                    ui.button(
+                                        f"Open {dlbl_r}",
+                                        icon="open_in_new",
+                                        on_click=lambda d_id=did_r: ctx.on_drill_into_suite_member(s_slot.slot_id, d_id),
+                                    ).props("flat dense size=xs no-caps color=primary")
+                        fig_cov = plot_suite_coverage_layers(rec, active_svc_id)
+                        ui.plotly(fig_cov).classes("w-full h-72 mb-2")
+                        rt_s = rec.routing_by_service[active_svc_id]
+                        alloc_by_id = {allocation.allocation_id: allocation for allocation in suite.allocations}
+                        governing_seams = {
+                            row.parent_requirement_id for row in rec.governing_rows
+                            if row.method == "static_handoff"
+                        }
+
+                        def _inspect_finding(row_id: str) -> None:
+                            ctx.on_focus_suite_object("evaluate", {
+                                "case_id": active_case_id, "service_id": active_svc_id,
+                                "finding_id": row_id, "anchor": "suite-finding-inspector",
+                            })
+
+                        with ui.expansion("Routing intervals, spans & physical seam details", icon="list", value=False).classes("w-full border border-slate-200 rounded"):
+                            with ui.column().classes("w-full gap-0 px-2 pb-2"):
+                                ui.button(
+                                    "Inspect allocation finding", icon="fact_check",
+                                    on_click=lambda: _inspect_finding(f"builtin:{active_svc_id}:allocated_centers"),
+                                ).props("flat dense size=sm no-caps")
+                                for span in rt_s.selected_spans:
+                                    with ui.row().classes("w-full items-center gap-2 flex-wrap border-b py-1"):
+                                        ui.label(
+                                            f"Selected · {route_span_label(span)} · "
+                                            f"{instance_labels.get(span['instance_id'], span['instance_id'])}"
+                                        ).classes("text-xs").tooltip(
+                                            f"Interface: {interface_labels.get(span['interface_id'], span['interface_id'])}"
+                                        )
+                                        for allocation_id in span.get("allocation_ids", ()):
+                                            if allocation := alloc_by_id.get(allocation_id):
+                                                ui.button(
+                                                    f"Edit {allocation_id}", icon="edit",
+                                                    on_click=lambda item=allocation: route_actions.get("open_alloc", lambda *_: None)(item),
+                                                ).props("flat dense size=sm no-caps")
+                                for label, spans in (("Uncovered", rt_s.uncovered_spans), ("Unresolved", rt_s.unresolved_spans)):
+                                    for span in spans:
+                                        ui.label(
+                                            f"{label} · {route_span_label(span)} · "
+                                            f"{route_reason_label(span.get('reason'), {**instance_labels, **interface_labels}) or label.lower()}"
+                                        ).classes("text-xs text-amber-900 py-1")
+                                for seam in rt_s.seams:
+                                    from_lbl = instance_labels.get(seam["from_instance_id"], seam["from_instance_id"])
+                                    to_lbl = instance_labels.get(seam["to_instance_id"], seam["to_instance_id"])
+                                    ui.label(
+                                        f"Physical seam · {frequency_mhz(seam['seam_freq_hz'])} MHz · "
+                                        f"{from_lbl} → {to_lbl}"
+                                    ).classes("text-xs font-semibold mt-2")
+                                    matches = [
+                                        summary for summary in rec.seam_summaries
+                                        if summary.service_id == active_svc_id and summary.seam_freq_hz == seam["seam_freq_hz"]
+                                    ]
+                                    for summary in matches:
+                                        role = "Governing" if summary.requirement_id in governing_seams else "Supporting"
+                                        ui.label(f"{role} · {suite_status_label(summary.status)} · {summary.reason}").tooltip(summary.requirement_id).classes("text-xs")
+                                        ui.button(
+                                            "Inspect handoff finding", icon="fact_check",
+                                            on_click=lambda req_id=summary.requirement_id: _inspect_finding(req_id),
+                                        ).props("flat dense size=sm no-caps")
+                                    if not any(summary.requirement_id in governing_seams for summary in matches):
+                                        ui.label("No governing seam verification is recorded at this crossover.").classes("text-xs text-amber-900")
+                                        ui.button(
+                                            "Add continuity requirement in Brief",
+                                            on_click=lambda: ctx.on_focus_suite_object("brief", {"service_id": active_svc_id}),
+                                        ).props("flat dense size=sm no-caps")
+                    else:
+                        ui.plotly(plot_empty_state("Coverage Layers", "Select a service to view coverage.")).classes("w-full h-64")
+
+        _coverage_panel()
+        rendered["refresh_coverage"] = _coverage_panel.refresh
+        _render_budget_expansion()
+
         with ui.card().props("data-suite-anchor=suite-routes").classes("w-full p-3 mb-2 scroll-mt-16"):
             def _open_config_dialog(existing_cfg: OperatingConfiguration | None = None) -> None:
                 cbox: dict[str, Any] = {
@@ -875,6 +1033,7 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 ui.label("Configurations, Case Assignments, Routes & Crossover Seams").classes("text-sm font-bold text-slate-800")
                 with ui.row().classes("gap-1.5 flex-wrap"):
                     ui.button("New Config", icon="settings", on_click=lambda: _open_config_dialog(None)).props("outline dense size=sm no-caps")
+                    route_actions["open_alloc"] = _open_alloc_dialog
                     ui.button("Add Route / Allocation", icon="add_road", on_click=lambda: _open_alloc_dialog(None)).props("outline dense size=sm no-caps color=primary")
                     if active_svc is not None and len([a for a in suite.allocations if a.service_id == active_svc.service_id]) >= 2:
                         def _open_crossover_dialog(seam: dict[str, Any] | None = None) -> None:
@@ -989,6 +1148,8 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             dlg.on("hide", dlg.delete)
                             dlg.open()
 
+                        route_actions["open_alloc"] = _open_alloc_dialog
+                        route_actions["open_crossover"] = _open_crossover_dialog
                         ui.button("Move Crossover (Joint Edit)", icon="alt_route", on_click=_open_crossover_dialog).props("unelevated color=indigo dense size=sm no-caps")
                         rec = s_slot.last_record
                         route = rec.routing_by_service.get(active_svc.service_id) if rec and not s_slot.result_stale else None
@@ -1007,7 +1168,7 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 cfg = next((c for c in suite.configurations if assigned_cid and c.config_id == assigned_cid), None)
                 cfg_opts: dict[str, str] = {"__unassigned__": "Unassigned"}
                 for c in suite.configurations:
-                    cfg_opts[c.config_id] = f"{c.config_id}: {c.label}"
+                    cfg_opts[c.config_id] = c.label
 
                 def _assign_case_cfg(val: str) -> None:
                     new_cid = None if val == "__unassigned__" else val
@@ -1026,9 +1187,9 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ui.select(
                         options=cfg_opts,
                         value=(cfg.config_id if cfg is not None else "__unassigned__"),
-                        label=f"Assigned Config for '{active_case_id}'",
+                        label=f"Assigned Config ({active_case_label})",
                         on_change=lambda e: _assign_case_cfg(str(e.value)),
-                    ).props("outlined dense").classes("w-64")
+                    ).props("outlined dense").classes("w-64").tooltip(f"Case ID: {active_case_id}")
                     if cfg is None:
                         ui.badge("Unassigned", color="warning").props("dense")
                         ui.label(
@@ -1141,11 +1302,19 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                                     "text-[11px] text-emerald-800" if eligibility == "eligible" else "text-[11px] text-amber-900"
                                                 )
                                 with ui.element("div").classes("w-28 shrink-0"):
-                                    ui.badge(
-                                        "DIRECT MATCH" if is_mapped else "UNMAPPED",
-                                        color="positive" if is_mapped else "amber-3",
-                                        text_color="white" if is_mapped else "dark",
-                                    ).props("dense")
+                                    if is_mapped:
+                                        ui.badge("DIRECT MATCH", color="positive", text_color="white").props("dense")
+                                    else:
+                                        ui.button(
+                                            "UNMAPPED",
+                                            icon="cable",
+                                            on_click=lambda: (
+                                                _select_system_subtab("planes"),
+                                                ctx.on_focus_suite_object("system", {"anchor": "suite-plane-mapping"}),
+                                            ),
+                                        ).props("unelevated dense size=xs no-caps color=amber-3 text-color=dark").tooltip(
+                                            "Click to map this receiver's native plane to the RF reference plane in Planes & Interfaces."
+                                        )
                                 ui.label(span_summary).classes("w-44 shrink-0 text-xs text-slate-700")
 
                     if suite.resources or unattached_ifaces:
@@ -1223,87 +1392,6 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ),
                         ).props("flat dense round size=xs").props.update({"aria-label": f"Remove route {al.allocation_id}"})
 
-        @ui.refreshable
-        def _coverage_panel() -> None:
-            rec = s_slot.last_record
-            # 4. 3-Layer Coverage View & Accessible Interval Table (UX-11)
-            with ui.card().classes("w-full p-3"):
-                ui.label("System Architecture · All Cases / Coverage · Selected Service").classes("text-sm font-bold text-slate-800 mb-1")
-                if s_slot.is_evaluating:
-                    message = "Evaluating changes. Coverage remains on the previous run." if rec else "Evaluating routes…"
-                    ui.label(message).classes("text-xs text-amber-900")
-                elif s_slot.result_stale and rec is not None:
-                    ui.label("Coverage is from a previous run. Reevaluate to check the current routes.").classes("text-xs text-amber-900")
-                if rec is not None:
-                    ui.html(render_suite_svg(rec), sanitize=False).classes("w-full overflow-x-auto mb-2")
-                    if active_svc_id and active_svc_id in rec.routing_by_service:
-                        fig_cov = plot_suite_coverage_layers(rec, active_svc_id)
-                        ui.plotly(fig_cov).classes("w-full h-80 mb-2")
-                        rt_s = rec.routing_by_service[active_svc_id]
-                        alloc_by_id = {allocation.allocation_id: allocation for allocation in suite.allocations}
-                        governing_seams = {
-                            row.parent_requirement_id for row in rec.governing_rows
-                            if row.method == "static_handoff"
-                        }
-                        def _inspect_finding(row_id: str) -> None:
-                            ctx.on_focus_suite_object("evaluate", {
-                                "case_id": active_case_id, "service_id": active_svc_id,
-                                "finding_id": row_id, "anchor": "suite-finding-inspector",
-                            })
-
-                        with ui.column().classes("w-full gap-0"):
-                            ui.button(
-                                "Inspect allocation finding", icon="fact_check",
-                                on_click=lambda: _inspect_finding(f"builtin:{active_svc_id}:allocated_centers"),
-                            ).props("flat dense size=sm no-caps")
-                            for span in rt_s.selected_spans:
-                                with ui.row().classes("w-full items-center gap-2 flex-wrap border-b py-1"):
-                                    ui.label(
-                                        f"Selected · {route_span_label(span)} · "
-                                        f"{instance_labels.get(span['instance_id'], span['instance_id'])} / "
-                                        f"{interface_labels.get(span['interface_id'], span['interface_id'])}"
-                                    ).classes("text-xs")
-                                    for allocation_id in span.get("allocation_ids", ()):
-                                        if allocation := alloc_by_id.get(allocation_id):
-                                            ui.button(
-                                                f"Edit {allocation_id}", icon="edit",
-                                                on_click=lambda item=allocation: _open_alloc_dialog(item),
-                                            ).props("flat dense size=sm no-caps")
-                            for label, spans in (("Uncovered", rt_s.uncovered_spans), ("Unresolved", rt_s.unresolved_spans)):
-                                for span in spans:
-                                    ui.label(
-                                        f"{label} · {route_span_label(span)} · "
-                                        f"{route_reason_label(span.get('reason'), {**instance_labels, **interface_labels}) or label.lower()}"
-                                    ).classes("text-xs text-amber-900 py-1")
-                            for seam in rt_s.seams:
-                                from_lbl = instance_labels.get(seam["from_instance_id"], seam["from_instance_id"])
-                                to_lbl = instance_labels.get(seam["to_instance_id"], seam["to_instance_id"])
-                                ui.label(
-                                    f"Physical seam · {frequency_mhz(seam['seam_freq_hz'])} MHz · "
-                                    f"{from_lbl} → {to_lbl}"
-                                ).classes("text-xs font-semibold mt-2")
-                                matches = [
-                                    summary for summary in rec.seam_summaries
-                                    if summary.service_id == active_svc_id and summary.seam_freq_hz == seam["seam_freq_hz"]
-                                ]
-                                for summary in matches:
-                                    role = "Governing" if summary.requirement_id in governing_seams else "Supporting"
-                                    ui.label(f"{role} · {suite_status_label(summary.status)} · {summary.reason}").tooltip(summary.requirement_id).classes("text-xs")
-                                    ui.button(
-                                        "Inspect handoff finding", icon="fact_check",
-                                        on_click=lambda req_id=summary.requirement_id: _inspect_finding(req_id),
-                                    ).props("flat dense size=sm no-caps")
-                                if not any(summary.requirement_id in governing_seams for summary in matches):
-                                    ui.label("No governing seam verification is recorded at this crossover.").classes("text-xs text-amber-900")
-                                    ui.button(
-                                        "Add continuity requirement in Brief",
-                                        on_click=lambda: ctx.on_focus_suite_object("brief", {"service_id": active_svc_id}),
-                                    ).props("flat dense size=sm no-caps")
-                    else:
-                        ui.plotly(plot_empty_state("Coverage Layers", "Select a service to view coverage.")).classes("w-full h-64")
-
-        _coverage_panel()
-        rendered["refresh_coverage"] = _coverage_panel.refresh
         routing_panel.__exit__(None, None, None)
 
         with ui.tab_panel(t_evidence).classes("p-0"):

@@ -1184,6 +1184,27 @@ def sweep_point_findings(
         noise_extrapolated_mask=noise_extrap,
         noise_source_unverified_stages=noise_unver,
     )
+    if (
+        isinstance(result, Sweep1DResult)
+        and result.adc_headroom_db is not None
+        and len(point) == 1
+        and 0 <= point[0] < result.adc_headroom_db.size
+    ):
+        hr_val = float(result.adc_headroom_db[point[0]])
+        if not np.isfinite(hr_val) or hr_val < 0.0:
+            ref_f = float(result.freqs_hz[0]) if result.freqs_hz.size else 0.0
+            findings.append(
+                SweepConstraintFinding(
+                    name="ADC Clipping (< 0 dB)",
+                    freq_hz=ref_f,
+                    passed=False,
+                    margin=hr_val if np.isfinite(hr_val) else None,
+                    unit="dB",
+                    source="operating_constraint",
+                    scope="adc_die_pins",
+                    evidence_status="INVALID" if not np.isfinite(hr_val) else "IN_COVERAGE",
+                )
+            )
     return findings
 
 
@@ -1370,6 +1391,7 @@ def sweep(
     target_freq_span_hz: tuple[float, float] | None = None,
     min_adc_headroom_db: float | None = None,
     evaluate_adc_headroom: bool = False,
+    headroom_ref_freq_hz: float | None = None,
     **eval_kwargs: Any,
 ) -> Sweep1DResult | Sweep2DResult:
     """Evaluate a 1D or 2D parametric trade sweep using native Pydantic .model_copy(update=...).
@@ -1478,7 +1500,11 @@ def sweep(
         sfdr2_thermal_db[idx] = res.sfdr2_thermal_db
         dc_power_w[idx] = _chain_dc_power_w(mutated_chain)
         if adc_headroom_db is not None:
-            f_ref_hr = float(freqs[freqs.size // 2])
+            f_ref_hr = (
+                float(headroom_ref_freq_hz)
+                if headroom_ref_freq_hz is not None
+                else float(freqs[freqs.size // 2])
+            )
             if len(eff_corners) > 1 and not sweeping_temp:
                 _, adc_if, _ = evaluate_adc_headroom_corners(
                     mutated_chain,
@@ -1540,8 +1566,9 @@ def sweep(
         target_freq_span_hz=target_freq_span_hz,
         per_point_iip3_missing=[r.iip3_missing_stages for r in results],
     )
-    if feasible_mask is not None and adc_headroom_db is not None and min_adc_headroom_db is not None:
-        hr_ok = np.isfinite(adc_headroom_db) & (adc_headroom_db >= float(min_adc_headroom_db))
+    if feasible_mask is not None and adc_headroom_db is not None:
+        eff_min_hr = max(0.0, float(min_adc_headroom_db)) if min_adc_headroom_db is not None else 0.0
+        hr_ok = np.isfinite(adc_headroom_db) & (adc_headroom_db >= eff_min_hr)
         feasible_mask = feasible_mask & hr_ok[:, None]
 
     constraint_margins_db: dict[str, np.ndarray] = {}
@@ -1558,8 +1585,15 @@ def sweep(
 
     closest_infeasible_idx: int | None = None
     min_constraint_violation_summary: str | None = None
-    if feasible_mask is not None and not np.any(np.all(feasible_mask, axis=1)) and constraint_margins_db:
-        stacked = np.stack(list(constraint_margins_db.values()), axis=0)
+    margin_vectors_for_knee = dict(constraint_margins_db)
+    if (
+        adc_headroom_db is not None
+        and "ADC_CLIPPING_HEADROOM" not in margin_vectors_for_knee
+        and np.any(~np.isfinite(adc_headroom_db) | (adc_headroom_db < 0.0))
+    ):
+        margin_vectors_for_knee["ADC Clipping"] = adc_headroom_db
+    if feasible_mask is not None and not np.any(np.all(feasible_mask, axis=1)) and margin_vectors_for_knee:
+        stacked = np.stack(list(margin_vectors_for_knee.values()), axis=0)
         valid_cols = np.any(np.isfinite(stacked), axis=0)
         if np.any(valid_cols):
             worst_margin_per_pt = np.full((n_vals,), -np.inf, dtype=float)
@@ -1568,7 +1602,7 @@ def sweep(
             closest_infeasible_idx = k_idx
             parts_s = [
                 f"{cname} {float(arr[k_idx]):+.2f} dB"
-                for cname, arr in constraint_margins_db.items()
+                for cname, arr in margin_vectors_for_knee.items()
             ]
             min_constraint_violation_summary = (
                 f"0/{n_vals} feasible. Closest knee at {path_label}={float(vals[k_idx]):.4g}: "

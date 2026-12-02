@@ -35,19 +35,27 @@ def describe_route_preview(preview: RoutingDiffPreview, *, suite: SystemSuite | 
             lines.append("Route edit can be saved · coverage is unresolved.")
         if not service.after_uncovered and not service.after_unresolved:
             lines.append("Route edit can be saved · all required centers are allocated.")
+        def _clean_path(inst_id: str, iface_id: str) -> str:
+            il = instances.get(inst_id, inst_id)
+            fl = interfaces.get(iface_id, iface_id)
+            if not fl or fl == il or fl == f"{il} Input":
+                return il
+            if fl.startswith(f"{il} "):
+                return f"{il} ({fl[len(il):].strip()})"
+            return f"{il} / {fl}"
+
         for title, spans in (
             ("Selected", service.after_selected), ("Uncovered", service.after_uncovered),
             ("Unresolved", service.after_unresolved),
         ):
             if spans:
-                lines.append(f"{title}: [" + " · ".join(
+                lines.append(f"{title}: " + " · ".join(
                     route_span_label(span) + (
-                        f" ({instances.get(span['instance_id'], span['instance_id'])} / "
-                        f"{interfaces.get(span['interface_id'], span['interface_id'])})"
+                        f" ({_clean_path(span['instance_id'], span['interface_id'])})"
                         if "instance_id" in span else f" ({route_reason_label(span.get('reason'), {**instances, **interfaces}) or title.lower()})"
                     )
                     for span in spans
-                ) + "]")
+                ))
         for seam in service.after_seams:
             point = next(
                 (span for span in service.after_selected if (

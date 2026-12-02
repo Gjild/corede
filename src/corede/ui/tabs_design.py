@@ -273,7 +273,8 @@ def build_design_workspace(
         ]
         if "ELINT_MDS" in kpi:
             cards.append(("Pulsed ELINT MDS", kpi["ELINT_MDS"]))
-        with ui.element("div").classes("w-full grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-1.5"):
+        grid_cols = "grid-cols-2 sm:grid-cols-4 lg:grid-cols-7" if len(cards) >= 7 else "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6"
+        with ui.element("div").classes(f"w-full grid {grid_cols} gap-1"):
             for title, data in cards:
                 f_lim = data.get("f_lim_mhz")
                 t_lim = data.get("t_lim_c")
@@ -287,17 +288,25 @@ def build_design_workspace(
                     n_ch = int(data.get("n_channels") or 1)
                     dc_tot = data.get("dc_total_w")
                     sub_line = (
-                        f"{float(dc_tot):.2f} W total ({n_ch} ch active)"
+                        f"{float(dc_tot):.2f} W ({n_ch} ch)"
                         if (n_ch > 1 and dc_tot is not None)
-                        else "Steady active chain draw (1 ch)"
+                        else "Steady draw (1 ch)"
+                    )
+                elif title == "ADC Headroom":
+                    sub_line = (
+                        f"Ref: {', '.join(lim_parts)}"
+                        if lim_parts
+                        else "Point stimulus ref"
                     )
                 else:
-                    sub_line = f"@ {f_ref_mhz:.1f} MHz | Worst: {data['worst']}{lim_s}"
-                with ui.card().classes("min-w-0 px-2.5 py-1.5 bg-white border border-slate-200 shadow-none gap-0"):
-                    ui.label(title).classes("text-[10px] font-bold uppercase tracking-wider text-slate-500")
-                    ui.label(f"{data['spot']}").classes("text-sm font-bold text-slate-900 leading-tight")
+                    sub_line = f"@ {f_ref_mhz:.1f} MHz | Wst {data['worst']}{lim_s}"
+                with ui.card().classes("min-w-0 px-2 py-1 bg-white border border-slate-200 shadow-none gap-0 overflow-hidden").tooltip(
+                    f"{title}: {data['spot']} ({sub_line})"
+                ):
+                    ui.label(title).classes("w-full text-[9.5px] font-bold uppercase tracking-wider text-slate-500 truncate")
+                    ui.label(f"{data['spot']}").classes("w-full text-sm font-bold text-slate-900 leading-tight truncate")
                     ui.label(sub_line).classes(
-                        "text-[10px] text-slate-600 leading-tight"
+                        "w-full text-[9.5px] text-slate-600 leading-tight truncate"
                     )
 
     # ------------------------------------------------------------------
@@ -381,11 +390,12 @@ def build_design_workspace(
             return
         chain = sl.last_resolved_chain or sl.doc.chain
         casc = sl.last_cascade
+        eff_scen = session.effective_scenario(sl.slot_id)
         tbl = sl.table_data or build_stage_table(
             chain,
             casc,
             freq_idx=sl.freq_idx,
-            max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
+            max_blocker_dbm=float(eff_scen.max_blocker_dbm),
         )
         sl.table_data = tbl
         row_map = {r.stage_id: r for r in tbl.rows}
@@ -430,16 +440,16 @@ def build_design_workspace(
                 with (
                     ui.card()
                     .classes(
-                        f"min-w-[104px] max-w-[128px] p-1.5 cursor-pointer border border-slate-300 bg-slate-50 gap-0 shadow-none {sel_ant}"
+                        f"min-w-[104px] max-w-[132px] shrink-0 p-1.5 cursor-pointer border border-slate-300 bg-slate-50 gap-0 shadow-none overflow-hidden {sel_ant}"
                     )
                     .props('data-stage-id="__ant__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__ant__", True))
                     .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
                 ) as card:
                     card.props["aria-label"] = f"Edit antenna {ant.name or ant.id}"
-                    ui.label("ANTENNA").classes("text-[9px] font-bold text-slate-500")
-                    ui.label(ant.name or ant.id).classes("text-xs font-bold text-slate-900 truncate")
-                    ui.label(f"VSWR {ant.vswr:.2f} | {ant.t_ant_mode}").classes("text-[10px] text-slate-600")
+                    ui.label("ANTENNA").classes("w-full text-[9px] font-bold text-slate-500 truncate")
+                    ui.label(ant.name or ant.id).classes("w-full min-w-0 text-xs font-bold text-slate-900 truncate").tooltip(ant.name or ant.id)
+                    ui.label(f"VSWR {ant.vswr:.2f} | {ant.t_ant_mode}").classes("w-full min-w-0 text-[10px] text-slate-600 truncate")
 
             stage_warns_by_id: dict[str, list[Any]] = {}
             for _src, _w in session.aggregated_warnings(sl.slot_id):
@@ -475,35 +485,35 @@ def build_design_workspace(
                         else ""
                     )
                 nf_txt = f"NF% {r.nf_contrib_pct:.0f}%" if (r and r.nf_contrib_pct is not None) else ""
+                disp_name = st.name or st.id
                 with (
                     ui.card()
-                    .classes(f"min-w-[114px] max-w-[144px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {border_cls} {sel_ring}")
+                    .classes(f"min-w-[116px] max-w-[148px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none overflow-hidden {border_cls} {sel_ring}")
                     .props(f'data-stage-id="{st.id}" tabindex="0" role="button"')
                     .on("click", lambda sid=st.id: ctx.on_select_stage(sid, True))
                     .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
                 ) as card:
-                    card.props["aria-label"] = f"Edit stage {st.name or st.id}"
-                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
-                        ui.label(st.id).classes("text-[10px] font-bold text-slate-800 truncate")
+                    card.props["aria-label"] = f"Edit stage {disp_name}"
+                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap min-w-0"):
+                        ui.label(disp_name).classes("min-w-0 flex-1 text-[11px] font-bold text-slate-900 truncate").tooltip(
+                            f"{disp_name} ({st.id})" if disp_name != st.id else st.id
+                        )
                         with ui.row().classes("items-center gap-0.5 shrink-0 flex-nowrap"):
                             if st_warns:
                                 ui.icon("warning", size="14px").classes(
                                     "text-red-600" if has_crit_w else "text-amber-600"
                                 ).tooltip("; ".join(f"[{w.code}] {w.message}" for w in st_warns[:3]))
                             ui.badge(st.kind, color="blue-grey").props("outline dense")
-                    disp_name = st.name or st.id
-                    if disp_name != st.id:
-                        ui.label(disp_name).classes("text-xs font-bold text-slate-900 truncate")
                     g_lbl = ui.label(f"{g_txt} {nf_txt}".strip()).classes(
-                        "text-[10px] font-semibold text-amber-900"
+                        "w-full min-w-0 text-[10px] font-semibold text-amber-900 truncate"
                         if (r and r.is_reflective_stopband)
-                        else "text-[10px] text-slate-700"
+                        else "w-full min-w-0 text-[10px] text-slate-700 truncate"
                     )
                     if g_tip:
                         g_lbl.tooltip(g_tip)
                     if r and r.p1db_margin_db is not None:
                         m_cls = "text-red-700 font-bold" if r.p1db_margin_db < 0 else "text-slate-600"
-                        ui.label(f"P1dB mgn {r.p1db_margin_db:+.1f} dB").classes(f"text-[10px] {m_cls}")
+                        ui.label(f"P1dB mgn {r.p1db_margin_db:+.1f} dB").classes(f"w-full min-w-0 text-[10px] truncate {m_cls}")
 
             if chain.adc is not None:
                 adc = chain.adc
@@ -518,21 +528,21 @@ def build_design_workspace(
                 with (
                     ui.card()
                     .classes(
-                        f"min-w-[118px] max-w-[152px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {adc_border} {sel_ring}"
+                        f"min-w-[118px] max-w-[152px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none overflow-hidden {adc_border} {sel_ring}"
                     )
                     .props('data-stage-id="__adc__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__adc__", True))
                     .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
                 ) as card:
                     card.props["aria-label"] = f"Edit ADC {adc.name or adc.id}"
-                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap"):
-                        ui.label("ADC ENDPOINT").classes("text-[9px] font-bold text-purple-800")
+                    with ui.row().classes("w-full items-center justify-between gap-1 flex-nowrap min-w-0"):
+                        ui.label("ADC ENDPOINT").classes("text-[9px] font-bold text-purple-800 truncate")
                         if adc_warns:
                             ui.icon("warning", size="14px").classes(
                                 "text-red-600" if adc_crit else "text-amber-600"
                             ).tooltip("; ".join(f"[{w.code}] {w.message}" for w in adc_warns[:3]))
-                    ui.label(adc.name or adc.id).classes("text-xs font-bold text-slate-900 truncate")
-                    ui.label(f"fs={adc.fs_hz/1e9:.2g}G | NSD={adc.nsd_dbfs_hz:.0f}").classes("text-[10px] text-slate-700")
+                    ui.label(adc.name or adc.id).classes("w-full min-w-0 text-xs font-bold text-slate-900 truncate").tooltip(adc.name or adc.id)
+                    ui.label(f"fs={adc.fs_hz/1e9:.2g}G | NSD={adc.nsd_dbfs_hz:.0f}").classes("w-full min-w-0 text-[10px] text-slate-700 truncate")
 
         ui.run_javascript("window.__coredeInitStageThreads?.()")
 
@@ -1161,10 +1171,8 @@ def build_design_workspace(
                                         ),
                                     ).props("flat dense size=xs no-caps color=amber-9")
 
-        # Bottom spacer so scrollable cards (e.g. SwitchedBank branches) clear the sticky footer
-        ui.element("div").classes("h-6 w-full shrink-0")
-        # Provenance & Staged Apply Footer
-        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-1 gap-1.5 sticky bottom-0 z-10 shadow-sm"):
+        # Provenance & Staged Apply Footer (non-overlapping natural flow below scrollable sections)
+        with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-2 gap-1.5 shadow-sm"):
             ui.label("Commit Parameter Edits with Provenance").classes("text-[11px] font-bold text-slate-700")
             with ui.row().classes("w-full gap-1.5"):
                 ui.select(
@@ -1504,13 +1512,14 @@ def build_design_workspace(
         if ctx.active_workspace != "design":
             return
         if design_subtab["value"] == "ladder":
+            eff_scen = session.effective_scenario(sl.slot_id)
             if ladder_plot is not None:
                 ladder_plot.update_figure(
                     plot_level_ladder(
                         chain,
                         sl.last_cascade,
                         freq_idx=sl.freq_idx,
-                        max_blocker_dbm=float(sl.doc.scenario.max_blocker_dbm),
+                        max_blocker_dbm=float(eff_scen.max_blocker_dbm),
                         corner_temp_c=sl.inspected_ladder_corner_c,
                         adc_interface=sl.last_adc_res,
                     )

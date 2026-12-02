@@ -405,6 +405,25 @@ class ImportedSuiteComparisonEntry:
     snapshot_a: SystemSuite | None = None
     snapshot_b: SystemSuite | None = None
     inspection_only: bool = False
+    saved_decision_signature: str | None = None
+
+    @staticmethod
+    def decision_signature(note: Any) -> str | None:
+        if note is None:
+            return None
+        try:
+            return str(note.model_dump_json())
+        except Exception:
+            return repr(note)
+
+    def mark_decision_saved(self) -> None:
+        self.saved_decision_signature = self.decision_signature(self.comparison.decision_note)
+
+    @property
+    def has_unsaved_decision(self) -> bool:
+        if self.inspection_only or self.comparison.decision_note is None:
+            return False
+        return self.decision_signature(self.comparison.decision_note) != self.saved_decision_signature
 
 
 @dataclass
@@ -660,6 +679,27 @@ class WorkbenchSession:
             scen_upd["max_blocker_dbm"] = blk_val
         elif svc.source_noise_basis.p_avail_s_dbm is not None:
             scen_upd["p_avail_s_dbm"] = float(svc.source_noise_basis.p_avail_s_dbm)
+        hr_ref_source = "midpoint"
+        if s_slot.last_record is not None and getattr(s_slot.last_record, "member_headroom", None):
+            matching_hr = [
+                mh
+                for mh in s_slot.last_record.member_headroom
+                if mh.definition_id == slot.parent_definition_id
+                and mh.service_id == svc.service_id
+                and mh.ref_freq_hz is not None
+                and math.isfinite(float(mh.ref_freq_hz))
+            ]
+            if matching_hr:
+                worst_mh = min(
+                    matching_hr,
+                    key=lambda m: (
+                        float(m.clipping_margin_hard_db)
+                        if m.clipping_margin_hard_db is not None
+                        else float("inf")
+                    ),
+                )
+                scen_upd["headroom_ref_freq_hz"] = float(worst_mh.ref_freq_hz)
+                hr_ref_source = "peak_gt"
         scen_ov = slot.doc.scenario.model_copy(update=scen_upd)
 
         # Include drilled target_freq_hz explicitly on the evaluated grid when present,
@@ -794,6 +834,7 @@ class WorkbenchSession:
             "corners_c": corners,
             "linearity_mode": eff_lin,
             "source_mode": sn.source_mode,
+            "headroom_ref_source": hr_ref_source,
             "noise_mode": sn.noise_mode,
             "blocker_dbm": float(eff_scen_blk) if (eff_scen_blk := scen_ov.max_blocker_dbm) is not None else None,
             "blocker_from_brief": bool(sn.stimulus_mode == "brief_explicit" and sn.p_avail_s_dbm is not None),
@@ -804,10 +845,16 @@ class WorkbenchSession:
         }
         return eval_doc, scen_ov, forced_grid, summary
 
+    def effective_scenario(self, slot_id: str) -> EvaluationScenario:
+        """Return the active effective EvaluationScenario (honoring Suite Context overrides)."""
+        eval_doc, scen_ov, _, _ = self.build_suite_member_eval_inputs(slot_id)
+        return scen_ov or eval_doc.scenario
+
     def set_member_context_mode(self, slot_id: str, use_suite_context: bool) -> OpenDesignSlot:
         """Toggle an embedded receiver between Suite Context and Standalone Defaults."""
         slot = self.slots[slot_id]
         slot.use_suite_context = bool(use_suite_context)
+        slot.table_data = None
         self.mark_stale(slot_id)
         return slot
 
@@ -938,7 +985,7 @@ class WorkbenchSession:
                 slot.last_resolved_chain,
                 casc,
                 freq_idx=slot.freq_idx,
-                max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
+                max_blocker_dbm=float(eff_scen.max_blocker_dbm),
             )
         except Exception:
             slot.table_data = None
@@ -1603,11 +1650,12 @@ class WorkbenchSession:
                 update={"reference_view": slot.doc.reference_view.model_copy(update=upd)}
             )
         if slot.last_resolved_chain is not None and slot.last_cascade is not None:
+            eff_scen = self.effective_scenario(slot_id)
             slot.table_data = build_stage_table(
                 slot.last_resolved_chain,
                 slot.last_cascade,
                 freq_idx=slot.freq_idx,
-                max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
+                max_blocker_dbm=float(eff_scen.max_blocker_dbm),
             )
         return slot
 
@@ -2444,6 +2492,7 @@ class WorkbenchSession:
             target_freq_span_hz=t_span,
             min_adc_headroom_db=reqs.min_adc_headroom_db,
             evaluate_adc_headroom=(eval_chain.adc is not None),
+            headroom_ref_freq_hz=scen.headroom_ref_freq_hz,
         )
         assert isinstance(sw, Sweep1DResult)
         c_specs = describe_sweep_constraints(
@@ -2692,7 +2741,7 @@ class WorkbenchSession:
 
         caches = slot.domain_caches
         doc = slot.doc
-        eval_doc, _, _, _ = self.build_suite_member_eval_inputs(slot_id)
+        eval_doc, scen_ov, _, _ = self.build_suite_member_eval_inputs(slot_id)
         record = slot.last_record
         chain = slot.last_resolved_chain
         casc = slot.last_cascade
@@ -2704,7 +2753,7 @@ class WorkbenchSession:
             raise ValueError(slot.last_error or "A current design evaluation is required.")
         freqs = np.asarray(record.evaluated_grid_hz, dtype=float)
         freq_idx = max(0, min(slot.freq_idx, len(freqs) - 1))
-        scen = doc.scenario
+        scen = scen_ov or eval_doc.scenario
         audit = doc.effective_audit_settings
         eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
         cfg_eval = scen.conservatism.model_copy(update={"linearity_mode": eff_lin})
@@ -3065,7 +3114,8 @@ class WorkbenchSession:
                         if sr_obj is None:
                             freqs_arr = slot.last_cascade.freqs_rf_hz
                             p_idx = np.unique(np.linspace(0, freqs_arr.size - 1, min(11, freqs_arr.size), dtype=int))
-                            sr_obj = analyze_spurs(eval_doc.chain, freqs_arr[p_idx], p_rf_dbm=float(eval_doc.scenario.max_blocker_dbm))
+                            eff_scen_w = self.effective_scenario(slot_id)
+                            sr_obj = analyze_spurs(eval_doc.chain, freqs_arr[p_idx], p_rf_dbm=float(eff_scen_w.max_blocker_dbm))
                         finite_im = sr_obj.image_rejection_db[np.isfinite(sr_obj.image_rejection_db)]
                         if finite_im.size > 0:
                             min_im = float(np.min(finite_im))
@@ -3169,6 +3219,11 @@ class WorkbenchSession:
 
         hr_m = rec.metrics.get("ADC_CLIPPING_HEADROOM")
         hr_val = hr_m.values[0] if (hr_m and hr_m.values and hr_m.values[0] is not None) else None
+        hr_lim_t = (
+            hr_m.metadata.get("limiting_temp_c")
+            if (hr_m and isinstance(hr_m.metadata, dict) and hr_m.metadata.get("limiting_temp_c") is not None)
+            else (hr_m.evaluated_temps_c[0] if (hr_m and hr_m.evaluated_temps_c) else None)
+        )
         dc_w = float((slot.last_resolved_chain or slot.doc.chain).total_dc_power_w())
         n_ch = max(1, int(slot.doc.coherence.n_channels))
         dc_total_w = dc_w * n_ch
@@ -3183,7 +3238,7 @@ class WorkbenchSession:
                 "spot": f"{hr_val:+.2f} dB" if hr_val is not None else "N/A",
                 "worst": f"{hr_val:+.2f} dB" if hr_val is not None else "N/A",
                 "f_lim_mhz": hr_m.freqs_hz[0] / 1e6 if (hr_m and hr_m.freqs_hz) else None,
-                "t_lim_c": hr_m.evaluated_temps_c[0] if (hr_m and hr_m.evaluated_temps_c) else None,
+                "t_lim_c": hr_lim_t,
             },
             "DC_W": {
                 "spot": f"{dc_w:.2f} W/ch" if n_ch > 1 else f"{dc_w:.2f} W",
@@ -3229,18 +3284,20 @@ class WorkbenchSession:
         def _fresh(dom: str, val: Any) -> Any:
             return val if (not is_agc_shifted and self.is_domain_fresh(slot_id, dom)) else None  # type: ignore[arg-type]
 
-        eff_lin = slot.doc.scenario.linearity_mode or slot.doc.scenario.conservatism.linearity_mode
-        cfg_eval = slot.doc.scenario.conservatism.model_copy(update={"linearity_mode": eff_lin})
+        eval_doc_rep, scen_ov_rep, _, _ = self.build_suite_member_eval_inputs(slot_id)
+        eff_scen_rep = scen_ov_rep or eval_doc_rep.scenario
+        eff_lin = eff_scen_rep.linearity_mode or eff_scen_rep.conservatism.linearity_mode
+        cfg_eval = eff_scen_rep.conservatism.model_copy(update={"linearity_mode": eff_lin})
 
         html_doc = generate_pdr_cdr_report(
             rep_chain,
             rep_freqs,
-            spec=slot.doc.requirements.spec,
+            spec=eval_doc_rep.requirements.spec,
             conservatism=cfg_eval,
-            temp_c=slot.doc.scenario.temp_c,
-            temp_corners_c=slot.doc.scenario.temp_corners_c,
+            temp_c=eff_scen_rep.temp_c,
+            temp_corners_c=eff_scen_rep.temp_corners_c,
             linearity_mode=eff_lin,
-            p_avail_s_dbm=slot.doc.scenario.effective_p_avail_s_dbm,
+            p_avail_s_dbm=eff_scen_rep.effective_p_avail_s_dbm,
             cascade_result=slot.last_cascade,
             budget_result=_fresh("budget", caches.budget),
             mc_result=_fresh("mc", caches.mc),
@@ -3255,10 +3312,10 @@ class WorkbenchSession:
             adc_interface=slot.last_adc_res,
             ladder_corner_c=slot.doc.reference_view.ladder_corner_c,
             allow_alternate_phase3_scenarios=True,
-            max_blocker_dbm=float(slot.doc.scenario.max_blocker_dbm),
+            max_blocker_dbm=float(eff_scen_rep.max_blocker_dbm),
             ref_freq_idx=slot.freq_idx,
             shared_record=rec,
-            enabled_targets=slot.doc.requirements.enabled_targets,
+            enabled_targets=eval_doc_rep.requirements.enabled_targets,
             compliance_result=_fresh("signoff", caches.signoff_compliance),
         )
         fname = safe_filename(slot.doc.name, f"_{rec.full_short_id}_pdr_cdr_report.html")
@@ -4190,6 +4247,90 @@ class WorkbenchSession:
             )
 
         return self.update_suite(suite_slot_id, _apply)
+
+    def stale_unchanged_power_entries(
+        self,
+        suite_slot_id: str,
+        *,
+        owner_ids: Sequence[str] | None = None,
+        boundary_id: str | None = None,
+        case_id: str | None = None,
+        condition_id: str | None = None,
+    ) -> list[tuple[ChassisPowerEntry, float]]:
+        """Return stale owner ChassisPowerEntry objects whose receiver's modeled DC draw is unchanged."""
+        s_slot = self.suite_slots[suite_slot_id]
+        suite = s_slot.suite
+        defs_by_id = {d.definition_id: d for d in suite.designs}
+        insts_by_id = {i.instance_id: i for i in suite.instances}
+        allowed = set(owner_ids) if owner_ids is not None else None
+        out: list[tuple[ChassisPowerEntry, float]] = []
+        for entry in suite.verification_inputs.chassis_power_entries:
+            if entry.scope_kind != "owner" or not entry.owner_id:
+                continue
+            if allowed is not None and entry.owner_id not in allowed:
+                continue
+            if boundary_id is not None and entry.boundary_id != boundary_id:
+                continue
+            if case_id is not None and entry.case_id is not None and entry.case_id != case_id:
+                continue
+            if condition_id is not None and condition_id not in entry.condition_ids:
+                continue
+            inst = insts_by_id.get(entry.owner_id)
+            if inst is None:
+                continue
+            def_obj = defs_by_id.get(inst.definition_id)
+            if def_obj is None:
+                continue
+            cur_rev = compute_power_basis_revision(
+                suite,
+                boundary_id=entry.boundary_id,
+                config_id=entry.config_id,
+                scope_kind=entry.scope_kind,
+                owner_id=entry.owner_id,
+                covered_owner_ids=entry.covered_owner_ids,
+                condition_ids=entry.condition_ids,
+                case_id=entry.case_id,
+            )
+            if entry.basis_revision == cur_rev:
+                continue
+            ch = def_obj.design.chain
+            dc_per_ch = sum(
+                float(getattr(st, "dc_power_w", 0.0) or 0.0)
+                for st in ch.stages
+                if not getattr(st, "bypassed", False)
+            ) + (float(getattr(ch.adc, "dc_power_w", 0.0) or 0.0) if ch.adc is not None else 0.0)
+            n_ch = max(1, int(getattr(def_obj.design.coherence, "n_channels", 1) or 1))
+            modeled_dc = round(dc_per_ch * n_ch, 4)
+            stored_nom = entry.power_w if entry.bound_kind == "nominal" else None
+            if stored_nom is not None and abs(float(stored_nom) - modeled_dc) <= 0.05:
+                out.append((entry, modeled_dc))
+        return out
+
+    def reconfirm_unchanged_suite_power_entries(
+        self,
+        suite_slot_id: str,
+        *,
+        entry_ids: Sequence[str] | None = None,
+        owner_ids: Sequence[str] | None = None,
+        boundary_id: str | None = None,
+        case_id: str | None = None,
+        condition_id: str | None = None,
+    ) -> int:
+        """Re-bind basis_revision for stale power entries whose owner's modeled DC power is unchanged."""
+        candidates = self.stale_unchanged_power_entries(
+            suite_slot_id,
+            owner_ids=owner_ids,
+            boundary_id=boundary_id,
+            case_id=case_id,
+            condition_id=condition_id,
+        )
+        allowed_eids = set(entry_ids) if entry_ids is not None else None
+        selected = [e for e, _ in candidates if allowed_eids is None or e.entry_id in allowed_eids]
+        if not selected:
+            return 0
+        for entry in selected:
+            self.upsert_suite_power_entry(suite_slot_id, entry, auto_compute_basis=True)
+        return len(selected)
 
     def delete_suite_power_entry(self, suite_slot_id: str, entry_id: str) -> OpenSuiteSlot:
         return self.update_suite(

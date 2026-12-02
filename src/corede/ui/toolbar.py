@@ -154,73 +154,74 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
     # Top Compact Header
     # ------------------------------------------------------------------
     with ui.header(elevated=False).classes(
-        "bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between gap-2 flex-wrap border-b border-slate-700"
+        "bg-slate-900 text-white px-3 py-1 flex flex-col items-stretch gap-1 border-b border-slate-700"
     ):
-        with ui.row().classes("items-center gap-2"):
-            ui.button(icon="home", on_click=ctx.on_go_hub).props('flat color=sky-4 dense round size=sm aria-label="Project Hub"').tooltip(
-                "Project Hub"
-            )
-            ui.label("corede").classes("text-base font-bold tracking-tight cursor-pointer").on(
-                "click", lambda _: ctx.on_go_hub()
-            )
-            ui.label("Coherent RF Workbench").classes("text-xs text-slate-300 hidden md:inline")
-            if ctx.workspace_io is not None:
-                ui.badge(f"WS: {ctx.workspace_io.root.name}", color="teal-3").props("dense outline").tooltip(
-                    str(ctx.workspace_io.root)
+        with ui.row().classes("w-full items-center justify-between gap-2 flex-nowrap"):
+            with ui.row().classes("items-center gap-1.5 flex-nowrap shrink-0"):
+                ui.button(icon="home", on_click=ctx.on_go_hub).props('flat color=sky-4 dense round size=sm aria-label="Project Hub"').tooltip(
+                    "Project Hub"
                 )
-
-        with ui.row().classes("items-center gap-1.5 flex-wrap"):
-            new_suite_btn = ui.button("New SystemSuite", icon="hub", on_click=ctx.on_open_new_suite).props(
-                "unelevated color=indigo dense size=sm no-caps"
-            ).classes("corede-desktop-file-actions")
-            new_design_btn = ui.button("New Design", icon="add_circle", on_click=ctx.on_open_new_design).props(
-                "unelevated color=primary dense size=sm no-caps"
-            ).classes("corede-desktop-file-actions")
-            open_btn = ui.button("Open File", icon="folder_open", on_click=ctx.on_open_file_dialog).props(
-                "outline color=white dense size=sm no-caps"
-            ).classes("corede-desktop-file-actions")
-            setup_buttons = [new_suite_btn, new_design_btn, open_btn]
-            if ctx.workspace_io is not None:
-                setup_buttons.append(
-                    ui.button("Workspace Files", icon="folder_special", on_click=ctx.on_open_workspace_picker).props(
-                        "outline color=teal-3 dense size=sm no-caps"
-                    ).classes("corede-desktop-file-actions")
+                ui.label("corede").classes("text-base font-bold tracking-tight cursor-pointer whitespace-nowrap").on(
+                    "click", lambda _: ctx.on_go_hub()
                 )
-            with ui.button("Presets", icon="library_books").props("outline color=white dense size=sm no-caps").classes(
-                "corede-desktop-file-actions"
-            ) as presets_btn:
-                with ui.menu():
-                    for p_name in presets:
-                        ui.menu_item(p_name, on_click=lambda n=p_name: _open_preset(n))
-            setup_buttons.append(presets_btn)
+                ui.label("Coherent RF Workbench").classes("text-xs text-slate-300 hidden xl:inline whitespace-nowrap")
+                if ctx.workspace_io is not None:
+                    ui.badge(f"WS: {ctx.workspace_io.root.name}", color="teal-3").props("dense outline").classes("whitespace-nowrap").tooltip(
+                        f"Workspace directory: {ctx.workspace_io.root}"
+                    )
 
-            undo_btn = ui.button("Undo", icon="undo", on_click=_do_undo).props(
-                "flat color=white dense size=sm no-caps"
-            )
-            redo_btn = ui.button("Redo", icon="redo", on_click=_do_redo).props(
-                "flat color=white dense size=sm no-caps"
-            )
-            save_lbl = "Save (Ctrl+S)" if ctx.workspace_io is not None else "Save .corede.json"
-            save_btn = ui.button(save_lbl, icon="save", on_click=ctx.on_save_active_slot).props(
-                "unelevated color=positive dense size=sm no-caps"
-            ).classes("corede-save-action")
-            with ui.button(icon="more_vert").props('flat color=white dense size=sm aria-label="More file actions"'):
-                with ui.menu():
-                    ui.menu_item("New system study", on_click=ctx.on_open_new_suite).classes("corede-mobile-file-actions")
-                    ui.menu_item("New receiver design", on_click=ctx.on_open_new_design).classes("corede-mobile-file-actions")
-                    ui.menu_item("Open File", on_click=ctx.on_open_file_dialog).classes("corede-mobile-file-actions")
-                    suite_actions = []
-                    if ctx.workspace_io is not None:
-                        ui.menu_item("Browse workspace files", on_click=ctx.on_open_workspace_picker).classes("corede-mobile-file-actions")
-                        suite_actions.append(ui.menu_item("Save Editable Suite As...", on_click=ctx.on_save_suite_as))
-                    suite_actions.append(ui.menu_item("Rename SystemSuite", on_click=ctx.on_rename_suite_slot))
-                    member_copy = ui.menu_item("Export Member Copy (.corede.json)", on_click=ctx.on_export_member_copy)
-                    ui.separator()
-                    fork_design = ui.menu_item("Save as New Design (Fork)", on_click=ctx.on_fork_active_slot)
-                    standalone_actions = []
-                    if ctx.workspace_io is not None:
-                        standalone_actions.append(ui.menu_item("Download Standalone Copy (.corede.json)", on_click=ctx.on_download_copy))
-                    receiver_report = ui.menu_item("Download Receiver PDR/CDR HTML Report", on_click=ctx.on_download_report)
+            with ui.row().classes("items-center gap-1.5 flex-nowrap shrink-0"):
+                new_suite_btn = ui.button("New SystemSuite", icon="hub", on_click=ctx.on_open_new_suite).props(
+                    "unelevated color=indigo dense size=sm no-caps"
+                ).classes("corede-desktop-file-actions whitespace-nowrap shrink-0")
+                setup_buttons = [new_suite_btn]
+                if ctx.workspace_io is not None:
+                    setup_buttons.append(
+                        ui.button("Workspace Files", icon="folder_special", on_click=ctx.on_open_workspace_picker).props(
+                            "outline color=teal-3 dense size=sm no-caps"
+                        ).classes("corede-desktop-file-actions whitespace-nowrap shrink-0")
+                    )
+                with ui.button("File & Presets", icon="folder_open").props("outline color=white dense size=sm no-caps").classes(
+                    "corede-desktop-file-actions whitespace-nowrap shrink-0"
+                ) as file_presets_btn:
+                    with ui.menu():
+                        ui.menu_item("New Standalone Design", on_click=ctx.on_open_new_design)
+                        ui.menu_item("Open Local File…", on_click=ctx.on_open_file_dialog)
+                        ui.separator()
+                        ui.label("Quick-Start Presets").classes("text-[10px] font-bold uppercase text-slate-500 px-3 py-1")
+                        for p_name in presets:
+                            ui.menu_item(p_name, on_click=lambda n=p_name: _open_preset(n))
+                setup_buttons.append(file_presets_btn)
+
+                undo_btn = ui.button("Undo", icon="undo", on_click=_do_undo).props(
+                    "flat color=white dense size=sm no-caps"
+                ).classes("whitespace-nowrap shrink-0")
+                redo_btn = ui.button("Redo", icon="redo", on_click=_do_redo).props(
+                    "flat color=white dense size=sm no-caps"
+                ).classes("whitespace-nowrap shrink-0")
+                save_lbl = "Save (Ctrl+S)" if ctx.workspace_io is not None else "Save .corede.json"
+                save_btn = ui.button(save_lbl, icon="save", on_click=ctx.on_save_active_slot).props(
+                    "unelevated color=positive dense size=sm no-caps"
+                ).classes("corede-save-action whitespace-nowrap shrink-0")
+                with ui.button(icon="more_vert").props('flat color=white dense size=sm aria-label="More file actions"').classes(
+                    "shrink-0"
+                ) as more_btn:
+                    with ui.menu():
+                        ui.menu_item("New system study", on_click=ctx.on_open_new_suite).classes("corede-mobile-file-actions")
+                        ui.menu_item("New receiver design", on_click=ctx.on_open_new_design).classes("corede-mobile-file-actions")
+                        ui.menu_item("Open File", on_click=ctx.on_open_file_dialog).classes("corede-mobile-file-actions")
+                        suite_actions = []
+                        if ctx.workspace_io is not None:
+                            ui.menu_item("Browse workspace files", on_click=ctx.on_open_workspace_picker).classes("corede-mobile-file-actions")
+                            suite_actions.append(ui.menu_item("Save Editable Suite As...", on_click=ctx.on_save_suite_as))
+                        suite_actions.append(ui.menu_item("Rename SystemSuite", on_click=ctx.on_rename_suite_slot))
+                        member_copy = ui.menu_item("Export Member Copy (.corede.json)", on_click=ctx.on_export_member_copy)
+                        more_sep = ui.separator()
+                        fork_design = ui.menu_item("Save as New Design (Fork)", on_click=ctx.on_fork_active_slot)
+                        standalone_actions = []
+                        if ctx.workspace_io is not None:
+                            standalone_actions.append(ui.menu_item("Download Standalone Copy (.corede.json)", on_click=ctx.on_download_copy))
+                        receiver_report = ui.menu_item("Download Receiver PDR/CDR HTML Report", on_click=ctx.on_download_report)
         pinned_suite_context()
 
     # ------------------------------------------------------------------
@@ -232,8 +233,9 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         on_hub = ctx.ui_mode == "hub"
         for button in setup_buttons:
             button.set_visibility(not on_hub)
-        undo_btn.set_visibility(not on_hub)
-        redo_btn.set_visibility(not on_hub)
+        show_undo_redo = (not on_hub) and ctx.ui_mode in ("standalone", "member_drill")
+        undo_btn.set_visibility(show_undo_redo)
+        redo_btn.set_visibility(show_undo_redo)
         save_btn.set_visibility(not on_hub)
         editing_suite = ctx.can_edit_current and ctx.ui_mode in ("suite", "member_drill")
         editing_member = ctx.can_edit_current and ctx.ui_mode == "member_drill" and sl_active is not None
@@ -243,16 +245,18 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         for action in standalone_actions:
             action.set_visibility(editing_standalone)
         member_copy.set_visibility(editing_member)
+        more_sep.set_visibility(editing_member or editing_standalone)
+        more_btn.set_visibility(not on_hub)
         fork_design.set_visibility(editing_member or editing_standalone)
         receiver_report.set_visibility(editing_member or editing_standalone)
-        undo_btn.set_enabled(ctx.can_edit_current and session.can_undo_context(ctx.edit_workspace))
-        redo_btn.set_enabled(ctx.can_edit_current and session.can_redo_context(ctx.edit_workspace))
+        undo_btn.set_enabled(show_undo_redo and ctx.can_edit_current and session.can_undo_context(ctx.edit_workspace))
+        redo_btn.set_enabled(show_undo_redo and ctx.can_edit_current and session.can_redo_context(ctx.edit_workspace))
         auth_suite = session.authoritative_suite_for_context(ctx.edit_workspace)
         save_enabled = ctx.can_edit_current and (auth_suite is not None or sl_active is not None)
         save_btn.set_enabled(save_enabled)
         if auth_suite is not None:
             save_btn.set_text(
-                "Save Editable Suite (Ctrl+S)" if ctx.workspace_io is not None else "Save Editable Suite"
+                "Save Suite (Ctrl+S)" if ctx.workspace_io is not None else "Save Suite"
             )
             dest = auth_suite.workspace_rel_path or auth_suite.source_filename or "unsaved draft"
             save_btn.props(f'title="Save SystemSuite \'{auth_suite.suite.name}\' -> {dest}"')
@@ -268,52 +272,54 @@ def build_header_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable[[], None]
         if not standalone_slots and not session.suite_slots:
             return
         with ui.row().classes(
-            "w-full items-center gap-1.5 px-2 py-1 bg-white border border-slate-200 rounded shadow-xs flex-wrap"
+            "w-full items-center gap-1.5 px-2 py-0.5 bg-white border border-slate-200 rounded shadow-xs flex-wrap"
         ):
             if session.suite_slots:
-                ui.label("Suites:").classes("text-[11px] font-semibold text-indigo-700 mr-1")
-                for ssid, ssl in session.suite_slots.items():
-                    is_s_act = ctx.ui_mode == "suite" and not ctx.reviewing_suite_artifact and ssid == session.active_suite_slot_id
-                    s_lbl = f"{ssl.suite.name}{' •' if ssl.is_dirty else ''}"
-                    s_cls = "bg-indigo-600 text-white" if is_s_act else "bg-indigo-50 text-indigo-900 hover:bg-indigo-100"
-                    dest_tip = ssl.workspace_rel_path or ssl.source_filename or "Unsaved suite draft"
-                    with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {s_cls}").tooltip(dest_tip):
-                        ui.button(
-                            s_lbl,
-                            on_click=lambda s=ssid: ctx.on_activate_suite_slot(s),
-                        ).props("flat dense size=sm no-caps").classes(
-                            "text-white font-semibold" if is_s_act else "text-indigo-900"
-                        )
-                        if ssl.is_evaluating:
-                            ui.spinner(size="xs", color="white" if is_s_act else "primary")
-                        elif ssl.result_stale:
-                            ui.icon("schedule", size="xs").tooltip("Suite evaluation stale / pending")
-                        ui.button(
-                            icon="close",
-                            on_click=lambda s=ssid: ctx.on_confirm_close_suite_slot(s),
-                        ).props("flat dense round size=xs").classes("text-white/80" if is_s_act else "text-indigo-700").props.update({"aria-label": f"Close suite {ssl.suite.name}"})
+                with ui.row().classes("items-center gap-1 flex-nowrap"):
+                    ui.label("Suites:").classes("text-[11px] font-semibold text-indigo-700 shrink-0")
+                    for ssid, ssl in session.suite_slots.items():
+                        is_s_act = ctx.ui_mode == "suite" and not ctx.reviewing_suite_artifact and ssid == session.active_suite_slot_id
+                        s_lbl = f"{ssl.suite.name}{' •' if ssl.is_dirty else ''}"
+                        s_cls = "bg-indigo-600 text-white" if is_s_act else "bg-indigo-50 text-indigo-900 hover:bg-indigo-100"
+                        dest_tip = ssl.workspace_rel_path or ssl.source_filename or "Unsaved suite draft"
+                        with ui.row().classes(f"items-center rounded px-1.5 py-0 gap-0.5 max-w-[260px] flex-nowrap {s_cls}").tooltip(f"{ssl.suite.name} ({dest_tip})"):
+                            ui.button(
+                                s_lbl,
+                                on_click=lambda s=ssid: ctx.on_activate_suite_slot(s),
+                            ).props("flat dense size=sm no-caps").classes(
+                                ("text-white font-semibold truncate max-w-[210px]" if is_s_act else "text-indigo-900 truncate max-w-[210px]")
+                            )
+                            if ssl.is_evaluating:
+                                ui.spinner(size="xs", color="white" if is_s_act else "primary")
+                            elif ssl.result_stale:
+                                ui.icon("schedule", size="xs").tooltip("Suite evaluation stale / pending")
+                            ui.button(
+                                icon="close",
+                                on_click=lambda s=ssid: ctx.on_confirm_close_suite_slot(s),
+                            ).props("flat dense round size=xs").classes("text-white/80 shrink-0" if is_s_act else "text-indigo-700 shrink-0").props.update({"aria-label": f"Close suite {ssl.suite.name}"})
 
             if standalone_slots:
-                ui.label("Standalone Designs:").classes("text-[11px] font-semibold text-slate-500 ml-1 mr-1")
-                for sid, sl in standalone_slots:
-                    is_act = ctx.ui_mode == "standalone" and sid == session.active_slot_id
-                    lbl = session.slot_display_label(sl)
-                    btn_cls = "bg-blue-600 text-white" if is_act else "bg-slate-100 text-slate-800 hover:bg-slate-200"
-                    with ui.row().classes(f"items-center rounded px-2 py-0.5 gap-1 {btn_cls}"):
-                        ui.button(
-                            lbl,
-                            on_click=lambda s=sid: ctx.on_activate_slot(s, True),
-                        ).props("flat dense size=sm no-caps").classes(
-                            "text-white font-semibold" if is_act else "text-slate-800"
-                        )
-                        if sl.is_evaluating:
-                            ui.spinner(size="xs", color="white" if is_act else "primary")
-                        elif sl.result_stale:
-                            ui.icon("schedule", size="xs").tooltip("Evaluation pending")
-                        ui.button(
-                            icon="close",
-                            on_click=lambda s=sid: ctx.on_confirm_close_slot(s),
-                        ).props("flat dense round size=xs").classes("text-white/80" if is_act else "text-slate-500")
+                with ui.row().classes("items-center gap-1 flex-nowrap"):
+                    ui.label("Designs:").classes("text-[11px] font-semibold text-slate-500 ml-1 shrink-0")
+                    for sid, sl in standalone_slots:
+                        is_act = ctx.ui_mode == "standalone" and sid == session.active_slot_id
+                        lbl = session.slot_display_label(sl)
+                        btn_cls = "bg-blue-600 text-white" if is_act else "bg-slate-100 text-slate-800 hover:bg-slate-200"
+                        with ui.row().classes(f"items-center rounded px-1.5 py-0 gap-0.5 max-w-[260px] flex-nowrap {btn_cls}").tooltip(lbl):
+                            ui.button(
+                                lbl,
+                                on_click=lambda s=sid: ctx.on_activate_slot(s, True),
+                            ).props("flat dense size=sm no-caps").classes(
+                                ("text-white font-semibold truncate max-w-[210px]" if is_act else "text-slate-800 truncate max-w-[210px]")
+                            )
+                            if sl.is_evaluating:
+                                ui.spinner(size="xs", color="white" if is_act else "primary")
+                            elif sl.result_stale:
+                                ui.icon("schedule", size="xs").tooltip("Evaluation pending")
+                            ui.button(
+                                icon="close",
+                                on_click=lambda s=sid: ctx.on_confirm_close_slot(s),
+                            ).props("flat dense round size=xs").classes("text-white/80 shrink-0" if is_act else "text-slate-500 shrink-0")
 
     ctx.refresh_hooks.extend([pinned_suite_context.refresh, open_docs_bar.refresh])
     open_docs_bar()
@@ -364,7 +370,7 @@ def build_suite_context_selectors(ctx: WorkbenchUIContext) -> Callable[[], None]
                             ctx.on_switch_suite_tab(ctx.suite_tab),
                         )
                     ),
-                ).props("outlined dense").classes("min-w-[220px] max-w-[360px]")
+                ).props("outlined dense").classes("min-w-[175px] max-w-[260px]")
             if svc_opts:
                 ui.select(
                     options=svc_opts,
@@ -379,7 +385,7 @@ def build_suite_context_selectors(ctx: WorkbenchUIContext) -> Callable[[], None]
                             ctx.on_switch_suite_tab(ctx.suite_tab),
                         )
                     ),
-                ).props("outlined dense").classes("min-w-[260px] max-w-[440px]")
+                ).props("outlined dense").classes("min-w-[210px] max-w-[320px]")
             if s_slot.is_evaluating:
                 ui.spinner(size="xs", color="primary")
             if s_slot.last_record is not None:
@@ -449,77 +455,56 @@ def build_receiver_context_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable
             s0 = next((x for x in svcs_info if x.get("service_id") == cur_sid), svcs_info[0] if svcs_info else {})
             member_name = dctx.get("definition_label") or s_slot.drilled_definition_id or sl.doc.name
 
-            # Single compact contextual drill-down breadcrumb & scenario bar (reclaims ~280px vs stacked shell)
-            with ui.row().classes(
-                "w-full items-center justify-between gap-2 px-2.5 py-1.5 bg-indigo-50/80 border border-indigo-200 rounded flex-wrap"
+            # Compact 2-row contextual drill-down header (reclaims vertical space for RF Level Ladder)
+            with ui.column().classes(
+                "w-full gap-1 px-2.5 py-1 bg-indigo-50/80 border border-indigo-200 rounded"
             ):
-                with ui.row().classes("items-center gap-1.5 flex-wrap min-w-0"):
-                    ui.button(
-                        f"Back to {suite.name}",
-                        icon="arrow_back",
-                        on_click=ctx.on_exit_member_drill,
-                    ).props("flat dense size=sm color=indigo-9 no-caps").classes("font-semibold")
-                    ui.label("›").classes("text-indigo-400 text-xs")
-                    ui.label(f"Suite Member: {suite.name} › {member_name}").classes(
-                        "text-xs font-bold text-indigo-950"
-                    ).tooltip(
-                        f"Instances: {', '.join(affected) or 'none'} · Required: {req_p} · Native: {nat_p}"
-                    )
-                    if len(suite.designs) > 1:
-                        def_opts = {d.definition_id: d.label for d in suite.designs}
-                        cur_did = s_slot.drilled_definition_id if s_slot.drilled_definition_id in def_opts else next(iter(def_opts))
-                        ui.select(
-                            options=def_opts,
-                            value=cur_did,
-                            on_change=lambda e: (
-                                None
-                                if ctx.syncing_controls or str(e.value) == s_slot.drilled_definition_id
-                                else ctx.on_drill_into_suite_member(s_slot.slot_id, str(e.value))
-                            ),
-                        ).props("outlined dense").classes("min-w-[160px] max-w-[230px] bg-white")
-                    if p_ok and has_alloc:
-                        ui.badge("DIRECT PLANE MATCH", color="positive").props("dense").tooltip(
-                            f"Required: {req_p} · Native: {nat_p}"
-                        )
-                    elif p_ok:
-                        ui.badge("DIRECT PLANE MATCH · NOT ALLOCATED", color="teal-7").props("dense").tooltip(
-                            f"Plane matches ({req_p}), but this receiver is not yet assigned a route interval on the active service."
-                        )
-                    else:
-                        ui.badge("UNMAPPED PLANE", color="negative").props("dense").tooltip(
-                            f"Required: {req_p} · Native: {nat_p}"
-                        )
-                    if sl.use_suite_context and suite_ctx_summary is not None:
-                        sn_lbl = f"{suite_ctx_summary['source_mode'].replace('_', ' ')} / {suite_ctx_summary['noise_mode'].replace('_', ' ')}"
-                        blk_val = suite_ctx_summary.get("blocker_dbm")
-                        blk_tag = f" · Blk {blk_val:g} dBm" if blk_val is not None else ""
-                        ui.label(
-                            f"{suite_ctx_summary['f_min_mhz']:g}–{suite_ctx_summary['f_max_mhz']:g} MHz · "
-                            f"RBW {suite_ctx_summary['rbw_khz']:g} kHz · RTBW {suite_ctx_summary['rtbw_mhz']:g} MHz · "
-                            f"SNR {suite_ctx_summary['snr_db']:g} dB{blk_tag} · {summary_corners} °C · {sn_lbl}"
-                        ).classes("text-[11px] text-indigo-900 bg-white/80 border border-indigo-200 rounded px-2 py-0.5")
-
-                with ui.row().classes("items-center gap-2 flex-wrap"):
-                    if sl.result_stale:
-                        ui.label("Updating receiver results" if sl.is_evaluating else "Receiver results are stale").classes(
-                            "text-xs font-medium text-amber-800"
-                        )
-                    ui.label(f"Ref: {f_cur_mhz:.2f} MHz").classes("text-xs font-semibold text-slate-700")
-                    if n_f > 1:
-                        ui.slider(
-                            min=0,
-                            max=n_f - 1,
-                            step=1,
-                            value=cur_idx,
-                            on_change=lambda e: (
-                                None
-                                if ctx.syncing_controls
-                                else (
-                                    session.reslice_display_view(sl.slot_id, freq_idx=int(e.value)),
-                                    ctx.on_refresh_display(),
-                                )
-                            ),
-                        ).props("dense").classes("w-24")
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    with ui.row().classes("items-center gap-1.5 flex-wrap min-w-0"):
+                        ui.button(
+                            f"Back to {suite.name}",
+                            icon="arrow_back",
+                            on_click=ctx.on_exit_member_drill,
+                        ).props("flat dense size=sm color=indigo-9 no-caps").classes("font-semibold max-w-[280px] truncate")
+                        ui.label("›").classes("text-indigo-400 text-xs")
+                        if len(suite.designs) > 1:
+                            def_opts = {d.definition_id: d.label for d in suite.designs}
+                            cur_did = s_slot.drilled_definition_id if s_slot.drilled_definition_id in def_opts else next(iter(def_opts))
+                            ui.select(
+                                options=def_opts,
+                                value=cur_did,
+                                on_change=lambda e: (
+                                    None
+                                    if ctx.syncing_controls or str(e.value) == s_slot.drilled_definition_id
+                                    else ctx.on_drill_into_suite_member(s_slot.slot_id, str(e.value))
+                                ),
+                            ).props("outlined dense").classes("min-w-[220px] max-w-[320px] bg-white").tooltip(
+                                f"Suite Member: {suite.name} › {member_name} · Instances: {', '.join(affected) or 'none'}"
+                            )
+                        else:
+                            ui.label(member_name).classes("text-xs font-bold text-indigo-950").tooltip(
+                                f"Suite Member: {suite.name} › {member_name} · Instances: {', '.join(affected) or 'none'}"
+                            )
+                        if p_ok and has_alloc:
+                            ui.badge("DIRECT PLANE MATCH", color="positive").props("dense").tooltip(
+                                f"Required: {req_p} · Native: {nat_p}"
+                            )
+                        elif p_ok:
+                            ui.badge("DIRECT PLANE MATCH · NOT ALLOCATED", color="teal-7").props("dense").tooltip(
+                                f"Plane matches ({req_p}), but this receiver is not yet assigned a route interval on the active service."
+                            )
+                        else:
+                            ui.button(
+                                "UNMAPPED PLANE",
+                                icon="cable",
+                                on_click=lambda: (
+                                    ctx.on_exit_member_drill(),
+                                    ctx.on_select_suite_system_subtab("planes"),
+                                    ctx.on_focus_suite_object("system", {"anchor": "suite-plane-mapping"}),
+                                ),
+                            ).props("unelevated dense size=xs no-caps color=negative").tooltip(
+                                f"Required: {req_p} · Native: {nat_p}. Click to map plane in System → Planes & Interfaces."
+                            )
 
                     def _on_ctx_mode(val: str) -> None:
                         if ctx.syncing_controls:
@@ -532,7 +517,42 @@ def build_receiver_context_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable
                         {"suite": "Suite Context", "standalone": "Standalone Defaults"},
                         value="suite" if sl.use_suite_context else "standalone",
                         on_change=lambda e: _on_ctx_mode(str(e.value)),
-                    ).props("dense no-caps toggle-color=indigo color=white text-color=indigo-9").classes("border border-indigo-300 rounded")
+                    ).props("dense size=sm no-caps toggle-color=indigo color=white text-color=indigo-9").classes("border border-indigo-300 rounded")
+
+                with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                    if sl.use_suite_context and suite_ctx_summary is not None:
+                        sn_lbl = f"{suite_ctx_summary['source_mode'].replace('_', ' ')} / {suite_ctx_summary['noise_mode'].replace('_', ' ')}"
+                        blk_val = suite_ctx_summary.get("blocker_dbm")
+                        blk_tag = f" · Blk {blk_val:g} dBm" if blk_val is not None else ""
+                        ui.label(
+                            f"{suite_ctx_summary['f_min_mhz']:g}–{suite_ctx_summary['f_max_mhz']:g} MHz · "
+                            f"RBW {suite_ctx_summary['rbw_khz']:g} kHz · RTBW {suite_ctx_summary['rtbw_mhz']:g} MHz · "
+                            f"SNR {suite_ctx_summary['snr_db']:g} dB{blk_tag} · {summary_corners} °C · {sn_lbl}"
+                        ).classes("text-[11px] text-indigo-900 bg-white/80 border border-indigo-200 rounded px-2 py-0.5")
+                    else:
+                        ui.label(f"Standalone defaults · {summary_corners} °C").classes("text-[11px] text-slate-600")
+
+                    with ui.row().classes("items-center gap-2"):
+                        if sl.result_stale:
+                            ui.label("Updating receiver results" if sl.is_evaluating else "Receiver results are stale").classes(
+                                "text-xs font-medium text-amber-800"
+                            )
+                        ui.label(f"Ref: {f_cur_mhz:.2f} MHz").classes("text-xs font-semibold text-slate-700")
+                        if n_f > 1:
+                            ui.slider(
+                                min=0,
+                                max=n_f - 1,
+                                step=1,
+                                value=cur_idx,
+                                on_change=lambda e: (
+                                    None
+                                    if ctx.syncing_controls
+                                    else (
+                                        session.reslice_display_view(sl.slot_id, freq_idx=int(e.value)),
+                                        ctx.on_refresh_display(),
+                                    )
+                                ),
+                            ).props("dense").classes("w-28")
 
             target = dctx.get("target_freq_hz")
             if target is not None:

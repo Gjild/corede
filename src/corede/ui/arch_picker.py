@@ -75,6 +75,7 @@ def render_architecture_suggestion_cards(
     *,
     allow_manual: bool = False,
     compact: bool = False,
+    on_add: Callable[[str], None] | None = None,
 ) -> None:
     """Render clickable architecture cards with live Nyquist-cleanliness badges."""
     pad = "p-2 mb-1.5" if compact else "p-3 mb-2"
@@ -88,14 +89,21 @@ def render_architecture_suggestion_cards(
             with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                 title = f"{sug.title} ({len(sug.chain.stages)} stages)" if compact else sug.title
                 ui.label(title).classes("text-xs font-bold text-slate-900" if compact else "text-sm font-bold text-slate-900")
-                if sug.nyquist_collisions_hz:
-                    ui.badge(
-                        f"Nyquist collision(s): {len(sug.nyquist_collisions_hz)}",
-                        color="amber-3",
-                        text_color="dark",
-                    ).props("dense")
-                else:
-                    ui.badge("Nyquist clean across band", color="positive").props("dense")
+                with ui.row().classes("items-center gap-1.5"):
+                    if sug.nyquist_collisions_hz:
+                        ui.badge(
+                            f"Nyquist collision(s): {len(sug.nyquist_collisions_hz)}",
+                            color="amber-3",
+                            text_color="dark",
+                        ).props("dense")
+                    else:
+                        ui.badge("Nyquist clean across band", color="positive").props("dense")
+                    if on_add is not None:
+                        ui.button(
+                            "Add Starter",
+                            icon="add",
+                            on_click=lambda k=key: on_add(k),
+                        ).props("unelevated color=primary dense size=xs no-caps").on("click.stop", lambda: None)
             ui.label(f"Path: {sug.conversion_path or sug.architecture_kind}").classes("text-xs text-slate-700")
             if sug.adc_assumption_summary:
                 ui.label(f"ADC: {sug.adc_assumption_summary}").classes("text-[11px] text-slate-600")
@@ -103,7 +111,12 @@ def render_architecture_suggestion_cards(
                 ui.label(f"Clock: {sug.clock_assumption_summary}").classes("text-[11px] text-slate-600")
             notes = sug.applicability_notes[:2] if compact else sug.applicability_notes
             for note in notes:
-                is_warn_note = bool(sug.nyquist_collisions_hz) or ("warning" in note.lower()) or ("collision" in note.lower())
+                note_l = note.lower()
+                is_warn_note = (
+                    bool(sug.nyquist_collisions_hz)
+                    or ("warning" in note_l)
+                    or ("collision" in note_l and "no nyquist boundary collision" not in note_l)
+                )
                 ui.label(note).classes(
                     "text-[11px] font-medium "
                     + ("text-amber-900" if is_warn_note else "text-emerald-700")

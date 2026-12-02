@@ -1012,6 +1012,7 @@ def suggest_architectures(
     adc: ADC | None = None,
     max_blocker_dbm: float = -30.0,
     include_dual_sub6: bool = False,
+    n_channels: int = 2,
 ) -> list[SuggestedArchitecture]:
     """Synthesize 2-3 clean, editable starter ReceiverArchitectures from RequirementSpec.
 
@@ -1022,6 +1023,8 @@ def suggest_architectures(
     - For f_max > 6 GHz: Single-Superheterodyne + Dual-Superheterodyne (up-converting 1st IF).
     """
     del max_blocker_dbm
+    n_ch = max(1, int(n_channels))
+    ch_prefix = f"Shared {n_ch}-channel" if n_ch > 1 else "Single-channel"
     ant = antenna or Antenna(
         id="ant1",
         name="Wideband RX Antenna",
@@ -1088,7 +1091,7 @@ def suggest_architectures(
                 suboctave_breaks_hz=breaks,
                 conversion_path="Direct-RF (M=0 mixers; RF -> ADC)",
                 adc_assumption_summary=_format_adc_assumption_summary(adc_drf),
-                clock_assumption_summary="Shared 2-channel ADC sample clock assumed (static/thermal skew editable).",
+                clock_assumption_summary=f"{ch_prefix} ADC sample clock assumed (static/thermal skew editable).",
                 nyquist_collisions_hz=drf_nyq,
                 applicability_notes=drf_notes,
                 applicable_checks=[
@@ -1268,7 +1271,7 @@ def suggest_architectures(
                 f"IF {if_lo_sh / 1e6:.1f}–{if_hi_sh / 1e6:.1f} MHz -> ADC)"
             ),
             adc_assumption_summary=_format_adc_assumption_summary(adc_sh),
-            clock_assumption_summary="Shared 2-channel LO1 & ADC clock assumed (skew/delay editable).",
+            clock_assumption_summary=f"{ch_prefix} LO1 & ADC clock assumed (skew/delay editable).",
             nyquist_collisions_hz=sh_nyq,
             applicability_notes=sh_notes,
             applicable_checks=[
@@ -1390,7 +1393,7 @@ def suggest_architectures(
                     f"LO2={lo2_dual / 1e9:.2f} GHz -> IF2 -> ADC)"
                 ),
                 adc_assumption_summary=_format_adc_assumption_summary(adc_dual),
-                clock_assumption_summary="Shared 2-channel LO1/LO2 & ADC clock assumed.",
+                clock_assumption_summary=f"{ch_prefix} LO1/LO2 & ADC clock assumed.",
                 nyquist_collisions_hz=dual_nyq,
                 applicability_notes=dual_notes,
                 applicable_checks=[

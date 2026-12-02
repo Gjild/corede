@@ -316,7 +316,7 @@ def generate_suite_report(
             s_trs_full.append(
                 f"<tr><td><code>{html.escape(s.requirement_id)}</code></td>"
                 f"<td>{html.escape(service.label if service else s.service_id)}</td>"
-                f"<td>{s.seam_freq_hz / 1e6:.6f} MHz</td>"
+                f"<td>{frequency_mhz(s.seam_freq_hz)} MHz</td>"
                 f"<td>{html.escape(plane)}<br>{corner}</td>"
                 + "".join(side_cells) +
                 f"<td>{_badge(s.status)}</td>"

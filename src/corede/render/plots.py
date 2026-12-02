@@ -982,10 +982,16 @@ def plot_sweep_1d(
             for m_arr in sweep_result.constraint_margins_db.values():
                 arr = np.asarray(m_arr, dtype=float)
                 band_ok &= np.isfinite(arr) & (arr >= 0.0)
+            if sweep_result.adc_headroom_db is not None:
+                hr_arr = np.asarray(sweep_result.adc_headroom_db, dtype=float)
+                band_ok &= np.isfinite(hr_arr) & (hr_arr >= 0.0)
             feas = band_ok
             feas_scope = "Band-Feasible"
         else:
             feas = feas_spot
+            if sweep_result.adc_headroom_db is not None:
+                hr_arr = np.asarray(sweep_result.adc_headroom_db, dtype=float)
+                feas = feas & np.isfinite(hr_arr) & (hr_arr >= 0.0)
             feas_scope = "Feasible"
         n_feas = int(np.sum(feas))
         dx_half = 0.25 * float(np.min(np.diff(np.sort(x)))) if x.size > 1 else 0.5
@@ -1121,7 +1127,7 @@ def plot_bottleneck_breakdown(table: StageTableData) -> go.Figure:
     rows = [
         r
         for r in table.rows
-        if r.row_kind not in ("total", "removed_stage") and r.diff_status != "REMOVED"
+        if r.row_kind not in ("total", "removed_stage", "adc") and r.diff_status != "REMOVED"
     ]
     labels = [r.label for r in rows]
     nf_vals = [r.nf_contrib_pct for r in rows]
@@ -1476,14 +1482,15 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
                 text=f"Note: unevaluated emitter(s): {'; '.join(lpi_result.unevaluated_emitters)}",
                 xref="paper",
                 yref="paper",
-                x=0.01,
+                x=0.0,
                 y=-0.68,
                 showarrow=False,
                 xanchor="left",
                 yanchor="top",
                 font=dict(size=10, color="#b45309"),
-                bgcolor="rgba(255,251,235,0.92)",
-                borderpad=2,
+                bgcolor="rgba(255,251,235,0.94)",
+                bordercolor="#f59e0b",
+                borderpad=3,
             )
         worst_lbl = f"Worst={lpi_result.worst_case_emission_dbm:+.1f} dBm"
     elif lpi_result.audit_status == "unevaluated_missing_inputs":
@@ -1524,14 +1531,14 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
         title=f"Multi-State LPI Reverse-Isolation Audit ({worst_lbl})",
         x_title="Gain State & Internal Emitter" if lpi_result.emissions else None,
         y_title="Antenna-Port Emission (dBm)" if lpi_result.emissions else None,
-        height=540,
+        height=580,
     )
     if lpi_result.emissions:
         fig.update_layout(
             title=dict(y=0.96),
-            margin=dict(l=72, r=42, t=96, b=240 if lpi_result.unevaluated_emitters else 145),
+            margin=dict(l=72, r=42, t=92, b=225),
             xaxis=dict(
-                tickangle=-40,
+                tickangle=-35,
                 automargin=True,
                 title=dict(text="Gain State & Internal Emitter", standoff=14),
             ),
@@ -1788,6 +1795,7 @@ def plot_aoa_tdoa_breakdown(
     snr_sweep: AOASNRSweepResult | None = None,
     tdoa_budget: TDOABudgetResult | None = None,
     freq_unit: str = "MHz",
+    title_label: str | None = None,
 ) -> go.Figure:
     """Plot 3-domain AOA bearing error + SNR CRLB (and optional AOA vs Signal Power & TDOA curve).
 
@@ -1809,7 +1817,7 @@ def plot_aoa_tdoa_breakdown(
     fig = make_subplots(
         rows=n_rows,
         cols=1,
-        vertical_spacing=0.14 if n_rows == 2 else 0.12,
+        vertical_spacing=0.15 if n_rows == 2 else 0.16,
         subplot_titles=tuple(titles),
     )
 
@@ -1927,13 +1935,30 @@ def plot_aoa_tdoa_breakdown(
                 col=1,
             )
         fig.update_xaxes(title_text=f"RF Frequency ({freq_unit})", row=next_row, col=1)
-        fig.update_yaxes(title_text="Range-Diff Error (m)", row=next_row, col=1)
+        tdoa_vals = np.asarray(tdoa_budget.range_diff_error_m, dtype=float)
+        finite_tdoa = tdoa_vals[np.isfinite(tdoa_vals)]
+        if finite_tdoa.size > 0:
+            y_med = float(np.median(finite_tdoa))
+            y_span = float(np.max(finite_tdoa) - np.min(finite_tdoa))
+            if y_span < 0.01 * max(abs(y_med), 1.0):
+                pad = max(0.05 * abs(y_med), 0.5)
+                fig.update_yaxes(
+                    title_text="Range-Diff Error (m)",
+                    range=[max(0.0, y_med - pad), y_med + pad],
+                    row=next_row,
+                    col=1,
+                )
+            else:
+                fig.update_yaxes(title_text="Range-Diff Error (m)", row=next_row, col=1)
+        else:
+            fig.update_yaxes(title_text="Range-Diff Error (m)", row=next_row, col=1)
 
+    lbl_hdr = title_label or coherence_res.array_id
     return _apply_standard_layout(
         fig,
-        title=f"Multi-Channel DF Coherence & AOA/TDOA Breakdown — {coherence_res.array_id}",
-        height=440 if n_rows == 1 else (580 if n_rows == 2 else 740),
-        margin_t=62,
+        title=f"Multi-Channel DF Coherence & AOA/TDOA Breakdown — {lbl_hdr}",
+        height=460 if n_rows == 1 else (620 if n_rows == 2 else 780),
+        margin_t=82,
         legend_bottom=True,
     )
 
@@ -2002,6 +2027,9 @@ def plot_tornado_risk(
             line_dash="solid",
             line_color="#0f172a",
             annotation_text=f"Nominal = {nom:.2f} {tornado.unit}",
+            annotation_position="top right",
+            annotation_yshift=10,
+            annotation_font=dict(size=10, color="#0f172a"),
         )
 
     fig = _apply_standard_layout(
@@ -2009,7 +2037,8 @@ def plot_tornado_risk(
         title=title or f"OAT Tornado Sensitivity ({tornado.target_metric}) — {tornado.chain_name}",
         x_title=f"{tornado.target_metric} ({tornado.unit})",
         y_title="Stage Parameter",
-        height=max(380, 140 + 34 * len(items)),
+        height=max(390, 150 + 34 * len(items)),
+        margin_t=74,
         hovermode="closest",
     )
     fig.update_yaxes(categoryorder="array", categoryarray=ordered_categories)
@@ -2072,8 +2101,22 @@ def plot_monte_carlo_distributions(
             annotation_text="5%-95%",
         )
     if math.isfinite(dist.minus_3sigma) and math.isfinite(dist.plus_3sigma):
-        fig.add_vline(x=dist.minus_3sigma, line_dash="dot", line_color="#64748b")
-        fig.add_vline(x=dist.plus_3sigma, line_dash="dot", line_color="#64748b")
+        fig.add_vline(
+            x=dist.minus_3sigma,
+            line_dash="dot",
+            line_color="#64748b",
+            annotation_text="-3σ",
+            annotation_position="top",
+            annotation_font=dict(size=10, color="#64748b"),
+        )
+        fig.add_vline(
+            x=dist.plus_3sigma,
+            line_dash="dot",
+            line_color="#64748b",
+            annotation_text="+3σ",
+            annotation_position="top",
+            annotation_font=dict(size=10, color="#64748b"),
+        )
     if dist.spec_limit is not None:
         y_str = f" (Yield={dist.yield_pct:.1f}%)" if dist.yield_pct is not None else ""
         fig.add_vline(

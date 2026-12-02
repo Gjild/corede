@@ -90,7 +90,7 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             local_state["probe_rf_mhz"] = (rf_min_mhz + rf_max_mhz) / 2
 
         window = svc.window_spec if svc is not None else None
-        local_rtbw = float(sl.doc.scenario.rtbw_hz)
+        local_rtbw = float(eff_scen.rtbw_hz)
         plan_rtbw = svc.rtbw_hz if svc is not None and svc.rtbw_hz is not None else local_rtbw
         if svc is not None:
             window_label = (
@@ -108,7 +108,7 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             ).tooltip(svc.service_id).classes("text-xs text-slate-600 mb-2")
         summary = compute_frequency_plan_summary(
             chain,
-            [target_hz] if target_hz is not None else rf_freqs,
+            rf_freqs,
             rtbw_hz=plan_rtbw,
             occupied_window_hz=window.required_window_hz if window is not None else None,
         )
@@ -163,8 +163,50 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
             probe_readout()
 
-        # 2. Frequency Plan Issues & Click-Through
-        issues = summary.get("issues") or []
+        # 2. Frequency Plan Issues & Click-Through (merge active mixer/image warnings from cascade & spurs)
+        issues = list(summary.get("issues") or [])
+        seen_fp_keys = {(str(iss.get("code") or ""), str(iss.get("stage_id") or "")) for iss in issues}
+        _FP_CASCADE_CODES = frozenset(
+            {
+                "IMAGE_OVERLAPS_RF",
+                "REACTIVE_MIXER_IMAGE_TERMINATION",
+                "REACTIVE_MIXER_TERMINATION",
+                "MIXER_NF_SPEC_INCONSISTENT",
+                "ADC_BW_EXCEEDED",
+                "NYQUIST_DEAD_ZONE_COLLISION",
+            }
+        )
+        if sl.last_cascade is not None and not sl.result_stale:
+            for cw in sl.last_cascade.warnings:
+                if cw.code in _FP_CASCADE_CODES:
+                    dk = (cw.code, str(cw.stage_id or ""))
+                    if dk not in seen_fp_keys:
+                        seen_fp_keys.add(dk)
+                        issues.append(
+                            {
+                                "code": cw.code,
+                                "severity": "error" if cw.severity.value == "critical" else "warning",
+                                "stage_id": cw.stage_id or (chain.stages[0].id if chain.stages else ""),
+                                "message": cw.message,
+                                "audit_link": cw.code in ("IMAGE_OVERLAPS_RF", "REACTIVE_MIXER_IMAGE_TERMINATION"),
+                            }
+                        )
+        if session.is_domain_fresh(sl.slot_id, "spurs") and sl.domain_caches.spurs is not None:
+            sp_res = sl.domain_caches.spurs
+            worst_im = getattr(sp_res, "worst_image_rejection_db", None)
+            if worst_im is not None and float(worst_im) < 40.0:
+                dk = ("LOW_IMAGE_REJECTION", "")
+                if dk not in seen_fp_keys:
+                    seen_fp_keys.add(dk)
+                    issues.append(
+                        {
+                            "code": "LOW_IMAGE_REJECTION",
+                            "severity": "error",
+                            "stage_id": next((s.id for s in chain.stages if isinstance(s, Mixer) and not s.bypassed), ""),
+                            "message": f"Worst modeled image rejection is {float(worst_im):.1f} dB (< 40 dB).",
+                            "audit_link": True,
+                        }
+                    )
         with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
             ui.label(f"Frequency Plan & Nyquist Checks ({len(issues)} issue(s))").classes("text-sm font-bold text-slate-800 mb-1")
             if not issues:
@@ -172,16 +214,23 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             else:
                 for iss in issues:
                     col = "red" if iss["severity"] == "error" else "amber"
-                    with ui.row().classes(f"w-full items-center justify-between border border-{col}-200 bg-{col}-50 rounded p-1.5 mb-1"):
-                        ui.label(f"[{iss['code']}] {iss['message']}").classes(f"text-xs text-{col}-900")
-                        target_sid = "__adc__" if (chain.adc is not None and iss["stage_id"] == chain.adc.id) else iss["stage_id"]
-                        ui.button(
-                            f"Inspect {iss['stage_id']}",
-                            on_click=lambda s_id=target_sid: (
-                                ctx.on_switch_workspace("design"),
-                                ctx.on_select_stage(s_id, True),
-                            ),
-                        ).props("flat dense size=sm no-caps color=primary")
+                    with ui.row().classes(f"w-full items-center justify-between gap-2 border border-{col}-200 bg-{col}-50 rounded p-1.5 mb-1 flex-wrap"):
+                        ui.label(f"[{iss['code']}] {iss['message']}").classes(f"text-xs text-{col}-900 flex-1 min-w-0")
+                        with ui.row().classes("items-center gap-1"):
+                            if iss.get("audit_link") or iss["code"] == "IMAGE_OVERLAPS_RF":
+                                ui.button(
+                                    "Open Spurs & Image Audit",
+                                    on_click=lambda: ctx.on_switch_workspace("audits"),
+                                ).props("flat dense size=sm no-caps color=deep-purple")
+                            if iss.get("stage_id"):
+                                target_sid = "__adc__" if (chain.adc is not None and iss["stage_id"] == chain.adc.id) else iss["stage_id"]
+                                ui.button(
+                                    f"Inspect {iss['stage_id']}",
+                                    on_click=lambda s_id=target_sid: (
+                                        ctx.on_switch_workspace("design"),
+                                        ctx.on_select_stage(s_id, True),
+                                    ),
+                                ).props("flat dense size=sm no-caps color=primary")
 
         # 2b. Visual RF / LO / IF / Image & ADC Nyquist Map
         mixers_list = summary.get("mixers") or []
@@ -219,17 +268,28 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     k_nyq = 1
                     while k_nyq * nyq_mhz <= max_f_plot * 1.05 and k_nyq <= 8:
                         f_k = k_nyq * nyq_mhz
+                        f_k_lbl = f"{f_k / 1e3:.3g} GHz" if f_k >= 1000.0 else f"{f_k:g} MHz"
                         fp_fig.add_vline(
                             x=f_k,
                             line_dash="dot",
                             line_color="#dc2626",
                             opacity=0.65,
-                            annotation_text=f"k={k_nyq} ({f_k:g} MHz)" if k_nyq <= 4 else f"k={k_nyq}",
+                            annotation_text=f"k={k_nyq} ({f_k_lbl})",
                             annotation_position="top",
-                            annotation_yshift=10 if (k_nyq % 2 == 1) else 0,
+                            annotation_yshift=12 if (k_nyq % 2 == 1) else 0,
                             annotation_font={"size": 9, "color": "#b91c1c"},
                         )
                         k_nyq += 1
+                if target_hz is not None:
+                    fp_fig.add_vline(
+                        x=float(target_hz) / 1e6,
+                        line_dash="dash",
+                        line_color="#1d4ed8",
+                        opacity=0.8,
+                        annotation_text=f"Pinned RF: {float(target_hz) / 1e6:g} MHz",
+                        annotation_position="bottom right",
+                        annotation_font={"size": 9, "color": "#1d4ed8"},
+                    )
                 fp_fig.update_layout(
                     height=max(170, 34 * len(bars) + 65),
                     margin={"l": 120, "r": 20, "t": 28, "b": 38},
@@ -271,11 +331,21 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             is_tuned_if = m1.lo_mode == "tuned_if"
             adc_bw_mhz = (float(chain.adc.f_adc_bw_hz) / 1e6) if (chain.adc is not None and chain.adc.f_adc_bw_hz) else None
             adc_fs_mhz = (float(chain.adc.fs_hz) / 1e6) if (chain.adc is not None and chain.adc.fs_hz) else None
-            default_key = (sl.slot_id, m1.id, m1.lo_mode, adc_bw_mhz, adc_fs_mhz, round(rf_min_mhz, 2), round(rf_max_mhz, 2))
+            default_key = (
+                sl.slot_id,
+                m1.id,
+                m1.lo_mode,
+                adc_bw_mhz,
+                adc_fs_mhz,
+                round(rf_min_mhz, 2),
+                round(rf_max_mhz, 2),
+                float(eff_scen.max_blocker_dbm),
+            )
             half_span_mhz = max(0.0, 0.5 * (rf_max_mhz - rf_min_mhz))
             min_valid_fixed_if_mhz = max(20.0, round(half_span_mhz + 50.0, 1))
             if local_state["if1_defaults_for"] != default_key:
                 local_state["if1_defaults_for"] = default_key
+                local_state["p_rf_dbm"] = float(eff_scen.max_blocker_dbm)
                 if is_tuned_if:
                     nyq1_mhz = (0.5 * adc_fs_mhz) if adc_fs_mhz else 750.0
                     local_state["if1_min_mhz"] = round(max(100.0, 0.2 * nyq1_mhz), 1)

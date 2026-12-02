@@ -389,7 +389,17 @@ def index() -> None:
         else:
             ctx.ui_mode = "standalone"
             ctx.on_switch_workspace(receiver_tabs.get(slot_id, "design"))
-        drawer.value = bool(slot.selected_stage_id)
+        drawer_should_open = bool(
+            slot.selected_stage_id
+            and ctx.active_workspace == "design"
+            and ctx.ui_mode in ("standalone", "member_drill")
+        )
+        drawer.set_visibility(drawer_should_open)
+        drawer.value = drawer_should_open
+        if drawer_should_open:
+            drawer.show()
+        else:
+            drawer.hide()
         _refresh_all(rebuild_drawer=True)
 
     def _schedule_suite_eval(suite_slot_id: str) -> None:
@@ -513,8 +523,13 @@ def index() -> None:
         sl.selected_stage_id = stage_id
         if stage_id is not None:
             sl.last_selected_stage_id = stage_id
-        should_show = bool(reveal and stage_id is not None and ctx.active_workspace == "design")
-        drawer.set_visibility(ctx.active_workspace == "design" and ctx.ui_mode in ("standalone", "member_drill"))
+        should_show = bool(
+            reveal
+            and stage_id is not None
+            and ctx.active_workspace == "design"
+            and ctx.ui_mode in ("standalone", "member_drill")
+        )
+        drawer.set_visibility(should_show)
         drawer.value = should_show
         if should_show:
             drawer.show()
@@ -1110,7 +1125,7 @@ def index() -> None:
                     st_review = ui.tab("review", label="Review", icon="fact_check")
                 build_suite_context_selectors(ctx)
 
-            with ui.tab_panels(suite_tabs, value=st_evaluate).props("animated=false").classes("w-full bg-white rounded shadow-sm p-2.5"):
+            with ui.tab_panels(suite_tabs, value=st_evaluate).props("animated=false").classes("w-full bg-white rounded shadow-sm p-2.5 overflow-hidden"):
                 with ui.tab_panel(st_brief).classes("p-1"):
                     ctx.workspace_refreshers["suite_brief"] = build_suite_brief_workspace(ctx)
                 with ui.tab_panel(st_system).classes("p-1"):
@@ -1138,7 +1153,7 @@ def index() -> None:
                 tab_coherence = ui.tab("coherence", label="Coherence & Array", icon="radar").classes("px-1.5")
                 tab_signoff = ui.tab("signoff", label="Sign-Off & Export", icon="verified").classes("px-1.5")
 
-            with ui.tab_panels(ws_tabs, value=tab_design).classes("w-full bg-white rounded shadow-sm p-2.5"):
+            with ui.tab_panels(ws_tabs, value=tab_design).props("animated=false").classes("w-full bg-white rounded shadow-sm p-2.5 overflow-hidden"):
                 with ui.tab_panel(tab_design).classes("p-1"):
                     refresh_design_full, refresh_design_disp, _ = build_design_workspace(
                         ctx, drawer=drawer, drawer_content_ref=drawer_content_ref
@@ -1168,8 +1183,10 @@ def index() -> None:
             )
             receiver_workbench_panel.set_visibility(member_visible)
             design_drawer_allowed = member_visible and ctx.active_workspace == "design"
-            drawer.set_visibility(design_drawer_allowed)
-            if not design_drawer_allowed:
+            cur_sl = session.active_slot
+            drawer_open = bool(design_drawer_allowed and cur_sl is not None and cur_sl.selected_stage_id is not None and drawer.value)
+            drawer.set_visibility(drawer_open)
+            if not drawer_open:
                 drawer.value = False
                 drawer.hide()
 

@@ -171,6 +171,13 @@ def frequency_mhz(hz: float) -> str:
     return format(Decimal(repr(hz)).scaleb(-6).normalize(), "f")
 
 
+def display_frequency_mhz(hz: float, *, max_decimals: int = 3) -> str:
+    """Format MHz concisely for summary tables while keeping exact binary64 values for tooltips."""
+    val = round(float(hz) / 1e6, max_decimals)
+    txt = f"{val:.{max_decimals}f}".rstrip("0").rstrip(".")
+    return "0" if txt == "-0" else txt
+
+
 def noise_source_diagnostic_lines(item: dict[str, Any]) -> tuple[str, str]:
     rf = frequency_mhz(item["freq_hz"])
     local = frequency_mhz(item["local_freq_hz"])
@@ -228,7 +235,14 @@ def route_reason_label(reason: str | None, labels: dict[str, str]) -> str:
 
 
 def suite_path_label(record: SuiteEvaluationRecord, instance_id: str, interface_id: str) -> str:
-    return f"{record.instance_labels.get(instance_id, instance_id)} / {record.interface_labels.get(interface_id, interface_id)}"
+    inst_lbl = record.instance_labels.get(instance_id, instance_id)
+    iface_lbl = record.interface_labels.get(interface_id, interface_id)
+    if not iface_lbl or iface_lbl == inst_lbl or iface_lbl == f"{inst_lbl} Input":
+        return inst_lbl
+    if iface_lbl.startswith(f"{inst_lbl} "):
+        suffix = iface_lbl[len(inst_lbl):].strip()
+        return f"{inst_lbl} ({suffix})"
+    return f"{inst_lbl} / {iface_lbl}"
 
 
 def suite_seam_label(record: SuiteEvaluationRecord, seam: dict[str, Any]) -> str:

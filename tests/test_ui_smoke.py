@@ -119,7 +119,14 @@ def test_nicegui_root_tabs_stage_drawer_and_wizard(
                         await user.should_see("Parameter Evidence & Active Solver Source")
                         await user.should_see(evidence)
 
-                    user.find(kind=ui.button, content="New Design").click()
+                    user.find(kind=ui.button, content="File & Presets").click()
+                    new_des_item = next(
+                        m for m in user.find(kind=ui.menu_item).elements
+                        if any(getattr(ch, "text", None) == "New Standalone Design" for ch in m.descendants())
+                    )
+                    new_des_cb = next(e for e in new_des_item._event_listeners.values() if e.type == "click")
+                    with new_des_item:
+                        new_des_cb.handler(None)
                     await user.should_see("New Design — Guided Coherent Trade Setup")
                     await user.should_see("Antenna Noise Model (T_ant)")
                 finally:

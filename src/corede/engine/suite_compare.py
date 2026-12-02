@@ -92,6 +92,30 @@ class SuiteAlignedRowComparison(BaseModel):
     seams_b: list[SuiteSeamSummary] = Field(default_factory=list)
 
 
+class SuiteMemberHardwareDiff(BaseModel):
+    """Per-member receiver hardware, RF health, and ADC headroom comparison between A and B."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    definition_id: str
+    label_a: str | None = None
+    label_b: str | None = None
+    status: Literal["unchanged", "modified", "added_in_b", "removed_in_b"]
+    stages_added: list[str] = Field(default_factory=list)
+    stages_removed: list[str] = Field(default_factory=list)
+    stages_reordered: bool = False
+    order_a: list[str] = Field(default_factory=list)
+    order_b: list[str] = Field(default_factory=list)
+    stage_param_changes: list[str] = Field(default_factory=list)
+    rf_health_crit_a: int = 0
+    rf_health_crit_b: int = 0
+    rf_health_warn_a: int = 0
+    rf_health_warn_b: int = 0
+    adc_headroom_a_db: float | None = None
+    adc_headroom_b_db: float | None = None
+    adc_headroom_delta_db: float | None = None
+
+
 class SuiteComparisonRecord(BaseModel):
     """Portable common-brief comparison record for two SystemSuite candidates."""
 
@@ -114,6 +138,10 @@ class SuiteComparisonRecord(BaseModel):
     record_b: SuiteEvaluationRecord
     aligned_rows: list[SuiteAlignedRowComparison] = Field(default_factory=list)
     sampled_comparisons: list[SuiteSampledComparison] = Field(default_factory=list)
+    member_hardware_diffs: list[SuiteMemberHardwareDiff] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+    )
     decision_note: SuiteDecisionNote | None = None
 
 
@@ -243,6 +271,178 @@ def _cross_evaluate_extra_point(
         else:
             new_traces.append(tr)
     return pt, record.model_copy(update={"sample_traces": new_traces})
+
+
+def _format_diff_scalar(val: Any) -> str:
+    if isinstance(val, bool):
+        return str(val).lower()
+    if isinstance(val, (int, float)):
+        return f"{float(val):g}"
+    if val is None:
+        return "unset"
+    return str(val)
+
+
+def _compute_member_hardware_diffs(
+    cand_a: SystemSuite,
+    cand_b: SystemSuite,
+    rec_a: SuiteEvaluationRecord,
+    rec_b: SuiteEvaluationRecord,
+) -> list[SuiteMemberHardwareDiff]:
+    """Compare embedded receiver definitions, RF health counts, and ADC headroom across A and B."""
+    defs_a = {d.definition_id: d for d in cand_a.designs}
+    defs_b = {d.definition_id: d for d in cand_b.designs}
+    lin_b_map = {d.design.lineage_id: d.definition_id for d in cand_b.designs}
+
+    def _diag_counts(rec: SuiteEvaluationRecord, def_id: str) -> tuple[int, int]:
+        crit = sum(1 for d in rec.member_diagnostics if d.definition_id == def_id and d.severity == "critical")
+        warn = sum(1 for d in rec.member_diagnostics if d.definition_id == def_id and d.severity == "warning")
+        return crit, warn
+
+    def _worst_hr(rec: SuiteEvaluationRecord, def_id: str) -> float | None:
+        vals = [
+            float(m.clipping_margin_hard_db)
+            for m in rec.member_headroom
+            if m.definition_id == def_id and m.available and m.clipping_margin_hard_db is not None
+        ]
+        return min(vals) if vals else None
+
+    pairs: list[tuple[str, Any, Any]] = []
+    matched_b: set[str] = set()
+    for da in cand_a.designs:
+        did = da.definition_id
+        if did in defs_b:
+            pairs.append((did, da, defs_b[did]))
+            matched_b.add(did)
+        elif da.design.lineage_id in lin_b_map and lin_b_map[da.design.lineage_id] not in defs_a:
+            bid = lin_b_map[da.design.lineage_id]
+            pairs.append((did, da, defs_b[bid]))
+            matched_b.add(bid)
+        else:
+            pairs.append((did, da, None))
+    for db in cand_b.designs:
+        if db.definition_id not in matched_b:
+            pairs.append((db.definition_id, None, db))
+
+    _SKIP_STAGE_FIELDS = {"id", "name", "kind", "param_provenance", "data_origin", "fidelity"}
+    diffs: list[SuiteMemberHardwareDiff] = []
+    for def_id, da, db in pairs:
+        if da is None and db is not None:
+            cb, wb = _diag_counts(rec_b, db.definition_id)
+            hr_b = _worst_hr(rec_b, db.definition_id)
+            diffs.append(
+                SuiteMemberHardwareDiff(
+                    definition_id=def_id,
+                    label_b=db.label,
+                    status="added_in_b",
+                    order_b=[s.id for s in db.design.chain.stages],
+                    rf_health_crit_b=cb,
+                    rf_health_warn_b=wb,
+                    adc_headroom_b_db=hr_b,
+                )
+            )
+            continue
+        if db is None and da is not None:
+            ca_c, wa = _diag_counts(rec_a, da.definition_id)
+            hr_a = _worst_hr(rec_a, da.definition_id)
+            diffs.append(
+                SuiteMemberHardwareDiff(
+                    definition_id=def_id,
+                    label_a=da.label,
+                    status="removed_in_b",
+                    order_a=[s.id for s in da.design.chain.stages],
+                    rf_health_crit_a=ca_c,
+                    rf_health_warn_a=wa,
+                    adc_headroom_a_db=hr_a,
+                )
+            )
+            continue
+        assert da is not None and db is not None
+        ca_c, wa = _diag_counts(rec_a, da.definition_id)
+        cb_c, wb = _diag_counts(rec_b, db.definition_id)
+        hr_a = _worst_hr(rec_a, da.definition_id)
+        hr_b = _worst_hr(rec_b, db.definition_id)
+        hr_delta = (hr_b - hr_a) if (hr_a is not None and hr_b is not None) else None
+
+        ch_a = da.design.chain
+        ch_b = db.design.chain
+        order_a = [s.id for s in ch_a.stages]
+        order_b = [s.id for s in ch_b.stages]
+        map_a = {s.id: s for s in ch_a.stages}
+        map_b = {s.id: s for s in ch_b.stages}
+        added = [sid for sid in order_b if sid not in map_a]
+        removed = [sid for sid in order_a if sid not in map_b]
+        shared_a = [sid for sid in order_a if sid in map_b]
+        shared_b = [sid for sid in order_b if sid in map_a]
+        reordered = shared_a != shared_b
+
+        param_changes: list[str] = []
+        for sid in shared_b:
+            sa = map_a[sid]
+            sb = map_b[sid]
+            if sa.kind != sb.kind:
+                param_changes.append(f"{sid}: type {sa.kind} → {sb.kind}")
+                continue
+            da_dump = sa.model_dump(mode="python")
+            db_dump = sb.model_dump(mode="python")
+            for key in sorted(set(da_dump) | set(db_dump)):
+                if key in _SKIP_STAGE_FIELDS:
+                    continue
+                va = da_dump.get(key)
+                vb = db_dump.get(key)
+                if va != vb:
+                    if isinstance(va, (int, float, bool, str, type(None))) and isinstance(
+                        vb, (int, float, bool, str, type(None))
+                    ):
+                        param_changes.append(
+                            f"{sid}.{key}: {_format_diff_scalar(va)} → {_format_diff_scalar(vb)}"
+                        )
+                    else:
+                        param_changes.append(f"{sid}.{key} updated")
+
+        for ep_name, ea, eb in (("antenna", ch_a.antenna, ch_b.antenna), ("adc", ch_a.adc, ch_b.adc)):
+            if (ea is None) != (eb is None):
+                param_changes.append(f"{ep_name}: {'added' if eb is not None else 'removed'}")
+            elif ea is not None and eb is not None:
+                ea_d = ea.model_dump(mode="python")
+                eb_d = eb.model_dump(mode="python")
+                for key in sorted(set(ea_d) | set(eb_d)):
+                    if key in _SKIP_STAGE_FIELDS:
+                        continue
+                    if ea_d.get(key) != eb_d.get(key):
+                        va, vb = ea_d.get(key), eb_d.get(key)
+                        if isinstance(va, (int, float, bool, str, type(None))) and isinstance(
+                            vb, (int, float, bool, str, type(None))
+                        ):
+                            param_changes.append(
+                                f"{ep_name}.{key}: {_format_diff_scalar(va)} → {_format_diff_scalar(vb)}"
+                            )
+                        else:
+                            param_changes.append(f"{ep_name}.{key} updated")
+
+        is_modified = bool(added or removed or reordered or param_changes)
+        diffs.append(
+            SuiteMemberHardwareDiff(
+                definition_id=def_id,
+                label_a=da.label,
+                label_b=db.label,
+                status="modified" if is_modified else "unchanged",
+                stages_added=added,
+                stages_removed=removed,
+                stages_reordered=reordered,
+                order_a=order_a,
+                order_b=order_b,
+                stage_param_changes=param_changes,
+                rf_health_crit_a=ca_c,
+                rf_health_crit_b=cb_c,
+                rf_health_warn_a=wa,
+                rf_health_warn_b=wb,
+                adc_headroom_a_db=hr_a,
+                adc_headroom_b_db=hr_b,
+                adc_headroom_delta_db=hr_delta,
+            )
+        )
+    return diffs
 
 
 def compare_suites(
@@ -453,6 +653,8 @@ def compare_suites(
             )
         )
 
+    member_hardware_diffs = _compute_member_hardware_diffs(cand_a, cand_b, rec_a, rec_b)
+
     return SuiteComparisonRecord(
         brief_from=brief_from,
         frozen_brief=frozen_brief,
@@ -467,6 +669,7 @@ def compare_suites(
         record_b=rec_b,
         aligned_rows=aligned,
         sampled_comparisons=sampled_cmps,
+        member_hardware_diffs=member_hardware_diffs,
         decision_note=decision_note,
     )
 
@@ -677,6 +880,22 @@ def replay_suite_bundle(
             ap = a_pts[k]
             _reconcile_fields(ep, ap, {"value_a", "value_b", "delta_b_minus_a"},
                               f"Sampled pair {k} on '{rid}'", discrepancies, rtol=rtol, atol=atol)
+
+    if exp.member_hardware_diffs:
+        exp_hw = {d.definition_id: d for d in exp.member_hardware_diffs}
+        act_hw = {d.definition_id: d for d in recomputed.member_hardware_diffs}
+        if set(exp_hw) != set(act_hw):
+            discrepancies.append(f"member_hardware_diffs keys differ: {sorted(set(exp_hw) ^ set(act_hw))}.")
+        for did in sorted(set(exp_hw) & set(act_hw)):
+            _reconcile_fields(
+                exp_hw[did],
+                act_hw[did],
+                {"adc_headroom_a_db", "adc_headroom_b_db", "adc_headroom_delta_db"},
+                f"Member hardware diff '{did}'",
+                discrepancies,
+                rtol=rtol,
+                atol=atol,
+            )
 
     return SuiteReplayVerificationResult(
         reconciled=(len(discrepancies) == 0),

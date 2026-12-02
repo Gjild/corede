@@ -31,7 +31,7 @@ from corede.engine.sparam import stage_to_sparams
 class StageTableRow(BaseModel):
     """Structured row for Stage Power & Dual Bottleneck Tables."""
 
-    row_kind: Literal["stage", "removed_stage", "antenna_noise", "image_noise", "total"]
+    row_kind: Literal["stage", "removed_stage", "antenna_noise", "image_noise", "adc", "total"]
     stage_id: str
     label: str
     kind: str
@@ -110,7 +110,7 @@ class StageTableData(BaseModel):
                     "row_kind": r.row_kind,
                     "stage_id": r.stage_id,
                     "stage": r.label,
-                    "kind": r.kind if r.row_kind in ("stage", "removed_stage") else "-",
+                    "kind": r.kind if r.row_kind in ("stage", "removed_stage", "adc") else "-",
                     "g_a": _fmt_num(r.g_a_db, "{:+.2f}"),
                     "nf": _fmt_num(r.nf_db, "{:.2f}"),
                     "diff_status": r.diff_status or "",
@@ -577,6 +577,19 @@ def build_stage_table(
             if math.isfinite(md.delta):
                 tot_deltas[res_key] = md.delta
                 tot_delta_labels[res_key] = f"{md.delta:+.2f}"
+
+    if chain.adc is not None and float(getattr(chain.adc, "dc_power_w", 0.0) or 0.0) > 0.0:
+        adc_fid = getattr(chain.adc, "fidelity", "ESTIMATED")
+        rows.append(
+            StageTableRow(
+                row_kind="adc",
+                stage_id="__adc__",
+                label=f"{chain.adc.name or chain.adc.id} (ADC)",
+                kind="adc",
+                fidelity=str(getattr(adc_fid, "value", adc_fid)),
+                dc_power_w=float(chain.adc.dc_power_w),
+            )
+        )
 
     rows.append(
         StageTableRow(

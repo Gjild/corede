@@ -714,6 +714,19 @@ def build_suite_evidence_panel(
                     ui.label(
                         f"Quick Power Budget ({act_case.label} · {act_case.conditions[0].label}) — edit owner bounds inline or use Advanced Scope"
                     ).classes("text-[11px] font-semibold text-slate-700")
+                    ui.label(
+                        "Modeled DC provides a nominal estimate only. Switch Origin to Eng. Judgment or Measured to assert a hard Upper (W) bound "
+                        "(infers symmetric ±delta around Nominal unless customized in Advanced)."
+                    ).classes("text-[11px] text-slate-600")
+                    stale_map = {
+                        e.owner_id: (e, dc)
+                        for e, dc in session.stale_unchanged_power_entries(
+                            s_slot.slot_id,
+                            boundary_id=b_id_q,
+                            case_id=act_case.case_id,
+                            condition_id=act_cond_id,
+                        )
+                    }
                     for oid_q, olbl_q, mod_dc_q in included_owners_q:
                         existing_pe = next(
                             (
@@ -800,12 +813,14 @@ def build_suite_evidence_panel(
                             ui.notify(f"Saved power entry for {_olbl}.", type="positive")
 
                         with ui.row().classes("w-full items-center gap-1.5 flex-wrap bg-white border border-slate-200 rounded px-2 py-1"):
-                            with ui.column().classes("w-44 min-w-[140px] gap-0"):
-                                ui.label(olbl_q).classes("text-xs font-semibold text-slate-900 truncate")
+                            with ui.column().classes("min-w-[180px] max-w-[220px] gap-0 overflow-hidden"):
+                                ui.label(olbl_q).classes("w-full text-xs font-semibold text-slate-900 truncate").tooltip(olbl_q)
                                 if mod_dc_q is not None:
                                     ui.label(f"Modeled DC: {mod_dc_q:g} W").classes("text-[10px] text-indigo-700")
                                 else:
                                     ui.label("Shared subsystem").classes("text-[10px] text-slate-500")
+                                if init_lo is not None and init_hi is not None:
+                                    ui.label(f"Inferred interval: {init_lo:g}–{init_hi:g} W").classes("text-[10px] text-slate-500")
                             ui.number(
                                 "Nom (W)",
                                 value=q_row["nom"],
@@ -818,7 +833,7 @@ def build_suite_evidence_panel(
                                 value=q_row["upper"],
                                 min=0.0,
                                 step=0.5,
-                                placeholder="Switch Origin" if q_row["origin"] == "modeled" else "",
+                                placeholder="Set Origin →" if q_row["origin"] == "modeled" else "",
                                 on_change=lambda e, qr=q_row: qr.__setitem__("upper", e.value),
                             ).props("outlined dense").classes("w-28")
                             upper_in.tooltip(
@@ -838,13 +853,27 @@ def build_suite_evidence_panel(
                                     qr.__setitem__("upper", None) if str(e.value) == "modeled" else None,
                                     u_el.set_value(None) if str(e.value) == "modeled" else None,
                                 ),
-                            ).props("outlined dense").classes("w-36")
+                            ).props("outlined dense").classes("w-40")
                             upper_in.bind_enabled_from(origin_sel, "value", lambda val: val in ("measured", "engineering_judgment"))
                             ui.input(
                                 "Citation",
                                 value=q_row["ref"],
                                 on_change=lambda e, qr=q_row: qr.__setitem__("ref", str(e.value or "")),
                             ).props("outlined dense").classes("flex-1 min-w-[140px]")
+                            if oid_q in stale_map:
+                                st_pe, st_dc = stale_map[oid_q]
+                                ui.badge("Stale", color="amber-3", text_color="dark").props("dense").tooltip(
+                                    f"Receiver changed since power entry was saved, but modeled DC is still {st_dc:g} W."
+                                )
+                                ui.button(
+                                    "Re-confirm",
+                                    icon="verified",
+                                    on_click=lambda eid=st_pe.entry_id, lbl=olbl_q: (
+                                        session.reconfirm_unchanged_suite_power_entries(s_slot.slot_id, entry_ids=[eid]),
+                                        on_mutated(s_slot.slot_id),
+                                        ui.notify(f"Re-confirmed unchanged DC power for {lbl}.", type="positive"),
+                                    ),
+                                ).props("unelevated color=teal dense size=sm no-caps")
                             ui.button("Save", icon="check", on_click=_save_inline_row).props("unelevated color=primary dense size=sm no-caps")
                             if existing_pe is not None:
                                 ui.button("Advanced", on_click=lambda e_obj=existing_pe: _open_power_dialog(e_obj)).props("flat dense size=xs no-caps")
@@ -913,7 +942,7 @@ def build_suite_evidence_panel(
                         ).props("outlined dense").classes("w-36 bg-white")
                         ui.number("Nom (W)", value=None, min=0.0, step=0.5, on_change=lambda e: sub_draft.__setitem__("nom", e.value)).props("outlined dense").classes("w-24 bg-white")
                         ui.number("Upper (W)", value=None, min=0.0, step=0.5, on_change=lambda e: sub_draft.__setitem__("upper", e.value)).props("outlined dense").classes("w-24 bg-white")
-                        ui.button("+ Add Subsystem", icon="add", on_click=_quick_add_subsystem).props("outline color=indigo dense size=sm no-caps")
+                        ui.button("Add Subsystem", icon="add", on_click=_quick_add_subsystem).props("outline color=indigo dense size=sm no-caps")
 
             if not suite.verification_inputs.chassis_power_entries:
                 ui.label("No chassis power entries authored.").classes("text-xs text-slate-500")

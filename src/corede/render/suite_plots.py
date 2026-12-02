@@ -10,7 +10,13 @@ from typing import Literal
 import plotly.graph_objects as go
 
 from corede.engine.suite_eval import SuiteEvaluationRecord, SuiteRoutingSummary
-from corede.render.suite_presentation import WINDOW_BUCKETS, frequency_mhz, nominal_power_subtotal_label, window_conditions
+from corede.render.suite_presentation import (
+    WINDOW_BUCKETS,
+    frequency_mhz,
+    nominal_power_subtotal_label,
+    suite_path_label,
+    window_conditions,
+)
 
 
 def _has_routing_break_between(rt: SuiteRoutingSummary | None, f_lo: float, f_hi: float) -> bool:
@@ -478,21 +484,43 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
 
         for idx, p in enumerate(record.power_summaries):
             if p.upper_bound_w is None:
+                is_partial_sub = p.nominal_estimate_w is None and p.nominal_subtotal_w is not None
                 ref_nom = p.nominal_estimate_w if p.nominal_estimate_w is not None else p.nominal_subtotal_w
                 if ref_nom is not None and ref_nom > 0:
+                    bar_lbl = (
+                        "Incomplete Nominal Subtotal (Ref — Not Upper Bound)"
+                        if is_partial_sub
+                        else "Nominal DC Estimate (Ref — Not Upper Bound)"
+                    )
                     fig.add_trace(
                         go.Bar(
-                            name="Modeled Nominal DC (Ref — Not Upper Bound)" if idx == 0 else "Modeled Nominal DC",
+                            name=bar_lbl if idx == 0 else ("Incomplete Nominal Subtotal" if is_partial_sub else "Nominal DC Estimate"),
                             x=[labels[idx]],
                             y=[ref_nom],
                             marker={"color": "rgba(124, 58, 237, 0.25)", "line": {"color": "#7c3aed", "width": 1.5}},
                             showlegend=(idx == 0),
-                            hovertext=[f"Nominal modeled DC reference: {ref_nom:.2f} W (switch Origin in System → Power & Evidence to set Upper Bound)"],
+                            hovertext=[
+                                (
+                                    f"Incomplete nominal subtotal: {ref_nom:.2f} W "
+                                    "(missing/stale owner estimates; not an upper bound)"
+                                )
+                                if is_partial_sub
+                                else (
+                                    f"Nominal DC reference: {ref_nom:.2f} W "
+                                    "(switch Origin in System → Power & Evidence to set Upper Bound)"
+                                )
+                            ],
                             hoverinfo="x+y+text",
                         )
                     )
                 note = "CONFLICT" if p.has_conflict else (
-                    f"Upper: Unknown (Nom ~{ref_nom:.1f} W)" if ref_nom is not None else "Upper: Unknown (set in Power & Evidence)"
+                    (
+                        f"Upper: Unknown (Subtotal ~{ref_nom:.1f} W)"
+                        if is_partial_sub
+                        else f"Upper: Unknown (Nom ~{ref_nom:.1f} W)"
+                    )
+                    if ref_nom is not None
+                    else "Upper: Unknown (set in Power & Evidence)"
                 )
                 y_anchor = p.lower_bound_w if p.lower_bound_w is not None else (ref_nom if ref_nom is not None else p.limit_w * 0.4)
                 fig.add_annotation(
@@ -508,8 +536,15 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
                 )
 
     fig.update_layout(
-        title={"text": "Chassis Power Bounds vs. Limit", "x": 0.01, "xanchor": "left", "font": {"size": 14}},
-        xaxis={"title": {"text": "Requirement · Case · Condition" if (record.power_summaries and len({p.requirement_id for p in record.power_summaries}) > 1) else "Case · Condition", "standoff": 12}, "automargin": True},
+        title={"text": "Chassis Power Bounds vs. Limit", "x": 0.01, "xanchor": "left", "y": 0.96, "font": {"size": 14}},
+        xaxis={
+            "title": {
+                "text": "Requirement · Case · Condition" if (record.power_summaries and len({p.requirement_id for p in record.power_summaries}) > 1) else "Case · Condition",
+                "standoff": 22,
+            },
+            "tickfont": {"size": 10},
+            "automargin": True,
+        },
         yaxis={"title": "Power (W)", "rangemode": "tozero"},
         barmode="group",
         uirevision="constant",
@@ -517,12 +552,13 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
         legend={
             "orientation": "h",
             "yanchor": "top",
-            "y": -0.34,
+            "y": -0.48,
             "xanchor": "left",
             "x": 0.0,
             "font": {"size": 11},
         },
-        margin={"l": 50, "r": 24, "t": 52, "b": 125},
+        height=340,
+        margin={"l": 54, "r": 24, "t": 54, "b": 148},
     )
     return fig
 
@@ -551,7 +587,7 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
         path = (iid, ifid)
         first_span = path not in path_colors
         color = path_colors.setdefault(path, palette[len(path_colors) % len(palette)])
-        path_label = f"{record.instance_labels.get(iid, iid)} / {record.interface_labels.get(ifid, ifid)}"
+        path_label = suite_path_label(record, iid, ifid)
         if list(record.instance_labels.values()).count(record.instance_labels.get(iid, iid)) > 1:
             path_label += f" ({iid})"
         if list(record.interface_labels.values()).count(record.interface_labels.get(ifid, ifid)) > 1:
@@ -576,8 +612,8 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
                     "color": color,
                 },
                 text=[
-                    f"{sp['instance_id']}/{sp['interface_id']} {lo_b}{lo_m:.3f}–{hi_m:.3f}{hi_b} MHz",
-                    f"{sp['instance_id']}/{sp['interface_id']} {lo_b}{lo_m:.3f}–{hi_m:.3f}{hi_b} MHz",
+                    f"{path_label} {lo_b}{frequency_mhz(float(sp['f_lo_hz']))}–{frequency_mhz(float(sp['f_hi_hz']))}{hi_b} MHz",
+                    f"{path_label} {lo_b}{frequency_mhz(float(sp['f_lo_hz']))}–{frequency_mhz(float(sp['f_hi_hz']))}{hi_b} MHz",
                 ],
                 hoverinfo="x+text",
             )
@@ -625,8 +661,9 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
                 name="Physical Seam",
                 marker={"symbol": "triangle-down", "size": 10, "color": "#0284c7"},
                 text=[
-                    f"Seam @ {float(sm['seam_freq_hz']) / 1e6:.6f} MHz: "
-                    f"{sm['from_instance_id']}/{sm['from_interface_id']} -> {sm['to_instance_id']}/{sm['to_interface_id']}"
+                    f"Seam @ {frequency_mhz(float(sm['seam_freq_hz']))} MHz: "
+                    f"{suite_path_label(record, sm['from_instance_id'], sm['from_interface_id'])} -> "
+                    f"{suite_path_label(record, sm['to_instance_id'], sm['to_interface_id'])}"
                     for sm in rt.seams
                 ],
                 hoverinfo="x+text",
@@ -665,8 +702,8 @@ def plot_suite_coverage_layers(record: SuiteEvaluationRecord, service_id: str) -
                     f"{start}{frequency_mhz(lo_hz)}, {frequency_mhz(hi_hz)}{end} MHz"
                 )
                 path_name = (
-                    f" · {record.instance_labels.get(instance_id, instance_id)} / "
-                    f"{record.interface_labels.get(interface_id, interface_id)}" if instance_id else ""
+                    f" · {suite_path_label(record, instance_id, interface_id)}"
+                    if instance_id else ""
                 )
                 fig.add_trace(go.Scatter(
                     x=coordinates,

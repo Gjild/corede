@@ -304,8 +304,9 @@ def open_add_stage_dialog(
                 def _commit_custom() -> None:
                     try:
                         kind = str(state_box["custom_kind"])
-                        f_lo = float(slot.doc.scenario.f_min_hz or (slot.doc.scenario.freqs_hz or [2.1e9])[0])
-                        f_hi = float(slot.doc.scenario.f_max_hz or (slot.doc.scenario.freqs_hz or [2.3e9])[-1])
+                        eff_scen = session.effective_scenario(slot.slot_id)
+                        f_lo = float(eff_scen.f_min_hz or (eff_scen.freqs_hz or [2.1e9])[0])
+                        f_hi = float(eff_scen.f_max_hz or (eff_scen.freqs_hz or [2.3e9])[-1])
                         new_id = allocate_stage_id(chain, kind)
                         base = create_generic_stage(kind, new_id, f_min_hz=f_lo, f_max_hz=f_hi)
                         upd: dict[str, Any] = {
@@ -395,8 +396,9 @@ def open_add_stage_dialog(
 
                 def _commit_opaque() -> None:
                     try:
-                        f_lo = float(slot.doc.scenario.f_min_hz or (slot.doc.scenario.freqs_hz or [2.1e9])[0])
-                        f_hi = float(slot.doc.scenario.f_max_hz or (slot.doc.scenario.freqs_hz or [2.3e9])[-1])
+                        eff_scen = session.effective_scenario(slot.slot_id)
+                        f_lo = float(eff_scen.f_min_hz or (eff_scen.freqs_hz or [2.1e9])[0])
+                        f_hi = float(eff_scen.f_max_hz or (eff_scen.freqs_hz or [2.3e9])[-1])
                         new_id = allocate_stage_id(chain, "placeholder")
                         base = create_generic_stage("placeholder", new_id, f_min_hz=f_lo, f_max_hz=f_hi)
                         note = str(state_box["placeholder_note"] or "").strip() or "Opaque placeholder block."

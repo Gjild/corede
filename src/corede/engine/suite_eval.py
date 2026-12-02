@@ -71,6 +71,12 @@ _PRECEDENCE: dict[ComplianceStatus, int] = {
 }
 
 
+def _fmt_mhz(freq_hz: float) -> str:
+    """Format Hz as concise MHz without unnecessary trailing decimal zeros."""
+    val = float(freq_hz) / 1e6
+    return f"{val:.6f}".rstrip("0").rstrip(".")
+
+
 def reduce_suite_statuses(statuses: Sequence[ComplianceStatus]) -> ComplianceStatus:
     """Reduce applicable governing row statuses using Corede ComplianceStatus precedence."""
     applicable = [s for s in statuses if s != ComplianceStatus.NOT_APPLICABLE]
@@ -177,7 +183,24 @@ class SuiteMemberDiagnostic(BaseModel):
     stage_id: str | None = None
     freq_hz: float | None = None
     message: str
-    source: Literal["cascade", "frequency_plan", "diagnostic_audit"] = "cascade"
+    source: Literal["cascade", "frequency_plan", "diagnostic_audit", "adc", "coherence"] = "cascade"
+
+
+class SuiteMemberHeadroomSummary(BaseModel):
+    """Evaluated worst-case ADC clipping headroom summary for one member instance."""
+
+    model_config = ConfigDict(allow_inf_nan=False, extra="forbid")
+
+    definition_id: str
+    instance_id: str
+    instance_label: str
+    service_id: str
+    clipping_margin_hard_db: float | None = None
+    clipping_margin_stat_db: float | None = None
+    ref_freq_hz: float | None = None
+    limiting_temp_c: float | None = None
+    p_avail_dbm: float | None = None
+    available: bool = False
 
 
 class SuiteSeamPairIssue(BaseModel):
@@ -318,6 +341,7 @@ class SuiteEvaluationRecord(BaseModel):
     sample_traces: list[SuiteSampleTrace] = Field(default_factory=list)
     diagnostic_traces: list[SuiteSampleTrace] = Field(default_factory=list, exclude_if=lambda value: not value)
     member_diagnostics: list[SuiteMemberDiagnostic] = Field(default_factory=list, exclude_if=lambda value: not value)
+    member_headroom: list[SuiteMemberHeadroomSummary] = Field(default_factory=list, exclude_if=lambda value: not value)
     seam_summaries: list[SuiteSeamSummary] = Field(default_factory=list)
     power_summaries: list[SuitePowerScopeSummary] = Field(default_factory=list)
     effective_member_inputs: dict[str, dict[str, Any]] = Field(default_factory=dict)
@@ -1356,7 +1380,9 @@ def evaluate_suite(
     diagnostic_traces: list[SuiteSampleTrace] = []
     diag_trace_seen: set[tuple[str, str]] = set()
     member_diagnostics: list[SuiteMemberDiagnostic] = []
-    member_diag_seen: set[tuple[str, str, str, str | None]] = set()
+    member_diag_seen: dict[tuple[str, str, str, str | None], int] = {}
+    member_warn_seen: set[tuple[str, str, str, str | None]] = set()
+    member_headroom_by_key: dict[tuple[str, str, str], SuiteMemberHeadroomSummary] = {}
     seam_summaries: list[SuiteSeamSummary] = []
     power_summaries: list[SuitePowerScopeSummary] = []
     effective_member_inputs: dict[str, Any] = {}
@@ -1579,31 +1605,69 @@ def evaluate_suite(
                 "FILTER_PASSBAND_DOMAIN_MISMATCH",
             }
         )
-        for cw in bundle.cascade_warnings:
-            sev_val = cw.severity.value if hasattr(cw.severity, "value") else str(cw.severity)
-            if cw.code in _ADVISORY_CODES or sev_val == "critical":
-                stage_part = f" · stage '{cw.stage_id}'" if cw.stage_id else ""
-                warnings.append(
-                    f"[{cw.code}] {inst.label} ({instance_id}){stage_part}: {cw.message}"
+        if bundle.adc_headroom_ref_freq_hz is not None or bundle.adc_headroom_available:
+            mh_key = (def_obj.definition_id, instance_id, svc.service_id)
+            new_mh = SuiteMemberHeadroomSummary(
+                definition_id=def_obj.definition_id,
+                instance_id=instance_id,
+                instance_label=inst.label,
+                service_id=svc.service_id,
+                clipping_margin_hard_db=bundle.adc_headroom_hard_db,
+                clipping_margin_stat_db=bundle.adc_headroom_stat_db,
+                ref_freq_hz=bundle.adc_headroom_ref_freq_hz,
+                limiting_temp_c=bundle.adc_headroom_limiting_temp_c,
+                p_avail_dbm=bundle.adc_headroom_p_avail_dbm,
+                available=bundle.adc_headroom_available,
+            )
+            prev_mh = member_headroom_by_key.get(mh_key)
+            if prev_mh is None or (
+                new_mh.available
+                and new_mh.clipping_margin_hard_db is not None
+                and (
+                    not prev_mh.available
+                    or prev_mh.clipping_margin_hard_db is None
+                    or new_mh.clipping_margin_hard_db < prev_mh.clipping_margin_hard_db
                 )
-            if sev_val in ("warning", "critical"):
+            ):
+                member_headroom_by_key[mh_key] = new_mh
+        for diag_src, warn_list in (
+            ("cascade", bundle.cascade_warnings),
+            ("adc", bundle.adc_warnings),
+            ("coherence", bundle.coherence_warnings),
+        ):
+            for cw in warn_list:
+                sev_val = cw.severity.value if hasattr(cw.severity, "value") else str(cw.severity)
                 dk = (def_obj.definition_id, instance_id, cw.code, cw.stage_id)
-                if dk not in member_diag_seen:
-                    member_diag_seen.add(dk)
-                    member_diagnostics.append(
-                        SuiteMemberDiagnostic(
-                            definition_id=def_obj.definition_id,
-                            instance_id=instance_id,
-                            instance_label=inst.label,
-                            service_id=svc.service_id,
-                            severity="critical" if sev_val == "critical" else "warning",
-                            code=cw.code,
-                            stage_id=cw.stage_id,
-                            freq_hz=cw.freq_hz,
-                            message=cw.message,
-                            source="cascade",
-                        )
+                if (cw.code in _ADVISORY_CODES or sev_val == "critical") and dk not in member_warn_seen:
+                    member_warn_seen.add(dk)
+                    stage_part = f" · stage '{cw.stage_id}'" if cw.stage_id else ""
+                    warnings.append(
+                        f"[{cw.code}] {inst.label} ({instance_id}){stage_part}: {cw.message}"
                     )
+                if sev_val in ("warning", "critical"):
+                    new_sev: Literal["info", "warning", "critical"] = "critical" if sev_val == "critical" else "warning"
+                    if dk not in member_diag_seen:
+                        member_diag_seen[dk] = len(member_diagnostics)
+                        member_diagnostics.append(
+                            SuiteMemberDiagnostic(
+                                definition_id=def_obj.definition_id,
+                                instance_id=instance_id,
+                                instance_label=inst.label,
+                                service_id=svc.service_id,
+                                severity=new_sev,
+                                code=cw.code,
+                                stage_id=cw.stage_id,
+                                freq_hz=cw.freq_hz,
+                                message=cw.message,
+                                source=diag_src,  # type: ignore[arg-type]
+                            )
+                        )
+                    elif new_sev == "critical":
+                        idx_diag = member_diag_seen[dk]
+                        if member_diagnostics[idx_diag].severity != "critical":
+                            member_diagnostics[idx_diag] = member_diagnostics[idx_diag].model_copy(
+                                update={"severity": "critical", "message": cw.message, "freq_hz": cw.freq_hz}
+                            )
         for fp_issue in bundle.frequency_plan_issues:
             f_code = str(fp_issue.get("code") or "FREQUENCY_PLAN_ISSUE")
             f_msg = str(fp_issue.get("message") or "")
@@ -1617,7 +1681,7 @@ def evaluate_suite(
             )
             dk = (def_obj.definition_id, instance_id, f_code, str(f_stage) if f_stage else None)
             if dk not in member_diag_seen and f_msg:
-                member_diag_seen.add(dk)
+                member_diag_seen[dk] = len(member_diagnostics)
                 member_diagnostics.append(
                     SuiteMemberDiagnostic(
                         definition_id=def_obj.definition_id,
@@ -2317,13 +2381,13 @@ def evaluate_suite(
                         if any_excl:
                             supported_seam_failure = True
                             s_st = ComplianceStatus.FAIL
-                            s_rsn = f"Window excluded on seam side(s) at {sm.seam_freq_hz / 1e6:.6f} MHz."
+                            s_rsn = f"Window excluded on seam side(s) at {_fmt_mhz(sm.seam_freq_hz)} MHz."
                         elif not both_ok:
                             s_st = ComplianceStatus.UNEVALUATED
-                            s_rsn = "; ".join(sorted(set(notes_w))) or f"Two-sided window support missing at {sm.seam_freq_hz / 1e6:.6f} MHz."
+                            s_rsn = "; ".join(sorted(set(notes_w))) or f"Two-sided window support missing at {_fmt_mhz(sm.seam_freq_hz)} MHz."
                         else:
                             s_st = ComplianceStatus.PASS
-                            s_rsn = f"Two-sided window supported at {sm.seam_freq_hz / 1e6:.6f} MHz."
+                            s_rsn = f"Two-sided window supported at {_fmt_mhz(sm.seam_freq_hz)} MHz."
                     seam_statuses.append(s_st)
                     seam_reasons.append(s_rsn)
                     seam_summaries.append(
@@ -2347,7 +2411,7 @@ def evaluate_suite(
                     to_ok = _plane_maps_to_service(sm.to_instance_id, sm.to_interface_id, svc)
                     if not (from_ok and to_ok):
                         s_st = ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH
-                        s_rsn = f"Physical plane mismatch on seam side(s) at {sm.seam_freq_hz / 1e6:.6f} MHz."
+                        s_rsn = f"Physical plane mismatch on seam side(s) at {_fmt_mhz(sm.seam_freq_hz)} MHz."
                         plane_reason = f"Native plane does not map directly to '{svc.required_plane_id}'."
                         seam_statuses.append(s_st)
                         seam_reasons.append(s_rsn)
@@ -2763,6 +2827,7 @@ def evaluate_suite(
         sample_traces=sample_traces,
         diagnostic_traces=diagnostic_traces,
         member_diagnostics=member_diagnostics,
+        member_headroom=list(member_headroom_by_key.values()),
         seam_summaries=seam_summaries,
         power_summaries=power_summaries,
         effective_member_inputs=effective_member_inputs,

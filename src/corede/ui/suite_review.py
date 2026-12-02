@@ -18,8 +18,9 @@ from corede.render import (
     plot_suite_sampled_metric,
 )
 from corede.render.suite_presentation import (
-    evidence_origin_label, finding_value_label, frequency_mhz, governing_open_count, nominal_power_subtotal_label,
-    render_frozen_brief, route_span_label, suite_method_label, suite_path_label, suite_seam_label, suite_status_label, window_coverage_by_path,
+    display_frequency_mhz, evidence_origin_label, finding_value_label, frequency_mhz, governing_open_count,
+    nominal_power_subtotal_label, render_frozen_brief, route_span_label, suite_method_label, suite_path_label,
+    suite_seam_label, suite_status_label, window_coverage_by_path,
 )
 from corede.ui.suite_route_ui import crossover_control_anchor
 from corede.ui.toolbar import WorkbenchUIContext
@@ -64,6 +65,9 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     def _download_comparison(entry_id: str) -> None:
         contents, filename = session.build_suite_comparison_json(entry_id)
         _download_json(contents, filename)
+        if entry_id in session.suite_comparisons:
+            session.suite_comparisons[entry_id].mark_decision_saved()
+            _refresh_panel()
 
     def _run_status(record: SuiteEvaluationRecord) -> None:
         color = {"PASS": "positive", "FAIL": "negative", "INVALID": "negative"}.get(record.overall_status.value, "warning")
@@ -333,11 +337,13 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 ).props("outlined dense").classes("w-full max-w-xl")
                                 if cmp_entry.inspection_only:
                                     ui.badge("READ-ONLY IMPORTED COMPARISON", color="blue-grey").props("dense")
-                            with ui.row().classes("gap-1.5 flex-wrap"):
-                                if cmp_rec.decision_note and not cmp_entry.inspection_only:
+                            with ui.row().classes("gap-1.5 flex-wrap items-center"):
+                                if cmp_entry.has_unsaved_decision:
                                     ui.badge("Decision in session · save a copy to keep it", color="amber-8").props("outline")
+                                elif cmp_rec.decision_note and not cmp_entry.inspection_only:
+                                    ui.badge("Decision saved", color="positive").props("outline dense")
                                 ui.button(
-                                    "Save Comparison with Decision" if cmp_rec.decision_note and not cmp_entry.inspection_only else "Export .suite-comparison.json",
+                                    "Save Comparison with Decision" if cmp_entry.has_unsaved_decision else "Export .suite-comparison.json",
                                     icon="download",
                                     on_click=lambda eid=cmp_entry.entry_id: _download_comparison(eid),
                                 ).props('outline dense size=sm no-caps color=primary data-suite-anchor="suite-review-comparison"')
@@ -376,22 +382,33 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     ),
                                 ).props("unelevated dense size=sm no-caps color=deep-purple")
                                 if ctx.workspace_io is not None:
-                                    ui.button(
-                                        "Save Trade Artifacts to Workspace",
-                                        icon="save",
-                                        on_click=lambda eid=cmp_entry.entry_id, rec_b=cmp_rec.record_b, dn=cmp_rec.decision_note, cs={
+                                    def _save_trade_artifacts(
+                                        eid: str = cmp_entry.entry_id,
+                                        rec_b: SuiteEvaluationRecord = cmp_rec.record_b,
+                                        dn: Any = cmp_rec.decision_note,
+                                        cs: dict[str, Any] = {
                                             "frozen_brief_id": cmp_rec.frozen_brief_id,
                                             "run_id_a": cmp_rec.run_id_a,
                                             "run_id_b": cmp_rec.run_id_b,
-                                        }, has_rep=(cmp_entry.snapshot_a is not None and cmp_entry.snapshot_b is not None): (
-                                            _save_export_to_workspace(*session.build_suite_comparison_json(eid)),
-                                            _save_export_to_workspace(*session.build_suite_replay_bundle_json(eid)) if has_rep else None,
-                                            _save_export_to_workspace(
-                                                *session.build_suite_report_html_from_record(
-                                                    rec_b, decision_note=dn, comparison_summary=cs
-                                                )
-                                            ),
-                                        ),
+                                        },
+                                        has_rep: bool = (cmp_entry.snapshot_a is not None and cmp_entry.snapshot_b is not None),
+                                    ) -> None:
+                                        _save_export_to_workspace(*session.build_suite_comparison_json(eid))
+                                        if has_rep:
+                                            _save_export_to_workspace(*session.build_suite_replay_bundle_json(eid))
+                                        _save_export_to_workspace(
+                                            *session.build_suite_report_html_from_record(
+                                                rec_b, decision_note=dn, comparison_summary=cs
+                                            )
+                                        )
+                                        if eid in session.suite_comparisons:
+                                            session.suite_comparisons[eid].mark_decision_saved()
+                                            _refresh_panel()
+
+                                    ui.button(
+                                        "Save Trade Artifacts to Workspace",
+                                        icon="save",
+                                        on_click=_save_trade_artifacts,
                                     ).props("outline dense size=sm no-caps color=teal")
 
                         ui.label(f"Frozen Brief: {cmp_rec.frozen_brief_id[:12]} (from {cmp_rec.brief_from.upper()})").classes("text-xs font-mono text-slate-700 mb-2")
@@ -485,6 +502,53 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         aligned_table.add_slot("body-cell-req", """
                             <q-td :props="props">{{ props.value }}<q-tooltip>{{ props.row.req_id }}</q-tooltip></q-td>
                         """)
+                        if getattr(cmp_rec, "member_hardware_diffs", None):
+                            hw_diffs = cmp_rec.member_hardware_diffs
+                            any_hw_change = any(
+                                d.status != "unchanged"
+                                or d.rf_health_crit_a != d.rf_health_crit_b
+                                or d.rf_health_warn_a != d.rf_health_warn_b
+                                or (d.adc_headroom_delta_db is not None and abs(d.adc_headroom_delta_db) > 1e-6)
+                                for d in hw_diffs
+                            )
+                            with ui.expansion(
+                                f"Embedded Receiver Hardware & RF Health Diff ({len(hw_diffs)} receiver(s))",
+                                icon="memory",
+                                value=any_hw_change,
+                            ).classes("w-full border border-slate-200 rounded mb-2"):
+                                for d in hw_diffs:
+                                    lbl_d = d.label_b or d.label_a or d.definition_id
+                                    st_badge_col = {
+                                        "modified": "indigo",
+                                        "added_in_b": "positive",
+                                        "removed_in_b": "negative",
+                                    }.get(d.status, "blue-grey")
+                                    with ui.column().classes("w-full py-1.5 border-b border-slate-100 last:border-b-0 gap-0.5"):
+                                        with ui.row().classes("w-full items-center gap-2 flex-wrap"):
+                                            ui.label(lbl_d).classes("text-xs font-bold text-slate-900")
+                                            ui.badge(d.status.replace("_", " ").capitalize(), color=st_badge_col).props("dense outline")
+                                            ui.label(
+                                                f"RF Health: A ({d.rf_health_crit_a} crit / {d.rf_health_warn_a} warn) vs "
+                                                f"B ({d.rf_health_crit_b} crit / {d.rf_health_warn_b} warn)"
+                                            ).classes("text-[11px] text-slate-700")
+                                            if d.adc_headroom_a_db is not None or d.adc_headroom_b_db is not None:
+                                                ha_s = f"{d.adc_headroom_a_db:+.2f} dB" if d.adc_headroom_a_db is not None else "n/a"
+                                                hb_s = f"{d.adc_headroom_b_db:+.2f} dB" if d.adc_headroom_b_db is not None else "n/a"
+                                                hd_s = f" (Δ {d.adc_headroom_delta_db:+.2f} dB)" if d.adc_headroom_delta_db is not None else ""
+                                                ui.label(f"ADC Headroom: A {ha_s} vs B {hb_s}{hd_s}").classes("text-[11px] font-medium text-slate-800")
+                                        if d.stages_reordered:
+                                            ui.label(
+                                                f"Stage reorder: {' → '.join(d.order_a)} ⇒ {' → '.join(d.order_b)}"
+                                            ).classes("text-[11px] font-mono text-indigo-900")
+                                        if d.stages_added:
+                                            ui.label(f"Stages added in B: {', '.join(d.stages_added)}").classes("text-[11px] text-emerald-800")
+                                        if d.stages_removed:
+                                            ui.label(f"Stages removed in B: {', '.join(d.stages_removed)}").classes("text-[11px] text-red-800")
+                                        if d.stage_param_changes:
+                                            shown_pc = d.stage_param_changes[:8]
+                                            more_pc = len(d.stage_param_changes) - len(shown_pc)
+                                            pc_txt = "; ".join(shown_pc) + (f" (+{more_pc} more)" if more_pc > 0 else "")
+                                            ui.label(f"Parameter changes: {pc_txt}").classes("text-[11px] font-mono text-slate-700")
                         compared_sides = (("A", cmp_rec.record_a), ("B", cmp_rec.record_b))
                         for aligned in cmp_rec.aligned_rows:
                             row_a, row_b = aligned.row_a, aligned.row_b
@@ -632,13 +696,16 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             for sc in cmp_rec.sampled_comparisons:
                                 paired = [p for p in sc.paired_points if p.available and p.delta_b_minus_a is not None]
                                 paired_range = "n/a"
+                                paired_range_exact = ""
                                 if paired:
                                     low = min(p.delta_b_minus_a for p in paired)
                                     high = max(p.delta_b_minus_a for p in paired)
                                     largest = max(paired, key=lambda p: abs(p.delta_b_minus_a))
                                     paired_range = f"{_fmt_signed(low)} to {_fmt_signed(high)}"
+                                    paired_range_exact = paired_range
                                     if largest.delta_b_minus_a:
-                                        paired_range += f" · max |Δ| at {frequency_mhz(largest.freq_hz)} MHz, {largest.temp_c:+g} °C"
+                                        paired_range += f" · max |Δ| at {display_frequency_mhz(largest.freq_hz)} MHz, {largest.temp_c:+g} °C"
+                                        paired_range_exact += f" · max |Δ| at {frequency_mhz(largest.freq_hz)} MHz, {largest.temp_c:+g} °C"
                                 qa_lbl = _QUAL_LABELS.get(sc.qual_a, sc.qual_a)
                                 qb_lbl = _QUAL_LABELS.get(sc.qual_b, sc.qual_b)
                                 ta_str = f", {sc.limiting_temp_a_c:+g} °C" if getattr(sc, "limiting_temp_a_c", None) is not None else ""
@@ -655,21 +722,36 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     )
                                 else:
                                     missing_txt = "; ".join(raw_reasons[:2]) or "none"
+                                ext_a_disp = (
+                                    f"{sc.extremum_a:.5g} @ {display_frequency_mhz(sc.limiting_freq_a_hz)} MHz{ta_str} ({qa_lbl})"
+                                    if sc.extremum_a is not None and sc.limiting_freq_a_hz is not None
+                                    else suite_status_label(sc.status_a)
+                                )
+                                ext_a_exact = (
+                                    f"{sc.extremum_a:.5g} @ {frequency_mhz(sc.limiting_freq_a_hz)} MHz{ta_str} ({qa_lbl})"
+                                    if sc.extremum_a is not None and sc.limiting_freq_a_hz is not None
+                                    else suite_status_label(sc.status_a)
+                                )
+                                ext_b_disp = (
+                                    f"{sc.extremum_b:.5g} @ {display_frequency_mhz(sc.limiting_freq_b_hz)} MHz{tb_str} ({qb_lbl})"
+                                    if sc.extremum_b is not None and sc.limiting_freq_b_hz is not None
+                                    else suite_status_label(sc.status_b)
+                                )
+                                ext_b_exact = (
+                                    f"{sc.extremum_b:.5g} @ {frequency_mhz(sc.limiting_freq_b_hz)} MHz{tb_str} ({qb_lbl})"
+                                    if sc.extremum_b is not None and sc.limiting_freq_b_hz is not None
+                                    else suite_status_label(sc.status_b)
+                                )
                                 sp_rows.append({
                                     "req_id": sc.requirement_id,
                                     "req": f"{requirement_labels.get(sc.requirement_id, sc.requirement_id)} ({sc.metric}, {sc.unit})",
-                                    "ext_a": (
-                                        f"{sc.extremum_a:.5g} @ {frequency_mhz(sc.limiting_freq_a_hz)} MHz{ta_str} ({qa_lbl})"
-                                        if sc.extremum_a is not None and sc.limiting_freq_a_hz is not None
-                                        else suite_status_label(sc.status_a)
-                                    ),
-                                    "ext_b": (
-                                        f"{sc.extremum_b:.5g} @ {frequency_mhz(sc.limiting_freq_b_hz)} MHz{tb_str} ({qb_lbl})"
-                                        if sc.extremum_b is not None and sc.limiting_freq_b_hz is not None
-                                        else suite_status_label(sc.status_b)
-                                    ),
+                                    "ext_a": ext_a_disp,
+                                    "ext_a_exact": ext_a_exact,
+                                    "ext_b": ext_b_disp,
+                                    "ext_b_exact": ext_b_exact,
                                     "delta": _fmt_signed(sc.extremum_delta_b_minus_a, "+.3g") if sc.extremum_delta_b_minus_a is not None else "n/a",
                                     "paired_range": paired_range,
+                                    "paired_range_exact": paired_range_exact,
                                     "paired": f"{n_avail}/{n_tot} (extra={len(sc.extra_cross_evaluated_coords_hz)})",
                                     "missing": missing_txt,
                                 })
@@ -678,6 +760,15 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             ).classes("w-full mb-2")
                             sampled_table.add_slot("body-cell-req", """
                                 <q-td :props="props">{{ props.value }}<q-tooltip>{{ props.row.req_id }}</q-tooltip></q-td>
+                            """)
+                            sampled_table.add_slot("body-cell-ext_a", """
+                                <q-td :props="props">{{ props.value }}<q-tooltip v-if="props.row.ext_a_exact !== props.value">Exact: {{ props.row.ext_a_exact }}</q-tooltip></q-td>
+                            """)
+                            sampled_table.add_slot("body-cell-ext_b", """
+                                <q-td :props="props">{{ props.value }}<q-tooltip v-if="props.row.ext_b_exact !== props.value">Exact: {{ props.row.ext_b_exact }}</q-tooltip></q-td>
+                            """)
+                            sampled_table.add_slot("body-cell-paired_range", """
+                                <q-td :props="props">{{ props.value }}<q-tooltip v-if="props.row.paired_range_exact && props.row.paired_range_exact !== props.value">Exact: {{ props.row.paired_range_exact }}</q-tooltip></q-td>
                             """)
 
                         # Decision / Deferral Capture
@@ -722,7 +813,9 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         clearable=True,
                                         new_value_mode="add-unique",
                                         on_change=lambda e: draft.__setitem__("requirement", str(e.value or "")),
-                                    ).props("outlined dense").classes("min-w-[230px] flex-1")
+                                    ).props(
+                                        'outlined dense popup-content-class="bg-white text-slate-900 shadow-lg border border-slate-200"'
+                                    ).classes("min-w-[230px] flex-1 bg-white")
                                     ui.input(
                                         "Coverage Limitations (comma-separated)",
                                         value=draft["limitations"],
@@ -885,11 +978,54 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             # 4. Strict Replay Viewer (.suite-replay.json) (UX-14)
             # ------------------------------------------------------------------
             with ui.tab_panel(t_rep).classes("p-0"):
+                def _open_replay_from_ws() -> None:
+                    if ctx.workspace_io is None:
+                        ui.notify("Workspace directory is not configured; use Open File.", type="info")
+                        return
+                    r_files = [
+                        f for f in ctx.workspace_io.list_workspace_files()
+                        if f.rel_path.endswith(".suite-replay.json") or f.kind == "suite_replay"
+                    ]
+                    if not r_files:
+                        ui.notify("No .suite-replay.json bundles found in workspace.", type="info")
+                        return
+                    rbox = {"rel": r_files[0].rel_path}
+                    with ui.dialog() as rdlg, ui.card().classes("w-full max-w-lg p-4"):
+                        ui.label("Open Strict Replay Bundle from Workspace").classes("text-sm font-bold mb-2")
+                        ui.select(
+                            options={f.rel_path: f.rel_path for f in r_files},
+                            value=rbox["rel"],
+                            label="Replay Bundle (.suite-replay.json)",
+                            on_change=lambda e: rbox.__setitem__("rel", str(e.value)),
+                        ).props("outlined dense").classes("w-full mb-2")
+
+                        async def _load_rep() -> None:
+                            rdlg.close()
+                            if ctx.on_open_workspace_file is not None:
+                                await ctx.on_open_workspace_file(rbox["rel"])
+
+                        with ui.row().classes("w-full justify-end gap-2"):
+                            ui.button("Cancel", on_click=rdlg.close).props("flat dense no-caps")
+                            ui.button("Open Replay", icon="replay", on_click=_load_rep).props("unelevated color=primary dense no-caps")
+                    rdlg.open()
+
                 if not session.imported_suite_replays:
-                    ui.label("No .suite-replay.json bundles loaded. Use Open File or Workspace Files to load one.").classes(
-                        "text-sm text-slate-500 p-4"
-                    )
+                    with ui.row().classes("w-full items-center justify-between gap-2 p-4 bg-slate-50 border border-slate-200 rounded flex-wrap"):
+                        ui.label("No .suite-replay.json bundles loaded yet.").classes("text-sm text-slate-600")
+                        with ui.row().classes("items-center gap-2"):
+                            if ctx.workspace_io is not None:
+                                ui.button("Open Replay from Workspace…", icon="folder_special", on_click=_open_replay_from_ws).props(
+                                    "unelevated color=primary dense size=sm no-caps"
+                                )
+                            ui.button("Open Local File…", icon="folder_open", on_click=ctx.on_open_file_dialog).props(
+                                "outline color=primary dense size=sm no-caps"
+                            )
                 else:
+                    if ctx.workspace_io is not None:
+                        with ui.row().classes("w-full justify-end mb-1"):
+                            ui.button("Open Replay from Workspace…", icon="folder_special", on_click=_open_replay_from_ws).props(
+                                "flat dense size=sm no-caps color=primary"
+                            )
                     rep_opts = {rid: r.label for rid, r in session.imported_suite_replays.items()}
                     if session.active_suite_replay_id not in rep_opts:
                         session.active_suite_replay_id = next(iter(rep_opts))

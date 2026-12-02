@@ -34,8 +34,8 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
             with ui.card().classes("w-full p-4 bg-gradient-to-r from-slate-900 to-slate-800 text-white"):
                 ui.label("corede — Coherent RF System & Receiver Workbench").classes("text-lg font-bold")
                 ui.label(
-                    "Use SystemSuite to connect installed receivers, operating cases, and evidence. "
-                    "Use New Design to build one reusable receiver chain."
+                    "Start a SystemSuite to connect multi-band receivers, operating cases, and replayable A/B trades. "
+                    "Use New Design for one reusable standalone receiver chain, or try the built-in modeled SystemSuite example."
                 ).classes("text-xs text-slate-300 mt-0.5 mb-3")
                 with ui.row().classes("gap-2 flex-wrap"):
                     ui.button(
@@ -63,18 +63,19 @@ def build_project_hub(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 if ctx.workspace_io is not None:
                     ws_files = ctx.workspace_io.list_workspace_files()
                     with ui.card().classes("flex-1 min-w-0 basis-80 p-3 border border-slate-200"):
-                        with ui.row().classes("w-full items-center justify-between mb-2"):
-                            ui.label(f"Workspace Files ({ctx.workspace_io.root.name})").classes(
+                        with ui.row().classes("w-full items-center justify-between gap-2 mb-2"):
+                            ui.label(f"Local Workspace ({ctx.workspace_io.root.name})").classes(
                                 "text-sm font-bold text-slate-800"
                             )
-                            ui.button(
-                                "Refresh",
-                                icon="refresh",
-                                on_click=_refresh,
-                            ).props("flat dense size=sm no-caps")
-                            ui.button("Workspace Files", icon="search", on_click=ctx.on_open_workspace_picker).props(
-                                "flat dense size=sm no-caps"
-                            ).tooltip("Browse and search all workspace files")
+                            with ui.row().classes("items-center gap-1"):
+                                ui.button(
+                                    "Refresh",
+                                    icon="refresh",
+                                    on_click=_refresh,
+                                ).props("flat dense size=sm no-caps")
+                                ui.button("Workspace Files", icon="search", on_click=ctx.on_open_workspace_picker).props(
+                                    "flat dense size=sm no-caps"
+                                ).tooltip("Browse and search all workspace files")
                         if not ws_files:
                             ui.label("No .corede-suite.json or .corede.json files found in workspace.").classes(
                                 "text-xs text-slate-500"

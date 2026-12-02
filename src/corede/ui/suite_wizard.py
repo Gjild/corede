@@ -26,6 +26,7 @@ from corede.engine import (
     CaseAssignment,
     Chain,
     ChassisBoundary,
+    ChassisPowerEntry,
     ChassisPowerRequirement,
     DesignDocument,
     DesignRequirements,
@@ -51,11 +52,14 @@ from corede.engine import (
     SuiteBrief,
     SystemInterface,
     SystemSuite,
+    VerificationInputs,
     WindowSpec,
+    compute_power_basis_revision,
     import_design_into_suite,
     preview_routing_edit,
     suggest_architectures,
 )
+from corede.engine.document import resize_coherence_channels
 from corede.render.suite_presentation import frequency_mhz, path_center_plan_issues
 from corede.ui.form_parsing import (
     parse_required_float,
@@ -81,6 +85,7 @@ class _WizardMemberEntry:
     f_hi_mhz: Any = 6000.0
     priority: Any = 1
     custom_route: bool = False
+    custom_priority: bool = False
     custom_role: bool = False
     role: Literal["primary", "diagnostic"] = "primary"
     estimated_starter: bool = False
@@ -107,6 +112,7 @@ def open_new_suite_wizard(
         "boundary_id": "b_chassis",
         "boundary_label": "Main Chassis",
         "max_power_w": 50.0,
+        "seed_modeled_power": True,
         "case_id": "c_main",
         "case_label": "Steady Acquisition",
         "case_role": "required",
@@ -473,7 +479,7 @@ def open_new_suite_wizard(
                 for requirement in list(reqs) if isinstance(requirement, SampledTargetRequirement)
             )
 
-        return SystemSuite(
+        suite_built = SystemSuite(
             name=str(state["suite_name"]).strip() or "Untitled SystemSuite",
             brief=SuiteBrief(
                 engineering_question=str(state["question"]).strip() or None,
@@ -508,6 +514,44 @@ def open_new_suite_wizard(
             handoffs=handoffs,
             unresolved_assets=unres_assets,
         )
+        if state["use_chassis"] and boundary is not None and state.get("seed_modeled_power", True):
+            seeded_entries: list[ChassisPowerEntry] = []
+            for m in members:
+                if m.chassis_membership != "included":
+                    continue
+                n_ch_m = max(1, int(m.design.coherence.n_channels))
+                dc_total = round(float(m.design.chain.total_dc_power_w()) * n_ch_m, 4)
+                rev_p = compute_power_basis_revision(
+                    suite_built,
+                    boundary_id=boundary.boundary_id,
+                    config_id="cfg_steady",
+                    scope_kind="owner",
+                    owner_id=m.instance_id,
+                    covered_owner_ids=[],
+                    condition_ids=[cond_id],
+                    case_id=case_id,
+                )
+                seeded_entries.append(
+                    ChassisPowerEntry(
+                        entry_id=f"pe_mod_{m.instance_id}",
+                        scope_kind="owner",
+                        boundary_id=boundary.boundary_id,
+                        owner_id=m.instance_id,
+                        config_id="cfg_steady",
+                        case_id=case_id,
+                        condition_ids=[cond_id],
+                        bound_kind="nominal",
+                        power_w=dc_total,
+                        origin="modeled",
+                        source_ref=f"Receiver model rollup ({m.label})",
+                        basis_revision=rev_p,
+                    )
+                )
+            if seeded_entries:
+                suite_built = suite_built.model_copy(
+                    update={"verification_inputs": VerificationInputs(chassis_power_entries=seeded_entries)}
+                )
+        return suite_built
 
     def _handoff_pair() -> tuple[_WizardMemberEntry, _WizardMemberEntry] | None:
         members = state["members"]
@@ -571,6 +615,10 @@ def open_new_suite_wizard(
                 member.f_hi_mhz = seam if member is left else hi
             else:
                 member.f_lo_mhz, member.f_hi_mhz = lo, hi
+        # Compact default priorities sequentially (1, 2, 3...) only for untouched priorities
+        for p_idx, member in enumerate(state["members"], start=1):
+            if not member.custom_priority:
+                member.priority = p_idx
 
     def _next_def_id() -> str:
         return f"def_rx{state['next_instance']}_{uuid.uuid4().hex[:4]}"
@@ -672,18 +720,18 @@ def open_new_suite_wizard(
                     ui.input("Suite Name", value=state["suite_name"], on_change=lambda e: state.__setitem__("suite_name", str(e.value or ""))).props("outlined dense").classes("w-full mb-2")
                     ui.textarea("Engineering Question", value=state["question"], on_change=lambda e: state.__setitem__("question", str(e.value or ""))).props("outlined dense autogrow rows=2").classes("w-full mb-2")
                     with ui.row().classes("w-full gap-2 mb-2 flex-wrap"):
-                        ui.input("Source Revision", value=state["source_revision"], on_change=lambda e: state.__setitem__("source_revision", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1").tooltip("Brief or study revision label for traceability (e.g. Rev A).")
-                        ui.input("Required Plane Label", value=state["plane_label"], on_change=lambda e: state.__setitem__("plane_label", str(e.value or ""))).props("outlined dense").classes("min-w-44 flex-1").tooltip("Physical RF reference location where system MDS/SFDR3 limits are specified.")
-                    ui.checkbox("Include Chassis Power Boundary", value=state["use_chassis"], on_change=lambda e: (state.__setitem__("use_chassis", bool(e.value)), _wizard_body.refresh())).classes("text-xs").tooltip("Track a governing total DC power ceiling across receivers, clock/sync, and backplane.")
+                        ui.input("Requirements / Spec Revision", value=state["source_revision"], on_change=lambda e: state.__setitem__("source_revision", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1").tooltip("Brief or requirements baseline revision for traceability (e.g. Rev A).")
+                        ui.input("RF Reference Plane Label", value=state["plane_label"], on_change=lambda e: state.__setitem__("plane_label", str(e.value or ""))).props("outlined dense").classes("min-w-44 flex-1").tooltip("Physical RF reference location where system MDS/SFDR3 limits are specified.")
+                    ui.checkbox("Include Chassis DC Power Budget", value=state["use_chassis"], on_change=lambda e: (state.__setitem__("use_chassis", bool(e.value)), _wizard_body.refresh())).classes("text-xs").tooltip("Track a governing total DC input power ceiling across receivers, clock/sync, and backplane.")
                     if state["use_chassis"]:
                         with ui.row().classes("w-full gap-2 mt-1 flex-wrap"):
-                            ui.input("Boundary Label", value=state["boundary_label"], on_change=lambda e: state.__setitem__("boundary_label", str(e.value or ""))).props("outlined dense").classes("min-w-44 flex-1")
-                            ui.number("Max Power (W)", value=state["max_power_w"], min=0.0, step=1.0, on_change=lambda e: state.__setitem__("max_power_w", e.value)).props("outlined dense").classes("w-36")
-                    with ui.expansion("Advanced Identifiers (Plane / Boundary IDs)", value=False).classes("w-full mt-1 mb-2 text-xs"):
+                            ui.input("Power Budget Scope", value=state["boundary_label"], on_change=lambda e: state.__setitem__("boundary_label", str(e.value or ""))).props("outlined dense").classes("min-w-44 flex-1").tooltip("Chassis or platform boundary name for total DC rail input power.")
+                            ui.number("Max DC Power (W)", value=state["max_power_w"], min=0.0, step=1.0, on_change=lambda e: state.__setitem__("max_power_w", e.value)).props("outlined dense").classes("w-36").tooltip("Total chassis DC rail input power ceiling (W).")
+                    with ui.expansion("Advanced Identifiers (Plane / Budget IDs)", value=False).classes("w-full mt-1 mb-2 text-xs"):
                         with ui.row().classes("w-full gap-2 flex-wrap"):
-                            ui.input("Required Plane ID", value=state["plane_id"], on_change=lambda e: state.__setitem__("plane_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                            ui.input("RF Reference Plane ID", value=state["plane_id"], on_change=lambda e: state.__setitem__("plane_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                             if state["use_chassis"]:
-                                ui.input("Boundary ID", value=state["boundary_id"], on_change=lambda e: state.__setitem__("boundary_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
+                                ui.input("Power Budget ID", value=state["boundary_id"], on_change=lambda e: state.__setitem__("boundary_id", str(e.value or ""))).props("outlined dense").classes("min-w-36 flex-1")
                     if not state["members"]:
                         ui.button(
                             "Load modeled MDS example", icon="science",
@@ -708,11 +756,14 @@ def open_new_suite_wizard(
                             value=state["base_sample_points"],
                             min=2,
                             max=201,
-                            step=2,
+                            step=1,
                             on_change=lambda e: state.__setitem__("base_sample_points", e.value),
                         ).props("outlined dense").classes("w-36").tooltip("Base uniform RF sample count across the service span (filter/bank breakpoints and crossover seams are added automatically).")
                         ui.select({"coherent": "Coherent IIP3", "incoherent": "Incoherent IIP3"}, value=state["linearity"], label="Linearity", on_change=lambda e: state.__setitem__("linearity", str(e.value))).props("outlined dense").classes("w-40")
-                    ui.label("RTBW sets the receiver calculation bandwidth. A centered window adds a separate full-path acquisition obligation.").classes("text-xs text-slate-600")
+                    ui.label(
+                        "RBW + Ref SNR govern narrowband MDS; RTBW governs instantaneous acquisition bandwidth and filter/ADC checks. "
+                        "A centered window adds a separate full-path acquisition obligation."
+                    ).classes("text-xs text-slate-600")
                     width_control = ui.number(
                         "Centered Window (MHz, 0=none)", value=state["window_width_mhz"], min=0,
                         on_change=lambda e: state.__setitem__("window_width_mhz", e.value),
@@ -728,19 +779,21 @@ def open_new_suite_wizard(
                             ).props("outlined dense").classes("flex-1 min-w-56")
                         ui.checkbox("Window evidence must be measured", value=state["window_measured"], on_change=lambda e: state.__setitem__("window_measured", e.value))
                     with ui.row().classes("w-full gap-3 items-center flex-wrap"):
-                        mds_chk = ui.checkbox("Sampled MDS", value=state["enable_mds"], on_change=lambda e: state.__setitem__("enable_mds", bool(e.value))).classes("text-xs")
+                        mds_chk = ui.checkbox("Band MDS (Swept)", value=state["enable_mds"], on_change=lambda e: state.__setitem__("enable_mds", bool(e.value))).classes("text-xs")
                         mds_in = ui.number("MDS Max (dBm)", value=state["mds_limit_dbm"], step=1.0, on_change=lambda e: state.__setitem__("mds_limit_dbm", e.value)).props("outlined dense").classes("w-32")
                         mds_in.bind_enabled_from(mds_chk, "value")
-                        sfdr_chk = ui.checkbox("Sampled SFDR3", value=state["enable_sfdr3"], on_change=lambda e: state.__setitem__("enable_sfdr3", bool(e.value))).classes("text-xs")
+                        sfdr_chk = ui.checkbox("Band SFDR3 (Swept)", value=state["enable_sfdr3"], on_change=lambda e: state.__setitem__("enable_sfdr3", bool(e.value))).classes("text-xs")
                         sfdr_in = ui.number("SFDR3 Min (dB)", value=state["sfdr3_limit_db"], step=1.0, on_change=lambda e: state.__setitem__("sfdr3_limit_db", e.value)).props("outlined dense").classes("w-32")
                         sfdr_in.bind_enabled_from(sfdr_chk, "value")
-                    ui.checkbox(
-                        "Track Cross-Receiver Phase Continuity (External Check)",
-                        value=state["add_ext_obligation"],
-                        on_change=lambda e: state.__setitem__("add_ext_obligation", bool(e.value)),
-                    ).classes("text-xs mt-1").tooltip(
-                        "Adds a manual sign-off check tracking phase continuity across receiver crossovers or external calibration (stays Open until verified)."
-                    )
+                    with ui.row().classes("w-full items-center gap-2 flex-wrap mt-1"):
+                        ui.checkbox(
+                            "Track Cross-Receiver Phase Continuity (External Check)",
+                            value=state["add_ext_obligation"],
+                            on_change=lambda e: state.__setitem__("add_ext_obligation", bool(e.value)),
+                        ).classes("text-xs").tooltip(
+                            "Adds a manual sign-off check tracking phase continuity across receiver crossovers or external calibration (stays Open until verified)."
+                        )
+                        ui.label("(Edit scope & rationale in Brief → Requirements)").classes("text-[11px] text-slate-500")
                     if state["acq_mode"] == "simultaneous_independent":
                         ui.label("Secondary service uses the same initial acquisition settings and limits. Refine it in Brief after setup.").classes("text-xs text-slate-700")
                         with ui.row().classes("w-full gap-2 flex-wrap"):
@@ -752,7 +805,7 @@ def open_new_suite_wizard(
                         ui.label(
                             "Use Nominal 50 Ω / Nominal 290 K for conducted bench sensitivity specs, or Member antenna to include "
                             "each receiver's antenna VSWR and ITU sky/environmental noise (which can dominate below 300 MHz). "
-                            "Corners (°C) above govern sampled MDS/SFDR3; Dwell temperature (°C) sets the reference condition for window and chassis power checks."
+                            "Corners (°C) above govern swept MDS/SFDR3; Dwell temperature (°C) sets the reference condition for window and chassis power checks."
                         ).classes("text-[11px] text-slate-600")
                         with ui.row().classes("w-full flex-wrap gap-2 items-center"):
                             ui.select(
@@ -760,13 +813,13 @@ def open_new_suite_wizard(
                                 value=state["source_mode"],
                                 label="Input source",
                                 on_change=lambda e: state.__setitem__("source_mode", e.value),
-                            ).props("outlined dense").classes("min-w-44 flex-1")
+                            ).props("outlined dense").classes("min-w-52 flex-1")
                             ui.select(
                                 {"member_antenna": "Member antenna", "nominal_290k": "Nominal 290 K (IEEE thermal)", "unset": "Unresolved"},
                                 value=state["noise_mode"],
                                 label="Antenna noise",
                                 on_change=lambda e: state.__setitem__("noise_mode", e.value),
-                            ).props("outlined dense").classes("min-w-44 flex-1")
+                            ).props("outlined dense").classes("min-w-52 flex-1")
                             ui.number(
                                 "Dwell temperature (°C)",
                                 value=state["dwell_temp"],
@@ -868,19 +921,22 @@ def open_new_suite_wizard(
 
                         ui.button("Add Preset", icon="library_books", on_click=_add_preset).props("outline dense size=sm no-caps")
 
-                    # Architecture-Aware Estimated Starter Builder (sub-band + Nyquist badges)
+                    # Architecture-Aware Estimated Starter Builder (sub-band, channel count & Nyquist badges)
                     starter_state = state.setdefault(
                         "starter_picker",
                         {
                             "f_min_mhz": None,
                             "f_max_mhz": None,
                             "selected_arch": None,
+                            "n_channels": 2,
                         },
                     )
                     if starter_state.get("f_min_mhz") is None:
                         starter_state["f_min_mhz"] = state["f_min_mhz"]
                     if starter_state.get("f_max_mhz") is None:
                         starter_state["f_max_mhz"] = state["f_max_mhz"]
+                    if starter_state.get("n_channels") is None:
+                        starter_state["n_channels"] = 2
 
                     def _compute_step3_starters() -> tuple[RequirementSpec | None, list[Any], str | None]:
                         try:
@@ -913,7 +969,8 @@ def open_new_suite_wizard(
                                 ref_snr_db=snr_v,
                                 **sizing_targets,
                             )
-                            return spec, suggest_architectures(spec, include_dual_sub6=True), None
+                            n_ch_s = max(1, min(64, int(starter_state.get("n_channels") or 2)))
+                            return spec, suggest_architectures(spec, include_dual_sub6=True, n_channels=n_ch_s), None
                         except Exception as exc:
                             return None, [], str(exc)
 
@@ -924,14 +981,15 @@ def open_new_suite_wizard(
                         if valid_keys and starter_state.get("selected_arch") not in valid_keys:
                             starter_state["selected_arch"] = valid_keys[0]
 
-                        def _add_starter() -> None:
+                        def _add_starter(arch_override: str | None = None) -> None:
                             try:
                                 if err_s or spec_s is None:
                                     raise ValueError(err_s or "Invalid starter parameters.")
                                 if not sugs_s:
                                     raise ValueError("No starter architecture could be synthesized for the specified band.")
+                                target_arch = arch_override or starter_state.get("selected_arch")
                                 chosen = next(
-                                    (s for s in sugs_s if s.architecture_kind == starter_state.get("selected_arch")),
+                                    (s for s in sugs_s if s.architecture_kind == target_arch),
                                     sugs_s[0],
                                 )
                                 starter_chain = apply_starter_estimated_lna_noise_params(chosen.chain)
@@ -942,6 +1000,7 @@ def open_new_suite_wizard(
                                 }.get(chosen.architecture_kind, chosen.architecture_kind)
                                 _span_lbl = f"{spec_s.f_min_hz / 1e6:g}–{spec_s.f_max_hz / 1e6:g} MHz"
                                 starter_label = f"{_arch_short} ({_span_lbl})"
+                                n_ch_req = max(1, min(64, int(starter_state.get("n_channels") or 2)))
                                 doc = DesignDocument(
                                     name=starter_label,
                                     chain=starter_chain,
@@ -954,6 +1013,12 @@ def open_new_suite_wizard(
                                     ),
                                     requirements=DesignRequirements(spec=spec_s),
                                 )
+                                if n_ch_req != doc.coherence.n_channels or n_ch_req != doc.coherence.n_antennas:
+                                    coh_resized = resize_coherence_channels(
+                                        doc.coherence.model_copy(update={"n_antennas": n_ch_req}),
+                                        n_ch_req,
+                                    )
+                                    doc = doc.model_copy(update={"coherence": coh_resized})
                                 state["error"] = None
                                 _add_member_doc(doc, label=starter_label, estimated_starter=True)
                                 _wizard_body.refresh()
@@ -963,10 +1028,10 @@ def open_new_suite_wizard(
 
                         with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2.5 mb-2 gap-1.5"):
                             with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
-                                ui.label("Synthesize Estimated Starter (choose sub-band & architecture)").classes(
+                                ui.label("Synthesize Estimated Starter (choose sub-band, channels & architecture)").classes(
                                     "text-xs font-bold text-slate-800"
                                 )
-                                ui.button("Add Estimated Starter", icon="auto_fix_high", on_click=_add_starter).props(
+                                ui.button("Add Estimated Starter", icon="auto_fix_high", on_click=lambda: _add_starter()).props(
                                     "unelevated color=primary dense size=sm no-caps"
                                 ).tooltip("Synthesize the selected estimated starter receiver sized to the sub-band below.")
                             with ui.row().classes("w-full items-center gap-2 flex-wrap"):
@@ -989,6 +1054,18 @@ def open_new_suite_wizard(
                                     step=50.0,
                                     on_change=lambda e: _upd_starter_bound("f_max_mhz", e.value),
                                 ).props("outlined dense").classes("w-36 bg-white")
+                                ui.number(
+                                    "Array Channels",
+                                    value=starter_state["n_channels"],
+                                    min=1,
+                                    max=64,
+                                    step=1,
+                                    on_change=lambda e: _upd_starter_bound(
+                                        "n_channels", max(1, min(64, int(e.value or 2)))
+                                    ),
+                                ).props("outlined dense").classes("w-28 bg-white").tooltip(
+                                    "Simultaneous coherent channels (and antenna elements) for the synthesized starter."
+                                )
                                 ui.label(
                                     "Estimated starters include provenance-tagged noise parameters so they evaluate provisionally under mismatch."
                                 ).classes("text-[11px] text-slate-600 flex-1 min-w-44")
@@ -1010,6 +1087,7 @@ def open_new_suite_wizard(
                                     sugs_s,
                                     str(starter_state.get("selected_arch") or valid_keys[0]),
                                     on_select=lambda k: (starter_state.__setitem__("selected_arch", k), _step3_starter_panel.refresh()),
+                                    on_add=lambda k: _add_starter(k),
                                     allow_manual=False,
                                     compact=True,
                                 )
@@ -1046,9 +1124,9 @@ def open_new_suite_wizard(
                                 member.design = member.design.model_copy(update={"name": new_lbl})
 
                             with ui.row().classes("w-full items-center justify-between border border-slate-200 rounded p-1.5 mb-1"):
-                                with ui.row().classes("items-center gap-1.5 flex-wrap"):
-                                    ui.input("Receiver label", value=m.label, on_change=_rename_member).props("outlined dense").classes("min-w-60")
-                                    ui.label(m.instance_id).classes("text-xs text-slate-600")
+                                with ui.row().classes("items-center gap-1.5 flex-wrap flex-1 min-w-0"):
+                                    ui.input("Receiver label", value=m.label, on_change=_rename_member).props("outlined dense").classes("min-w-72 flex-1")
+                                    ui.label(m.instance_id).classes("text-[10px] font-mono text-slate-400")
                                     n_stg = len(m.design.chain.stages)
                                     has_adc = "+ ADC" if m.design.chain.adc is not None else "analog"
                                     ui.badge(f"{n_stg} stages {has_adc}", color="blue-grey").props("outline dense")
@@ -1121,7 +1199,7 @@ def open_new_suite_wizard(
                                             label, value=getattr(m, key), min=0.001, step=50.0,
                                             on_change=lambda e, x=m, k=key: (setattr(x, k, e.value), setattr(x, "custom_route", True), _trigger_preview()),
                                         ).props("outlined dense").classes("w-28")
-                                    ui.number("Priority", value=m.priority, step=1, on_change=lambda e, x=m: (setattr(x, "priority", e.value), _trigger_preview())).props("outlined dense").classes("w-24").tooltip("Higher integer priority wins overlap ties; at an exact shared seam the higher-priority (or upper-band) path owns the boundary point.")
+                                    ui.number("Priority", value=m.priority, step=1, on_change=lambda e, x=m: (setattr(x, "priority", e.value), setattr(x, "custom_priority", True), _trigger_preview())).props("outlined dense").classes("w-24").tooltip("Higher integer priority wins overlap ties; at an exact shared seam the higher-priority (or upper-band) path owns the boundary point.")
                                     ui.select({"primary": "Primary", "diagnostic": "Diagnostic only"}, value=m.role, label="Route role", on_change=lambda e, x=m: (setattr(x, "role", e.value), setattr(x, "custom_role", True), _trigger_preview())).props("outlined dense").classes("w-40")
                         if state["members"] and state["acq_mode"] != "simultaneous_independent":
                             ui.label(
@@ -1192,6 +1270,12 @@ def open_new_suite_wizard(
 
                     preview_ref["run"] = lambda: _preview(False)
                     ui.button("Preview Routing", icon="preview", on_click=lambda: _preview(True)).props("outline dense no-caps")
+                    if state["use_chassis"] and state["members"]:
+                        ui.checkbox(
+                            "Seed modeled nominal DC entries (provisional estimate only; set Upper bounds in System → Power & Evidence)",
+                            value=state["seed_modeled_power"],
+                            on_change=lambda e: (state.__setitem__("seed_modeled_power", bool(e.value)), _trigger_preview()),
+                        ).classes("text-xs mt-1")
 
                     with ui.card().classes("w-full p-2 bg-slate-50 border border-slate-200 mt-2"):
                         @ui.refreshable
@@ -1230,10 +1314,15 @@ def open_new_suite_wizard(
                                     ui.label("Instantaneous window · unset, no window check will be added").classes("text-xs text-amber-900")
                             if case.acquisition_mode == "simultaneous_independent":
                                 ui.label("Tuner assignment and joint acquisition · required").classes("text-xs")
+                            blk_sum = (
+                                f" · Blocker {float(state['blocker_dbm']):g} dBm (evaluated for ADC clipping headroom & stage stress)"
+                                if state.get("blocker_dbm") is not None
+                                else ""
+                            )
                             ui.label(
                                 f"RBW {state['rbw_khz']} kHz · RTBW {state['rtbw_mhz']} MHz · "
                                 f"Reference SNR {state['snr_db']} dB · "
-                                f"Source {state['source_mode'].replace('_', ' ')} · Noise {state['noise_mode'].replace('_', ' ')}"
+                                f"Source {state['source_mode'].replace('_', ' ')} · Noise {state['noise_mode'].replace('_', ' ')}{blk_sum}"
                             ).classes("text-xs")
                             for member in state["members"]:
                                 match = "direct plane confirmed" if member.direct_map else "plane match pending"
@@ -1310,15 +1399,15 @@ def open_new_suite_wizard(
 
             with ui.row().classes("w-full justify-between items-center flex-wrap gap-2 mt-2 pt-2 border-t border-slate-200"):
                 with ui.row().classes("gap-2"):
-                    ui.button("Cancel", on_click=dlg.close).props("flat dense")
+                    ui.button("Cancel", on_click=dlg.close).props("flat dense no-caps")
                     ui.button("Create Draft Now", icon="save_as", on_click=lambda: _create(False)).props("outline dense color=indigo no-caps")
                 with ui.row().classes("gap-2"):
                     if step > 1:
-                        ui.button("Back", on_click=lambda: (state.__setitem__("error", None), state.__setitem__("step", step - 1), _wizard_body.refresh())).props("flat dense")
+                        ui.button("Back", on_click=lambda: (state.__setitem__("error", None), state.__setitem__("step", step - 1), _wizard_body.refresh())).props("flat dense no-caps")
                     if step < 4:
-                        ui.button("Next", icon="arrow_forward", on_click=_go_next).props("unelevated color=primary dense")
+                        ui.button("Next", icon="arrow_forward", on_click=_go_next).props("unelevated color=primary dense no-caps")
                     else:
-                        ui.button("Create & Evaluate Suite", icon="check", on_click=lambda: _create(True)).props("unelevated color=positive dense")
+                        ui.button("Create & Evaluate Suite", icon="check", on_click=lambda: _create(True)).props("unelevated color=positive dense no-caps")
 
         _wizard_body()
     dlg.open()

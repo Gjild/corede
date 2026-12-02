@@ -36,7 +36,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None:
             return
         coh = sl.doc.coherence
-        scen = sl.doc.scenario
+        scen = session.effective_scenario(sl.slot_id)
         t_casc = (
             sl.last_cascade.evaluated_temp_corners_c
             if sl.last_cascade is not None
@@ -148,6 +148,30 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 else "Dispersion: f_ADC_in (clock skew) vs RTBW/2 (IF group delay)"
             )
             ui.badge(disp_lbl, color="indigo").props("outline dense")
+
+        if coh.n_channels != 2 or coh.n_antennas != 2:
+            arr_mode_lbl = "time-multiplexed" if coh.n_channels < coh.n_antennas else "simultaneous"
+            ui.label(
+                f"Extended Array Scope: {coh.n_antennas}-element / {coh.n_channels}-channel ({arr_mode_lbl}) is outside "
+                "the guided 2-element / 2-channel simultaneous reference scope; results reflect common-path relative mismatch modeling."
+            ).classes("text-xs text-indigo-950 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5 mb-2 w-full")
+
+        rf_vals = list(coh.per_channel_rf_delay_s or ())
+        if1_vals = list(coh.per_channel_if1_delay_s or ())
+        if2_vals = list(coh.per_channel_if2_delay_s or ())
+        clk_vals = list(coh.per_channel_clock_skew_ps or ())
+        all_zero_mismatch = (
+            all(abs(float(x)) == 0.0 for x in rf_vals)
+            and all(abs(float(x)) == 0.0 for x in if1_vals)
+            and all(abs(float(x)) == 0.0 for x in if2_vals)
+            and all(abs(float(x)) == 0.0 for x in clk_vals)
+            and abs(float(coh.clock_skew_tempco_ps_per_c)) == 0.0
+        )
+        if all_zero_mismatch and coh.n_channels >= 2:
+            ui.label(
+                "Idealized zero-mismatch defaults active (0 ns RF/IF delay, 0 ps clock skew, 0 ps/°C tempco). "
+                "Enter realistic cable and clock spreads below to model phase dispersion and calibrated RX floor."
+            ).classes("text-xs text-amber-950 bg-amber-50 border border-amber-300 rounded px-2.5 py-1.5 mb-2 w-full")
 
         # Scope 1: Common-Path Channel Coherence (within this assembly)
         with ui.card().classes("w-full p-3 mb-2 border border-slate-200"):
@@ -411,8 +435,9 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 aoa_plot.update_figure(plot_empty_state(f"AOA / TDOA Breakdown — {sl.doc.name}", wait_msg))
             return
         if mech_plot is not None:
+            eff_scen = session.effective_scenario(sl.slot_id)
             mech_plot.update_figure(
-                plot_coherence_phase_mechanisms(sl.last_coherence, rtbw_hz=float(sl.doc.scenario.rtbw_hz))
+                plot_coherence_phase_mechanisms(sl.last_coherence, rtbw_hz=float(eff_scen.rtbw_hz))
             )
         extras_ready = session.is_domain_fresh(sl.slot_id, "coherence_extras")
         caches = sl.domain_caches if extras_ready else None
@@ -422,6 +447,7 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     sl.last_coherence,
                     snr_sweep=caches.aoa_snr if caches is not None else None,
                     tdoa_budget=caches.tdoa_budget if caches is not None else None,
+                    title_label=sl.doc.name,
                 )
             )
 
