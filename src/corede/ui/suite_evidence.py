@@ -756,6 +756,13 @@ def build_suite_evidence_panel(
                                 ui.notify("Upper Bound (W) must be >= Nominal (W).", type="warning")
                                 return
                             orig_v = str(_qr["origin"] or "engineering_judgment")
+                            if up_v is not None and orig_v not in ("measured", "engineering_judgment"):
+                                ui.notify(
+                                    f"Modeled origin for {_olbl} cannot assert a hard Upper Bound (W). "
+                                    "Switch Origin to Eng. Judgment or Measured to record an admissible upper bound.",
+                                    type="warning",
+                                )
+                                return
                             if nom_v is not None and up_v is not None:
                                 bk_q = "nominal"
                                 pwr_q = nom_v
@@ -806,14 +813,19 @@ def build_suite_evidence_panel(
                                 step=0.5,
                                 on_change=lambda e, qr=q_row: qr.__setitem__("nom", e.value),
                             ).props("outlined dense").classes("w-24")
-                            ui.number(
+                            upper_in = ui.number(
                                 "Upper (W)",
                                 value=q_row["upper"],
                                 min=0.0,
                                 step=0.5,
+                                placeholder="Switch Origin" if q_row["origin"] == "modeled" else "",
                                 on_change=lambda e, qr=q_row: qr.__setitem__("upper", e.value),
-                            ).props("outlined dense").classes("w-24")
-                            ui.select(
+                            ).props("outlined dense").classes("w-28")
+                            upper_in.tooltip(
+                                "Modeled power establishes a nominal estimate only. "
+                                "Switch Origin to Eng. Judgment or Measured to assert a hard upper bound."
+                            )
+                            origin_sel = ui.select(
                                 options={
                                     "measured": "Measured",
                                     "engineering_judgment": "Eng. Judgment",
@@ -821,8 +833,13 @@ def build_suite_evidence_panel(
                                 },
                                 value=q_row["origin"] if q_row["origin"] in ("measured", "engineering_judgment", "modeled") else "engineering_judgment",
                                 label="Origin",
-                                on_change=lambda e, qr=q_row: qr.__setitem__("origin", str(e.value)),
+                                on_change=lambda e, qr=q_row, u_el=upper_in: (
+                                    qr.__setitem__("origin", str(e.value)),
+                                    qr.__setitem__("upper", None) if str(e.value) == "modeled" else None,
+                                    u_el.set_value(None) if str(e.value) == "modeled" else None,
+                                ),
                             ).props("outlined dense").classes("w-36")
+                            upper_in.bind_enabled_from(origin_sel, "value", lambda val: val in ("measured", "engineering_judgment"))
                             ui.input(
                                 "Citation",
                                 value=q_row["ref"],
@@ -943,7 +960,7 @@ def build_suite_evidence_panel(
                         ui.label(pe.entry_id).classes("text-[10px] font-mono text-slate-400")
                         ui.label(_scope_label(pe.case_id, pe.config_id, pe.condition_ids)).classes("text-[11px] text-slate-600")
                         if pe.source_ref:
-                            ui.label(f"({pe.source_ref})").classes("text-[11px] text-slate-500")
+                            ui.label(f"· {pe.source_ref}").classes("text-[11px] text-slate-500")
                         elif not is_incomplete:
                             ui.label("(cannot govern without source citation)").classes("text-[11px] text-amber-800")
                         _show_admission(pe.entry_id, pe.origin)

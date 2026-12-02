@@ -130,7 +130,11 @@ class SuiteSamplePointRecord(BaseModel):
 
 
 def chassis_power_next_action(
-    status: ComplianceStatus, margin_w: float | None, *, adverse_nominal_subtotal: bool = False,
+    status: ComplianceStatus,
+    margin_w: float | None,
+    *,
+    adverse_nominal_subtotal: bool = False,
+    value_kind: str | None = None,
 ) -> str:
     if status == ComplianceStatus.PASS:
         return "Chassis power limit satisfied."
@@ -138,6 +142,8 @@ def chassis_power_next_action(
         return "Reduce chassis power and verify the applicable lower bound."
     if status == ComplianceStatus.PROVISIONAL_ESTIMATED and margin_w is not None and margin_w < 0:
         return "Investigate the estimated exceedance. Reduce draw or establish applicable chassis power bounds."
+    if status == ComplianceStatus.PROVISIONAL_ESTIMATED and value_kind == "declared_upper_bound":
+        return "Declared upper bound satisfies the limit provisionally; measure hardware DC power to verify."
     if status == ComplianceStatus.UNEVALUATED and adverse_nominal_subtotal:
         return "Investigate the over-budget nominal subtotal and complete the missing load evidence."
     return "Establish an admissible upper bound for the required chassis loads and conditions, and resolve any conflicting entries."
@@ -150,7 +156,7 @@ class SuiteSampleTrace(BaseModel):
 
     service_id: str
     requirement_id: str
-    metric: Literal["MDS", "SFDR3", "NF_IEEE", "G_T"]
+    metric: Literal["MDS", "SFDR3", "NF_IEEE", "G_T", "IMAGE_REJECTION"]
     temp_c: float
     unit: str
     required_plane_id: str
@@ -1711,7 +1717,20 @@ def evaluate_suite(
                             "missing_upper_owners": sorted({o for s in p_sums for o in s.missing_upper_owners}),
                             "unresolved_owners": sorted({o for s in p_sums for o in s.unresolved_owners}),
                             "has_conflict": any(s.has_conflict for s in p_sums),
-                            "next_action": chassis_power_next_action(p_st, p_mgn, adverse_nominal_subtotal=adverse_subtotal),
+                            "next_action": chassis_power_next_action(
+                                p_st,
+                                p_mgn,
+                                adverse_nominal_subtotal=adverse_subtotal,
+                                value_kind=(
+                                    p_sums[0].value_kind
+                                    if len(p_sums) == 1
+                                    else (
+                                        "declared_upper_bound"
+                                        if (p_sums and all(s.value_kind == "declared_upper_bound" for s in p_sums))
+                                        else "multi_scope"
+                                    )
+                                ),
+                            ),
                         },
                     ),
                     group_role,  # type: ignore[arg-type]
@@ -1973,9 +1992,9 @@ def evaluate_suite(
                     )
                 )
 
-            # Populate stitched NF_IEEE and G_T diagnostic traces once per service (outside replay sample_traces)
+            # Populate stitched NF_IEEE, G_T, and IMAGE_REJECTION diagnostic traces once per service (outside replay sample_traces)
             diag_temps = list(traces_by_temp.keys())
-            for d_metric in ("NF_IEEE", "G_T"):
+            for d_metric in ("NF_IEEE", "G_T", "IMAGE_REJECTION"):
                 if (svc.service_id, d_metric) in diag_trace_seen:
                     continue
                 diag_trace_seen.add((svc.service_id, d_metric))

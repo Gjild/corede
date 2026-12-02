@@ -52,6 +52,7 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     }
     sweep_controls_ref: dict[str, Any] = {}
     leveler_panel_ref: dict[str, Any] = {}
+    adoption_banner_state: dict[str, Any] = {"slot_id": None, "title": None, "before": None}
 
     def _update_sweep_plot() -> None:
         sl = session.active_slot
@@ -64,9 +65,10 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 plot_sweep_2d(sl.domain_caches.sweep_2d, ref_freq_idx=sl.freq_idx, metric=sweep_cfg["metric_2d"])
             )
         else:
+            disp_name = session.display_name_for_slot(sl.slot_id)
             sweep_plot.update_figure(
                 plot_empty_state(
-                    f"1D / 2D Sweep — {sl.doc.name}",
+                    f"1D / 2D Sweep — {disp_name}",
                     "Click Run Sweep to explore parameter trade-offs for the current receiver.",
                 )
             )
@@ -111,7 +113,12 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         sl = session.active_slot
         if sl is None:
             return
+        before_kpi = session.compute_slot_kpi_summary(sl)
+        preview_title = (sl.pending_preview or {}).get("title") or (sl.pending_preview or {}).get("description") or "candidate change"
         if session.adopt_preview(sl.slot_id):
+            adoption_banner_state["slot_id"] = sl.slot_id
+            adoption_banner_state["title"] = preview_title
+            adoption_banner_state["before"] = before_kpi
             ctx.on_slot_mutated(sl.slot_id)
             if "refresh" in sweep_controls_ref:
                 sweep_controls_ref["refresh"]()
@@ -238,26 +245,56 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 if sweep_cfg["field_y"] not in fy_opts:
                     sweep_cfg["field_y"] = next(iter(fy_opts))
 
-                eval_doc_sw, _scen_ov_sw, _fg_sw, suite_ctx_sw = session.build_suite_member_eval_inputs(sl.slot_id)
+                eval_doc_sw, scen_ov_sw, _fg_sw, suite_ctx_sw = session.build_suite_member_eval_inputs(sl.slot_id)
+                eff_scen_sw = scen_ov_sw or eval_doc_sw.scenario
+                sw_corners = (
+                    tuple(float(t) for t in eff_scen_sw.temp_corners_c)
+                    if (eff_scen_sw.temp_corners_c is not None and len(eff_scen_sw.temp_corners_c) > 0)
+                    else (float(eff_scen_sw.temp_c),)
+                )
+                corners_lbl = (
+                    "/".join(f"{t:+.0f}°C" for t in sw_corners) + (" (worst-case)" if len(sw_corners) > 1 else "")
+                )
                 eff_enabled_sw = list(eval_doc_sw.requirements.enabled_targets)
                 if not eff_enabled_sw:
                     ui.label(
-                        "Operating margins only — no governing targets are enabled on this receiver. "
+                        f"Operating margins only (Corners: {corners_lbl}) — no governing targets are enabled on this receiver. "
                         "Feasibility reflects model validity and stage P1dB headroom only."
                     ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-2.5 py-1 mb-2 w-full")
                 elif suite_ctx_sw is not None:
                     t_list = ", ".join(eff_enabled_sw)
                     if not suite_ctx_sw.get("plane_mapped", True):
                         ui.label(
-                            f"Native-plane proxy only ({t_list}) — physical plane not mapped to "
+                            f"Native-plane proxy only ({t_list}, Corners: {corners_lbl}) — physical plane not mapped to "
                             f"{suite_ctx_sw.get('required_plane_label', 'required plane')}."
                         ).classes("text-xs text-amber-900 bg-amber-50 border border-amber-300 rounded px-2.5 py-1 mb-2 w-full")
                     else:
                         ui.label(
                             f"Enforcing active Suite governing targets: {t_list} "
                             f"({suite_ctx_sw['f_min_mhz']:g}–{suite_ctx_sw['f_max_mhz']:g} MHz, "
-                            f"RBW {suite_ctx_sw['rbw_khz']:g} kHz)."
+                            f"RBW {suite_ctx_sw['rbw_khz']:g} kHz, Corners: {corners_lbl})."
                         ).classes("text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1 mb-2 w-full")
+                else:
+                    ui.label(
+                        f"Enforcing governing targets: {', '.join(eff_enabled_sw)} (Corners: {corners_lbl})."
+                    ).classes("text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded px-2.5 py-1 mb-2 w-full")
+
+                if adoption_banner_state.get("slot_id") == sl.slot_id and adoption_banner_state.get("title"):
+                    before_k = adoption_banner_state.get("before") or {}
+                    after_k = session.compute_slot_kpi_summary(sl) if not (sl.is_evaluating or sl.result_stale) else {}
+                    bits_a: list[str] = [f"Adopted {adoption_banner_state['title']}."]
+                    if sl.is_evaluating or sl.result_stale:
+                        bits_a.append("Re-evaluating adopted chain...")
+                    elif before_k.get("available") and after_k.get("available"):
+                        bits_a.append(f"Worst MDS: {before_k['MDS']['worst']} → {after_k['MDS']['worst']}")
+                        bits_a.append(f"Worst SFDR3: {before_k['SFDR3']['worst']} → {after_k['SFDR3']['worst']}")
+                        bits_a.append(f"ADC Headroom: {before_k['ADC_HR']['worst']} → {after_k['ADC_HR']['worst']}")
+                    with ui.row().classes("w-full items-center justify-between gap-2 bg-emerald-50 border border-emerald-300 rounded px-2.5 py-1.5 mb-2"):
+                        ui.label(" · ".join(bits_a)).classes("text-xs font-semibold text-emerald-950")
+                        ui.button(
+                            icon="close",
+                            on_click=lambda: (adoption_banner_state.__setitem__("title", None), sweep_controls.refresh()),
+                        ).props("flat dense round size=xs color=emerald")
 
                 with ui.row().classes("w-full items-end gap-2 flex-wrap mb-2"):
                     ui.select(
@@ -310,9 +347,41 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                     _preview_1d_point(),
                                 ),
                             ).props("unelevated color=amber-9 dense size=sm no-caps")
+                    f_i = max(0, min(sl.freq_idx, sw.freqs_hz.size - 1))
+                    val_opts: dict[int, str] = {}
+                    sw_rows: list[dict[str, Any]] = []
+                    for pt_i, pt_val in enumerate(sw.values):
+                        band_ok = bool(np.all(sw.feasible_mask[pt_i])) if sw.feasible_mask is not None else True
+                        st_lbl = "PASS" if band_ok else "FAIL"
+                        val_opts[pt_i] = f"{float(pt_val):g} ({st_lbl})"
+                        hr_v = (
+                            float(sw.adc_headroom_db[pt_i])
+                            if (sw.adc_headroom_db is not None and np.isfinite(sw.adc_headroom_db[pt_i]))
+                            else None
+                        )
+                        p1_v = float(np.min(sw.min_p1db_margin_db[pt_i]))
+                        sw_rows.append(
+                            {
+                                "idx": pt_i,
+                                "value": f"{float(pt_val):g}",
+                                "mds": f"{float(np.max(sw.mds_rbw_dbm[pt_i])):.2f}",
+                                "nf": f"{float(np.max(sw.nf_ieee_db[pt_i])):.2f}",
+                                "sfdr3": f"{float(np.min(sw.sfdr3_thermal_db[pt_i])):.2f}",
+                                "adc_hr": f"{hr_v:+.2f}" if hr_v is not None else "n/a",
+                                "p1db": f"{p1_v:+.2f}" if np.isfinite(p1_v) else "n/a",
+                                "status": st_lbl,
+                            }
+                        )
+                    cur_pt = max(0, min(int(sweep_cfg["point_idx"]), len(sw.values) - 1))
+                    sweep_cfg["point_idx"] = cur_pt
                     with ui.row().classes("w-full items-center gap-2 flex-wrap bg-slate-50 border border-slate-200 rounded p-2 mb-2"):
                         ui.label(f"Sweep {sl.last_sweep_axis}: {sw.values.size} pts").classes("text-xs font-semibold")
-                        ui.number("Point Idx", value=sweep_cfg["point_idx"], min=0, max=max(0, sw.values.size - 1), step=1, on_change=lambda e: sweep_cfg.__setitem__("point_idx", int(e.value or 0))).props("outlined dense").classes("w-24")
+                        ui.select(
+                            options=val_opts,
+                            value=cur_pt,
+                            label="Candidate Value",
+                            on_change=lambda e: (sweep_cfg.__setitem__("point_idx", int(e.value)), _preview_1d_point()),
+                        ).props("outlined dense").classes("w-44 bg-white")
                         ui.button("Preview Point", on_click=_preview_1d_point).props("outline dense size=sm no-caps")
                         if session.is_preview_current(sl.slot_id):
                             assert sl.pending_preview is not None
@@ -329,8 +398,46 @@ def build_optimize_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                 ui.button(
                                     "Clear Preview",
                                     icon="close",
-                                    on_click=lambda: (sweep_state.__setitem__("preview", None), sweep_controls.refresh()),
+                                    on_click=lambda: (setattr(sl, "pending_preview", None), sweep_controls.refresh()),
                                 ).props("flat dense size=sm no-caps color=slate")
+                    with ui.expansion(
+                        f"Numeric Sweep Table ({sw.values.size} pts · band worst-case across corners)",
+                        icon="table_chart",
+                        value=True,
+                    ).classes("w-full bg-white border border-slate-200 rounded mb-2"):
+                        sw_cols = [
+                            {"name": "value", "label": f"{sw.param_path}", "field": "value", "align": "right"},
+                            {"name": "mds", "label": "Worst MDS (dBm)", "field": "mds", "align": "right"},
+                            {"name": "nf", "label": "Worst NF (dB)", "field": "nf", "align": "right"},
+                            {"name": "sfdr3", "label": "Min SFDR3 (dB)", "field": "sfdr3", "align": "right"},
+                            {"name": "adc_hr", "label": "ADC HR (dB)", "field": "adc_hr", "align": "right"},
+                            {"name": "p1db", "label": "Min P1dB (dB)", "field": "p1db", "align": "right"},
+                            {"name": "status", "label": "Status", "field": "status", "align": "center"},
+                            {"name": "act", "label": "", "field": "idx", "align": "right"},
+                        ]
+                        sw_tbl = ui.table(columns=sw_cols, rows=sw_rows, row_key="idx", pagination={"rowsPerPage": 0}).props(
+                            "flat dense bordered hide-bottom"
+                        ).classes("w-full text-xs")
+                        sw_tbl.add_slot(
+                            "body-cell-status",
+                            """
+                            <q-td :props="props">
+                              <q-badge :color="props.value === 'PASS' ? 'positive' : 'negative'" :label="props.value" dense />
+                            </q-td>
+                            """,
+                        )
+                        sw_tbl.add_slot(
+                            "body-cell-act",
+                            """
+                            <q-td :props="props">
+                              <q-btn flat dense size="xs" no-caps color="primary" label="Preview" @click="$parent.$emit('preview_idx', props.row.idx)" />
+                            </q-td>
+                            """,
+                        )
+                        sw_tbl.on(
+                            "preview_idx",
+                            lambda e: (sweep_cfg.__setitem__("point_idx", int(e.args)), _preview_1d_point()),
+                        )
 
             sweep_controls_ref["refresh"] = sweep_controls.refresh
             sweep_controls()

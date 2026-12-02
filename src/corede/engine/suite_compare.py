@@ -270,9 +270,17 @@ def compare_suites(
     # Identify decisive candidate-specific limiting coordinates and cross-evaluate full records
     extra_for_a: dict[str, list[float]] = {}
     extra_for_b: dict[str, list[float]] = {}
-    extra_coords_by_req: dict[str, list[float]] = {}
+    extra_coords_by_req_sets: dict[str, set[float]] = {}
     init_rows_a = {r.parent_requirement_id: r for r in rec_a.governing_rows + rec_a.diagnostic_rows}
     init_rows_b = {r.parent_requirement_id: r for r in rec_b.governing_rows + rec_b.diagnostic_rows}
+    svcs_by_id = {s.service_id: s for s in frozen_brief.services}
+
+    def _in_req_scope(req_obj: Any, freq_hz: float) -> bool:
+        svc_obj = svcs_by_id.get(req_obj.service_id)
+        intervals = getattr(req_obj, "scope_intervals_hz", None) or (
+            svc_obj.required_intervals_hz if svc_obj is not None else []
+        )
+        return any(float(iv.f_min_hz) <= freq_hz <= float(iv.f_max_hz) for iv in intervals)
 
     for req in frozen_brief.requirements:
         if req.method != "sampled_target":
@@ -285,11 +293,11 @@ def compare_suites(
         if ra0 and ra0.limiting_freq_hz is not None and ra0.limiting_temp_c is not None:
             if ra0.limiting_temp_c in tr_b0 and ra0.limiting_freq_hz not in tr_b0[ra0.limiting_temp_c]:
                 extra_for_b.setdefault(req.service_id, []).append(ra0.limiting_freq_hz)
-                extra_coords_by_req.setdefault(rid, []).append(ra0.limiting_freq_hz)
+                extra_coords_by_req_sets.setdefault(rid, set()).add(ra0.limiting_freq_hz)
         if rb0 and rb0.limiting_freq_hz is not None and rb0.limiting_temp_c is not None:
             if rb0.limiting_temp_c in tr_a0 and rb0.limiting_freq_hz not in tr_a0[rb0.limiting_temp_c]:
                 extra_for_a.setdefault(req.service_id, []).append(rb0.limiting_freq_hz)
-                extra_coords_by_req.setdefault(rid, []).append(rb0.limiting_freq_hz)
+                extra_coords_by_req_sets.setdefault(rid, set()).add(rb0.limiting_freq_hz)
 
     if extra_for_a:
         rec_a = evaluate_suite(cand_a, extra_eval_coords_by_service=extra_for_a)
@@ -329,7 +337,24 @@ def compare_suites(
 
         tr_a = {(t.temp_c): {p.freq_hz: p for p in t.points} for t in rec_a.sample_traces if t.requirement_id == rid}
         tr_b = {(t.temp_c): {p.freq_hz: p for p in t.points} for t in rec_b.sample_traces if t.requirement_id == rid}
-        extra_coords = extra_coords_by_req.get(rid, [])
+        extra_coords_set = set(extra_coords_by_req_sets.get(rid, set()))
+
+        # If A and B have shifted crossover seams with no shared grid point strictly inside the
+        # shifted sub-band, include the midpoint in the paired comparison grid (cross-evaluated
+        # without altering rec_a / rec_b run IDs).
+        rt_a = rec_a.routing_by_service.get(req.service_id)
+        rt_b = rec_b.routing_by_service.get(req.service_id)
+        seams_a_hz = sorted({float(s["seam_freq_hz"]) for s in (rt_a.seams if rt_a else [])})
+        seams_b_hz = sorted({float(s["seam_freq_hz"]) for s in (rt_b.seams if rt_b else [])})
+        seam_midpoints: set[float] = set()
+        if seams_a_hz != seams_b_hz and seams_a_hz and seams_b_hz:
+            shared_freqs = set().union(*tr_a.values()) & set().union(*tr_b.values()) if (tr_a and tr_b) else set()
+            all_seams = sorted(set(seams_a_hz) | set(seams_b_hz))
+            for s0, s1 in zip(all_seams, all_seams[1:]):
+                if s1 > s0 and not any(s0 < f < s1 for f in shared_freqs):
+                    mid = 0.5 * (s0 + s1)
+                    if _in_req_scope(req, mid):
+                        seam_midpoints.add(mid)
 
         paired_pts: list[SuitePairedPointDelta] = []
         miss_reasons: set[str] = set()
@@ -337,9 +362,18 @@ def compare_suites(
         for tc in common_temps:
             fa_map = tr_a.get(tc, {})
             fb_map = tr_b.get(tc, {})
-            for f_hz in sorted(set(fa_map) | set(fb_map)):
+            union_freqs = sorted(set(fa_map) | set(fb_map) | (seam_midpoints if (tc in tr_a and tc in tr_b) else set()))
+            for f_hz in union_freqs:
                 pa = fa_map.get(f_hz)
                 pb = fb_map.get(f_hz)
+                # Cross-evaluate candidate-specific breakpoint/seam coordinates on the missing side
+                # so crossover moves produce complete paired deltas without mutating suite_run_id.
+                if pa is None and tc in tr_a and _in_req_scope(req, f_hz):
+                    pa, _ = _cross_evaluate_extra_point(cand_a, rec_a, req.service_id, rid, req.metric, f_hz, tc)
+                    extra_coords_set.add(f_hz)
+                if pb is None and tc in tr_b and _in_req_scope(req, f_hz):
+                    pb, _ = _cross_evaluate_extra_point(cand_b, rec_b, req.service_id, rid, req.metric, f_hz, tc)
+                    extra_coords_set.add(f_hz)
                 if pa is None or pb is None:
                     rsn = f"Exact sample unavailable on candidate {'A' if pa is None else 'B'}."
                     miss_reasons.add(rsn)
@@ -414,7 +448,7 @@ def compare_suites(
                 qual_b=rb.qualification if rb else "incomplete",
                 extremum_delta_b_minus_a=ext_delta,
                 paired_points=paired_pts,
-                extra_cross_evaluated_coords_hz=sorted(set(extra_coords)),
+                extra_cross_evaluated_coords_hz=sorted(extra_coords_set),
                 missing_pair_reasons=sorted(miss_reasons),
             )
         )

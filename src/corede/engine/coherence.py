@@ -1062,15 +1062,42 @@ def evaluate_coherence(
         aoa_rx_deg**2 + aoa_ant_deg**2 + aoa_snr_deg**2 + aoa_heading_deg**2
     )
 
-    # Correlative interferometry ambiguity-jump threshold check (for d/lambda > 0.5)
+    # Correlative interferometry ambiguity-jump threshold check (for d/lambda > 0.5).
+    # A 2-element baseline with d/lambda > 0.5 has unresolvable 2*pi spatial aliasing
+    # without a shorter baseline; report NaN margin and warn explicitly rather than
+    # claiming a positive ambiguity margin.
+    is_two_el_ambig = (channel_array.n_antennas == 2) & (d_over_lam > 0.5)
     ambig_thresh = np.where(
-        d_over_lam > 0.5,
-        np.clip(180.0 / (2.0 * np.maximum(d_over_lam, 0.5)), 30.0, 50.0),
-        180.0,
+        is_two_el_ambig,
+        np.nan,
+        np.where(
+            d_over_lam > 0.5,
+            np.clip(180.0 / (2.0 * np.maximum(d_over_lam, 0.5)), 10.0, 50.0),
+            180.0,
+        ),
     )
-    ambig_margin = ambig_thresh - 3.0 * total_phase_err_deg
-    if np.any((d_over_lam > 0.5) & (ambig_margin < 0.0)):
-        wi = int(np.argmin(ambig_margin))
+    ambig_margin = np.where(
+        np.isfinite(ambig_thresh),
+        ambig_thresh - 3.0 * total_phase_err_deg,
+        np.nan,
+    )
+    if np.any(is_two_el_ambig):
+        wi2 = int(np.argmax(d_over_lam))
+        warnings.append(
+            AuditWarning(
+                code="DF_TWO_ELEMENT_SPATIAL_AMBIGUITY",
+                severity=WarningSeverity.WARNING,
+                stage_id=channel_array.id,
+                freq_hz=float(freqs_rf[wi2]),
+                message=(
+                    f"ChannelArray '{channel_array.id}' has only 2 antennas with d/lambda={d_over_lam[wi2]:.2f} > 0.5 "
+                    f"at {freqs_rf[wi2] / 1e6:.1f} MHz; single-baseline spatial ambiguity is unresolvable without a shorter baseline or >=3 elements."
+                ),
+            )
+        )
+    finite_wide = (d_over_lam > 0.5) & np.isfinite(ambig_margin) & (ambig_margin < 0.0)
+    if np.any(finite_wide):
+        wi = int(np.nanargmin(np.where(finite_wide, ambig_margin, np.inf)))
         warnings.append(
             AuditWarning(
                 code="DF_AMBIGUITY_JUMP_RISK",

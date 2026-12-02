@@ -1122,6 +1122,54 @@ def suggest_architectures(
         fs_sh_target,
         is_wideband=is_wideband,
     )
+    # Build an image-safe preselector bank for Single-Superhet when branch width can stay < 1.5 * IF
+    # within a practical switched-bank size (<= 8 branches); otherwise keep sub-octave bank and warn.
+    max_im_safe_bw = 1.5 * if_center_sh
+    sh_preselector = preselector
+    sh_breaks = breaks
+    sh_image_safe = True
+    if is_wideband and (spec.f_max_hz - spec.f_min_hz) > max_im_safe_bw:
+        needed_branches = int(math.ceil((spec.f_max_hz - spec.f_min_hz) / max_im_safe_bw))
+        if needed_branches <= 8:
+            im_breaks: list[tuple[float, float]] = []
+            f_c = float(spec.f_min_hz)
+            step_bw = (spec.f_max_hz - spec.f_min_hz) / needed_branches
+            for bi in range(needed_branches):
+                flo_b = f_c + bi * step_bw
+                fhi_b = spec.f_max_hz if bi == needed_branches - 1 else (f_c + (bi + 1) * step_bw)
+                im_breaks.append((flo_b, fhi_b))
+            im_branches: list[FilterBranch] = []
+            for bi, (flo_b, fhi_b) in enumerate(im_breaks):
+                guard_lo = max(1e3, flo_b - 0.04 * (fhi_b - flo_b))
+                guard_hi = fhi_b + 0.04 * (fhi_b - flo_b)
+                im_branches.append(
+                    FilterBranch(
+                        branch_id=f"band_{bi + 1}",
+                        f_low_hz=flo_b,
+                        f_high_hz=fhi_b,
+                        stages=[
+                            ButterworthFilter(
+                                f"presel_bank_b{bi + 1}_bpf",
+                                f_low_hz=guard_lo,
+                                f_high_hz=guard_hi,
+                                order=5,
+                                insertion_loss_db=1.8,
+                            )
+                        ],
+                    )
+                )
+            sh_preselector = GenericSwitchedBank(
+                "presel_bank",
+                branches=im_branches,
+                switch_loss_db=0.7,
+                switch_isolation_db=50.0,
+                c_junc_f=0.05e-12,
+            )
+            sh_breaks = im_breaks
+        else:
+            sh_image_safe = False
+    elif any((bhi - blo) >= 1.9 * if_center_sh for blo, bhi in breaks):
+        sh_image_safe = False
     lo1_sh = (0.5 * (spec.f_min_hz + spec.f_max_hz) + if_center_sh) if is_wideband else (spec.f_max_hz + if_center_sh)
     adc_sh = adc or ADC(
         id="adc1",
@@ -1147,7 +1195,7 @@ def suggest_architectures(
         stages=[
             GenericLimiter("lim1", insertion_loss_db=0.5, clamping_threshold_dbm=10.0),
             GenericLNA("lna1", gain_db=16.0, nf_db=1.5, iip3_dbm=14.0, p1db_dbm=2.0, dc_power_w=0.45),
-            preselector,
+            sh_preselector,
             GenericMixer(
                 "mix1",
                 lo_freq_hz=lo1_sh,
@@ -1191,6 +1239,12 @@ def suggest_architectures(
             f"(fs={adc_sh.fs_hz / 1e9:.3g} GHz)."
         ]
     )
+    if not sh_image_safe:
+        sh_notes.append(
+            f"Image-rejection warning: span ({(spec.f_max_hz - spec.f_min_hz) / 1e6:.0f} MHz) exceeds 2×IF "
+            f"({2.0 * if_center_sh / 1e6:.0f} MHz) per sub-octave preselector band; consider narrower preselector "
+            f"sub-bands or Dual-Superheterodyne for >40 dB image rejection."
+        )
     sh_notes.extend(band_hints)
     sh_lo_desc = (
         f"Swept-LO tuned_if (IF={if_center_sh / 1e6:.1f} MHz)"
@@ -1202,11 +1256,12 @@ def suggest_architectures(
             architecture_kind="single_superhet",
             title="Single-Superheterodyne (Swept-LO Tuned IF)" if is_wideband else "Single-Superheterodyne (High-Side LO)",
             rationale=(
-                f"{sh_lo_desc} avoids in-band RF/image overlap across "
-                f"{len(breaks)} preselector sub-octave branch(es)."
+                f"{sh_lo_desc} with {len(sh_breaks)} image-safe preselector branch(es) (<1.5×IF width)."
+                if sh_image_safe
+                else f"{sh_lo_desc} with {len(sh_breaks)} sub-octave branch(es); wideband span exceeds 2×IF image separation (use Dual-Superhet or tighter preselector for high image rejection)."
             ),
             chain=sh_chain,
-            suboctave_breaks_hz=breaks,
+            suboctave_breaks_hz=sh_breaks,
             candidate_if1_hz=if_center_sh,
             conversion_path=(
                 f"Single-Superheterodyne ({sh_lo_desc} -> "

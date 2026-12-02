@@ -213,7 +213,7 @@ _HEAD_CSS_AND_JS = """
 @ui.page("/")
 def index() -> None:
     """Render the unified NiceGUI RF-as-Code Workbench page."""
-    ui.page_title("corede — Coherent RF Receiver Chain Designer")
+    ui.page_title("corede — Coherent RF System & Receiver Workbench")
     ui.query("body").classes("bg-slate-50")
     ui.add_head_html(_HEAD_CSS_AND_JS)
 
@@ -1252,6 +1252,13 @@ def index() -> None:
             if selects_finding:
                 ctx.on_select_suite_finding(str(meta["finding_id"]))
             anchor = meta.get("anchor")
+            if target == "system" and isinstance(anchor, str):
+                if anchor.startswith(("suite-power", "suite-window", "suite-joint", "evidence")):
+                    ctx.on_select_suite_system_subtab("evidence")
+                elif anchor.startswith(("suite-plane", "plane")):
+                    ctx.on_select_suite_system_subtab("planes")
+                else:
+                    ctx.on_select_suite_system_subtab("routing")
             if anchor:
                 ui.run_javascript(f"window.__coredeFocusSuite({json.dumps(anchor)})")
 

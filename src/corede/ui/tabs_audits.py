@@ -17,6 +17,7 @@ from corede.render import (
     plot_agc_sweep,
     plot_cosite_desense_breakdown,
     plot_empty_state,
+    plot_image_rejection,
     plot_lpi_spectrum,
     plot_pll_phase_noise_mask,
     plot_spur_map,
@@ -31,6 +32,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     cosite_profiles = get_cosite_profiles()
 
     spur_plot: ui.plotly | None = None
+    image_rej_plot: ui.plotly | None = None
     agc_plot: ui.plotly | None = None
     lpi_plot: ui.plotly | None = None
     cosite_plot: ui.plotly | None = None
@@ -70,19 +72,39 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     return
                 min_fix = float(np.nanmin(sr.fixed_spur_sfdr_db)) if sr.fixed_spur_sfdr_db.size else float("nan")
                 min_eff = float(np.nanmin(sr.effective_sfdr_db)) if sr.effective_sfdr_db.size else float("nan")
+                finite_im = sr.image_rejection_db[np.isfinite(sr.image_rejection_db)] if sr.image_rejection_db.size else np.array([], dtype=float)
+                min_im_db = float(np.min(finite_im)) if finite_im.size else None
                 in_band_mix = [s for s in sr.in_band_spurs if s.category in ("mixer_mn", "mixer_re_mix")]
                 worst_mix_dbc = min((s.rejection_dbc for s in in_band_mix), default=None)
-                with ui.row().classes("gap-2 flex-wrap mb-1"):
-                    ui.badge(f"In-RTBW Spurs: {len(sr.in_band_spurs)} / {len(sr.spurs)}", color="blue-grey").props("outline dense")
-                    ui.badge(f"ADC Fixed-Spur SFDR: {min_fix:.1f} dB", color="primary").props("outline dense").tooltip(
+                with ui.row().classes("w-full gap-2 flex-wrap mb-1.5 items-center bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5"):
+                    ui.label("Spur & Image Summary").classes("text-[11px] font-bold uppercase tracking-wide text-slate-500 mr-1")
+                    ui.badge(f"In-RTBW Spurs: {len(sr.in_band_spurs)} / {len(sr.spurs)}", color="blue-grey-2", text_color="dark").props("dense")
+                    ui.badge(f"ADC Fixed-Spur SFDR: {min_fix:.1f} dB", color="blue-1", text_color="blue-10").props("dense").tooltip(
                         "ADC interleaving / fixed-spur floor (independent of mixer intermodulation rows below)."
                     )
                     if worst_mix_dbc is not None:
                         ui.badge(
                             f"Worst In-Channel Mixer Spur: {worst_mix_dbc:.1f} dBc",
-                            color="amber-9" if worst_mix_dbc < 60.0 else "teal",
-                        ).props("outline dense")
-                    ui.badge(f"Thermal / ADC fixed-spur SFDR: {min_eff:.1f} dB", color="deep-purple").props("outline dense")
+                            color="amber-3" if worst_mix_dbc < 60.0 else "teal-1",
+                            text_color="dark",
+                        ).props("dense")
+                    ui.badge(f"Thermal / ADC SFDR: {min_eff:.1f} dB", color="purple-1", text_color="purple-10").props("dense")
+                    if min_im_db is not None:
+                        im_col = "negative" if min_im_db < 40.0 else ("amber-3" if min_im_db < 70.0 else "positive")
+                        im_txt = "white" if (min_im_db < 40.0 or min_im_db >= 70.0) else "dark"
+                        ui.badge(
+                            f"Worst Image Rejection: {min_im_db:.1f} dB",
+                            color=im_col,
+                            text_color=im_txt,
+                        ).props("dense").tooltip("Minimum modeled preselector + mixer image rejection across evaluated RF band.")
+                if min_im_db is not None and min_im_db < 40.0:
+                    im_idx = int(np.nanargmin(sr.image_rejection_db))
+                    im_f_mhz = float(sr.freqs_rf_hz[im_idx]) / 1e6 if sr.freqs_rf_hz.size > im_idx else 0.0
+                    ui.label(
+                        f"Low Image Rejection Alert: {min_im_db:.1f} dB at {im_f_mhz:.1f} MHz (< 40 dB) — "
+                        "image falls inside the active preselector passband or exceeds mixer IRM. "
+                        "Narrow the preselector sub-bands (< 1.5×IF), raise IF1, or evaluate a Dual-Superheterodyne topology."
+                    ).classes("w-full text-xs text-red-900 bg-red-50 border border-red-300 rounded px-2.5 py-1.5 mb-1.5")
                 from corede.ui.evidence_dialog import open_mixer_spur_dialog
 
                 blocker = sl.doc.effective_audit_settings.mixer_spur_blocker
@@ -150,6 +172,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ).props("dense flat wrap-cells").classes("w-full")
 
             spurs_summary()
+            image_rej_plot = ui.plotly(plot_empty_state("Image Rejection vs. RF Frequency", "Open Spurs & Image sub-tab to evaluate.")).classes("w-full mb-2")
             spur_plot = ui.plotly(plot_empty_state("Spur & Image Plan", "Open Spurs sub-tab to evaluate.")).classes("w-full")
 
         with ui.tab_panel(t_agc).classes("p-0"):
@@ -423,21 +446,31 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         if sl is None or ctx.active_workspace != "audits":
             return
         sub = subtab_state["value"]
-        wait_msg = f"Evaluating {sl.doc.name}..." if (sl.is_evaluating or sl.result_stale) else f"Computing audit for {sl.doc.name}..."
+        disp_name = session.display_name_for_slot(sl.slot_id)
+        wait_msg = f"Evaluating {disp_name}..." if (sl.is_evaluating or sl.result_stale) else f"Computing audit for {disp_name}..."
         if sub == "spurs":
             spurs_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "spurs"):
+                if image_rej_plot is not None:
+                    image_rej_plot.update_figure(plot_empty_state(f"Image Rejection — {disp_name}", wait_msg))
                 if spur_plot is not None:
-                    spur_plot.update_figure(plot_empty_state(f"Amplitude-Aware Spur Map — {sl.doc.name}", wait_msg))
+                    spur_plot.update_figure(plot_empty_state(f"Amplitude-Aware Spur Map — {disp_name}", wait_msg))
                 return
             caches = sl.domain_caches
-            if spur_plot is not None and caches.spurs is not None:
-                spur_plot.update_figure(plot_spur_map(caches.spurs))
+            if caches.spurs is not None:
+                if image_rej_plot is not None:
+                    has_mix = any(isinstance(st, Mixer) and not st.bypassed for st in sl.doc.chain.stages)
+                    image_rej_plot.set_visibility(has_mix)
+                    if has_mix:
+                        im_lim = float(getattr(sl.doc.requirements.spec, "image_rejection_db", 70.0) or 70.0)
+                        image_rej_plot.update_figure(plot_image_rejection(caches.spurs, target_db=im_lim))
+                if spur_plot is not None:
+                    spur_plot.update_figure(plot_spur_map(caches.spurs))
         elif sub == "agc":
             agc_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "agc"):
                 if agc_plot is not None:
-                    agc_plot.update_figure(plot_empty_state(f"AGC Gain-State Sweep — {sl.doc.name}", wait_msg))
+                    agc_plot.update_figure(plot_empty_state(f"AGC Gain-State Sweep — {disp_name}", wait_msg))
                 return
             caches = sl.domain_caches
             if agc_plot is not None and caches.agc_tracking is not None and caches.agc_frozen is not None:
@@ -446,7 +479,7 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             lpi_summary.refresh()
             if not session.is_domain_fresh(sl.slot_id, "lpi"):
                 if lpi_plot is not None:
-                    lpi_plot.update_figure(plot_empty_state(f"LPI / EMSEC Leakage — {sl.doc.name}", wait_msg))
+                    lpi_plot.update_figure(plot_empty_state(f"LPI / EMSEC Leakage — {disp_name}", wait_msg))
                 return
             caches = sl.domain_caches
             if lpi_plot is not None and caches.lpi is not None:
@@ -455,9 +488,9 @@ def build_audits_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             cosite_controls.refresh()
             if not session.is_domain_fresh(sl.slot_id, "cosite"):
                 if cosite_plot is not None:
-                    cosite_plot.update_figure(plot_empty_state(f"Co-Site Interference Desense — {sl.doc.name}", wait_msg))
+                    cosite_plot.update_figure(plot_empty_state(f"Co-Site Interference Desense — {disp_name}", wait_msg))
                 if pll_plot is not None:
-                    pll_plot.update_figure(plot_empty_state(f"PLL Phase Noise & Scan Trade — {sl.doc.name}", wait_msg))
+                    pll_plot.update_figure(plot_empty_state(f"PLL Phase Noise & Scan Trade — {disp_name}", wait_msg))
                 return
             caches = sl.domain_caches
             if cosite_plot is not None and caches.cosite is not None:

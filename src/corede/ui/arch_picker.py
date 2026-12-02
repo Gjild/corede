@@ -16,29 +16,42 @@ from corede.engine import Chain, LNA, ParameterProvenance, SuggestedArchitecture
 
 
 def apply_starter_estimated_lna_noise_params(chain: Chain) -> Chain:
-    """Populate provenance-tagged estimated noise parameters on starter LNAs lacking them.
+    """Populate provenance-tagged estimated noise & transfer parameters on starter stages.
 
-    Ensures estimated starters evaluate provisionally under source mismatch while
+    Ensures estimated starters evaluate provisionally under source mismatch and label
+    synthesized scalar transfer parameters as ``estimated`` (not ``unknown``) while
     preserving ``Provisional · estimated`` governance status.
     """
     updated_stages = []
     changed = False
     for st in chain.stages:
+        prov_map = dict(st.param_provenance)
+        st_updates: dict[str, Any] = {}
+        if not getattr(st, "is_sparam_backed", False) and (
+            "s_params" not in prov_map or prov_map["s_params"].source == "unknown"
+        ):
+            prov_map["s_params"] = ParameterProvenance(
+                source="estimated",
+                origin="suite_starter_estimate",
+                note="Synthesized starter transfer estimate; attach measured .s2p data to qualify.",
+            )
+            st_updates["param_provenance"] = prov_map
         if isinstance(st, LNA) and st.f_min_db is None and st.nf_db is not None:
-            prov_map = dict(st.param_provenance)
             prov_map["nf"] = ParameterProvenance(
                 source="estimated",
                 origin="suite_starter_estimate",
                 note="Estimated scalar noise parameters for initial sizing; replace with measured data.",
             )
-            st = st.model_copy(
-                update={
+            st_updates.update(
+                {
                     "f_min_db": round(max(0.4, float(st.nf_db) - 0.15), 2),
                     "gamma_opt": complex(0.08, 0.04),
                     "rn_ohm": 10.0,
                     "param_provenance": prov_map,
                 }
             )
+        if st_updates:
+            st = st.model_copy(update=st_updates)
             changed = True
         updated_stages.append(st)
     return chain.model_copy(update={"stages": updated_stages}) if changed else chain
@@ -78,7 +91,8 @@ def render_architecture_suggestion_cards(
                 if sug.nyquist_collisions_hz:
                     ui.badge(
                         f"Nyquist collision(s): {len(sug.nyquist_collisions_hz)}",
-                        color="warning",
+                        color="amber-3",
+                        text_color="dark",
                     ).props("dense")
                 else:
                     ui.badge("Nyquist clean across band", color="positive").props("dense")
@@ -89,9 +103,10 @@ def render_architecture_suggestion_cards(
                 ui.label(f"Clock: {sug.clock_assumption_summary}").classes("text-[11px] text-slate-600")
             notes = sug.applicability_notes[:2] if compact else sug.applicability_notes
             for note in notes:
+                is_warn_note = bool(sug.nyquist_collisions_hz) or ("warning" in note.lower()) or ("collision" in note.lower())
                 ui.label(note).classes(
                     "text-[11px] font-medium "
-                    + ("text-amber-800" if sug.nyquist_collisions_hz else "text-emerald-700")
+                    + ("text-amber-900" if is_warn_note else "text-emerald-700")
                 )
             if sug.applicable_checks:
                 with ui.row().classes("gap-1 flex-wrap mt-1"):

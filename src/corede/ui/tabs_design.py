@@ -165,13 +165,48 @@ def build_design_workspace(
             with ui.row().classes("items-center gap-2 flex-wrap"):
                 if sl.last_record is not None:
                     st_val = sl.last_record.overall_status
+                    _is_prov = st_val in (
+                        ComplianceStatus.PROVISIONAL_ESTIMATED,
+                        ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
+                        ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE,
+                    )
                     col = (
                         "positive"
                         if st_val == ComplianceStatus.PASS
-                        else ("negative" if st_val in (ComplianceStatus.FAIL, ComplianceStatus.INVALID) else "warning")
+                        else ("negative" if st_val in (ComplianceStatus.FAIL, ComplianceStatus.INVALID) else ("amber-3" if _is_prov else "blue-grey-8"))
                     )
+                    tcol = "dark" if col == "amber-3" else "white"
                     label = f"Previous run: {suite_status_label(st_val)}" if sl.result_stale else f"Governing: {suite_status_label(st_val)}"
-                    ui.badge(label, color=col).props("dense").tooltip(st_val.value)
+                    ui.badge(label, color=col, text_color=tcol).props("dense").tooltip(st_val.value)
+                    record = sl.last_record
+                    if not sl.result_stale and record.overall_status in (
+                        ComplianceStatus.PROVISIONAL_ESTIMATED, ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
+                        ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE, ComplianceStatus.UNEVALUATED,
+                        ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH,
+                    ):
+                        why_title = "Why provisional?" if record.overall_status.value.startswith("PROVISIONAL") else "Why open?"
+                        with ui.button(why_title, icon="help_outline").props("flat dense size=xs no-caps color=indigo-8"):
+                            with ui.menu().classes("p-3 max-w-lg bg-white"):
+                                open_rows = [row for row in record.target_rows if row.status not in (ComplianceStatus.PASS, ComplianceStatus.NOT_APPLICABLE)]
+                                if not open_rows:
+                                    ui.label("No enabled governing target has a result. Review targets in Sign-Off.").classes("text-xs text-slate-700")
+                                stage_names = {stage.id: stage.name or stage.id for stage in sl.doc.chain.stages}
+                                for row in open_rows:
+                                    detail_txt = row.note or row.evidence_status
+                                    if "PARTIAL_FREQ_COVERAGE" in detail_txt and record.warnings:
+                                        cov_warns = [w.message for w in record.warnings if w.code == "COMPLIANCE_PARTIAL_FREQ_COVERAGE"]
+                                        if cov_warns:
+                                            detail_txt = f"{detail_txt} — {cov_warns[0]}"
+                                    with ui.column().classes("w-full gap-0.5 py-1 border-b border-slate-100"):
+                                        ui.label(f"{row.metric} · {suite_status_label(row.status)}").classes("text-xs font-semibold text-slate-900")
+                                        ui.label(detail_txt).classes("text-xs text-slate-700")
+                                        with ui.row().classes("gap-1 flex-wrap"):
+                                            for sid in row.affected_stages:
+                                                if sid in stage_names:
+                                                    ui.button(
+                                                        f"Evidence for {stage_names[sid]}", on_click=lambda sid=sid: ctx.on_select_stage(sid, True),
+                                                    ).props("flat dense size=xs no-caps color=primary")
+                                ui.button("Review governing targets and audits", on_click=lambda: ctx.on_switch_workspace("signoff")).props("flat dense size=xs no-caps color=indigo mt-1")
                     ui.badge(f"Eval {sl.last_record.full_short_id}", color="blue-grey").props("outline dense")
                 ui.badge(f"Rev {sl.doc.content_revision[:8]}", color="blue-grey").props("outline dense")
                 if sl.suite_drill_context and sl.suite_drill_context.get("target_freq_hz") is not None:
@@ -199,7 +234,8 @@ def build_design_workspace(
                         1 for _, w in active_warns
                         if (w.severity.value if hasattr(w.severity, "value") else str(w.severity)).lower() == "critical"
                     )
-                    w_col = "negative" if n_crit else "amber-9"
+                    w_col = "negative" if n_crit else "amber-3"
+                    w_tcol = "white" if n_crit else "dark"
                     w_lbl = f"{len(active_warns)} RF warning{'s' if len(active_warns) != 1 else ''}"
                     if n_crit:
                         w_lbl = f"{n_crit} critical · {w_lbl}"
@@ -213,41 +249,9 @@ def build_design_workspace(
                             " const hdr = el.querySelector('.q-expansion-item__container > .q-item');"
                             " if (hdr && el.getAttribute('aria-expanded') !== 'true') hdr.click(); })()"
                         ),
-                    ).props(f"unelevated dense size=xs no-caps color={w_col}").tooltip(f"Active RF warnings: {w_codes}")
+                    ).props(f"unelevated dense size=xs no-caps color={w_col} text-color={w_tcol}").tooltip(f"Active RF warnings: {w_codes}")
                 if sl.last_error:
                     ui.badge(sl.last_error, color="negative").props("dense")
-            with ui.row().classes("items-center gap-1.5"):
-                if any(isinstance(s, Mixer) for s in sl.doc.chain.stages):
-                    ui.button(
-                        "Open Frequency Plan",
-                        icon="tune",
-                        on_click=lambda: ctx.on_switch_workspace("freq_plan"),
-                    ).props("outline dense size=sm no-caps color=indigo")
-                ui.button("Sign-Off & Report", icon="verified", on_click=lambda: ctx.on_switch_workspace("signoff")).props(
-                    "flat dense size=sm no-caps color=deep-purple"
-                )
-        record = sl.last_record
-        if record and not sl.result_stale and record.overall_status in (
-            ComplianceStatus.PROVISIONAL_ESTIMATED, ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
-            ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE, ComplianceStatus.UNEVALUATED,
-            ComplianceStatus.UNEVALUATED_CONDITION_MISMATCH,
-        ):
-            title = "Why provisional?" if record.overall_status.value.startswith("PROVISIONAL") else "Why open?"
-            with ui.expansion(title, icon="help_outline").classes("w-full bg-slate-50 border border-slate-200 rounded"):
-                open_rows = [row for row in record.target_rows if row.status not in (ComplianceStatus.PASS, ComplianceStatus.NOT_APPLICABLE)]
-                if not open_rows:
-                    ui.label("No enabled governing target has a result. Review targets in Sign-Off.").classes("text-xs")
-                stage_names = {stage.id: stage.name or stage.id for stage in sl.doc.chain.stages}
-                for row in open_rows:
-                    with ui.row().classes("w-full items-center gap-2 flex-wrap"):
-                        ui.label(f"{row.metric} · {suite_status_label(row.status)}").classes("text-xs font-semibold")
-                        ui.label(row.note or row.evidence_status).classes("text-xs text-slate-700")
-                        for sid in row.affected_stages:
-                            if sid in stage_names:
-                                ui.button(
-                                    f"Evidence for {stage_names[sid]}", on_click=lambda sid=sid: ctx.on_select_stage(sid, True),
-                                ).props("flat dense size=sm no-caps")
-                ui.button("Review governing targets and audits", on_click=lambda: ctx.on_switch_workspace("signoff")).props("flat dense size=sm no-caps")
 
     @ui.refreshable
     def kpi_strip() -> None:
@@ -279,11 +283,16 @@ def build_design_workspace(
                 if t_lim is not None:
                     lim_parts.append(f"{t_lim:+.0f}°C")
                 lim_s = f" @ {', '.join(lim_parts)}" if lim_parts else ""
-                sub_line = (
-                    "Steady active chain draw"
-                    if title == "DC Power"
-                    else f"@ {f_ref_mhz:.1f} MHz | Worst: {data['worst']}{lim_s}"
-                )
+                if title == "DC Power":
+                    n_ch = int(data.get("n_channels") or 1)
+                    dc_tot = data.get("dc_total_w")
+                    sub_line = (
+                        f"{float(dc_tot):.2f} W total ({n_ch} ch active)"
+                        if (n_ch > 1 and dc_tot is not None)
+                        else "Steady active chain draw (1 ch)"
+                    )
+                else:
+                    sub_line = f"@ {f_ref_mhz:.1f} MHz | Worst: {data['worst']}{lim_s}"
                 with ui.card().classes("min-w-0 px-2.5 py-1.5 bg-white border border-slate-200 shadow-none gap-0"):
                     ui.label(title).classes("text-[10px] font-bold uppercase tracking-wider text-slate-500")
                     ui.label(f"{data['spot']}").classes("text-sm font-bold text-slate-900 leading-tight")
@@ -421,7 +430,7 @@ def build_design_workspace(
                 with (
                     ui.card()
                     .classes(
-                        f"min-w-[112px] max-w-[140px] p-1.5 cursor-pointer border border-slate-300 bg-slate-50 gap-0 shadow-none {sel_ant}"
+                        f"min-w-[104px] max-w-[128px] p-1.5 cursor-pointer border border-slate-300 bg-slate-50 gap-0 shadow-none {sel_ant}"
                     )
                     .props('data-stage-id="__ant__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__ant__", True))
@@ -468,7 +477,7 @@ def build_design_workspace(
                 nf_txt = f"NF% {r.nf_contrib_pct:.0f}%" if (r and r.nf_contrib_pct is not None) else ""
                 with (
                     ui.card()
-                    .classes(f"min-w-[132px] max-w-[170px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {border_cls} {sel_ring}")
+                    .classes(f"min-w-[114px] max-w-[144px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {border_cls} {sel_ring}")
                     .props(f'data-stage-id="{st.id}" tabindex="0" role="button"')
                     .on("click", lambda sid=st.id: ctx.on_select_stage(sid, True))
                     .on("keydown", js_handler=_ACTIVATE_STAGE_ON_KEY)
@@ -509,7 +518,7 @@ def build_design_workspace(
                 with (
                     ui.card()
                     .classes(
-                        f"min-w-[136px] max-w-[175px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {adc_border} {sel_ring}"
+                        f"min-w-[118px] max-w-[152px] shrink-0 p-1.5 cursor-pointer gap-0 shadow-none {adc_border} {sel_ring}"
                     )
                     .props('data-stage-id="__adc__" tabindex="0" role="button"')
                     .on("click", lambda: ctx.on_select_stage("__adc__", True))
@@ -1152,6 +1161,8 @@ def build_design_workspace(
                                         ),
                                     ).props("flat dense size=xs no-caps color=amber-9")
 
+        # Bottom spacer so scrollable cards (e.g. SwitchedBank branches) clear the sticky footer
+        ui.element("div").classes("h-6 w-full shrink-0")
         # Provenance & Staged Apply Footer
         with ui.card().classes("w-full bg-slate-50 border border-slate-200 p-2 mt-1 gap-1.5 sticky bottom-0 z-10 shadow-sm"):
             ui.label("Commit Parameter Edits with Provenance").classes("text-[11px] font-bold text-slate-700")
@@ -1358,7 +1369,7 @@ def build_design_workspace(
             with ui.row().classes("items-center gap-2"):
                 stage_count_label = ui.label("").classes("text-[11px] font-semibold text-slate-600")
                 ui.button(
-                    "+ Add Stage",
+                    "Add Stage",
                     icon="add",
                     on_click=lambda: (
                         open_add_stage_dialog(
@@ -1371,7 +1382,7 @@ def build_design_workspace(
                     ),
                 ).props("flat dense size=sm no-caps color=primary")
                 restore_adc_btn = ui.button(
-                    "+ Restore / Add ADC",
+                    "Restore / Add ADC",
                     icon="memory",
                     on_click=lambda: (
                         (
@@ -1417,7 +1428,9 @@ def build_design_workspace(
                     plot_empty_state("RF Level Ladder", "Select or create a design to view the RF Level Ladder.")
                 ).classes("w-full")
             with ui.row().classes("w-full items-center justify-between mt-2 flex-wrap gap-2"):
-                ui.label("Stage-by-Stage Power & Closed-Sum Bottleneck Table").classes("text-sm font-bold text-slate-800")
+                with ui.column().classes("gap-0"):
+                    ui.label("Stage-by-Stage Power & Closed-Sum Bottleneck Table").classes("text-sm font-bold text-slate-800")
+                    stage_table_scope_label = ui.label("").classes("text-[11px] text-slate-500")
                 with ui.row().classes("items-center gap-2 flex-wrap"):
                     for grp_name in STAGE_TABLE_GROUPS:
                         ui.checkbox(
@@ -1459,7 +1472,7 @@ def build_design_workspace(
                         if (button) emit(button.dataset.editableStage);
                     }""",
                 )
-            with ui.expansion("Solver AuditWarnings", icon="warning").props('id="corede-warnings-section"').classes("w-full mt-2"):
+            with ui.expansion("Solver Audit Warnings", icon="warning").props('id="corede-warnings-section"').classes("w-full mt-2"):
                 warnings_panel()
 
         with ui.tab_panel(st_budget).classes("p-0"):
@@ -1478,7 +1491,8 @@ def build_design_workspace(
         _build_or_update_stage_strip()
         if sl is None or sl.last_cascade is None or sl.result_stale:
             if ctx.active_workspace == "design":
-                msg = f"Evaluating {sl.doc.name}..." if (sl is not None and sl.is_evaluating) else "Run evaluation to inspect cascade."
+                disp_name = session.display_name_for_slot(sl.slot_id) if sl is not None else ""
+                msg = f"Evaluating {disp_name}..." if (sl is not None and sl.is_evaluating) else "Run evaluation to inspect cascade."
                 if ladder_plot is not None:
                     ladder_plot.update_figure(plot_empty_state("RF Level Ladder", msg))
                 if freq_plot is not None:
@@ -1505,6 +1519,15 @@ def build_design_workspace(
                 stage_table_el.rows = _stage_table_rows()
                 stage_table_el.columns = _visible_stage_columns()
                 stage_table_el.update()
+            if sl.table_data is not None and sl.table_data.multi_corner:
+                corners_str = "/".join(f"{t:+.0f}°C" for t in sl.table_data.evaluated_temp_corners_c)
+                spot_t = sl.inspected_ladder_corner_c
+                spot_tag = f"{spot_t:+.0f}°C" if spot_t is not None else "worst-case NF corner"
+                stage_table_scope_label.set_text(
+                    f"Spot powers & NF% @ {spot_tag}; P1dB/CW margins & V/I stress show worst corner across {corners_str}."
+                )
+            else:
+                stage_table_scope_label.set_text("")
             warnings_panel.refresh()
         elif design_subtab["value"] == "budget":
             budget_summary_panel.refresh()

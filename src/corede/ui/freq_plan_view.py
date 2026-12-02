@@ -224,8 +224,9 @@ def build_freq_plan_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             line_dash="dot",
                             line_color="#dc2626",
                             opacity=0.65,
-                            annotation_text=f"k={k_nyq} ({f_k:g} MHz)" if k_nyq <= 4 else "",
+                            annotation_text=f"k={k_nyq} ({f_k:g} MHz)" if k_nyq <= 4 else f"k={k_nyq}",
                             annotation_position="top",
+                            annotation_yshift=10 if (k_nyq % 2 == 1) else 0,
                             annotation_font={"size": 9, "color": "#b91c1c"},
                         )
                         k_nyq += 1

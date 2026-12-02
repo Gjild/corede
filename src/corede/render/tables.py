@@ -38,6 +38,7 @@ class StageTableRow(BaseModel):
     fidelity: str
     diff_status: str | None = None
     g_a_db: float | None = None
+    nf_db: float | None = None
     delta_gt_db: float | None = None
     is_reflective_stopband: bool = False
     oscillation_hazard: bool = False
@@ -109,6 +110,9 @@ class StageTableData(BaseModel):
                     "row_kind": r.row_kind,
                     "stage_id": r.stage_id,
                     "stage": r.label,
+                    "kind": r.kind if r.row_kind in ("stage", "removed_stage") else "-",
+                    "g_a": _fmt_num(r.g_a_db, "{:+.2f}"),
+                    "nf": _fmt_num(r.nf_db, "{:.2f}"),
                     "diff_status": r.diff_status or "",
                     "fidelity": r.fidelity,
                     "p_in_mds": _fmt_num(r.p_in_mds_dbm, "{:.2f}"),
@@ -258,6 +262,9 @@ def build_stage_table(
 
     columns = [
         {"name": "stage", "label": "Stage", "field": "stage", "align": "left", "sortable": True},
+        {"name": "kind", "label": "Kind", "field": "kind", "align": "left", "sortable": True},
+        {"name": "g_a", "label": "G_A (dB)", "field": "g_a", "align": "right"},
+        {"name": "nf", "label": "NF (dB)", "field": "nf", "align": "right"},
         {"name": "fidelity", "label": "Fidelity", "field": "fidelity", "align": "center", "sortable": True},
         {"name": "p_in_mds", "label": "P_in MDS (dBm)", "field": "p_in_mds", "align": "right"},
         {"name": "p_in_blocker", "label": "P_in Blk (dBm)", "field": "p_in_blocker", "align": "right"},
@@ -318,6 +325,17 @@ def build_stage_table(
         else:
             raw_ga = float(lin_to_db(result.g_a_stage[k, freq_idx]))
         ga_db_val = raw_ga if math.isfinite(raw_ga) else None
+
+        te_stage_val = (
+            float(result.t_e_stage_k[k, freq_idx])
+            if (result.t_e_stage_k is not None and k < result.t_e_stage_k.shape[0])
+            else float("nan")
+        )
+        nf_db_val = (
+            float(10.0 * math.log10(1.0 + te_stage_val / 290.0))
+            if (math.isfinite(te_stage_val) and te_stage_val >= 0.0)
+            else None
+        )
 
         gt_in_lin = float(result.g_t_cum_to_stage[k, freq_idx])
         gt_in_db = float(lin_to_db(gt_in_lin)) if np.isfinite(gt_in_lin) and gt_in_lin > 0.0 else float("nan")
@@ -463,6 +481,7 @@ def build_stage_table(
             fidelity=st.fidelity.value,
             diff_status=diff_status,
             g_a_db=ga_db_val,
+            nf_db=nf_db_val,
             delta_gt_db=delta_gt_val,
             is_reflective_stopband=is_reflective_stopband,
             oscillation_hazard=osc_here,

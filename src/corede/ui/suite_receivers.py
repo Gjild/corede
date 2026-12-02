@@ -156,12 +156,65 @@ def build_suite_receivers_workspace(ctx: WorkbenchUIContext) -> Callable[[], Non
             crit_diags = [d for d in member_diags if d.severity == "critical"]
             warn_diags = [d for d in member_diags if d.severity == "warning"]
 
+            def _open_rename_receiver(def_id: str = did, cur_label: str = d_obj.label) -> None:
+                rbox = {"label": cur_label}
+                with ui.dialog() as rdlg, ui.card().classes("w-96 p-4"):
+                    ui.label("Rename Receiver").classes("text-sm font-bold text-slate-900 mb-2")
+                    ui.input(
+                        "Receiver Name",
+                        value=cur_label,
+                        on_change=lambda e: rbox.__setitem__("label", str(e.value or "")),
+                    ).props("outlined dense autofocus").classes("w-full mb-3")
+
+                    def _save_rename() -> None:
+                        new_lbl = rbox["label"].strip()
+                        if not new_lbl:
+                            ui.notify("Receiver name cannot be blank.", type="warning")
+                            return
+                        session.mutate_suite(
+                            s_slot.slot_id,
+                            lambda s: s.model_copy(
+                                update={
+                                    "designs": [
+                                        d.model_copy(
+                                            update={
+                                                "label": new_lbl,
+                                                "design": d.design.model_copy(update={"name": new_lbl}),
+                                            }
+                                        )
+                                        if d.definition_id == def_id
+                                        else d
+                                        for d in s.designs
+                                    ],
+                                    "instances": [
+                                        i.model_copy(update={"label": new_lbl})
+                                        if (i.definition_id == def_id and i.label == cur_label)
+                                        else i
+                                        for i in s.instances
+                                    ],
+                                }
+                            ),
+                        )
+                        rdlg.close()
+                        ctx.on_schedule_suite_eval(s_slot.slot_id)
+                        _inventory.refresh()
+                        ui.notify(f"Renamed receiver to '{new_lbl}'.", type="positive")
+
+                    with ui.row().classes("w-full justify-end gap-2"):
+                        ui.button("Cancel", on_click=rdlg.close).props("flat dense")
+                        ui.button("Save", on_click=_save_rename).props("unelevated color=primary dense")
+                rdlg.open()
+
             with ui.card().classes("w-full p-3 bg-white border border-slate-200 rounded mb-2"):
                 with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                     with ui.row().classes("items-center gap-2 flex-wrap"):
                         ui.label(d_obj.label).classes("text-sm font-bold text-slate-900").tooltip(
                             f"Definition ID: {did}"
                         )
+                        ui.button(
+                            icon="edit",
+                            on_click=_open_rename_receiver,
+                        ).props("flat dense round size=xs color=slate-6").tooltip(f"Rename {d_obj.label}")
                         ui.badge(arch_lbl, color="indigo").props("outline dense")
                         ui.badge(f"{n_stages} stages · {adc_lbl}", color="blue-grey-7").props("outline dense")
                         ui.badge(f"{n_ch} ch", color="blue-grey").props("outline dense")

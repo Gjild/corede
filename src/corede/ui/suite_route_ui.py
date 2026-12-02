@@ -56,11 +56,12 @@ def describe_route_preview(preview: RoutingDiffPreview, *, suite: SystemSuite | 
                     or (span["f_hi_hz"] == seam["seam_freq_hz"] and span["include_hi"])
                 )), None,
             )
-            owner = f"{point['instance_id']}/{point['interface_id']}" if point else "unresolved"
+            owner = instances.get(point["instance_id"], point["instance_id"]) if point else "unresolved"
+            from_lbl = instances.get(seam["from_instance_id"], seam["from_instance_id"])
+            to_lbl = instances.get(seam["to_instance_id"], seam["to_instance_id"])
             lines.append(
                 f"Crossover {frequency_mhz(seam['seam_freq_hz'])} MHz · "
-                f"{seam['from_instance_id']}/{seam['from_interface_id']} → "
-                f"{seam['to_instance_id']}/{seam['to_interface_id']} · exact owner {owner}"
+                f"{from_lbl} → {to_lbl} · exact owner {owner}"
             )
     for case_id, result in preview.tuner_assignments.items():
         lines.append(f"{cases.get(case_id, case_id)} · Tuner assignment · {result['reason']}")

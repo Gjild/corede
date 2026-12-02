@@ -545,6 +545,8 @@ def plot_level_ladder(
         nsd_rbw_lbl = f"ADC NSD@RBW ({adc_noise_rbw:.1f} dBm)"
         if adc_interface is not None and math.isfinite(adc_interface.adc_loading_db):
             nsd_rbw_lbl += f" | Load {adc_interface.adc_loading_db:+.1f} dB"
+        mds_load_y = float(traces["signal_mds_dbm"][-1]) if len(traces["signal_mds_dbm"]) > 0 else float("nan")
+        nsd_below_mds = (not math.isfinite(mds_load_y)) or (mds_load_y >= adc_noise_rbw - 8.0)
         fig.add_annotation(
             x=load_idx,
             y=adc_noise_rbw,
@@ -553,10 +555,11 @@ def plot_level_ladder(
             text=nsd_rbw_lbl,
             showarrow=False,
             xanchor="right",
-            yanchor="top",
-            yshift=-5,
+            yanchor="top" if nsd_below_mds else "bottom",
+            yshift=-14 if nsd_below_mds else 10,
             font=dict(size=10, color="#1e40af"),
-            bgcolor="rgba(255,255,255,0.85)",
+            bgcolor="rgba(255,255,255,0.92)",
+            borderpad=2,
         )
         if show_rtbw_noise:
             fig.add_annotation(
@@ -903,20 +906,20 @@ def plot_sweep_1d(
     x_label: str | None = None,
     working_value: float | None = None,
 ) -> go.Figure:
-    """Plot 1D trade-space sweep (NF vs IIP3 and SFDR3 vs P1dB Margin) with feasible shading."""
+    """Plot 1D trade-space sweep (NF/MDS/IIP3, SFDR3/P1dB, and governing/ADC margins) with feasible shading."""
     x = sweep_result.values
     f = ref_freq_idx
     label = x_label or sweep_result.param_path
-    has_margins = bool(sweep_result.constraint_margins_db) and (
-        sweep_result.closest_infeasible_idx is not None or sweep_result.adc_headroom_db is not None
+    has_margins = (sweep_result.adc_headroom_db is not None) or (
+        bool(sweep_result.constraint_margins_db) and sweep_result.closest_infeasible_idx is not None
     )
     n_rows = 3 if has_margins else 2
 
     specs: list[list[dict[str, bool]]] = [[{"secondary_y": True}], [{"secondary_y": True}]]
-    sub_titles = ["NF_IEEE vs. IIP3 Trade-Off", "Thermal SFDR3 & Worst-Case P1dB Margin"]
+    sub_titles = ["NF_IEEE vs. IIP3 Trade-Off (MDS in hover)", "Thermal SFDR3 & Worst-Case P1dB Margin"]
     if has_margins:
         specs.append([{"secondary_y": False}])
-        sub_titles.append("Competing Constraint Margins (dB, >= 0 Feasible)")
+        sub_titles.append("Governing Constraint Margins & ADC Headroom (dB, >= 0 Feasible)")
 
     fig = make_subplots(
         rows=n_rows,
@@ -927,8 +930,16 @@ def plot_sweep_1d(
         subplot_titles=tuple(sub_titles),
     )
 
+    mds_col = sweep_result.mds_rbw_dbm[:, f]
     fig.add_trace(
-        go.Scatter(x=x, y=sweep_result.nf_ieee_db[:, f], name="NF_IEEE (dB)", line=dict(color="#dc2626", width=2.5)),
+        go.Scatter(
+            x=x,
+            y=sweep_result.nf_ieee_db[:, f],
+            name="NF_IEEE (dB)",
+            line=dict(color="#dc2626", width=2.5),
+            customdata=mds_col,
+            hovertemplate=f"{label}=%{{x:g}}<br>NF_IEEE=%{{y:.2f}} dB<br>MDS=%{{customdata:.2f}} dBm<extra></extra>",
+        ),
         row=1,
         col=1,
         secondary_y=False,
@@ -959,16 +970,29 @@ def plot_sweep_1d(
         secondary_y=True,
     )
 
-    # Shade contiguous feasible intervals & explicitly mark isolated feasible points
+    # Shade contiguous feasible intervals & explicitly mark feasible points.
+    # When band-worst-case constraint_margins_db are present (Subplot 3), align the
+    # feasibility band strictly with full-band feasibility so green shading never covers
+    # a point whose Subplot 3 margin curve is negative.
     feas_note = ""
     if sweep_result.feasible_mask is not None:
-        feas = np.asarray(sweep_result.feasible_mask[:, f], dtype=bool)
+        feas_spot = np.asarray(sweep_result.feasible_mask[:, f], dtype=bool)
+        if sweep_result.constraint_margins_db:
+            band_ok = np.all(np.asarray(sweep_result.feasible_mask, dtype=bool), axis=1)
+            for m_arr in sweep_result.constraint_margins_db.values():
+                arr = np.asarray(m_arr, dtype=float)
+                band_ok &= np.isfinite(arr) & (arr >= 0.0)
+            feas = band_ok
+            feas_scope = "Band-Feasible"
+        else:
+            feas = feas_spot
+            feas_scope = "Feasible"
         n_feas = int(np.sum(feas))
         dx_half = 0.25 * float(np.min(np.diff(np.sort(x)))) if x.size > 1 else 0.5
         if n_feas == 0:
-            feas_note = " — 0 Feasible Points (Check Spec / Budget Constraints)"
+            feas_note = f" — 0/{x.size} {feas_scope} (Check Spec / Budget Constraints)"
         else:
-            feas_note = f" — {n_feas}/{x.size} Feasible"
+            feas_note = f" — {n_feas}/{x.size} {feas_scope}"
             in_seg = False
             seg_start = 0
             for idx, ok in enumerate(feas):
@@ -991,7 +1015,7 @@ def plot_sweep_1d(
                     x=x[feas],
                     y=sweep_result.nf_ieee_db[feas, f],
                     mode="markers",
-                    name="Feasible Points",
+                    name="Band-Feasible Points" if sweep_result.constraint_margins_db else "Feasible Points",
                     marker=dict(symbol="circle-open", size=11, color="#16a34a", line=dict(width=2.5)),
                 ),
                 row=1,
@@ -1017,10 +1041,26 @@ def plot_sweep_1d(
                 col=1,
                 secondary_y=False,
             )
+        if (
+            sweep_result.adc_headroom_db is not None
+            and "ADC_CLIPPING_HEADROOM" not in sweep_result.constraint_margins_db
+        ):
+            fig.add_trace(
+                go.Scatter(
+                    x=x,
+                    y=sweep_result.adc_headroom_db,
+                    name="ADC Headroom (dB)",
+                    line=dict(color="#6366f1", width=2.0, dash="dot"),
+                ),
+                row=3,
+                col=1,
+                secondary_y=False,
+            )
         fig.add_hline(y=0.0, line_dash="dash", line_color="#64748b", row=3, col=1)
         if (
             sweep_result.closest_infeasible_idx is not None
             and 0 <= sweep_result.closest_infeasible_idx < x.size
+            and sweep_result.constraint_margins_db
         ):
             k_idx = sweep_result.closest_infeasible_idx
             x_knee = float(x[k_idx])
@@ -1042,7 +1082,7 @@ def plot_sweep_1d(
                 col=1,
                 secondary_y=False,
             )
-        fig.update_yaxes(title_text="Margin (dB)", row=3, col=1, secondary_y=False)
+        fig.update_yaxes(title_text="Margin / HR (dB)", row=3, col=1, secondary_y=False)
     fig.update_xaxes(title_text=label, row=n_rows, col=1)
     if working_value is not None and float(np.min(x)) <= working_value <= float(np.max(x)):
         fig.add_vline(x=working_value, line_dash="dot", line_color="#334155", row="all", col=1)
@@ -1057,11 +1097,18 @@ def plot_sweep_1d(
             font=dict(color="#334155", size=10),
         )
     freq_mhz = float(sweep_result.freqs_hz[f]) / 1e6
+    corners = sweep_result.evaluated_temp_corners_c
+    if len(corners) > 1:
+        temp_tag = " [" + "/".join(f"{t:+.0f}" for t in corners) + " °C worst-case]"
+    elif len(corners) == 1:
+        temp_tag = f" [{corners[0]:+.0f} °C]"
+    else:
+        temp_tag = ""
     return _apply_standard_layout(
         fig,
-        title=f"1D Parametric Trade Sweep: {label} @ {freq_mhz:.2f} MHz{feas_note}",
-        height=740 if has_margins else 575,
-        margin_t=96 if has_margins else 76,
+        title=f"1D Parametric Trade Sweep: {label} @ {freq_mhz:.2f} MHz{temp_tag}{feas_note}",
+        height=760 if has_margins else 575,
+        margin_t=98 if has_margins else 78,
         legend_bottom=True,
     )
 
@@ -1430,11 +1477,13 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
                 xref="paper",
                 yref="paper",
                 x=0.01,
-                y=-0.52,
+                y=-0.68,
                 showarrow=False,
                 xanchor="left",
                 yanchor="top",
                 font=dict(size=10, color="#b45309"),
+                bgcolor="rgba(255,251,235,0.92)",
+                borderpad=2,
             )
         worst_lbl = f"Worst={lpi_result.worst_case_emission_dbm:+.1f} dBm"
     elif lpi_result.audit_status == "unevaluated_missing_inputs":
@@ -1480,7 +1529,7 @@ def plot_lpi_spectrum(lpi_result: LPIAuditResult) -> go.Figure:
     if lpi_result.emissions:
         fig.update_layout(
             title=dict(y=0.96),
-            margin=dict(l=72, r=42, t=96, b=195 if lpi_result.unevaluated_emitters else 145),
+            margin=dict(l=72, r=42, t=96, b=240 if lpi_result.unevaluated_emitters else 145),
             xaxis=dict(
                 tickangle=-40,
                 automargin=True,
@@ -2201,5 +2250,66 @@ def plot_comparison_traces(
         title=f"Candidate Comparison: {metric} ({comparison.mode.replace('_', ' ').title()})",
         height=480,
         margin_t=62,
+        legend_bottom=True,
+    )
+
+
+def plot_image_rejection(spur_res: SpurPlanResult, *, target_db: float = 70.0) -> go.Figure:
+    """Plot modeled mixer image rejection vs. RF frequency against reference advisory/target limits."""
+    freqs = np.asarray(spur_res.freqs_rf_hz, dtype=float)
+    im_db = np.asarray(spur_res.image_rejection_db, dtype=float)
+    finite = np.isfinite(im_db)
+    if freqs.size == 0 or not np.any(finite):
+        return plot_empty_state(
+            "Image Rejection vs. RF Frequency",
+            "No active mixer image rejection trace (Direct-RF or mixerless topology).",
+        )
+    fx = freqs / 1e6
+    f_unit = "MHz"
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=fx[finite],
+            y=im_db[finite],
+            mode="lines+markers",
+            name="Modeled Image Rejection (dB)",
+            line=dict(color="#0f766e", width=2.4),
+            marker=dict(size=6),
+        )
+    )
+    min_idx = int(np.nanargmin(im_db))
+    min_val = float(im_db[min_idx])
+    fig.add_trace(
+        go.Scatter(
+            x=[float(fx[min_idx])],
+            y=[min_val],
+            mode="markers+text",
+            name="Worst Image Rejection",
+            text=[f"Min {min_val:.1f} dB"],
+            textposition="bottom center" if min_val > 30 else "top center",
+            marker=dict(symbol="diamond", size=10, color="#dc2626" if min_val < 40.0 else "#d97706"),
+        )
+    )
+    fig.add_hline(
+        y=float(target_db),
+        line_dash="dot",
+        line_color="#dc2626",
+        annotation_text=f"Reference Target ({target_db:g} dB)",
+        annotation_position="top left",
+    )
+    fig.add_hline(
+        y=40.0,
+        line_dash="dash",
+        line_color="#d97706",
+        annotation_text="Low-Rejection Warning (40 dB)",
+        annotation_position="bottom left",
+    )
+    fig.update_xaxes(title_text=f"RF Frequency ({f_unit})")
+    fig.update_yaxes(title_text="Image Rejection (dB)")
+    return _apply_standard_layout(
+        fig,
+        title=f"Mixer Image Rejection vs. RF Frequency (Min = {min_val:.1f} dB @ {float(fx[min_idx]):.4g} {f_unit})",
+        height=320,
+        margin_t=56,
         legend_bottom=True,
     )

@@ -83,7 +83,7 @@ class MemberEvalBundle:
     samples: dict[tuple[float, float, Literal["MDS", "SFDR3"]], SamplePointEval]
     cascade_warnings: list[AuditWarning] = field(default_factory=list)
     noise_source_diagnostics: list[dict[str, Any]] = field(default_factory=list)
-    diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T"]], float | None] = field(default_factory=dict)
+    diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T", "IMAGE_REJECTION"]], float | None] = field(default_factory=dict)
     frequency_plan_issues: list[dict[str, Any]] = field(default_factory=list)
     effective_chain_digest: str | None = None
     open_reason: str | None = None
@@ -521,8 +521,9 @@ def evaluate_member_exact_samples(
             break
     omitted_bank_iip3_mask = detect_omitted_bank_nonlinearity(chain, freqs_arr)
     noise_source_diagnostics: list[dict[str, Any]] = []
-    diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T"]], float | None] = {}
+    diagnostic_samples: dict[tuple[float, float, Literal["NF_IEEE", "G_T", "IMAGE_REJECTION"]], float | None] = {}
     frequency_plan_issues: list[dict[str, Any]] = []
+    image_rej_by_freq: dict[float, float] = {}
     if freqs_arr.size > 0:
         from corede.engine.spurs import analyze_spurs, compute_frequency_plan_summary
 
@@ -542,6 +543,9 @@ def evaluate_member_exact_samples(
                 probe_idx = np.unique(np.linspace(0, freqs_arr.size - 1, min(11, freqs_arr.size), dtype=int))
                 probe_freqs = freqs_arr[probe_idx]
                 sp_res = analyze_spurs(chain, probe_freqs, p_rf_dbm=p_avail)
+                for pf, im_val in zip(probe_freqs, sp_res.image_rejection_db):
+                    if math.isfinite(float(im_val)):
+                        image_rej_by_freq[float(pf)] = float(im_val)
                 finite_im = sp_res.image_rejection_db[np.isfinite(sp_res.image_rejection_db)]
                 if finite_im.size > 0:
                     min_im = float(np.min(finite_im))
@@ -633,6 +637,8 @@ def evaluate_member_exact_samples(
             raw_gt = float(res.g_t_tot_db[i]) if i < res.g_t_tot_db.size else float("nan")
             diagnostic_samples[(f_f, tc_f, "NF_IEEE")] = raw_nf if (not osc_bad and math.isfinite(raw_nf)) else None
             diagnostic_samples[(f_f, tc_f, "G_T")] = raw_gt if (not osc_bad and math.isfinite(raw_gt)) else None
+            if f_f in image_rej_by_freq:
+                diagnostic_samples[(f_f, tc_f, "IMAGE_REJECTION")] = image_rej_by_freq[f_f]
             for metric, arr in (("MDS", res.mds_rbw_dbm), ("SFDR3", res.sfdr3_thermal_db)):
                 raw_val = float(arr[i])
                 val_finite = math.isfinite(raw_val)

@@ -1488,20 +1488,27 @@ def generate_pdr_cdr_report(
                 f"OOB IMD={len(cosite_result.oob_imd_products)}</p>"
             )
         if coherence_result is not None:
-            amb_margin_min = (
-                float(np.nanmin(coherence_result.ambiguity_margin_deg))
+            finite_amb = (
+                coherence_result.ambiguity_margin_deg[np.isfinite(coherence_result.ambiguity_margin_deg)]
                 if coherence_result.ambiguity_margin_deg.size > 0
-                else float("nan")
+                else np.array([], dtype=float)
             )
+            amb_margin_min = float(np.min(finite_amb)) if finite_amb.size > 0 else float("nan")
+            two_el_ambig = any(w.code == "DF_TWO_ELEMENT_SPATIAL_AMBIGUITY" for w in coherence_result.warnings)
             amb_hazard = bool(np.isfinite(amb_margin_min) and amb_margin_min < 0.0) or any(
-                w.code == "DF_AMBIGUITY_JUMP_HAZARD" for w in coherence_result.warnings
+                w.code in ("DF_AMBIGUITY_JUMP_HAZARD", "DF_AMBIGUITY_JUMP_RISK") for w in coherence_result.warnings
+            )
+            amb_txt = (
+                "Unresolvable (2-el, d > λ/2)"
+                if two_el_ambig and not np.isfinite(amb_margin_min)
+                else (f"{amb_margin_min:+.2f} deg" if np.isfinite(amb_margin_min) else "n/a")
             )
             parts.append(
                 f"<p><b>Coherence Array ({html.escape(coherence_result.array_id)}):</b> "
                 f"Max Total RMS AOA Error={float(np.nanmax(coherence_result.aoa_total_rms_deg)):.3f} deg | "
                 f"Calibrated RX Floor={float(np.nanmax(coherence_result.aoa_rx_calibrated_deg)):.3f} deg | "
-                f"Min Ambiguity Margin={amb_margin_min:+.2f} deg | "
-                f"Correlative Ambiguity Hazard={'YES' if amb_hazard else 'NO'}</p>"
+                f"Min Ambiguity Margin={html.escape(amb_txt)} | "
+                f"Correlative Ambiguity Hazard={'YES' if (amb_hazard or two_el_ambig) else 'NO'}</p>"
             )
         parts.append("</div>")
 

@@ -133,6 +133,7 @@ from corede.engine import (
     evaluate_agc_sweep,
     evaluate_compliance,
     evaluate_cosite,
+    resolve_evaluation_grid,
     evaluate_design_with_details,
     evaluate_lpi_audit,
     evaluate_scan_budget,
@@ -559,6 +560,22 @@ class WorkbenchSession:
                 )
         return base
 
+    def display_name_for_slot(self, slot_id: str) -> str:
+        """Return canonical display name for a design slot (suite receiver label when linked)."""
+        slot = self.slots.get(slot_id)
+        if slot is None:
+            return ""
+        if slot.parent_suite_slot_id and slot.parent_definition_id:
+            s_slot = self.suite_slots.get(slot.parent_suite_slot_id)
+            if s_slot is not None:
+                d_obj = next(
+                    (d for d in s_slot.suite.designs if d.definition_id == slot.parent_definition_id),
+                    None,
+                )
+                if d_obj is not None and d_obj.label.strip():
+                    return d_obj.label.strip()
+        return slot.doc.name
+
     def build_suite_member_eval_inputs(
         self,
         slot_id: str,
@@ -637,16 +654,24 @@ class WorkbenchSession:
                 update={"linearity_mode": eff_lin}
             ),
         }
-        if svc.source_noise_basis.p_avail_s_dbm is not None:
+        if svc.source_noise_basis.stimulus_mode == "brief_explicit" and svc.source_noise_basis.p_avail_s_dbm is not None:
+            blk_val = float(svc.source_noise_basis.p_avail_s_dbm)
+            scen_upd["p_avail_s_dbm"] = blk_val
+            scen_upd["max_blocker_dbm"] = blk_val
+        elif svc.source_noise_basis.p_avail_s_dbm is not None:
             scen_upd["p_avail_s_dbm"] = float(svc.source_noise_basis.p_avail_s_dbm)
         scen_ov = slot.doc.scenario.model_copy(update=scen_upd)
 
-        # Include drilled target_freq_hz explicitly on the evaluated grid when present
+        # Include drilled target_freq_hz explicitly on the evaluated grid when present,
+        # preserving all required filter/bank breakpoints via resolve_evaluation_grid.
         forced_grid: np.ndarray | None = None
         target_f = (slot.suite_drill_context or {}).get("target_freq_hz")
         if target_f is not None:
             tf = float(target_f)
-            base_grid = np.linspace(float(span_lo), float(span_hi), n_pts)
+            try:
+                _, base_grid = resolve_evaluation_grid(slot.doc.chain, scen_ov)
+            except Exception:
+                base_grid = np.linspace(float(span_lo), float(span_hi), n_pts)
             merged = np.unique(np.append(base_grid, tf))
             forced_grid = merged
 
@@ -770,6 +795,8 @@ class WorkbenchSession:
             "linearity_mode": eff_lin,
             "source_mode": sn.source_mode,
             "noise_mode": sn.noise_mode,
+            "blocker_dbm": float(eff_scen_blk) if (eff_scen_blk := scen_ov.max_blocker_dbm) is not None else None,
+            "blocker_from_brief": bool(sn.stimulus_mode == "brief_explicit" and sn.p_avail_s_dbm is not None),
             "projected_targets": projected_targets,
             "plane_mapped": plane_mapped,
             "required_plane_id": req_plane_id,
@@ -2394,10 +2421,10 @@ class WorkbenchSession:
         enabled = set(reqs.enabled_targets)
         eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
         cfg_eval = scen.conservatism.model_copy(update={"linearity_mode": eff_lin})
-        t_single = (
-            float(scen.temp_corners_c[0])
+        eff_corners: tuple[float, ...] = (
+            tuple(float(t) for t in scen.temp_corners_c)
             if (scen.temp_corners_c is not None and len(scen.temp_corners_c) > 0)
-            else scen.temp_c
+            else (float(scen.temp_c),)
         )
         t_span = (float(reqs.spec.f_min_hz), float(reqs.spec.f_max_hz))
 
@@ -2408,13 +2435,15 @@ class WorkbenchSession:
             freqs,
             max_blocker_dbm=float(scen.max_blocker_dbm),
             linearity_mode=eff_lin,
-            temp_c=t_single,
+            temp_c=eff_corners[0],
+            temp_corners_c=eff_corners,
             spec=reqs.spec,
             budget=None,
             conservatism=cfg_eval,
             enabled_targets=enabled,
             target_freq_span_hz=t_span,
             min_adc_headroom_db=reqs.min_adc_headroom_db,
+            evaluate_adc_headroom=(eval_chain.adc is not None),
         )
         assert isinstance(sw, Sweep1DResult)
         c_specs = describe_sweep_constraints(
@@ -2674,7 +2703,7 @@ class WorkbenchSession:
         if record is None or casc is None or chain is None or slot.result_stale or record.content_revision != expected_rev:
             raise ValueError(slot.last_error or "A current design evaluation is required.")
         freqs = np.asarray(record.evaluated_grid_hz, dtype=float)
-        freq_idx = max(0, min(doc.reference_view.freq_idx, len(freqs) - 1))
+        freq_idx = max(0, min(slot.freq_idx, len(freqs) - 1))
         scen = doc.scenario
         audit = doc.effective_audit_settings
         eff_lin = scen.linearity_mode or scen.conservatism.linearity_mode
@@ -2998,7 +3027,7 @@ class WorkbenchSession:
         if slot.last_record is not None and not slot.result_stale and slot.last_record.content_revision == expected_rev:
             for w in slot.last_record.warnings:
                 tagged.append(("Core", w))
-            # Check filter passband vs local RF/IF domain alignment
+            # Include all frequency-plan warnings/errors and low image rejection for parity with Suite Evaluate
             if slot.last_cascade is not None and slot.last_cascade.freqs_rf_hz.size > 0:
                 try:
                     fp_sum = compute_frequency_plan_summary(
@@ -3007,20 +3036,62 @@ class WorkbenchSession:
                         rtbw_hz=float(eval_doc.chain.rtbw_hz),
                     )
                     for issue in fp_sum.get("issues", []):
-                        if isinstance(issue, dict) and issue.get("code") == "FILTER_PASSBAND_DOMAIN_MISMATCH":
-                            tagged.append(
-                                (
-                                    "Frequency Plan",
-                                    AuditWarning(
-                                        code="FILTER_PASSBAND_DOMAIN_MISMATCH",
-                                        severity=WarningSeverity.WARNING,
-                                        stage_id=issue.get("stage_id"),
-                                        message=str(issue.get("message") or ""),
-                                    ),
-                                )
+                        if not isinstance(issue, dict):
+                            continue
+                        icode = str(issue.get("code") or "FREQUENCY_PLAN_ISSUE")
+                        isev_raw = str(issue.get("severity") or "warning").lower()
+                        if isev_raw == "info":
+                            continue
+                        isev = WarningSeverity.CRITICAL if isev_raw in ("error", "critical") else WarningSeverity.WARNING
+                        tagged.append(
+                            (
+                                "Frequency Plan",
+                                AuditWarning(
+                                    code=icode,
+                                    severity=isev,
+                                    stage_id=issue.get("stage_id"),
+                                    freq_hz=float(issue["freq_hz"]) if issue.get("freq_hz") is not None else None,
+                                    message=str(issue.get("message") or ""),
+                                ),
                             )
+                        )
                 except Exception:
                     pass
+                if any(isinstance(st, Mixer) and not st.bypassed for st in eval_doc.chain.stages):
+                    try:
+                        from corede.engine.spurs import analyze_spurs
+
+                        sr_obj = caches.spurs if (caches.spurs is not None and self.is_domain_fresh(slot_id, "spurs")) else None
+                        if sr_obj is None:
+                            freqs_arr = slot.last_cascade.freqs_rf_hz
+                            p_idx = np.unique(np.linspace(0, freqs_arr.size - 1, min(11, freqs_arr.size), dtype=int))
+                            sr_obj = analyze_spurs(eval_doc.chain, freqs_arr[p_idx], p_rf_dbm=float(eval_doc.scenario.max_blocker_dbm))
+                        finite_im = sr_obj.image_rejection_db[np.isfinite(sr_obj.image_rejection_db)]
+                        if finite_im.size > 0:
+                            min_im = float(np.min(finite_im))
+                            if min_im < 40.0:
+                                min_idx = int(np.nanargmin(sr_obj.image_rejection_db))
+                                f_w = float(sr_obj.freqs_rf_hz[min_idx])
+                                tagged.append(
+                                    (
+                                        "Spurs & Image",
+                                        AuditWarning(
+                                            code="LOW_IMAGE_REJECTION",
+                                            severity=WarningSeverity.CRITICAL if min_im < 30.0 else WarningSeverity.WARNING,
+                                            stage_id=next(
+                                                (st.id for st in eval_doc.chain.stages if isinstance(st, Mixer) and not st.bypassed),
+                                                None,
+                                            ),
+                                            freq_hz=f_w,
+                                            message=(
+                                                f"Low image rejection ({min_im:.1f} dB at {f_w / 1e6:.1f} MHz); "
+                                                "image falls inside preselector passband or exceeds mixer IRM."
+                                            ),
+                                        ),
+                                    )
+                                )
+                    except Exception:
+                        pass
         for dom_label, dom_key, obj in (
             ("Budget", "budget", caches.budget),
             ("Spurs", "spurs", caches.spurs),
@@ -3099,6 +3170,8 @@ class WorkbenchSession:
         hr_m = rec.metrics.get("ADC_CLIPPING_HEADROOM")
         hr_val = hr_m.values[0] if (hr_m and hr_m.values and hr_m.values[0] is not None) else None
         dc_w = float((slot.last_resolved_chain or slot.doc.chain).total_dc_power_w())
+        n_ch = max(1, int(slot.doc.coherence.n_channels))
+        dc_total_w = dc_w * n_ch
         out: dict[str, Any] = {
             "available": True,
             "f_ref_mhz": f_ref_mhz,
@@ -3112,7 +3185,13 @@ class WorkbenchSession:
                 "f_lim_mhz": hr_m.freqs_hz[0] / 1e6 if (hr_m and hr_m.freqs_hz) else None,
                 "t_lim_c": hr_m.evaluated_temps_c[0] if (hr_m and hr_m.evaluated_temps_c) else None,
             },
-            "DC_W": {"spot": f"{dc_w:.2f} W", "worst": f"{dc_w:.2f} W"},
+            "DC_W": {
+                "spot": f"{dc_w:.2f} W/ch" if n_ch > 1 else f"{dc_w:.2f} W",
+                "worst": f"{dc_total_w:.2f} W",
+                "n_channels": n_ch,
+                "dc_per_ch_w": dc_w,
+                "dc_total_w": dc_total_w,
+            },
         }
         if casc.mds_elint_dbm is not None:
             out["ELINT_MDS"] = _spot_and_worst(casc.mds_elint_dbm, "max", "dBm", "NF_IEEE")
@@ -3665,17 +3744,30 @@ class WorkbenchSession:
         ifaces_by_id = {x.interface_id: x for x in suite.interfaces}
         selected_iface = ifaces_by_id.get(interface_id) if interface_id else None
         plane_mapped = False
+        has_allocation = False
         if sel_inst is not None and active_svc is not None:
+            allocs_for_inst = [
+                allocation
+                for allocation in suite.allocations
+                if allocation.service_id == active_svc.service_id and allocation.instance_id == sel_inst.instance_id
+            ]
+            has_allocation = bool(allocs_for_inst)
             if interface_id:
                 plane_mapped = bool(
                     selected_iface and selected_iface.direct_plane_correspondence.get(sel_inst.native_plane_id) == req_plane_id
                 )
-            else:
+            elif allocs_for_inst:
                 plane_mapped = any(
                     iface.direct_plane_correspondence.get(sel_inst.native_plane_id) == req_plane_id
-                    for allocation in suite.allocations
-                    if allocation.service_id == active_svc.service_id and allocation.instance_id == sel_inst.instance_id
+                    for allocation in allocs_for_inst
                     if (iface := ifaces_by_id.get(allocation.interface_id)) is not None
+                )
+            else:
+                # Fallback to instance's direct interfaces when receiver is not yet allocated on the active service
+                plane_mapped = any(
+                    ifc.direct_plane_correspondence.get(sel_inst.native_plane_id) == req_plane_id
+                    for ifc in suite.interfaces
+                    if ifc.target_instance_id == sel_inst.instance_id
                 )
         planes = sorted({s.required_plane_id for s in svcs}) or sorted({i.native_plane_id for i in insts})
         eff_conds = []
@@ -3707,6 +3799,7 @@ class WorkbenchSession:
             "native_plane_id": native_plane_id,
             "native_plane_label": plane_labels.get(native_plane_id, native_plane_id),
             "plane_mapped": plane_mapped,
+            "has_allocation": has_allocation,
             "planes": planes,
             "target_freq_hz": target_freq_hz,
             "target_temp_c": target_temp_c,

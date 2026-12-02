@@ -62,7 +62,24 @@ _AVAILABILITY = {"unresolved": "Unresolved", "available": "Available", "unavaila
 def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
     """Build the System workspace and return its refresh callable."""
     session = ctx.session
-    rendered: dict[str, Any] = {"context": None, "suite": None, "refresh_coverage": None, "pending": False}
+    rendered: dict[str, Any] = {
+        "context": None,
+        "suite": None,
+        "refresh_coverage": None,
+        "pending": False,
+        "subtab": "routing",
+        "sys_tabs": None,
+    }
+
+    def _select_system_subtab(name: str) -> None:
+        if name not in ("routing", "planes", "evidence"):
+            return
+        rendered["subtab"] = name
+        tabs_el = rendered.get("sys_tabs")
+        if tabs_el is not None and tabs_el.value != name:
+            tabs_el.set_value(name)
+
+    ctx.on_select_suite_system_subtab = _select_system_subtab
 
     def _mutate(slot_id: str, updater: Callable[[Any], Any]) -> None:
         session.update_suite(slot_id, updater)
@@ -100,7 +117,7 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             if any(a.case_id == active_case_id and a.config_id == config.config_id for a in suite.case_assignments)
         ), None)
 
-        # 1. Top-Down System Budget Card
+        # 1. Top-Down System Budget Card (combined MDS + SFDR3 targets per interval for parity with Member Workbench)
         if active_svc is not None:
             with ui.expansion("Top-Down Service Budget & Starter Feasibility", icon="calculate", value=False).classes("w-full bg-white border rounded mb-2"):
                 with ui.column().classes("w-full gap-1 px-2 pb-2"):
@@ -111,40 +128,88 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     ]
                     if not service_targets:
                         ui.label("Add a governing MDS or SFDR3 requirement to derive a budget for this service.").classes("text-xs text-slate-600")
-                    for requirement in service_targets:
-                        mds = requirement.metric == "MDS"
-                        unit = "dBm max" if mds else "dB min"
-                        ui.label(f"{requirement.label} · {requirement.limit:g} {unit}").tooltip(requirement.requirement_id).classes("text-xs font-semibold")
-                        if active_svc.rbw_hz is None or active_svc.rtbw_hz is None or active_svc.ref_snr_db is None:
-                            ui.label("Set service RBW, RTBW and reference SNR to derive the budget.").classes("text-xs text-amber-800")
-                            continue
+                    elif active_svc.rbw_hz is None or active_svc.rtbw_hz is None or active_svc.ref_snr_db is None:
+                        ui.label("Set service RBW, RTBW and reference SNR to derive the budget.").classes("text-xs text-amber-800")
+                    else:
+                        # Group governing MDS and SFDR3 limits by frequency interval so SFDR3 IIP3
+                        # sizing uses the service's actual governing Max NF budget (matching Member Workbench).
+                        interval_map: dict[tuple[float, float], dict[str, Any]] = {}
+                        for requirement in service_targets:
+                            for interval in requirement.scope_intervals_hz or active_svc.required_intervals_hz:
+                                key = (float(interval.f_min_hz), float(interval.f_max_hz))
+                                entry = interval_map.setdefault(
+                                    key, {"mds_limits": [], "sfdr3_limits": [], "labels": []}
+                                )
+                                entry["labels"].append(
+                                    f"{requirement.label} ({requirement.limit:g} {'dBm max' if requirement.metric == 'MDS' else 'dB min'})"
+                                )
+                                if requirement.metric == "MDS":
+                                    entry["mds_limits"].append(float(requirement.limit))
+                                else:
+                                    entry["sfdr3_limits"].append(float(requirement.limit))
                         ui.label(
-                            "Sizing preview with the budget model's default antenna and noise profile."
-                            + (" SFDR3 sizing also assumes the model's reference noise floor." if not mds else "")
+                            "Combined top-down sizing using active service RBW/RTBW/SNR and governing MDS + SFDR3 limits "
+                            "(consistent with Member Workbench budget)."
                         ).classes("text-xs text-slate-600")
-                        for interval in requirement.scope_intervals_hz or active_svc.required_intervals_hz:
+                        for (f_lo_hz, f_hi_hz), entry in interval_map.items():
+                            spec_kw: dict[str, Any] = {}
+                            if entry["mds_limits"]:
+                                spec_kw["target_mds_dbm"] = min(entry["mds_limits"])
+                            if entry["sfdr3_limits"]:
+                                spec_kw["sfdr3_db"] = max(entry["sfdr3_limits"])
+                            ui.label(" · ".join(entry["labels"])).classes("text-xs font-semibold text-slate-800")
                             try:
                                 b_spec = RequirementSpec(
-                                    name=requirement.label, f_min_hz=interval.f_min_hz, f_max_hz=interval.f_max_hz,
-                                    rtbw_hz=active_svc.rtbw_hz, rbw_hz=active_svc.rbw_hz,
+                                    name=active_svc.label,
+                                    f_min_hz=f_lo_hz,
+                                    f_max_hz=f_hi_hz,
+                                    rtbw_hz=active_svc.rtbw_hz,
+                                    rbw_hz=active_svc.rbw_hz,
                                     ref_snr_db=active_svc.ref_snr_db,
-                                    **({"target_mds_dbm": requirement.limit} if mds else {"sfdr3_db": requirement.limit}),
+                                    **spec_kw,
                                 )
                                 b_res = compute_budget(b_spec)
                                 bb = next(iter(b_res.bands.values()))
-                                values = bb.max_nf_db if mds else bb.min_iip3_dbm
-                                result = "Infeasible"
-                                if np.all(np.isfinite(values)):
-                                    result = f"Max NF {float(np.min(values)):.2f} dB" if mds else f"Min IIP3 {float(np.max(values)):.2f} dBm"
-                                ui.label(
-                                    f"{interval.f_min_hz / 1e6:g}–{interval.f_max_hz / 1e6:g} MHz · {result}"
-                                ).classes("text-xs text-slate-800")
+                                parts_txt: list[str] = [f"{f_lo_hz / 1e6:g}–{f_hi_hz / 1e6:g} MHz"]
+                                nf_ok = np.all(np.isfinite(bb.max_nf_db))
+                                iip3_ok = np.all(np.isfinite(bb.min_iip3_dbm))
+                                max_nf_val = float(np.min(bb.max_nf_db)) if nf_ok else None
+                                min_iip3_val = float(np.max(bb.min_iip3_dbm)) if iip3_ok else None
+                                if entry["mds_limits"]:
+                                    parts_txt.append(f"Max NF {max_nf_val:.2f} dB" if max_nf_val is not None else "Max NF Infeasible")
+                                if entry["sfdr3_limits"]:
+                                    nf_basis = (
+                                        f" (at Max NF {max_nf_val:.2f} dB)"
+                                        if (entry["mds_limits"] and max_nf_val is not None)
+                                        else (f" (at ref NF {max_nf_val:.2f} dB, no MDS target)" if max_nf_val is not None else "")
+                                    )
+                                    parts_txt.append(
+                                        (f"Min IIP3 {min_iip3_val:.2f} dBm{nf_basis}" if min_iip3_val is not None else "Min IIP3 Infeasible")
+                                    )
+                                ui.label(" · ".join(parts_txt)).classes("text-xs text-slate-900")
                                 for warning in b_res.warnings:
                                     ui.label(warning.message).classes("text-xs text-amber-800 whitespace-normal break-words")
                             except ValueError as exc:
                                 ui.label(f"Budget preview unavailable: {exc}").classes("text-xs text-amber-800")
 
-        # 2. Installed Inventory, Shared Resources, Planes & Chassis Owner Ledger
+        # Sub-tab bar organizing System into Architecture & Routing, Planes & Interfaces, and Power & Evidence
+        with ui.tabs(
+            value=rendered["subtab"],
+            on_change=lambda e: rendered.__setitem__("subtab", str(e.value)),
+        ).props("dense inline-label align=left").classes(
+            "w-full bg-slate-50 border border-slate-200 rounded mb-2"
+        ) as sys_tabs:
+            t_routing = ui.tab("routing", label="Architecture & Routing", icon="alt_route")
+            t_planes = ui.tab("planes", label="Planes & Interfaces", icon="cable")
+            t_evidence = ui.tab("evidence", label="Power & Evidence", icon="fact_check")
+        rendered["sys_tabs"] = sys_tabs
+
+        panels_ctx = ui.tab_panels(sys_tabs, value=rendered["subtab"], keep_alive=True).props("animated=false").classes("w-full p-0")
+        panels_ctx.__enter__()
+
+        # 2. Installed Inventory, Shared Resources, Planes & Chassis Owner Ledger (Planes & Interfaces sub-tab)
+        planes_panel = ui.tab_panel(t_planes).classes("p-0")
+        planes_panel.__enter__()
         with ui.card().classes("w-full p-3 mb-2"):
             with ui.row().classes("w-full items-center justify-between mb-1 flex-wrap gap-2"):
                 ui.label("Installed Receivers, Shared Resources, Physical Planes & Chassis Membership").classes(
@@ -566,8 +631,11 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                         ui.button("Edit", on_click=lambda if_obj=ifc: _open_iface_dialog(if_obj)).props(
                             "flat dense size=sm no-caps"
                         ).props.update({"aria-label": f"Edit interface {ifc.label}"})
+        planes_panel.__exit__(None, None, None)
 
-        # 3. Configurations, Case Assignment, Routes & Joint Crossover Move (UX-02, BR-03)
+        # 3. Configurations, Case Assignment, Routes & Joint Crossover Move (Architecture & Routing sub-tab)
+        routing_panel = ui.tab_panel(t_routing).classes("p-0")
+        routing_panel.__enter__()
         with ui.card().props("data-suite-anchor=suite-routes").classes("w-full p-3 mb-2 scroll-mt-16"):
             def _open_config_dialog(existing_cfg: OperatingConfiguration | None = None) -> None:
                 cbox: dict[str, Any] = {
@@ -988,39 +1056,116 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
                     config_interfaces = {iface.interface_id: iface for iface in suite.interfaces}
                     path_receivers: dict[str, set[str]] = {}
+                    allocs_by_inst: dict[str, list[Allocation]] = {}
                     for allocation in suite.allocations:
                         if allocation.service_id == active_svc_id:
                             path_receivers.setdefault(allocation.interface_id, set()).add(allocation.instance_id)
+                            allocs_by_inst.setdefault(allocation.instance_id, []).append(allocation)
                     config_labels = {
                         **{inst.instance_id: inst.label for inst in suite.instances},
                         **{resource.resource_id: resource.label for resource in suite.resources},
                         **{iface.interface_id: iface.label for iface in suite.interfaces},
                     }
-                    with ui.row().classes("w-full items-start gap-2 flex-wrap mb-2"):
-                        for key, objects, kind in (
-                            ("instance_modes", [(i.instance_id, i.label) for i in suite.instances], "mode"),
-                            ("resource_modes", [(r.resource_id, r.label) for r in suite.resources], "mode"),
-                            ("interface_availability", [(i.interface_id, i.label) for i in suite.interfaces], "configured availability"),
-                        ):
-                            for object_id, label in objects:
-                                with ui.element("div").props(f"data-suite-anchor={route_control_anchor(key, object_id)}").classes("min-w-44 flex-1"):
+                    req_plane_active = active_svc.required_plane_id if active_svc is not None else ""
+                    ifaces_by_inst: dict[str, list[SystemInterface]] = {}
+                    unattached_ifaces: list[SystemInterface] = []
+                    for ifc in suite.interfaces:
+                        if ifc.target_instance_id and any(i.instance_id == ifc.target_instance_id for i in suite.instances):
+                            ifaces_by_inst.setdefault(ifc.target_instance_id, []).append(ifc)
+                        else:
+                            unattached_ifaces.append(ifc)
+
+                    # Unified Receiver Routing & Configuration Table (scales cleanly to 3+ receivers without wrapping/truncation)
+                    with ui.column().classes("w-full border border-slate-200 rounded mb-2 overflow-x-auto bg-white"):
+                        with ui.row().classes("w-full items-center gap-2 px-2.5 py-1.5 bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-600 flex-nowrap min-w-[760px]"):
+                            ui.label("Receiver Instance").classes("w-52 shrink-0")
+                            ui.label("Mode").classes("w-36 shrink-0")
+                            ui.label("RF Input & Availability").classes("flex-1 min-w-52")
+                            ui.label("Plane").classes("w-28 shrink-0")
+                            ui.label("Active Service Route").classes("w-44 shrink-0")
+                        for inst in suite.instances:
+                            inst_ifaces = ifaces_by_inst.get(inst.instance_id, [])
+                            inst_allocs = allocs_by_inst.get(inst.instance_id, [])
+                            span_summary = (
+                                ", ".join(
+                                    f"{iv.f_min_hz / 1e6:g}–{iv.f_max_hz / 1e6:g} MHz (P{al.priority})"
+                                    for al in inst_allocs
+                                    for iv in al.eligible_intervals_hz
+                                )
+                                if inst_allocs
+                                else "Not allocated"
+                            )
+                            is_mapped = bool(
+                                req_plane_active
+                                and any(
+                                    ifc.direct_plane_correspondence.get(inst.native_plane_id) == req_plane_active
+                                    for ifc in inst_ifaces
+                                )
+                            )
+                            with ui.row().classes("w-full items-center gap-2 px-2.5 py-1.5 border-b border-slate-100 flex-nowrap min-w-[760px]"):
+                                with ui.column().classes("w-52 shrink-0 gap-0"):
+                                    ui.label(inst.label).classes("text-xs font-semibold text-slate-900 truncate").tooltip(
+                                        f"{inst.label} ({inst.instance_id})"
+                                    )
+                                    ui.label(inst.instance_id).classes("text-[10px] font-mono text-slate-400")
+                                with ui.element("div").props(
+                                    f"data-suite-anchor={route_control_anchor('instance_modes', inst.instance_id)}"
+                                ).classes("w-36 shrink-0"):
                                     ui.select(
-                                        _AVAILABILITY if key == "interface_availability" else _MODE_OPTIONS,
-                                        value=getattr(cfg, key).get(object_id, "unresolved"),
-                                        label=f"{label} · {kind}",
-                                        on_change=lambda e, k=key, oid=object_id: _declare(k, oid, e.value),
-                                    ).props("outlined dense").classes("w-full").tooltip(object_id)
-                                    if key == "interface_availability":
-                                        receivers = sorted(path_receivers.get(object_id, ()))
-                                        if not receivers:
-                                            ui.label("No allocation in the selected service").classes("text-xs text-slate-500")
-                                        for instance_id in receivers:
-                                            eligibility, reason = classify_route_eligibility(instance_id, object_id, cfg, config_interfaces)
-                                            scope = f" · {config_labels[instance_id]}" if len(receivers) > 1 else ""
-                                            explanation = f" · {route_reason_label(reason, config_labels)}" if reason else " · before routing priority"
-                                            ui.label(f"Effective path{scope} · {eligibility.title()}{explanation}").classes(
-                                                "text-xs text-emerald-800" if eligibility == "eligible" else "text-xs text-amber-900"
-                                            )
+                                        _MODE_OPTIONS,
+                                        value=cfg.instance_modes.get(inst.instance_id, "unresolved"),
+                                        label=f"{inst.label} · mode",
+                                        on_change=lambda e, oid=inst.instance_id: _declare("instance_modes", oid, e.value),
+                                    ).props("outlined dense").classes("w-full").tooltip(inst.instance_id)
+                                with ui.column().classes("flex-1 min-w-52 gap-1"):
+                                    if not inst_ifaces:
+                                        ui.label("No RF interface attached").classes("text-xs text-slate-400")
+                                    for ifc in inst_ifaces:
+                                        with ui.element("div").props(
+                                            f"data-suite-anchor={route_control_anchor('interface_availability', ifc.interface_id)}"
+                                        ).classes("w-full"):
+                                            ui.select(
+                                                _AVAILABILITY,
+                                                value=cfg.interface_availability.get(ifc.interface_id, "unresolved"),
+                                                label=f"{ifc.label} · configured availability",
+                                                on_change=lambda e, oid=ifc.interface_id: _declare("interface_availability", oid, e.value),
+                                            ).props("outlined dense").classes("w-full").tooltip(ifc.interface_id)
+                                            receivers = sorted(path_receivers.get(ifc.interface_id, ()))
+                                            if not receivers:
+                                                ui.label("No allocation in the selected service").classes("text-[11px] text-slate-500")
+                                            for instance_id in receivers:
+                                                eligibility, reason = classify_route_eligibility(instance_id, ifc.interface_id, cfg, config_interfaces)
+                                                scope = f" · {config_labels[instance_id]}" if len(receivers) > 1 else ""
+                                                explanation = f" · {route_reason_label(reason, config_labels)}" if reason else " · before routing priority"
+                                                ui.label(f"Effective path{scope} · {eligibility.title()}{explanation}").classes(
+                                                    "text-[11px] text-emerald-800" if eligibility == "eligible" else "text-[11px] text-amber-900"
+                                                )
+                                with ui.element("div").classes("w-28 shrink-0"):
+                                    ui.badge(
+                                        "DIRECT MATCH" if is_mapped else "UNMAPPED",
+                                        color="positive" if is_mapped else "amber-3",
+                                        text_color="white" if is_mapped else "dark",
+                                    ).props("dense")
+                                ui.label(span_summary).classes("w-44 shrink-0 text-xs text-slate-700")
+
+                    if suite.resources or unattached_ifaces:
+                        with ui.row().classes("w-full items-start gap-2 flex-wrap mb-2"):
+                            for res in suite.resources:
+                                with ui.element("div").props(f"data-suite-anchor={route_control_anchor('resource_modes', res.resource_id)}").classes("min-w-48 flex-1"):
+                                    ui.select(
+                                        _MODE_OPTIONS,
+                                        value=cfg.resource_modes.get(res.resource_id, "unresolved"),
+                                        label=f"{res.label} · mode",
+                                        on_change=lambda e, oid=res.resource_id: _declare("resource_modes", oid, e.value),
+                                    ).props("outlined dense").classes("w-full").tooltip(res.resource_id)
+                            for ifc in unattached_ifaces:
+                                with ui.element("div").props(f"data-suite-anchor={route_control_anchor('interface_availability', ifc.interface_id)}").classes("min-w-48 flex-1"):
+                                    ui.select(
+                                        _AVAILABILITY,
+                                        value=cfg.interface_availability.get(ifc.interface_id, "unresolved"),
+                                        label=f"{ifc.label} · configured availability",
+                                        on_change=lambda e, oid=ifc.interface_id: _declare("interface_availability", oid, e.value),
+                                    ).props("outlined dense").classes("w-full").tooltip(ifc.interface_id)
 
             # Visual Frequency Partition Bar for the active service
             rec_bar = s_slot.last_record
@@ -1131,10 +1276,11 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                                         f"{route_reason_label(span.get('reason'), {**instance_labels, **interface_labels}) or label.lower()}"
                                     ).classes("text-xs text-amber-900 py-1")
                             for seam in rt_s.seams:
+                                from_lbl = instance_labels.get(seam["from_instance_id"], seam["from_instance_id"])
+                                to_lbl = instance_labels.get(seam["to_instance_id"], seam["to_instance_id"])
                                 ui.label(
                                     f"Physical seam · {frequency_mhz(seam['seam_freq_hz'])} MHz · "
-                                    f"{seam['from_instance_id']}/{seam['from_interface_id']} → "
-                                    f"{seam['to_instance_id']}/{seam['to_interface_id']}"
+                                    f"{from_lbl} → {to_lbl}"
                                 ).classes("text-xs font-semibold mt-2")
                                 matches = [
                                     summary for summary in rec.seam_summaries
@@ -1158,13 +1304,16 @@ def build_suite_system_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
 
         _coverage_panel()
         rendered["refresh_coverage"] = _coverage_panel.refresh
+        routing_panel.__exit__(None, None, None)
 
-        refresh_ev_fn, open_ev_fn = build_suite_evidence_panel(
-            ctx,
-            on_mutated=lambda sid: ctx.on_schedule_suite_eval(sid),
-        )
-        ctx.on_open_suite_evidence = open_ev_fn
-        rendered["refresh_evidence"] = refresh_ev_fn
+        with ui.tab_panel(t_evidence).classes("p-0"):
+            refresh_ev_fn, open_ev_fn = build_suite_evidence_panel(
+                ctx,
+                on_mutated=lambda sid: ctx.on_schedule_suite_eval(sid),
+            )
+            ctx.on_open_suite_evidence = open_ev_fn
+            rendered["refresh_evidence"] = refresh_ev_fn
+        panels_ctx.__exit__(None, None, None)
 
     def refresh_system() -> None:
         if rendered["pending"]:

@@ -512,7 +512,7 @@ def open_new_receiver_in_suite_dialog(
         "mode": "starter",
         "label": f"Receiver {len(suite.designs) + 1}",
         "include_adc": True,
-        "native_plane_id": req_plane or "p_ant",
+        "native_plane_id": f"p_native_rx{len(suite.designs) + 1}",
         "direct_map": False,
         "f_lo_mhz": f_lo_mhz,
         "f_hi_mhz": f_hi_mhz,
@@ -525,142 +525,167 @@ def open_new_receiver_in_suite_dialog(
         "copy_slot_id": standalone_slots[0].slot_id if standalone_slots else None,
     }
 
-    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-4 bg-white"):
-        with ui.row().classes("w-full items-center justify-between mb-2"):
+    with ui.dialog().props("persistent") as dlg, ui.card().classes("w-full max-w-2xl p-0 bg-white overflow-hidden"):
+        with ui.row().classes("w-full items-center justify-between px-4 py-3 border-b border-slate-200 bg-white"):
             ui.label(f"New Receiver in Suite — {suite.name}").classes("text-base font-bold text-slate-900")
             ui.button(icon="close", on_click=dlg.close).props("flat dense round size=sm")
 
-        err_banner = ui.label("").classes(
-            "w-full text-xs text-red-800 bg-red-50 border border-red-200 rounded p-2 mb-2 hidden"
-        )
+        with ui.column().classes("w-full p-4 pt-3 gap-0 max-h-[72vh] overflow-y-auto items-stretch"):
+            err_banner = ui.label("").classes(
+                "w-full text-xs text-red-800 bg-red-50 border border-red-200 rounded p-2 mb-2 hidden"
+            )
 
-        with ui.row().classes("w-full gap-2 mb-2 items-center flex-wrap"):
-            ui.input(
-                "Receiver Label",
-                value=box["label"],
-                on_change=lambda e: box.__setitem__("label", str(e.value or "")),
-            ).props("outlined dense").classes("flex-1")
-            ui.input(
-                "Native Plane ID",
-                value=box["native_plane_id"],
-                on_change=lambda e: box.__setitem__("native_plane_id", str(e.value or "")),
-            ).props("outlined dense").classes("w-40")
+            with ui.row().classes("w-full gap-2 mb-2 items-center flex-wrap"):
+                ui.input(
+                    "Receiver Label",
+                    value=box["label"],
+                    on_change=lambda e: box.__setitem__("label", str(e.value or "")),
+                ).props("outlined dense").classes("flex-1")
+                ui.input(
+                    "Native Plane ID",
+                    value=box["native_plane_id"],
+                    on_change=lambda e: box.__setitem__("native_plane_id", str(e.value or "")),
+                ).props("outlined dense").classes("w-40")
 
-        ui.checkbox(
-            f"Confirm direct same-plane correspondence to '{req_plane}'" if req_plane else "Confirm direct same-plane correspondence",
-            value=False,
-            on_change=lambda e: box.__setitem__("direct_map", bool(e.value)),
-        ).classes("text-xs mb-2")
+            ui.checkbox(
+                f"Confirm direct same-plane correspondence to '{req_plane}'" if req_plane else "Confirm direct same-plane correspondence",
+                value=False,
+                on_change=lambda e: box.__setitem__("direct_map", bool(e.value)),
+            ).classes("text-xs mb-2")
 
-        with ui.tabs(value="starter").props("dense inline-label align=left").classes("w-full bg-slate-50 rounded") as tabs:
-            t_start = ui.tab("starter", label="Estimated Starter")
-            t_empty = ui.tab("empty", label="Empty Chain")
-            t_preset = ui.tab("preset", label="Bundled Preset")
-            t_copy = ui.tab("copy_slot", label=f"Copy Open Design ({len(standalone_slots)})")
+            with ui.tabs(value="starter").props("dense inline-label align=left").classes("w-full bg-slate-50 rounded") as tabs:
+                t_start = ui.tab("starter", label="Estimated Starter")
+                t_empty = ui.tab("empty", label="Empty Chain")
+                t_preset = ui.tab("preset", label="Bundled Preset")
+                t_copy = ui.tab("copy_slot", label=f"Copy Open Design ({len(standalone_slots)})")
 
-        def _compute_starters() -> None:
-            from corede.ui.form_parsing import parse_required_float, validate_freq_interval_mhz
+            def _compute_starters() -> None:
+                from corede.engine.suite_models import SampledTargetRequirement
+                from corede.ui.form_parsing import parse_required_float, validate_freq_interval_mhz
 
-            try:
-                iv_pair, err_iv = validate_freq_interval_mhz(box["f_lo_mhz"], box["f_hi_mhz"], "Starter Band")
-                if err_iv or iv_pair is None:
-                    raise ValueError(err_iv or "Invalid band.")
-                rtbw_v, err_rtbw = parse_required_float(box["rtbw_mhz"], "RTBW (MHz)", gt=0.0)
-                rbw_v, err_rbw = parse_required_float(box["rbw_khz"], "RBW (kHz)", gt=0.0)
-                snr_v, err_snr = parse_required_float(box["snr_db"], "Ref SNR (dB)")
-                if err_rtbw or err_rbw or err_snr or rtbw_v is None or rbw_v is None or snr_v is None:
-                    raise ValueError(err_rtbw or err_rbw or err_snr or "Invalid starter parameters.")
-                spec = RequirementSpec(
-                    name=str(box["label"] or "Starter"),
-                    f_min_hz=iv_pair[0] * 1e6,
-                    f_max_hz=iv_pair[1] * 1e6,
-                    rtbw_hz=rtbw_v * 1e6,
-                    rbw_hz=rbw_v * 1e3,
-                    ref_snr_db=snr_v,
-                )
-                sugs = suggest_architectures(spec)
-                b_res = compute_budget(spec)
-                box["suggestions"] = sugs
-                box["budget_band"] = next(iter(b_res.bands.values()))
-                box["spec"] = spec
-                box["error"] = None
-            except Exception as exc:
-                box["suggestions"] = []
-                box["error"] = str(exc)
+                try:
+                    iv_pair, err_iv = validate_freq_interval_mhz(box["f_lo_mhz"], box["f_hi_mhz"], "Starter Band")
+                    if err_iv or iv_pair is None:
+                        raise ValueError(err_iv or "Invalid band.")
+                    rtbw_v, err_rtbw = parse_required_float(box["rtbw_mhz"], "RTBW (MHz)", gt=0.0)
+                    rbw_v, err_rbw = parse_required_float(box["rbw_khz"], "RBW (kHz)", gt=0.0)
+                    snr_v, err_snr = parse_required_float(box["snr_db"], "Ref SNR (dB)")
+                    if err_rtbw or err_rbw or err_snr or rtbw_v is None or rbw_v is None or snr_v is None:
+                        raise ValueError(err_rtbw or err_rbw or err_snr or "Invalid starter parameters.")
+                    spec_kw: dict[str, Any] = {}
+                    if active_svc is not None:
+                        mds_lims = [
+                            float(r.limit)
+                            for r in suite.brief.requirements
+                            if isinstance(r, SampledTargetRequirement)
+                            and r.service_id == active_svc.service_id
+                            and r.role == "governing"
+                            and r.metric == "MDS"
+                        ]
+                        sfdr_lims = [
+                            float(r.limit)
+                            for r in suite.brief.requirements
+                            if isinstance(r, SampledTargetRequirement)
+                            and r.service_id == active_svc.service_id
+                            and r.role == "governing"
+                            and r.metric == "SFDR3"
+                        ]
+                        if mds_lims:
+                            spec_kw["target_mds_dbm"] = min(mds_lims)
+                        if sfdr_lims:
+                            spec_kw["sfdr3_db"] = max(sfdr_lims)
+                    spec = RequirementSpec(
+                        name=str(box["label"] or "Starter"),
+                        f_min_hz=iv_pair[0] * 1e6,
+                        f_max_hz=iv_pair[1] * 1e6,
+                        rtbw_hz=rtbw_v * 1e6,
+                        rbw_hz=rbw_v * 1e3,
+                        ref_snr_db=snr_v,
+                        **spec_kw,
+                    )
+                    sugs = suggest_architectures(spec, include_dual_sub6=True)
+                    b_res = compute_budget(spec)
+                    box["suggestions"] = sugs
+                    box["budget_band"] = next(iter(b_res.bands.values()))
+                    box["spec"] = spec
+                    box["error"] = None
+                except Exception as exc:
+                    box["suggestions"] = []
+                    box["error"] = str(exc)
 
-        _compute_starters()
+            _compute_starters()
 
-        with ui.tab_panels(tabs, value=t_start).classes("w-full pt-2"):
-            with ui.tab_panel(t_start).classes("p-1"):
-                with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
-                    ui.number("f_min (MHz)", value=box["f_lo_mhz"], on_change=lambda e: box.__setitem__("f_lo_mhz", e.value)).props("outlined dense").classes("w-28")
-                    ui.number("f_max (MHz)", value=box["f_hi_mhz"], on_change=lambda e: box.__setitem__("f_hi_mhz", e.value)).props("outlined dense").classes("w-28")
-                    ui.number("RTBW (MHz)", value=box["rtbw_mhz"], on_change=lambda e: box.__setitem__("rtbw_mhz", e.value)).props("outlined dense").classes("w-28")
-                    ui.number("RBW (kHz)", value=box["rbw_khz"], on_change=lambda e: box.__setitem__("rbw_khz", e.value)).props("outlined dense").classes("w-28")
-                    ui.button("Refresh Starters", on_click=lambda: (_compute_starters(), starter_box.refresh())).props("outline dense size=sm no-caps")
+            with ui.tab_panels(tabs, value=t_start).classes("w-full pt-2"):
+                with ui.tab_panel(t_start).classes("p-1"):
+                    with ui.row().classes("w-full gap-2 flex-wrap mb-2"):
+                        ui.number("f_min (MHz)", value=box["f_lo_mhz"], on_change=lambda e: box.__setitem__("f_lo_mhz", e.value)).props("outlined dense").classes("w-28")
+                        ui.number("f_max (MHz)", value=box["f_hi_mhz"], on_change=lambda e: box.__setitem__("f_hi_mhz", e.value)).props("outlined dense").classes("w-28")
+                        ui.number("RTBW (MHz)", value=box["rtbw_mhz"], on_change=lambda e: box.__setitem__("rtbw_mhz", e.value)).props("outlined dense").classes("w-28")
+                        ui.number("RBW (kHz)", value=box["rbw_khz"], on_change=lambda e: box.__setitem__("rbw_khz", e.value)).props("outlined dense").classes("w-28")
+                        ui.button("Refresh Starters", on_click=lambda: (_compute_starters(), starter_box.refresh())).props("outline dense size=sm no-caps")
 
-                @ui.refreshable
-                def starter_box() -> None:
-                    if box.get("error"):
-                        ui.label(box["error"]).classes("text-xs text-red-700 bg-red-50 border border-red-200 rounded p-1.5 mb-2")
-                        return
-                    bb = box.get("budget_band")
-                    if bb is not None:
-                        import numpy as _np
+                    @ui.refreshable
+                    def starter_box() -> None:
+                        if box.get("error"):
+                            ui.label(box["error"]).classes("text-xs text-red-700 bg-red-50 border border-red-200 rounded p-1.5 mb-2")
+                            return
+                        bb = box.get("budget_band")
+                        if bb is not None:
+                            import numpy as _np
 
-                        max_nf_s = f"{float(_np.min(bb.max_nf_db)):.1f} dB" if _np.all(_np.isfinite(bb.max_nf_db)) else "INFEASIBLE"
-                        min_iip3_s = f"{float(_np.max(bb.min_iip3_dbm)):.1f} dBm" if _np.all(_np.isfinite(bb.min_iip3_dbm)) else "INFEASIBLE"
-                        ui.label(
-                            f"Top-Down Budget: Max NF={max_nf_s} · Min IIP3={min_iip3_s}"
-                        ).classes("text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded p-1.5 mb-2")
-                    sugs = box.get("suggestions") or []
-                    if sugs:
-                        idx = min(int(box.get("selected_arch_idx", 0)), len(sugs) - 1)
-                        sel_kind = sugs[idx].architecture_kind
+                            max_nf_s = f"{float(_np.min(bb.max_nf_db)):.2f} dB" if _np.all(_np.isfinite(bb.max_nf_db)) else "INFEASIBLE"
+                            min_iip3_s = f"{float(_np.max(bb.min_iip3_dbm)):.2f} dBm" if _np.all(_np.isfinite(bb.min_iip3_dbm)) else "INFEASIBLE"
+                            ui.label(
+                                f"Top-Down Budget: Max NF={max_nf_s} · Min IIP3={min_iip3_s}"
+                            ).classes("text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded p-1.5 mb-2")
+                        sugs = box.get("suggestions") or []
+                        if sugs:
+                            idx = min(int(box.get("selected_arch_idx", 0)), len(sugs) - 1)
+                            sel_kind = sugs[idx].architecture_kind
 
-                        def _pick_arch(kind_key: str) -> None:
-                            for i, s in enumerate(sugs):
-                                if s.architecture_kind == kind_key:
-                                    box["selected_arch_idx"] = i
-                                    break
-                            starter_box.refresh()
+                            def _pick_arch(kind_key: str) -> None:
+                                for i, s in enumerate(sugs):
+                                    if s.architecture_kind == kind_key:
+                                        box["selected_arch_idx"] = i
+                                        break
+                                starter_box.refresh()
 
-                        render_architecture_suggestion_cards(
-                            sugs,
-                            sel_kind,
-                            on_select=_pick_arch,
-                            allow_manual=False,
-                            compact=True,
-                        )
+                            render_architecture_suggestion_cards(
+                                sugs,
+                                sel_kind,
+                                on_select=_pick_arch,
+                                allow_manual=False,
+                                compact=True,
+                            )
 
-                starter_box()
+                    starter_box()
 
-            with ui.tab_panel(t_empty).classes("p-1"):
-                ui.label("Creates a blank receiver with Antenna and optional terminal ADC seeded from the active Service.").classes("text-xs text-slate-600 mb-2")
-                ui.checkbox(
-                    "Include terminal ADC endpoint",
-                    value=True,
-                    on_change=lambda e: box.__setitem__("include_adc", bool(e.value)),
-                ).classes("text-xs")
+                with ui.tab_panel(t_empty).classes("p-1"):
+                    ui.label("Creates a blank receiver with Antenna and optional terminal ADC seeded from the active Service.").classes("text-xs text-slate-600 mb-2")
+                    ui.checkbox(
+                        "Include terminal ADC endpoint",
+                        value=True,
+                        on_change=lambda e: box.__setitem__("include_adc", bool(e.value)),
+                    ).classes("text-xs")
 
-            with ui.tab_panel(t_preset).classes("p-1"):
-                ui.select(
-                    options=preset_option_labels(all_presets),
-                    value=box["preset_name"],
-                    label="Bundled Preset",
-                    on_change=lambda e: box.__setitem__("preset_name", str(e.value)),
-                ).props("outlined dense").classes("w-full")
-
-            with ui.tab_panel(t_copy).classes("p-1"):
-                if not standalone_slots:
-                    ui.label("No standalone designs currently open.").classes("text-xs text-slate-500")
-                else:
+                with ui.tab_panel(t_preset).classes("p-1"):
                     ui.select(
-                        options={sl.slot_id: sl.doc.name for sl in standalone_slots},
-                        value=box["copy_slot_id"],
-                        label="Open Standalone Design",
-                        on_change=lambda e: box.__setitem__("copy_slot_id", str(e.value)),
+                        options=preset_option_labels(all_presets),
+                        value=box["preset_name"],
+                        label="Bundled Preset",
+                        on_change=lambda e: box.__setitem__("preset_name", str(e.value)),
                     ).props("outlined dense").classes("w-full")
+
+                with ui.tab_panel(t_copy).classes("p-1"):
+                    if not standalone_slots:
+                        ui.label("No standalone designs currently open.").classes("text-xs text-slate-500")
+                    else:
+                        ui.select(
+                            options={sl.slot_id: sl.doc.name for sl in standalone_slots},
+                            value=box["copy_slot_id"],
+                            label="Open Standalone Design",
+                            on_change=lambda e: box.__setitem__("copy_slot_id", str(e.value)),
+                        ).props("outlined dense").classes("w-full")
 
         tabs.on_value_change(lambda e: box.__setitem__("mode", str(e.value)))
 
@@ -739,7 +764,7 @@ def open_new_receiver_in_suite_dialog(
             else:
                 ctx.on_drill_into_suite_member(suite_slot_id, did)
 
-        with ui.row().classes("w-full justify-end gap-2 mt-3"):
+        with ui.row().classes("w-full justify-end gap-2 px-4 py-2.5 border-t border-slate-200 bg-white sticky bottom-0 z-10 shrink-0"):
             ui.button("Cancel", on_click=dlg.close).props("flat dense")
             ui.button("Create & Open Receiver", icon="add", on_click=_commit).props("unelevated color=primary dense")
     dlg.open()

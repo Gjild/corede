@@ -156,9 +156,16 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         if rec is not None:
                             ui.label("Whole suite").classes("text-xs font-semibold text-slate-700")
                             color_map = {"PASS": "positive", "FAIL": "negative", "INVALID": "negative"}
+                            prov_statuses = {
+                                ComplianceStatus.PROVISIONAL_ESTIMATED.value,
+                                ComplianceStatus.PROVISIONAL_EXTRAPOLATED.value,
+                                ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE.value,
+                            }
+                            ov_is_prov = rec.overall_status.value in prov_statuses
                             ui.badge(
                                 suite_status_label(rec.overall_status),
-                                color=color_map.get(rec.overall_status.value, "warning"),
+                                color="amber-3" if ov_is_prov else color_map.get(rec.overall_status.value, "warning"),
+                                text_color="dark" if ov_is_prov else "white",
                             ).props("dense")
                             counts = {
                                 "invalid": sum(
@@ -181,7 +188,22 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 "pass": sum(1 for r in rec.governing_rows if r.status == ComplianceStatus.PASS),
                             }
                             if counts["open"]:
-                                ui.badge(f"Open obligations · {counts['open']}", color="warning").props("dense outline")
+                                ui.badge(f"Open · {counts['open']}", color="blue-grey-8").props("dense outline")
+                            crit_hdr = sum(1 for d in rec.member_diagnostics if d.severity == "critical")
+                            warn_hdr = sum(1 for d in rec.member_diagnostics if d.severity == "warning")
+                            if crit_hdr:
+                                ui.badge(
+                                    f"RF Health: {crit_hdr} critical" + (f" · {warn_hdr} warn" if warn_hdr else ""),
+                                    color="negative",
+                                ).props("dense").tooltip("Active critical RF diagnostics on embedded receiver(s); inspect below.")
+                            elif warn_hdr:
+                                ui.badge(
+                                    f"RF Health: {warn_hdr} warning{'s' if warn_hdr != 1 else ''}",
+                                    color="amber-3",
+                                    text_color="dark",
+                                ).props("dense").tooltip("Advisory RF diagnostics on embedded receiver(s); inspect below.")
+                            else:
+                                ui.badge("RF Health: Clean", color="teal-1", text_color="teal-10").props("dense")
                             count_parts = []
                             if counts["invalid"]:
                                 count_parts.append(f"{counts['invalid']} invalid")
@@ -224,35 +246,54 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     ui.label(f"Evaluation Error (Draft Repair Mode): {cur_slot.last_error}").classes(
                         "text-xs text-red-700 bg-red-50 border border-red-200 rounded p-2 mt-2 w-full"
                     )
-                if rec is not None and rec.member_diagnostics:
+                if rec is not None and (rec.member_diagnostics or rec.warnings):
                     crit_m = [d for d in rec.member_diagnostics if d.severity == "critical"]
                     warn_m = [d for d in rec.member_diagnostics if d.severity == "warning"]
-                    if crit_m or warn_m:
-                        n_all = len(crit_m) + len(warn_m)
+                    # Deduplicate plain string warnings already represented in member_diagnostics
+                    diag_keys = {(d.code, d.stage_id or "", d.message) for d in (*crit_m, *warn_m)}
+                    extra_warnings: list[str] = []
+                    seen_extra: set[str] = set()
+                    for w_txt in rec.warnings:
+                        if w_txt in seen_extra:
+                            continue
+                        if any(
+                            (code and f"[{code}]" in w_txt and msg in w_txt)
+                            for code, _sid, msg in diag_keys
+                        ):
+                            continue
+                        seen_extra.add(w_txt)
+                        extra_warnings.append(w_txt)
+                    n_total = len(crit_m) + len(warn_m) + len(extra_warnings)
+                    if n_total > 0:
                         hdr_cls = (
                             "bg-red-50 border-red-300 text-red-900"
                             if crit_m
                             else "bg-amber-50 border-amber-300 text-amber-950"
                         )
                         hdr_title = (
-                            f"Member RF Health Alerts ({len(crit_m)} critical, {len(warn_m)} warning)"
+                            f"Member RF Health Alerts ({len(crit_m)} critical, {len(warn_m) + len(extra_warnings)} advisory)"
                             if crit_m
-                            else f"Member RF Health Warnings ({n_all} advisory diagnostic{'s' if n_all != 1 else ''})"
+                            else f"Member RF Health Warnings & Advisories ({n_total} non-governing diagnostic{'s' if n_total != 1 else ''})"
                         )
-                        with ui.expansion(hdr_title, icon="warning", value=bool(crit_m)).classes(
+                        with ui.expansion(hdr_title, icon="warning", value=bool(crit_m or warn_m)).classes(
                             f"w-full mt-2 border rounded text-xs {hdr_cls}"
                         ).props('data-suite-anchor="suite-member-health"'):
                             for diag in (crit_m + warn_m)[:12]:
-                                d_col = "negative" if diag.severity == "critical" else "amber-9"
+                                d_col = "negative" if diag.severity == "critical" else "amber-3"
+                                d_txt = "white" if diag.severity == "critical" else "dark"
                                 with ui.row().classes("w-full items-center justify-between gap-2 py-0.5 border-b border-black/5 flex-wrap"):
                                     with ui.row().classes("items-center gap-1.5 flex-wrap flex-1 min-w-0"):
-                                        ui.badge(diag.code, color=d_col).props("dense")
+                                        ui.badge(diag.code, color=d_col, text_color=d_txt).props("dense")
                                         ui.label(
                                             f"{diag.instance_label}"
                                             + (f" · {diag.stage_id}" if diag.stage_id else "")
                                             + f": {diag.message}"
                                         ).classes("text-xs text-slate-800")
-                                    sub_t = "freq_plan" if diag.source == "frequency_plan" else "design"
+                                    sub_t = (
+                                        "audits"
+                                        if diag.source == "diagnostic_audit"
+                                        else ("freq_plan" if diag.source == "frequency_plan" else "design")
+                                    )
                                     ui.button(
                                         "Inspect Receiver",
                                         icon="open_in_new",
@@ -260,6 +301,10 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                             cur_slot.slot_id, d_id, sub_tab=st_t
                                         ),
                                     ).props("flat dense size=xs no-caps color=indigo")
+                            for warn_txt in extra_warnings[:20]:
+                                ui.label(f"• {warn_txt}").classes("text-xs text-amber-950 py-0.5")
+                            if len(extra_warnings) > 20:
+                                ui.label(f"… and {len(extra_warnings) - 20} more advisory warning(s).").classes("text-[11px] text-amber-900")
 
         @ui.refreshable
         def suite_findings_panel() -> None:
@@ -438,10 +483,21 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         ComplianceStatus.PASS: "positive",
                         ComplianceStatus.FAIL: "negative",
                         ComplianceStatus.INVALID: "negative",
-                        ComplianceStatus.PROVISIONAL_ESTIMATED: "amber-9",
-                        ComplianceStatus.PROVISIONAL_EXTRAPOLATED: "amber-9",
-                        ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE: "amber-9",
+                        ComplianceStatus.PROVISIONAL_ESTIMATED: "amber-3",
+                        ComplianceStatus.PROVISIONAL_EXTRAPOLATED: "amber-3",
+                        ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE: "amber-3",
                     }.get(r.status, "blue-grey-7")
+                    status_text_color = (
+                        "dark"
+                        if r.status
+                        in (
+                            ComplianceStatus.PROVISIONAL_ESTIMATED,
+                            ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
+                            ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE,
+                        )
+                        else "white"
+                    )
+                    mgn_unit = "W" if r.unit == "W" else "dB"
                     rows_data.append(
                         {
                             "row_id": r.row_id,
@@ -449,9 +505,10 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                             "case_svc": scope_txt,
                             "status": suite_status_label(r.status),
                             "status_color": status_color,
-                            "value": finding_value_label(rec, r),
-                            "limit": f"{r.limit:.4g} {r.unit or ''}".strip() if r.limit is not None else "n/a",
-                            "margin": f"{r.signed_margin:+.4g} {'W' if r.unit == 'W' else 'dB'}" if r.signed_margin is not None else "n/a",
+                            "status_text_color": status_text_color,
+                            "value": finding_value_label(rec, r, compact=True),
+                            "limit": f"{r.limit:g} {r.unit or ''}".strip() if r.limit is not None else "n/a",
+                            "margin": f"{r.signed_margin:+.2f} {mgn_unit}" if r.signed_margin is not None else "n/a",
                             "reason": " · ".join(notes),
                         }
                     )
@@ -461,7 +518,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                 ).props("dense flat bordered wrap-cells hide-bottom data-suite-anchor=suite-findings-matrix").classes("w-full min-w-0 suite-findings-table")
                 tbl.add_slot("body-cell-status", """
                     <q-td :props="props">
-                        <q-badge :color="props.row.status_color" :label="props.row.status" dense class="px-1.5 py-0.5 text-[11px]" />
+                        <q-badge :color="props.row.status_color" :text-color="props.row.status_text_color" :label="props.row.status" dense class="px-1.5 py-0.5 text-[11px]" />
                     </q-td>
                 """)
                 tbl.add_slot("body-cell-details", """
@@ -832,6 +889,66 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                 if scope.missing_upper_owners and scope.upper_bound_w is None:
                                     names = ", ".join(route_labels.get(owner, owner) for owner in scope.missing_upper_owners)
                                     ui.label(f"Upper bounds missing · {names}").classes("text-xs text-amber-900")
+                                    # 1-click convenience shortcut for modeled receiver DC -> Eng. Judgment +25% upper bound
+                                    def _adopt_modeled_dc_margin(sc=scope) -> None:
+                                        import uuid
+                                        from corede.engine import ChassisPowerEntry
+
+                                        s_cur = cur_slot.suite
+                                        def_by_id = {d.definition_id: d for d in s_cur.designs}
+                                        inst_by_id = {i.instance_id: i for i in s_cur.instances}
+                                        assigned_cfg = next(
+                                            (ca.config_id for ca in s_cur.case_assignments if ca.case_id == sc.case_id),
+                                            s_cur.configurations[0].config_id if s_cur.configurations else "cfg_steady",
+                                        )
+                                        added = 0
+                                        for oid in sc.missing_upper_owners:
+                                            inst_o = inst_by_id.get(oid)
+                                            if inst_o is None:
+                                                continue
+                                            def_o = def_by_id.get(inst_o.definition_id)
+                                            if def_o is None:
+                                                continue
+                                            ch = def_o.design.chain
+                                            dc_ch = sum(
+                                                float(getattr(st, "dc_power_w", 0.0) or 0.0)
+                                                for st in ch.stages
+                                                if not getattr(st, "bypassed", False)
+                                            ) + (float(getattr(ch.adc, "dc_power_w", 0.0) or 0.0) if ch.adc is not None else 0.0)
+                                            n_ch = max(1, int(getattr(def_o.design.coherence, "n_channels", 1) or 1))
+                                            nom_w = round(dc_ch * n_ch, 3)
+                                            if nom_w <= 0.0:
+                                                continue
+                                            unc_w = round(nom_w * 0.25, 3)
+                                            entry = ChassisPowerEntry(
+                                                entry_id=f"pe_{uuid.uuid4().hex[:6]}",
+                                                boundary_id=sc.boundary_id,
+                                                scope_kind="owner",
+                                                owner_id=oid,
+                                                config_id=assigned_cfg,
+                                                case_id=sc.case_id,
+                                                condition_ids=[sc.condition_id],
+                                                bound_kind="nominal",
+                                                power_w=nom_w,
+                                                uncertainty_plus_minus_w=unc_w,
+                                                uncertainty_admissible_as_bound=True,
+                                                origin="engineering_judgment",
+                                                source_ref=f"Modeled DC + 25% margin ({inst_o.label})",
+                                            )
+                                            session.upsert_suite_power_entry(cur_slot.slot_id, entry, auto_compute_basis=True)
+                                            added += 1
+                                        if added:
+                                            ctx.on_schedule_suite_eval(cur_slot.slot_id)
+                                            ui.notify(f"Recorded Eng. Judgment (+25% margin) upper bounds for {added} receiver(s).", type="positive")
+                                        else:
+                                            ui.notify("No modeled receiver DC power available; enter bounds in System → Power & Evidence.", type="warning")
+
+                                    if any(owner in instances for owner in scope.missing_upper_owners):
+                                        ui.button(
+                                            "Adopt Modeled DC + 25% Margin (Eng. Judgment)",
+                                            icon="bolt",
+                                            on_click=_adopt_modeled_dc_margin,
+                                        ).props("outline dense size=sm no-caps color=indigo").classes("my-0.5")
                                 if subtotal := nominal_power_subtotal_label(scope, owner_labels):
                                     ui.label(subtotal).classes("text-xs font-semibold text-amber-900")
                             next_action = chassis_power_next_action(
@@ -840,6 +957,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                                     scope.nominal_subtotal_w is not None and scope.nominal_subtotal_w > scope.limit_w
                                     for scope in scopes
                                 ),
+                                value_kind=sel_row.details.get("value_kind"),
                             )
                         else:
                             next_action = sel_row.details.get("next_action")
@@ -1106,7 +1224,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
             cur_st = _get_state(cur_slot.slot_id)
             svc_ids = _sample_services(cur_slot)
             plot_refs["signature"] = _plot_signature(cur_slot)
-            with ui.row().classes("w-full gap-2 flex-wrap"):
+            with ui.column().classes("w-full gap-2"):
                 if svc_ids:
                     if cur_st["service_id"] not in svc_ids:
                         cur_st["service_id"] = (
@@ -1121,6 +1239,7 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                         "SFDR3": "SFDR3",
                         "NF_IEEE": "NF (IEEE)",
                         "G_T": "Gain (G_T)",
+                        "IMAGE_REJECTION": "Image Rejection (dB)",
                     }
                     metric_opts = {m: metric_labels.get(m, m) for m in metrics}
                     temps = sorted(
@@ -1132,20 +1251,20 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     if cur_st["temp_c"] not in temp_opts:
                         cur_st["temp_c"] = "all"
 
-                    with ui.card().classes("flex-[2] min-w-[520px] p-2"):
+                    with ui.card().classes("w-full p-2.5"):
                         with ui.row().classes("w-full items-center gap-2 flex-wrap mb-1"):
                             ui.select(
                                 options=svc_ids,
                                 value=cur_st["service_id"],
                                 label="Plot service",
                                 on_change=lambda e: (cur_st.__setitem__("service_id", str(e.value)), cur_st.__setitem__("temp_c", "all"), suite_plot_controls_and_cards.refresh()),
-                            ).props("outlined dense").classes("min-w-48")
+                            ).props("outlined dense").classes("min-w-56")
                             ui.select(
                                 options=metric_opts,
                                 value=cur_st["metric"],
                                 label="Metric",
                                 on_change=lambda e: (cur_st.__setitem__("metric", str(e.value)), cur_st.__setitem__("temp_c", "all"), suite_plot_controls_and_cards.refresh()),
-                            ).props("outlined dense").classes("w-36")
+                            ).props("outlined dense").classes("w-44")
                             ui.select(
                                 options=temp_opts,
                                 value=cur_st["temp_c"],
@@ -1258,10 +1377,31 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
                     ui.label("No sampled traces in the selected case.").classes("text-xs text-slate-600 py-2")
 
                 if rec.power_summaries:
-                    with ui.card().classes("flex-1 min-w-0 basis-80 p-2"):
-                        ui.label("Chassis power · all evaluated cases").classes("text-xs font-semibold")
+                    with ui.card().classes("w-full p-2.5"):
+                        with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap mb-1"):
+                            ui.label("Chassis Power Summary · All Evaluated Cases").classes("text-xs font-bold text-slate-800")
+                            for p_sc in rec.power_summaries:
+                                hi_w = p_sc.upper_bound_w
+                                nom_w = p_sc.nominal_estimate_w if p_sc.nominal_estimate_w is not None else p_sc.nominal_subtotal_w
+                                lim_w = p_sc.limit_w
+                                p_txt = (
+                                    f"Upper {hi_w:.1f} W / {lim_w:g} W ({suite_status_label(p_sc.status)})"
+                                    if hi_w is not None
+                                    else (
+                                        f"Upper Unknown · Modeled Nom ~{nom_w:.1f} W / {lim_w:g} W"
+                                        if nom_w is not None
+                                        else f"Upper Unknown / {lim_w:g} W"
+                                    )
+                                )
+                                p_col = "positive" if p_sc.status == ComplianceStatus.PASS else (
+                                    "negative" if p_sc.status == ComplianceStatus.FAIL else (
+                                        "amber-3" if p_sc.status == ComplianceStatus.PROVISIONAL_ESTIMATED else "blue-grey-8"
+                                    )
+                                )
+                                p_tcol = "dark" if p_col == "amber-3" else "white"
+                                ui.badge(p_txt, color=p_col, text_color=p_tcol).props("dense")
                         fig_p = plot_suite_chassis_power(rec)
-                        plot_refs["power"] = ui.plotly(fig_p).classes("w-full h-80")
+                        plot_refs["power"] = ui.plotly(fig_p).classes("w-full h-64")
                         with ui.expansion("Chassis power values by condition").classes("w-full") as power_details:
                             @ui.refreshable
                             def _power_text() -> None:
@@ -1343,7 +1483,6 @@ def build_suite_evaluate_workspace(ctx: WorkbenchUIContext) -> Callable[[], None
         suite_status_bar()
         suite_incomplete_brief_banner()
         suite_findings_panel()
-        suite_advisories_panel()
         suite_diagram_panel()
         suite_plot_controls_and_cards()
         suite_members_panel()

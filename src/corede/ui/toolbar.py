@@ -62,6 +62,7 @@ class WorkbenchUIContext:
     on_select_stage: Callable[[str | None, bool], None] = lambda sid, rev: None
     on_switch_workspace: Callable[[str], None] = lambda ws: None
     on_switch_suite_tab: Callable[[str], None] = lambda st: None
+    on_select_suite_system_subtab: Callable[[str], None] = lambda tab: None
     on_focus_suite_object: Callable[[str, dict[str, Any]], None] = lambda target, meta: None
     on_open_suite_review: Callable[[str], None] = lambda tab: None
     on_select_suite_finding: Callable[[str], None] = lambda row_id: None
@@ -363,7 +364,7 @@ def build_suite_context_selectors(ctx: WorkbenchUIContext) -> Callable[[], None]
                             ctx.on_switch_suite_tab(ctx.suite_tab),
                         )
                     ),
-                ).props("outlined dense").classes("min-w-[200px] max-w-[300px]")
+                ).props("outlined dense").classes("min-w-[220px] max-w-[360px]")
             if svc_opts:
                 ui.select(
                     options=svc_opts,
@@ -378,7 +379,7 @@ def build_suite_context_selectors(ctx: WorkbenchUIContext) -> Callable[[], None]
                             ctx.on_switch_suite_tab(ctx.suite_tab),
                         )
                     ),
-                ).props("outlined dense").classes("min-w-[240px] max-w-[360px]")
+                ).props("outlined dense").classes("min-w-[260px] max-w-[440px]")
             if s_slot.is_evaluating:
                 ui.spinner(size="xs", color="primary")
             if s_slot.last_record is not None:
@@ -442,6 +443,7 @@ def build_receiver_context_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable
             req_p = dctx.get("required_plane_label") or "—"
             nat_p = dctx.get("native_plane_label") or "—"
             p_ok = bool(dctx.get("plane_mapped"))
+            has_alloc = bool(dctx.get("has_allocation", True))
             svcs_info = dctx.get("services") or []
             cur_sid = s_slot.active_service_id
             s0 = next((x for x in svcs_info if x.get("service_id") == cur_sid), svcs_info[0] if svcs_info else {})
@@ -475,16 +477,26 @@ def build_receiver_context_and_scenario_bar(ctx: WorkbenchUIContext) -> Callable
                                 else ctx.on_drill_into_suite_member(s_slot.slot_id, str(e.value))
                             ),
                         ).props("outlined dense").classes("min-w-[160px] max-w-[230px] bg-white")
-                    ui.badge(
-                        "DIRECT PLANE MATCH" if p_ok else "UNMAPPED PLANE",
-                        color="positive" if p_ok else "negative",
-                    ).props("dense").tooltip(f"Required: {req_p} · Native: {nat_p}")
+                    if p_ok and has_alloc:
+                        ui.badge("DIRECT PLANE MATCH", color="positive").props("dense").tooltip(
+                            f"Required: {req_p} · Native: {nat_p}"
+                        )
+                    elif p_ok:
+                        ui.badge("DIRECT PLANE MATCH · NOT ALLOCATED", color="teal-7").props("dense").tooltip(
+                            f"Plane matches ({req_p}), but this receiver is not yet assigned a route interval on the active service."
+                        )
+                    else:
+                        ui.badge("UNMAPPED PLANE", color="negative").props("dense").tooltip(
+                            f"Required: {req_p} · Native: {nat_p}"
+                        )
                     if sl.use_suite_context and suite_ctx_summary is not None:
                         sn_lbl = f"{suite_ctx_summary['source_mode'].replace('_', ' ')} / {suite_ctx_summary['noise_mode'].replace('_', ' ')}"
+                        blk_val = suite_ctx_summary.get("blocker_dbm")
+                        blk_tag = f" · Blk {blk_val:g} dBm" if blk_val is not None else ""
                         ui.label(
                             f"{suite_ctx_summary['f_min_mhz']:g}–{suite_ctx_summary['f_max_mhz']:g} MHz · "
                             f"RBW {suite_ctx_summary['rbw_khz']:g} kHz · RTBW {suite_ctx_summary['rtbw_mhz']:g} MHz · "
-                            f"SNR {suite_ctx_summary['snr_db']:g} dB · {summary_corners} °C · {sn_lbl}"
+                            f"SNR {suite_ctx_summary['snr_db']:g} dB{blk_tag} · {summary_corners} °C · {sn_lbl}"
                         ).classes("text-[11px] text-indigo-900 bg-white/80 border border-indigo-200 rounded px-2 py-0.5")
 
                 with ui.row().classes("items-center gap-2 flex-wrap"):

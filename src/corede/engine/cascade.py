@@ -1491,8 +1491,8 @@ def _check_passive_mixer_reactive_image(
     """Emit REACTIVE_MIXER_IMAGE_TERMINATION if passive mixer sees reactive image termination."""
     if not mixer.is_passive:
         return []
-    last_active = next((st for st in reversed(up_stages) if not st.bypassed), None)
-    if isinstance(last_active, (Filter, SwitchedBank)) or np.any(np.abs(gamma_s_m_im) > 0.7):
+    del up_stages
+    if np.any(np.abs(gamma_s_m_im) > 0.7):
         return [
             AuditWarning(
                 code="REACTIVE_MIXER_IMAGE_TERMINATION",

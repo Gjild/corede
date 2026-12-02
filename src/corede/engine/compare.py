@@ -24,7 +24,15 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from corede.engine.budget import SystemBudget
-from corede.engine.cascade import CascadeResult, dbm_to_w, evaluate_cascade, w_to_dbm
+from corede.engine.cascade import (
+    CascadeResult,
+    _combine_worst_case_cascade,
+    dbm_to_w,
+    evaluate_adc_headroom_corners,
+    evaluate_adc_interface,
+    evaluate_cascade,
+    w_to_dbm,
+)
 from corede.engine.identity import (
     EvaluationIdentity,
     build_chain_digest,
@@ -166,6 +174,7 @@ class Sweep1DResult(BaseModel):
     constraint_margins_db: dict[str, np.ndarray] = Field(default_factory=dict)
     closest_infeasible_idx: int | None = None
     min_constraint_violation_summary: str | None = None
+    evaluated_temp_corners_c: tuple[float, ...] = ()
 
 
 class Sweep2DResult(BaseModel):
@@ -1221,6 +1230,7 @@ def sweep_2d(
     max_blocker_dbm: float = -30.0,
     linearity_mode: Literal["coherent", "incoherent"] = "coherent",
     temp_c: float | None = None,
+    temp_corners_c: Sequence[float] | None = None,
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
     band_id: str | None = None,
@@ -1352,6 +1362,7 @@ def sweep(
     max_blocker_dbm: float = -30.0,
     linearity_mode: Literal["coherent", "incoherent"] = "coherent",
     temp_c: float | None = None,
+    temp_corners_c: Sequence[float] | None = None,
     spec: RequirementSpec | None = None,
     budget: SystemBudget | None = None,
     band_id: str | None = None,
@@ -1419,16 +1430,42 @@ def sweep(
     )
     adc_headroom_db = np.full((n_vals,), np.nan, dtype=float) if want_hr else None
 
+    eff_corners: tuple[float, ...] = (
+        tuple(float(t) for t in temp_corners_c)
+        if (temp_corners_c is not None and len(temp_corners_c) > 0)
+        else ((float(temp_c),) if temp_c is not None else ())
+    )
+    sweeping_temp = path_label == "temp_c" or (isinstance(param_path, tuple) and param_path == ("", "temp_c"))
+
     for idx, val in enumerate(vals):
         mutated_chain, eff_temp = _apply_param_override(chain, param_path, float(val), temp_c)
-        res = evaluate_cascade(
-            mutated_chain,
-            freqs,
-            p_avail_s_dbm=max_blocker_dbm,
-            linearity_mode=linearity_mode,
-            temp_c=eff_temp,
-            **eval_kwargs,
-        )
+        if len(eff_corners) > 1 and not sweeping_temp:
+            cfg_in = eval_kwargs.get("conservatism")
+            corner_kwargs = dict(eval_kwargs)
+            if isinstance(cfg_in, ConservatismConfig):
+                corner_kwargs["conservatism"] = cfg_in.model_copy(update={"temp_corner": "nom"})
+            c_list = [
+                evaluate_cascade(
+                    mutated_chain,
+                    freqs,
+                    p_avail_s_dbm=max_blocker_dbm,
+                    linearity_mode=linearity_mode,
+                    temp_c=tc,
+                    **corner_kwargs,
+                )
+                for tc in eff_corners
+            ]
+            res = _combine_worst_case_cascade(c_list, corner_temps_c=eff_corners)
+        else:
+            t_run = eff_temp if sweeping_temp else (eff_corners[0] if len(eff_corners) == 1 else eff_temp)
+            res = evaluate_cascade(
+                mutated_chain,
+                freqs,
+                p_avail_s_dbm=max_blocker_dbm,
+                linearity_mode=linearity_mode,
+                temp_c=t_run,
+                **eval_kwargs,
+            )
         results.append(res)
         g_t_tot_db[idx] = res.g_t_tot_db
         g_a_tot_db[idx] = res.g_a_tot_db
@@ -1441,15 +1478,24 @@ def sweep(
         sfdr2_thermal_db[idx] = res.sfdr2_thermal_db
         dc_power_w[idx] = _chain_dc_power_w(mutated_chain)
         if adc_headroom_db is not None:
-            from corede.engine.cascade import evaluate_adc_interface
-
             f_ref_hr = float(freqs[freqs.size // 2])
-            adc_if = evaluate_adc_interface(
-                mutated_chain,
-                freqs,
-                cw_blockers=[(f_ref_hr, float(max_blocker_dbm))],
-                temp_c=eff_temp,
-            )
+            if len(eff_corners) > 1 and not sweeping_temp:
+                _, adc_if, _ = evaluate_adc_headroom_corners(
+                    mutated_chain,
+                    freqs,
+                    temp_corners_c=eff_corners,
+                    cw_blockers=[(f_ref_hr, float(max_blocker_dbm))],
+                    conservatism=eval_kwargs.get("conservatism"),
+                )
+            else:
+                t_hr = eff_temp if sweeping_temp else (eff_corners[0] if len(eff_corners) == 1 else eff_temp)
+                adc_if = evaluate_adc_interface(
+                    mutated_chain,
+                    freqs,
+                    cw_blockers=[(f_ref_hr, float(max_blocker_dbm))],
+                    temp_c=t_hr,
+                    conservatism=eval_kwargs.get("conservatism"),
+                )
             if adc_if.headroom_available and np.isfinite(adc_if.clipping_margin_hard_db):
                 adc_headroom_db[idx] = float(adc_if.clipping_margin_hard_db)
 
@@ -1550,6 +1596,7 @@ def sweep(
         constraint_margins_db=constraint_margins_db,
         closest_infeasible_idx=closest_infeasible_idx,
         min_constraint_violation_summary=min_constraint_violation_summary,
+        evaluated_temp_corners_c=tuple(results[0].evaluated_temp_corners_c) if (results and not sweeping_temp) else eff_corners,
     )
 
 

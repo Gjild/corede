@@ -352,11 +352,26 @@ def build_coherence_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         caches = sl.domain_caches if extras_ready else None
         max_aoa = float(np.nanmax(cr.aoa_total_rms_deg)) if cr.aoa_total_rms_deg.size else float("nan")
         max_cal = float(np.nanmax(cr.aoa_rx_calibrated_deg)) if cr.aoa_rx_calibrated_deg.size else float("nan")
-        min_amb = float(np.nanmin(cr.ambiguity_margin_deg)) if cr.ambiguity_margin_deg.size else float("nan")
+        finite_amb = cr.ambiguity_margin_deg[np.isfinite(cr.ambiguity_margin_deg)] if cr.ambiguity_margin_deg.size else np.array([], dtype=float)
+        min_amb = float(np.min(finite_amb)) if finite_amb.size else float("nan")
+        two_el_ambig = any(w.code == "DF_TWO_ELEMENT_SPATIAL_AMBIGUITY" for w in cr.warnings)
         with ui.row().classes("gap-2 flex-wrap mb-2"):
             ui.badge(f"Max Total RMS AOA: {max_aoa:.3f}°", color="primary").props("outline dense")
             ui.badge(f"Calibrated RX Floor: {max_cal:.3f}°", color="teal").props("outline dense")
-            ui.badge(f"Min Ambiguity Margin: {min_amb:+.2f}°", color="positive" if min_amb >= 0 else "negative").props("outline dense")
+            if two_el_ambig and not np.isfinite(min_amb):
+                ui.badge("Spatial Ambiguity: Unresolvable (2-el, d > λ/2)", color="amber-3", text_color="dark").props("dense").tooltip(
+                    "A 2-element baseline with d/λ > 0.5 cannot resolve 2π phase ambiguity without a shorter baseline or >=3 antennas."
+                )
+            elif two_el_ambig:
+                ui.badge(f"Partial Ambiguity (2-el, d > λ/2) · Min: {min_amb:+.2f}°", color="amber-3", text_color="dark").props("dense").tooltip(
+                    "Frequencies where d/λ > 0.5 are spatially ambiguous on a 2-element baseline."
+                )
+            elif np.isfinite(min_amb):
+                ui.badge(f"Min Ambiguity Margin: {min_amb:+.2f}°", color="positive" if min_amb >= 0 else "negative").props("outline dense").tooltip(
+                    "Correlative multi-baseline phase-jump margin (threshold minus 3σ total phase error)."
+                )
+            else:
+                ui.badge("Ambiguity Margin: n/a", color="blue-grey").props("outline dense")
             if caches is not None and caches.tdoa_budget is not None:
                 ui.badge(f"TDOA RMS: {float(np.nanmax(caches.tdoa_budget.total_tdoa_rms_ns)):.2f} ns", color="deep-purple").props("outline dense")
             elif not extras_ready:

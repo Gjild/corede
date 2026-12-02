@@ -111,16 +111,23 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 )
             with ui.row().classes("items-center gap-1.5 flex-wrap"):
                 ui.button(
-                    "Run MC (N=1000)",
+                    "Run Monte Carlo",
                     icon="casino",
-                    on_click=lambda: (
-                        session.update_audit_settings(sl.slot_id, mc_trials=1000),
+                    on_click=lambda w=mc_in: (
+                        session.update_audit_settings(sl.slot_id, mc_trials=max(20, int(w.value or audit.mc_trials))),
                         ctx.on_slot_mutated(sl.slot_id),
                     ),
                 ).props("unelevated color=primary dense no-caps")
                 ui.button(
+                    "N=1000",
+                    on_click=lambda: (
+                        session.update_audit_settings(sl.slot_id, mc_trials=1000),
+                        ctx.on_slot_mutated(sl.slot_id),
+                    ),
+                ).props("outline color=primary dense size=sm no-caps").tooltip("Set MC Trials to 1000 and rerun")
+                ui.button(
                     "Download PDR/CDR HTML Report",
-                    icon="picture_as_pdf",
+                    icon="description",
                     on_click=ctx.on_download_report,
                 ).props("unelevated color=deep-purple dense no-caps")
 
@@ -137,29 +144,63 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             ).classes("text-xs text-indigo-900 bg-indigo-50 border border-indigo-200 rounded px-2.5 py-1.5 mb-2 w-full")
         if comp is not None:
             st = comp.overall_status
+            _is_prov = st in (
+                ComplianceStatus.PROVISIONAL_ESTIMATED,
+                ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
+                ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE,
+            )
             st_col = (
                 "positive"
                 if st == ComplianceStatus.PASS
-                else ("negative" if st in (ComplianceStatus.FAIL, ComplianceStatus.INVALID) else "warning")
+                else ("negative" if st in (ComplianceStatus.FAIL, ComplianceStatus.INVALID) else ("amber-3" if _is_prov else "blue-grey-8"))
             )
+            st_tcol = "dark" if st_col == "amber-3" else "white"
+
+            def _status_badge_colors(status: ComplianceStatus) -> tuple[str, str]:
+                if status == ComplianceStatus.PASS:
+                    return "positive", "white"
+                if status in (ComplianceStatus.FAIL, ComplianceStatus.INVALID):
+                    return "negative", "white"
+                if status in (
+                    ComplianceStatus.PROVISIONAL_ESTIMATED,
+                    ComplianceStatus.PROVISIONAL_EXTRAPOLATED,
+                    ComplianceStatus.PROVISIONAL_PARTIAL_COVERAGE,
+                ):
+                    return "amber-3", "dark"
+                return "blue-grey-8", "white"
+
+            _NOTE_READABLE: dict[str, str] = {
+                "ASSUMPTION_QUALIFIED (ESTIMATED)": "Estimated inputs (provisional)",
+                "PARTIAL_TEMP_COVERAGE": "Evaluated at single/partial temperature corner",
+                "EXTRAPOLATED": "Contains extrapolated frequency data",
+                "UNVERIFIED_SOURCE": "Unverified source impedance condition",
+            }
+
+            def _clean_note(raw: str) -> str:
+                return _NOTE_READABLE.get(raw.strip(), raw)
+
             with ui.row().classes("w-full items-center gap-2 mb-1"):
                 ui.label("Governing Targets Compliance").classes("text-sm font-bold text-slate-900")
-                ui.badge(suite_status_label(st), color=st_col).props("dense").tooltip(st.value)
+                ui.badge(suite_status_label(st), color=st_col, text_color=st_tcol).props("dense").tooltip(st.value)
 
             gov_rows = comp.governing_rows
             if gov_rows:
-                g_data = [
-                    {
-                        "metric": r.metric,
-                        "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
-                        "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
-                        "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
-                        "yield": f"{r.yield_pct:.1f}%" if r.yield_pct is not None else "-",
-                        "status": suite_status_label(r.status),
-                        "conditions": r.evaluated_conditions,
-                    }
-                    for r in gov_rows
-                ]
+                g_data = []
+                for r in gov_rows:
+                    scol, stcol = _status_badge_colors(r.status)
+                    g_data.append(
+                        {
+                            "metric": r.metric,
+                            "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
+                            "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
+                            "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
+                            "yield": f"{r.yield_pct:.1f}%" if r.yield_pct is not None else "-",
+                            "status": suite_status_label(r.status),
+                            "status_color": scol,
+                            "status_text_color": stcol,
+                            "conditions": r.evaluated_conditions,
+                        }
+                    )
                 g_cols = [
                     {"name": "metric", "label": "Target", "field": "metric", "align": "left"},
                     {"name": "limit", "label": "Limit", "field": "limit", "align": "right"},
@@ -169,9 +210,18 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                     {"name": "status", "label": "Status", "field": "status", "align": "center"},
                     {"name": "conditions", "label": "Evaluated Conditions", "field": "conditions", "align": "left"},
                 ]
-                ui.table(columns=g_cols, rows=g_data, row_key="metric", pagination={"rowsPerPage": 0}).props(
+                g_tbl = ui.table(columns=g_cols, rows=g_data, row_key="metric", pagination={"rowsPerPage": 0}).props(
                     "flat bordered dense hide-bottom wrap-cells"
                 ).classes("w-full mb-2")
+                g_tbl.add_slot(
+                    "body-cell-status",
+                    """
+                    <q-td :props="props">
+                      <q-badge :color="props.row.status_color" :text-color="props.row.status_text_color"
+                        :label="props.row.status" dense class="px-1.5 py-0.5 text-[11px]" />
+                    </q-td>
+                    """,
+                )
             else:
                 ui.label("No governing targets enabled (promote any diagnostic audit below to govern overall_status).").classes(
                     "text-xs text-slate-600 mb-2"
@@ -182,17 +232,21 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 ui.label("Diagnostic Audits (Advisory — Not Governing Overall Verdict)").classes(
                     "text-sm font-bold text-slate-800 mt-1"
                 )
-                d_data = [
-                    {
-                        "metric": r.metric,
-                        "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
-                        "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
-                        "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
-                        "status": suite_status_label(r.status),
-                        "note": r.note or r.evidence_status,
-                    }
-                    for r in diag_rows
-                ]
+                d_data = []
+                for r in diag_rows:
+                    scol, stcol = _status_badge_colors(r.status)
+                    d_data.append(
+                        {
+                            "metric": r.metric,
+                            "limit": f"{r.operator} {r.limit:g} {r.unit}" if r.limit is not None else "-",
+                            "nominal": f"{r.nominal_value:.2f} {r.unit}" if r.nominal_value is not None else "-",
+                            "margin": f"{r.nominal_margin:+.2f} {r.margin_unit}" if r.nominal_margin is not None else "-",
+                            "status": suite_status_label(r.status),
+                            "status_color": scol,
+                            "status_text_color": stcol,
+                            "note": _clean_note(r.note or r.evidence_status),
+                        }
+                    )
                 d_cols = [
                     {"name": "metric", "label": "Audit Metric", "field": "metric", "align": "left"},
                     {"name": "limit", "label": "Default Limit", "field": "limit", "align": "right"},
@@ -205,6 +259,15 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                 d_tbl = ui.table(columns=d_cols, rows=d_data, row_key="metric", pagination={"rowsPerPage": 0}).props(
                     "flat bordered dense hide-bottom wrap-cells"
                 ).classes("w-full mb-2")
+                d_tbl.add_slot(
+                    "body-cell-status",
+                    """
+                    <q-td :props="props">
+                      <q-badge :color="props.row.status_color" :text-color="props.row.status_text_color"
+                        :label="props.row.status" dense class="px-1.5 py-0.5 text-[11px]" />
+                    </q-td>
+                    """,
+                )
                 btn_label = "Enable in Standalone Doc" if sl.parent_suite_slot_id else "Promote to Governing Target"
                 d_tbl.add_slot(
                     "body-cell-promote",
@@ -370,27 +433,28 @@ def build_signoff_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
             return
         signoff_controls_and_tables.refresh()
         exports_and_svg_panel.refresh()
+        disp_name = session.display_name_for_slot(sl.slot_id)
         if not session.is_domain_fresh(sl.slot_id, "signoff"):
             wait_msg = (
-                f"Evaluating {sl.doc.name}..."
+                f"Evaluating {disp_name}..."
                 if (sl.is_evaluating or sl.result_stale)
-                else f"Computing Sign-Off statistics for {sl.doc.name}..."
+                else f"Computing Sign-Off statistics for {disp_name}..."
             )
             if tornado_plot is not None:
-                tornado_plot.update_figure(plot_empty_state(f"OAT Tornado Risk Register — {sl.doc.name}", wait_msg))
+                tornado_plot.update_figure(plot_empty_state(f"OAT Tornado Risk Register — {disp_name}", wait_msg))
             if mc_plot is not None:
-                mc_plot.update_figure(plot_empty_state(f"Monte Carlo Yield Distributions — {sl.doc.name}", wait_msg))
+                mc_plot.update_figure(plot_empty_state(f"Monte Carlo Yield Distributions — {disp_name}", wait_msg))
             return
         caches = sl.domain_caches
         if tornado_plot is not None:
             if caches.tornado is not None:
                 tornado_plot.update_figure(plot_tornado_risk(caches.tornado))
             else:
-                tornado_plot.update_figure(plot_empty_state(f"OAT Tornado Risk Register — {sl.doc.name}", "No OAT Tornado result available."))
+                tornado_plot.update_figure(plot_empty_state(f"OAT Tornado Risk Register — {disp_name}", "No OAT Tornado result available."))
         if mc_plot is not None:
             if caches.mc is not None:
                 mc_plot.update_figure(plot_monte_carlo_distributions(caches.mc))
             else:
-                mc_plot.update_figure(plot_empty_state(f"Monte Carlo Yield Distributions — {sl.doc.name}", "No Monte Carlo result available."))
+                mc_plot.update_figure(plot_empty_state(f"Monte Carlo Yield Distributions — {disp_name}", "No Monte Carlo result available."))
 
     return refresh

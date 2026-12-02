@@ -88,11 +88,30 @@ def evidence_origin_label(record: SuiteEvaluationRecord, references: list[str]) 
     return ", ".join(labels[origin] for origin in labels if origin in origins)
 
 
-def finding_value_label(record: SuiteEvaluationRecord, row: SuiteComplianceRow) -> str:
+_METHOD_LABELS: dict[str, str] = {
+    "sampled_target": "Sampled Target",
+    "static_handoff": "Crossover Handoff",
+    "chassis_power": "Chassis Power",
+    "allocated_centers": "Route Coverage",
+    "instantaneous_window": "Instantaneous Window",
+    "joint_acquisition": "Joint Acquisition",
+    "external_obligation": "External Check",
+}
+
+
+def suite_method_label(method: str) -> str:
+    return _METHOD_LABELS.get(method, method.replace("_", " ").title())
+
+
+def finding_value_label(record: SuiteEvaluationRecord, row: SuiteComplianceRow, *, compact: bool = False) -> str:
     if row.value is None:
         return "n/a"
-    value = f"{row.value:.4g} {row.unit or ''}".strip()
-    if row.method != "chassis_power":
+    unit = row.unit or ""
+    if unit in ("dBm", "dB"):
+        value = f"{row.value:.2f} {unit}".strip()
+    else:
+        value = f"{row.value:.4g} {unit}".strip()
+    if row.method != "chassis_power" or compact:
         return value
     value_kind = row.details.get("value_kind")
     references = row.evidence_refs

@@ -36,7 +36,7 @@ def _has_routing_break_between(rt: SuiteRoutingSummary | None, f_lo: float, f_hi
 def plot_suite_sampled_metric(
     record: SuiteEvaluationRecord,
     service_id: str,
-    metric: Literal["MDS", "SFDR3", "NF_IEEE", "G_T"],
+    metric: Literal["MDS", "SFDR3", "NF_IEEE", "G_T", "IMAGE_REJECTION"],
     *,
     temp_c: float | None = None,
     requirement_id: str | None = None,
@@ -49,7 +49,7 @@ def plot_suite_sampled_metric(
     fig = go.Figure()
     source_traces = (
         record.diagnostic_traces
-        if metric in ("NF_IEEE", "G_T")
+        if metric in ("NF_IEEE", "G_T", "IMAGE_REJECTION")
         else record.sample_traces
     )
     traces = [
@@ -271,7 +271,10 @@ def plot_suite_sampled_metric(
                     line_dash="dot",
                     line_color="#64748b",
                     annotation_text=f"Limit: {r.scope_label} ({r.limit:g} {unit})",
-                    annotation_position="top left",
+                    annotation_position="top right" if metric == "MDS" else "bottom right",
+                    annotation_bgcolor="rgba(255,255,255,0.90)",
+                    annotation_borderpad=2,
+                    annotation_font={"size": 10, "color": "#475569"},
                 )
 
     if total_admissible == 0 and total_exploratory == 0 and not invalid_x and not unmapped_x:
@@ -475,36 +478,51 @@ def plot_suite_chassis_power(record: SuiteEvaluationRecord) -> go.Figure:
 
         for idx, p in enumerate(record.power_summaries):
             if p.upper_bound_w is None:
-                note = "CONFLICT" if p.has_conflict else "Upper: Unknown"
-                y_anchor = p.lower_bound_w if p.lower_bound_w is not None else p.limit_w * 0.5
+                ref_nom = p.nominal_estimate_w if p.nominal_estimate_w is not None else p.nominal_subtotal_w
+                if ref_nom is not None and ref_nom > 0:
+                    fig.add_trace(
+                        go.Bar(
+                            name="Modeled Nominal DC (Ref — Not Upper Bound)" if idx == 0 else "Modeled Nominal DC",
+                            x=[labels[idx]],
+                            y=[ref_nom],
+                            marker={"color": "rgba(124, 58, 237, 0.25)", "line": {"color": "#7c3aed", "width": 1.5}},
+                            showlegend=(idx == 0),
+                            hovertext=[f"Nominal modeled DC reference: {ref_nom:.2f} W (switch Origin in System → Power & Evidence to set Upper Bound)"],
+                            hoverinfo="x+y+text",
+                        )
+                    )
+                note = "CONFLICT" if p.has_conflict else (
+                    f"Upper: Unknown (Nom ~{ref_nom:.1f} W)" if ref_nom is not None else "Upper: Unknown (set in Power & Evidence)"
+                )
+                y_anchor = p.lower_bound_w if p.lower_bound_w is not None else (ref_nom if ref_nom is not None else p.limit_w * 0.4)
                 fig.add_annotation(
                     x=labels[idx],
                     y=y_anchor,
                     text=note,
                     showarrow=True,
                     arrowhead=1,
-                    ay=-24,
-                    font={"size": 10, "color": "#b45309"},
+                    ay=-26,
+                    font={"size": 10, "color": "#92400e"},
                     bgcolor="#fffbeb",
                     bordercolor="#f59e0b",
                 )
 
     fig.update_layout(
         title={"text": "Chassis Power Bounds vs. Limit", "x": 0.01, "xanchor": "left", "font": {"size": 14}},
-        xaxis_title="Requirement · Case · Condition" if (record.power_summaries and len({p.requirement_id for p in record.power_summaries}) > 1) else "Case · Condition",
-        yaxis_title="Power (W)",
+        xaxis={"title": {"text": "Requirement · Case · Condition" if (record.power_summaries and len({p.requirement_id for p in record.power_summaries}) > 1) else "Case · Condition", "standoff": 12}, "automargin": True},
+        yaxis={"title": "Power (W)", "rangemode": "tozero"},
         barmode="group",
         uirevision="constant",
         template="plotly_white",
         legend={
             "orientation": "h",
             "yanchor": "top",
-            "y": -0.22,
+            "y": -0.34,
             "xanchor": "left",
             "x": 0.0,
             "font": {"size": 11},
         },
-        margin={"l": 50, "r": 24, "t": 52, "b": 85},
+        margin={"l": 50, "r": 24, "t": 52, "b": 125},
     )
     return fig
 
@@ -797,23 +815,41 @@ def plot_suite_comparison_metric(
                         connectgaps=False,
                     )
                 )
-        if rt is not None:
-            for seam in rt.seams:
-                sf_mhz = float(seam["seam_freq_hz"]) / 1e6
-                fig.add_vline(
-                    x=sf_mhz,
-                    line_dash="dot",
-                    line_color=seam_color,
-                    opacity=0.75,
-                    annotation_text=f"{cand_tag} seam {sf_mhz:g} MHz",
-                    annotation_position="top left" if cand_tag == "A" else "top right",
-                    annotation_yshift=18 if cand_tag == "A" else 4,
-                    annotation_font={"size": 10, "color": seam_color},
-                )
         return count
 
     cnt_a = _add_candidate(record_a, "A", name_a, ("#94a3b8", "#64748b", "#334155"), "#64748b", "dash")
     cnt_b = _add_candidate(record_b, "B", name_b, ("#0284c7", "#2563eb", "#7c3aed"), "#2563eb", "solid")
+
+    # Add seam vlines with non-crossing label placement (lower freq left, higher freq right)
+    seam_entries: list[tuple[float, str, str]] = []
+    for cand_tag, rec, seam_color in (("A", record_a, "#64748b"), ("B", record_b, "#2563eb")):
+        rt_c = rec.routing_by_service.get(service_id)
+        if rt_c is not None:
+            for seam in rt_c.seams:
+                seam_entries.append((float(seam["seam_freq_hz"]) / 1e6, cand_tag, seam_color))
+    seam_entries.sort(key=lambda item: (item[0], item[1]))
+    for idx_s, (sf_mhz, cand_tag, seam_color) in enumerate(seam_entries):
+        if len(seam_entries) >= 2 and idx_s == 0:
+            ann_pos = "top left"
+            y_sh = 14
+        elif len(seam_entries) >= 2 and idx_s == len(seam_entries) - 1:
+            ann_pos = "top right"
+            y_sh = 14 if abs(sf_mhz - seam_entries[idx_s - 1][0]) > 1e-6 else 2
+        else:
+            ann_pos = "top left" if cand_tag == "A" else "top right"
+            y_sh = 18 if idx_s % 2 == 0 else 4
+        fig.add_vline(
+            x=sf_mhz,
+            line_dash="dot",
+            line_color=seam_color,
+            opacity=0.75,
+            annotation_text=f"{cand_tag} seam {sf_mhz:g} MHz",
+            annotation_position=ann_pos,
+            annotation_yshift=y_sh,
+            annotation_bgcolor="rgba(255,255,255,0.88)",
+            annotation_borderpad=1,
+            annotation_font={"size": 10, "color": seam_color},
+        )
 
     # Add frozen brief limit lines (from record_a / record_b governing rows)
     seen_limits: set[float] = set()
@@ -846,19 +882,19 @@ def plot_suite_comparison_metric(
         svc_label = next((s.label for s in record_a.frozen_brief.services if s.service_id == service_id), service_id)
     fig.update_layout(
         title={"text": f"A vs B Overlay · {svc_label} — {metric} ({unit})", "x": 0.01, "xanchor": "left"},
-        xaxis_title="Frequency (MHz)",
+        xaxis={"title": {"text": "Frequency (MHz)", "standoff": 10}},
         yaxis_title=f"{metric} ({unit})",
         uirevision="constant",
         template="plotly_white",
         legend={
             "orientation": "h",
             "yanchor": "top",
-            "y": -0.22,
+            "y": -0.30,
             "xanchor": "left",
             "x": 0.0,
             "font": {"size": 11},
         },
-        margin={"l": 55, "r": 24, "t": 62, "b": 95},
-        height=380,
+        margin={"l": 55, "r": 24, "t": 62, "b": 132},
+        height=430,
     )
     return fig

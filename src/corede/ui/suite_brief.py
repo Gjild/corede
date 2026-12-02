@@ -60,7 +60,7 @@ def build_suite_brief_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
         # 1. Project Header & Source Documents
         with ui.card().classes("w-full p-3 mb-2"):
             ui.label("Project Brief & Source Traceability").classes("text-sm font-bold text-slate-800 mb-2")
-            q_in = ui.input("Engineering Question", value=brief.engineering_question or "").props("outlined dense").classes("w-full mb-2")
+            q_in = ui.textarea("Engineering Question", value=brief.engineering_question or "").props("outlined dense autogrow rows=2").classes("w-full mb-2")
             with ui.row().classes("w-full gap-2 items-end flex-wrap"):
                 rev_in = ui.input("Source Revision", value=brief.source_revision or "").props("outlined dense").classes("w-48")
                 ui.button(

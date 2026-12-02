@@ -19,7 +19,7 @@ from corede.render import (
 )
 from corede.render.suite_presentation import (
     evidence_origin_label, finding_value_label, frequency_mhz, governing_open_count, nominal_power_subtotal_label,
-    render_frozen_brief, route_span_label, suite_path_label, suite_seam_label, suite_status_label, window_coverage_by_path,
+    render_frozen_brief, route_span_label, suite_method_label, suite_path_label, suite_seam_label, suite_status_label, window_coverage_by_path,
 )
 from corede.ui.suite_route_ui import crossover_control_anchor
 from corede.ui.toolbar import WorkbenchUIContext
@@ -465,7 +465,7 @@ def build_suite_review_workspace(ctx: WorkbenchUIContext) -> Callable[[], None]:
                             {
                                 "req_id": ar.parent_requirement_id,
                                 "req": ar.scope_label,
-                                "method": ar.method,
+                                "method": suite_method_label(ar.method),
                                 "st_a": suite_status_label(ar.row_a.status) if ar.row_a else "Missing",
                                 "mgn_a": f"{ar.row_a.signed_margin:+.3g}" if (ar.row_a and ar.row_a.signed_margin is not None) else "n/a",
                                 "st_b": suite_status_label(ar.row_b.status) if ar.row_b else "Missing",
